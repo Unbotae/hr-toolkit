@@ -1,0 +1,17 @@
+[Unit]
+Description=HR Toolkit Console
+After=network.target
+
+[Service]
+Type=simple
+User=appuser
+WorkingDirectory=/home/hrtoolkit
+Environment=HR_TOOLKIT_LOG_DIR=/home/hrtoolkit/logs
+ExecStart=/usr/bin/java -Dfile.encoding=UTF-8 -DHR_TOOLKIT_LOG_DIR=/home/hrtoolkit/logs -Xms128m -Xmx512m -jar /home/hrtoolkit/hr-toolkit-console.jar --host=127.0.0.1 --port=18080 --base-path=/hr-toolkit --config=/home/hrtoolkit/hr-toolkit.yml --work-dir=/home/hrtoolkit/work
+Restart=on-failure
+RestartSec=5
+SuccessExitStatus=143
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,197 @@
+package com.hrtoolkit.console.features.database.upgrade;
+
+import com.hrtoolkit.console.features.records.ExecutionRecordFilter;
+import com.hrtoolkit.console.features.records.ExecutionRecordService;
+import com.hrtoolkit.console.features.records.JsonExecutionRecordRepository;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class DatabaseUpgradeServiceTest {
+    @TempDir Path temporaryDirectory;
+
+    @Test
+    void uploadsOrderedChunksAndPublishesInspectedMetadata() throws Exception {
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseUpgradeService service = service(runtime, direct());
+        byte[] content = "sqlite-updtab".getBytes(StandardCharsets.UTF_8);
+
+        DatabaseUpgradeView.Upload upload = service.beginUpload("UpdTabSql.db", content.length, "admin");
+        service.appendUpload(upload.getId(), 0L, Arrays.copyOfRange(content, 0, 6));
+        service.appendUpload(upload.getId(), 6L, Arrays.copyOfRange(content, 6, content.length));
+        DatabaseUpgradeView view = service.completeUpload(upload.getId());
+
+        assertThat(view.getFile().isPresent()).isTrue();
+        assertThat(view.getFile().getName()).isEqualTo("UpdTabSql.db");
+        assertThat(view.getFile().getSizeBytes()).isEqualTo(content.length);
+        assertThat(view.getFile().getSha256()).hasSize(64);
+        assertThat(view.getFile().getScriptCount()).isEqualTo(15);
+        assertThat(view.getFile().getMinDate()).isEqualTo("2026-01-01 00:00:00");
+        assertThat(runtime.inspected).isTrue();
+    }
+
+    @Test
+    void preflightUsesVerifiedDatabaseWithoutExecutingScripts() throws Exception {
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseUpgradeService service = service(runtime, direct());
+        uploadValidFile(service);
+
+        DatabaseUpgradeView.Job job = service.start("PREFLIGHT", "2026-01-01 00:00:00", "", "admin").getJob();
+
+        assertThat(runtime.lastRequest.isDryRun()).isTrue();
+        assertThat(runtime.lastRequest.getDatabase().getUrl()).isEqualTo("jdbc:dm://127.0.0.1:5236/HR3");
+        assertThat(job.getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(job.getCandidateScripts()).isEqualTo(2);
+        assertThat(job.getMessage()).contains("预检完成");
+    }
+
+    @Test
+    void classifiesSqlFailureAndKeepsNativeFailureList() throws Exception {
+        FakeRuntime runtime = new FakeRuntime(); runtime.failScript = true;
+        ExecutionRecordService records = records();
+        DatabaseUpgradeService service = new DatabaseUpgradeService(configured(), temporaryDirectory.resolve("work"),
+                runtime, records, direct(), Instant::now);
+        uploadValidFile(service);
+
+        DatabaseUpgradeView.Job job = service.start("EXECUTE", "", "", "admin").getJob();
+
+        assertThat(job.getStatus()).isEqualTo("FAILED");
+        assertThat(job.getErrorCategory()).isEqualTo("SCRIPT");
+        assertThat(job.getFailedCount()).isEqualTo(1);
+        assertThat(job.getFailures()).anyMatch(value -> value.contains("bad.sql"));
+        assertThat(records.query(new ExecutionRecordFilter(null, null, "DATABASE", null,
+                null, null, null, 1, 50)).getRecords()).hasSize(1);
+    }
+
+    @Test
+    void rejectsConcurrentJobsAndInvalidDateRange() throws Exception {
+        HoldingExecutor executor = new HoldingExecutor();
+        DatabaseUpgradeService service = service(new FakeRuntime(), executor);
+        uploadValidFile(service);
+        service.start("EXECUTE", "2026-03-01 00:00:00", "2026-03-02 00:00:00", "admin");
+
+        assertThatThrownBy(() -> service.start("PREFLIGHT", "", "", "admin"))
+                .hasMessageContaining("正在执行");
+        DatabaseUpgradeService other = service(new FakeRuntime(), direct());
+        uploadValidFile(other);
+        assertThatThrownBy(() -> other.start("PREFLIGHT", "2026-03-02 00:00:00",
+                "2026-03-01 00:00:00", "admin")).hasMessageContaining("结束日期");
+    }
+
+    @Test
+    void closesItsOwnedWorkerExecutor() {
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        DatabaseUpgradeService service = service(new FakeRuntime(), worker);
+
+        service.close();
+
+        assertThat(worker.isShutdown()).isTrue();
+    }
+
+    @Test
+    void replacesAnUploadSessionAfterTenMinutesWithoutActivity() throws Exception {
+        AtomicReference<Instant> clock = new AtomicReference<Instant>(Instant.parse("2026-09-27T01:00:00Z"));
+        Path work = temporaryDirectory.resolve("work-stale-upload");
+        DatabaseUpgradeService service = new DatabaseUpgradeService(configured(), work, new FakeRuntime(),
+                records(), direct(), clock::get);
+        DatabaseUpgradeView.Upload abandoned = service.beginUpload("UpdTabSql.db", 10L, "admin");
+        service.appendUpload(abandoned.getId(), 0L, new byte[] { 1, 2, 3 });
+
+        clock.set(clock.get().plus(11L, ChronoUnit.MINUTES));
+        DatabaseUpgradeView.Upload replacement = service.beginUpload("UpdTabSql.db", 5L, "admin");
+
+        assertThat(replacement.getId()).isNotEqualTo(abandoned.getId());
+        assertThat(Files.size(work.resolve("database-upgrade/data/.UpdTabSql.db.uploading"))).isZero();
+    }
+
+    @Test
+    void recordsAnInterruptedUpgradeFromThePreviousProcess() throws Exception {
+        Path work = temporaryDirectory.resolve("work-interrupted");
+        Path marker = work.resolve("database-upgrade/active-job.json");
+        Path jobDirectory = work.resolve("database-upgrade/jobs/upgrade-interrupted");
+        Files.createDirectories(marker.getParent());
+        Files.write(marker, ("{\"id\":\"job-1\",\"mode\":\"EXECUTE\",\"executor\":\"admin\"," +
+                "\"startedAt\":\"2026-09-27T01:02:03Z\",\"directory\":\"" +
+                jobDirectory.toString().replace("\\", "\\\\") + "\"}").getBytes(StandardCharsets.UTF_8));
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("records-interrupted")));
+
+        new DatabaseUpgradeService(configured(), work, new FakeRuntime(), records, direct(), Instant::now);
+
+        assertThat(marker).doesNotExist();
+        assertThat(jobDirectory.resolve("output.log")).exists();
+        assertThat(records.query(new ExecutionRecordFilter(null, null, "DATABASE", null,
+                "INTERRUPTED", null, null, 1, 20)).getRecords())
+                .singleElement().satisfies(record -> {
+                    assertThat(record.getOperation()).isEqualTo("执行数据库升级");
+                    assertThat(record.getErrorCategory()).isEqualTo("INTERRUPTED");
+                });
+    }
+
+    private void uploadValidFile(DatabaseUpgradeService service) {
+        byte[] content = "valid".getBytes(StandardCharsets.UTF_8);
+        DatabaseUpgradeView.Upload upload = service.beginUpload("UpdTabSql.db", content.length, "admin");
+        service.appendUpload(upload.getId(), 0L, content);
+        service.completeUpload(upload.getId());
+    }
+
+    private DatabaseUpgradeService service(FakeRuntime runtime, Executor executor) {
+        return new DatabaseUpgradeService(configured(), temporaryDirectory.resolve("work"), runtime,
+                records(), executor, Instant::now);
+    }
+    private ExecutionRecordService records() {
+        return new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records")));
+    }
+    private static Executor direct() { return Runnable::run; }
+    private static ToolkitConfig configured() {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setDatabaseVerified(true);
+        config.getInitialization().setDatabaseType("DM");
+        ToolkitConfig.Database database = config.getInitialization().getDatabase();
+        database.setType("DM"); database.setHost("127.0.0.1"); database.setPort(5236);
+        database.setDatabase("HR3"); database.setUsername("HR3"); database.setPassword("secret");
+        database.setUrl("jdbc:dm://127.0.0.1:5236/HR3");
+        return config;
+    }
+
+    private static final class FakeRuntime implements UpdTabRuntime {
+        boolean inspected, failScript; RunRequest lastRequest;
+        @Override public Inspection inspect(Path file) {
+            inspected = true;
+            return new Inspection(Arrays.asList(new ScriptGroup("dm", 12, "2026-01-01 00:00:00", "2026-02-01 00:00:00"),
+                    new ScriptGroup("mysql", 3, "2026-01-05 00:00:00", "2026-02-03 00:00:00")));
+        }
+        @Override public RunResult run(RunRequest request, LineListener listener) throws Exception {
+            lastRequest = request;
+            listener.onLine("candidate scripts=2");
+            listener.onLine("[1/2] Sql_ID=1 good.sql"); listener.onLine("  ok");
+            if (failScript) {
+                listener.onLine("[2/2] Sql_ID=2 bad.sql");
+                listener.onLine("  failed: SQLSyntaxErrorException: syntax error near foo");
+                listener.onLine("done. ok=1, skipped=0, failed=1");
+                Path failure = request.getJobDirectory().resolve("DBUpdateLog.txt");
+                Files.write(failure, "bad.sql: syntax error".getBytes(StandardCharsets.UTF_8));
+                return new RunResult(1, failure);
+            }
+            listener.onLine("[2/2] Sql_ID=2 another.sql"); listener.onLine("  ok");
+            listener.onLine("done. ok=2, skipped=0, failed=0");
+            return new RunResult(0, null);
+        }
+    }
+    private static final class HoldingExecutor implements Executor { @Override public void execute(Runnable command) { } }
+}

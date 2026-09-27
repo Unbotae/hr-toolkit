@@ -1,0 +1,230 @@
+package com.hrtoolkit.console.features.middleware;
+
+import com.hrtoolkit.console.features.components.RuntimeComponentProbe;
+import com.hrtoolkit.console.features.components.TomcatObservation;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.concurrent.TimeUnit;
+
+public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
+    private static final int CONNECT_TIMEOUT_MILLIS = 3000;
+    private static final long TOMCAT_TIMEOUT_MILLIS = 120000L;
+    private static final long STOP_TIMEOUT_MILLIS = 60000L;
+    private final RuntimeComponentProbe componentProbe;
+
+    public LinuxMiddlewareRuntime(Path workDirectory) { this.componentProbe = new RuntimeComponentProbe(workDirectory); }
+
+    @Override
+    public TomcatStatus tomcatStatus(ToolkitConfig config) {
+        TomcatObservation value = componentProbe.tomcat(config.getInitialization().getPaths().getTomcatHome());
+        return new TomcatStatus(value.getStatus(), value.getPort(), System.getProperty("user.name"), value.getError());
+    }
+
+    @Override
+    public RedisStatus redisStatus(ToolkitConfig.Redis config) {
+        try {
+            connectRedis(config, false);
+            return new RedisStatus("RUNNING", null);
+        } catch (Exception exception) {
+            return new RedisStatus("UNREACHABLE", message(exception));
+        }
+    }
+
+    @Override
+    public void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception {
+        Path home = Paths.get(config.getInitialization().getPaths().getTomcatHome()).toAbsolutePath().normalize();
+        Path catalina = home.resolve("logs").resolve("catalina.out");
+        long logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
+        if ("STOP".equals(action) || "RESTART".equals(action)) {
+            listener.onStage("TOMCAT", "RUNNING", "正在停止 Tomcat");
+            runScript(home.resolve("bin").resolve("shutdown.sh"), home, listener);
+            awaitTomcat(config, false, STOP_TIMEOUT_MILLIS, catalina, logOffset, listener);
+            listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 已停止");
+            if ("STOP".equals(action)) return;
+        }
+        listener.onStage("TOMCAT", "RUNNING", "正在启动 Tomcat");
+        listener.onStage("APPLICATION", "WAITING", "等待 HR 应用响应");
+        listener.onStage("FRONTEND", "WAITING", "等待前端资源就绪");
+        logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
+        runScript(home.resolve("bin").resolve("startup.sh"), home, listener);
+        awaitTomcat(config, true, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
+        listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 进程和端口已就绪");
+        awaitApplication(config, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
+        listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
+        verifyFrontend(config, listener);
+    }
+
+    @Override
+    public void flushRedis(ToolkitConfig.Redis config) throws Exception { connectRedis(config, true); }
+
+    private void connectRedis(ToolkitConfig.Redis config, boolean flush) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(config.getHost(), config.getPort()), CONNECT_TIMEOUT_MILLIS);
+            socket.setSoTimeout(CONNECT_TIMEOUT_MILLIS);
+            Resp client = new Resp(socket.getInputStream(), socket.getOutputStream());
+            if (!blank(config.getPassword())) client.expect("OK", "AUTH", config.getPassword());
+            client.expect("OK", "SELECT", String.valueOf(config.getDatabase()));
+            if (flush) client.expect("OK", "FLUSHDB"); else client.expect("PONG", "PING");
+        }
+    }
+
+    private static void runScript(Path script, Path home, OperationListener listener) throws Exception {
+        if (!Files.isRegularFile(script)) throw new IllegalArgumentException("未找到脚本：" + script);
+        if (!Files.isExecutable(script)) throw new IllegalArgumentException("脚本不可执行：" + script);
+        Process process = new ProcessBuilder(script.toString()).directory(home.toFile()).redirectErrorStream(true).start();
+        String output = readLimited(process.getInputStream(), 128 * 1024);
+        if (!process.waitFor(30, TimeUnit.SECONDS)) {
+            process.destroy();
+            throw new IllegalStateException("Tomcat 脚本执行超时");
+        }
+        if (!output.trim().isEmpty()) listener.onLog(output.trim());
+        if (process.exitValue() != 0) throw new IllegalStateException("Tomcat 脚本退出码 " + process.exitValue());
+    }
+
+    private void awaitTomcat(ToolkitConfig config, boolean running, long timeout, Path log, long offset,
+                             OperationListener listener) throws Exception {
+        long deadline = System.currentTimeMillis() + timeout;
+        long cursor = offset;
+        while (System.currentTimeMillis() < deadline) {
+            cursor = emitLog(log, cursor, listener);
+            boolean current = "RUNNING".equals(tomcatStatus(config).getStatus());
+            if (current == running) return;
+            Thread.sleep(1000L);
+        }
+        throw new IllegalStateException(running ? "Tomcat 启动超时" : "Tomcat 停止超时");
+    }
+
+    private void awaitApplication(ToolkitConfig config, long timeout, Path log, long offset,
+                                  OperationListener listener) throws Exception {
+        Integer port = tomcatStatus(config).getPort();
+        if (port == null) throw new IllegalStateException("无法识别 Tomcat HTTP 端口");
+        long deadline = System.currentTimeMillis() + timeout;
+        long cursor = offset;
+        while (System.currentTimeMillis() < deadline) {
+            cursor = emitLog(log, cursor, listener);
+            int status = httpStatus("http://127.0.0.1:" + port + "/longshine/");
+            if (status > 0 && status != 404 && status < 500) return;
+            Thread.sleep(1500L);
+        }
+        listener.onStage("APPLICATION", "FAILED", "HR 应用未在限定时间内响应");
+        throw new IllegalStateException("HR 应用启动超时");
+    }
+
+    private static void verifyFrontend(ToolkitConfig config, OperationListener listener) {
+        String directory = config.getInitialization().getPaths().getFrontendDirectory();
+        if (blank(directory)) {
+            listener.onStage("FRONTEND", "SKIPPED", "未配置前端目录");
+            return;
+        }
+        Path root = Paths.get(directory).toAbsolutePath().normalize();
+        if (Files.isRegularFile(root.resolve("index.html")) && Files.isReadable(root.resolve("index.html"))) {
+            listener.onStage("FRONTEND", "SUCCEEDED", "前端入口文件已就绪");
+        } else {
+            listener.onStage("FRONTEND", "FAILED", "前端目录中未找到可读取的 index.html");
+            throw new IllegalStateException("前端资源校验失败");
+        }
+    }
+
+    private static int httpStatus(String address) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(address).openConnection();
+            connection.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
+            connection.setReadTimeout(CONNECT_TIMEOUT_MILLIS);
+            connection.setInstanceFollowRedirects(false);
+            connection.setRequestMethod("GET");
+            return connection.getResponseCode();
+        } catch (Exception ignored) {
+            return -1;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private static long emitLog(Path file, long offset, OperationListener listener) {
+        try (RandomAccessFile input = new RandomAccessFile(file.toFile(), "r")) {
+            if (!Files.isRegularFile(file)) return offset;
+            long length = input.length();
+            long start = Math.min(Math.max(0L, offset), length);
+            long readable = Math.min(length - start, 128L * 1024L);
+            if (readable <= 0L) return start;
+            byte[] bytes = new byte[(int) readable];
+            input.seek(start);
+            input.readFully(bytes);
+            listener.onLog(new String(bytes, StandardCharsets.UTF_8));
+            return start + readable;
+        } catch (Exception exception) {
+            return offset;
+        }
+    }
+
+    private static String readLimited(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int read;
+        while ((read = input.read(buffer)) >= 0 && output.size() < limit) {
+            output.write(buffer, 0, Math.min(read, limit - output.size()));
+        }
+        return new String(output.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static boolean blank(String value) { return value == null || value.trim().isEmpty(); }
+    private static String message(Throwable throwable) {
+        Throwable current = throwable;
+        while (current.getCause() != null) current = current.getCause();
+        return current.getMessage() == null ? current.getClass().getSimpleName() : current.getMessage();
+    }
+
+    private static final class Resp {
+        private final InputStream input;
+        private final OutputStream output;
+        private Resp(InputStream input, OutputStream output) {
+            this.input = new BufferedInputStream(input); this.output = new BufferedOutputStream(output);
+        }
+        private void expect(String expected, String... parts) throws IOException {
+            String actual = command(parts);
+            if (!expected.equalsIgnoreCase(actual)) throw new IOException("Redis 返回 " + actual);
+        }
+        private String command(String[] parts) throws IOException {
+            output.write(("*" + parts.length + "\r\n").getBytes(StandardCharsets.US_ASCII));
+            for (String part : parts) {
+                byte[] bytes = part.getBytes(StandardCharsets.UTF_8);
+                output.write(("$" + bytes.length + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                output.write(bytes); output.write('\r'); output.write('\n');
+            }
+            output.flush();
+            int type = input.read();
+            String line = line();
+            if (type == '-') throw new IOException(line);
+            if (type != '+' && type != ':') throw new IOException("Redis 响应格式不受支持");
+            return line;
+        }
+        private String line() throws IOException {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            int previous = -1;
+            while (true) {
+                int current = input.read();
+                if (current < 0) throw new IOException("Redis 响应不完整");
+                if (previous == '\r' && current == '\n') break;
+                if (previous >= 0) output.write(previous);
+                previous = current;
+            }
+            return new String(output.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+}

@@ -1,0 +1,334 @@
+package com.hrtoolkit.console.features.database.backup;
+
+import com.hrtoolkit.console.features.notifications.JsonNotificationRepository;
+import com.hrtoolkit.console.features.notifications.NotificationService;
+import com.hrtoolkit.console.features.notifications.ResourceAlertThresholds;
+import com.hrtoolkit.console.features.records.ExecutionRecordFilter;
+import com.hrtoolkit.console.features.records.ExecutionRecordService;
+import com.hrtoolkit.console.features.records.JsonExecutionRecordRepository;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.config.YamlConfigStore;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class DatabaseBackupServiceTest {
+    @TempDir Path temporaryDirectory;
+
+    @Test
+    void verifiesSshWithoutPersistingPasswordAndRunsSchemaBackup() throws Exception {
+        ToolkitConfig config = configured();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml"));
+        store.save(config);
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseBackupService service = service(config, store, runtime, Runnable::run);
+
+        DatabaseBackupView verified = service.verify(new DatabaseBackupService.VerificationInput(
+                "10.0.0.8", 22, "dmdba", "server-secret", "/dm/bin/dexp", "/dm/bin/dimp",
+                "/home/dmdba/hr-toolkit", temporaryDirectory.resolve("backups").toString()), "admin");
+        DatabaseBackupView completed = service.startSchemaBackup(new DatabaseBackupService.SchemaBackupInput(
+                "HR3", "", ""), "admin");
+
+        assertThat(verified.isConfigured()).isTrue();
+        assertThat(completed.getRecords()).hasSize(1);
+        assertThat(completed.getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(completed.getRecords().get(0).getSizeBytes()).isGreaterThan(0L);
+        assertThat(runtime.lastCommand.getCommand()).contains("SCHEMAS='HR3'");
+        assertThat(new String(Files.readAllBytes(temporaryDirectory.resolve("hr-toolkit.yml")), StandardCharsets.UTF_8))
+                .doesNotContain("server-secret");
+    }
+
+    @Test
+    void manualSchemaBackupUsesTaskOverridesWithoutPersistingTheDatabasePassword() throws Exception {
+        ToolkitConfig config = configured();
+        Path configFile = temporaryDirectory.resolve("hr-toolkit-manual.yml");
+        YamlConfigStore store = new YamlConfigStore(configFile); store.save(config);
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseBackupService service = service(config, store, runtime, Runnable::run);
+        service.verify(new DatabaseBackupService.VerificationInput("10.0.0.8", 22, "dmdba", "ssh-secret",
+                "/dm/bin/dexp", "/dm/bin/dimp", "/remote/default",
+                temporaryDirectory.resolve("default-backup").toString()), "admin");
+        Path customLocal = temporaryDirectory.resolve("manual-backup");
+
+        DatabaseBackupView completed = service.startSchemaBackup(new DatabaseBackupService.SchemaBackupInput(
+                "10.20.30.40", 5237, "MANUAL_USER", "task-only-secret", "MANUAL_SCHEMA",
+                "manual_20260927.dmp", customLocal.toString(), "/remote/manual", "8.1"), "admin");
+
+        assertThat(completed.getRecords().get(0).getFileName()).isEqualTo("manual_20260927.dmp");
+        assertThat(runtime.lastLocalTarget).isEqualTo(customLocal.resolve("manual_20260927.dmp").toAbsolutePath().normalize());
+        assertThat(runtime.lastCommand.getCommand())
+                .contains("MANUAL_USER/task-only-secret@10.20.30.40:5237")
+                .contains("SCHEMAS='MANUAL_SCHEMA'")
+                .contains("DIRECTORY='/remote/manual'")
+                .contains("FILE='manual_20260927.dmp'")
+                .contains("FILE_VERSION='8.1'");
+        assertThat(new String(Files.readAllBytes(configFile), StandardCharsets.UTF_8))
+                .doesNotContain("task-only-secret", "MANUAL_USER", "10.20.30.40");
+    }
+
+    @Test
+    void rejectsBackupUntilSshIsVerifiedAndSerializesJobs() throws Exception {
+        ToolkitConfig config = configured();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml")); store.save(config);
+        DatabaseBackupService service = service(config, store, new FakeRuntime(), command -> { });
+        assertThatThrownBy(() -> service.startSchemaBackup(new DatabaseBackupService.SchemaBackupInput("HR3", "", ""), "admin"))
+                .hasMessageContaining("SSH");
+    }
+
+    @Test
+    void savesARestrictedAutomaticScheduleForTheCurrentApplicationSchema() throws Exception {
+        ToolkitConfig config = configured(); YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml")); store.save(config);
+        DatabaseBackupService service = service(config, store, new FakeRuntime(), Runnable::run);
+        service.verify(new DatabaseBackupService.VerificationInput("10.0.0.8", 22, "dmdba", "secret",
+                "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("backup").toString()), "admin");
+        DatabaseBackupService.ScheduleInput input = new DatabaseBackupService.ScheduleInput();
+        input.enabled = true; input.cycle = "WEEKLY"; input.weekday = 5; input.hour = 23;
+        input.retentionCopies = 4; input.retentionDays = 14; input.fileVersion = "8.1";
+
+        DatabaseBackupView result = service.saveSchedule(input, "admin");
+
+        assertThat(result.getSettings().isScheduleEnabled()).isTrue();
+        assertThat(result.getSettings().getNextRunAt()).isNotBlank();
+        assertThat(store.load().getDatabaseBackup().getSchedule().getRetentionCopies()).isEqualTo(4);
+    }
+
+    @Test
+    void closesScheduleAndWorkerExecutors() throws Exception {
+        ToolkitConfig config = configured();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-close.yml"));
+        store.save(config);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        DatabaseBackupService service = service(config, store, new FakeRuntime(), worker);
+
+        service.close();
+
+        assertThat(worker.isShutdown()).isTrue();
+    }
+
+    @Test
+    void keepsTheBackupChannelBusyWhileAnAutomaticRetryIsPending() throws Exception {
+        ToolkitConfig config = configured();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-retry.yml"));
+        store.save(config);
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseBackupService service = service(config, store, runtime, Runnable::run);
+        try {
+            service.verify(new DatabaseBackupService.VerificationInput("10.0.0.8", 22, "dmdba", "secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote",
+                    temporaryDirectory.resolve("retry-backup").toString()), "admin");
+            ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+            schedule.setEnabled(true); schedule.setCycle("DAILY"); schedule.setHour(0);
+            schedule.setRetentionCopies(3); schedule.setRetentionDays(7);
+            schedule.setNextRunAt(Instant.now().minusSeconds(1).toString());
+            runtime.failBackup = true;
+
+            service.runScheduledCheck();
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (runtime.attempts == 0 && System.currentTimeMillis() < deadline) Thread.sleep(10L);
+
+            assertThat(runtime.attempts).isEqualTo(1);
+            assertThat(Files.isRegularFile(temporaryDirectory.resolve("work/database-backup/automatic-running.json"))).isTrue();
+            assertThat(service.view().isRunning()).isTrue();
+            assertThatThrownBy(() -> service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "", ""), "admin"))
+                    .hasMessageContaining("等待重试");
+
+            DatabaseBackupService.ScheduleInput disabled = new DatabaseBackupService.ScheduleInput();
+            disabled.enabled = false; disabled.cycle = "DAILY"; disabled.weekday = 1; disabled.hour = 0;
+            disabled.retentionCopies = 3; disabled.retentionDays = 7; disabled.fileVersion = "";
+            service.saveSchedule(disabled, "admin");
+            runtime.failBackup = false;
+
+            assertThat(service.view().isRunning()).isFalse();
+            assertThat(temporaryDirectory.resolve("work/database-backup/automatic-running.json")).doesNotExist();
+            assertThat(service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "", ""), "admin")
+                    .getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
+        } finally {
+            service.close();
+        }
+    }
+
+    @Test
+    void recordsAnInterruptedAutomaticBackupWhenAStartupMarkerExists() throws Exception {
+        ToolkitConfig config = configured();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-interrupted.yml"));
+        store.save(config);
+        Path marker = temporaryDirectory.resolve("work/database-backup/automatic-running.json");
+        Files.createDirectories(marker.getParent());
+        Files.write(marker, ("{\"jobId\":\"job-1\",\"schema\":\"HR3\"," +
+                "\"startedAt\":\"2026-09-27T01:02:03Z\"}").getBytes(StandardCharsets.UTF_8));
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("interrupted-records")));
+        NotificationService notifications = new NotificationService(
+                new JsonNotificationRepository(temporaryDirectory.resolve("interrupted-notifications.json")),
+                ResourceAlertThresholds.defaults(), Instant::now);
+
+        DatabaseBackupService service = new DatabaseBackupService(config, store, temporaryDirectory.resolve("work"),
+                new FakeRuntime(), records, notifications, Runnable::run, Instant::now);
+        try {
+            assertThat(marker).doesNotExist();
+            assertThat(notifications.view().getEvents())
+                    .anySatisfy(event -> {
+                        assertThat(event.getResourceKey()).isEqualTo("DB_BACKUP_INTERRUPTED");
+                        assertThat(event.getSeverity()).isEqualTo("WARNING");
+                    });
+            assertThat(records.query(new ExecutionRecordFilter(null, null, "DATABASE", null,
+                    "FAILED", null, null, 1, 20)).getRecords())
+                    .anySatisfy(record -> {
+                        assertThat(record.getOperation()).isEqualTo("自动模式备份");
+                        assertThat(record.getErrorCategory()).isEqualTo("INTERRUPTED");
+                    });
+        } finally {
+            service.close();
+        }
+    }
+
+    @Test
+    void recordsAnInterruptedManualBackupWhenAStartupMarkerExists() throws Exception {
+        ToolkitConfig config = configured();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-manual-interrupted.yml"));
+        store.save(config);
+        Path marker = temporaryDirectory.resolve("work/database-backup/active-operation.json");
+        Files.createDirectories(marker.getParent());
+        Files.write(marker, ("{\"id\":\"manual-1\",\"kind\":\"TABLE_RESTORE\"," +
+                "\"target\":\"HR3.A01\",\"executor\":\"admin\"," +
+                "\"startedAt\":\"2026-09-27T01:02:03Z\"}").getBytes(StandardCharsets.UTF_8));
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("manual-interrupted-records")));
+        NotificationService notifications = new NotificationService(
+                new JsonNotificationRepository(temporaryDirectory.resolve("manual-interrupted-notifications.json")),
+                ResourceAlertThresholds.defaults(), () -> Instant.parse("2026-09-27T01:05:00Z"));
+
+        DatabaseBackupService service = new DatabaseBackupService(config, store, temporaryDirectory.resolve("work"),
+                new FakeRuntime(), records, notifications, Runnable::run,
+                () -> Instant.parse("2026-09-27T01:05:00Z"));
+        try {
+            assertThat(marker).doesNotExist();
+            assertThat(service.view().getRecords()).anySatisfy(record -> {
+                assertThat(record.getKind()).isEqualTo("TABLE_RESTORE");
+                assertThat(record.getStatus()).isEqualTo("INTERRUPTED");
+                assertThat(record.getMessage()).contains("未正常结束");
+            });
+            assertThat(records.query(new ExecutionRecordFilter(null, null, "DATABASE", null,
+                    "INTERRUPTED", null, null, 1, 20)).getRecords()).anySatisfy(record ->
+                    assertThat(record.getErrorCategory()).isEqualTo("INTERRUPTED"));
+        } finally {
+            service.close();
+        }
+    }
+
+    @Test
+    void clearsTheStartupMarkerAfterASuccessfulAutomaticBackup() throws Exception {
+        ToolkitConfig config = configured();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-auto-success.yml"));
+        store.save(config);
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseBackupService service = service(config, store, runtime, Runnable::run);
+        try {
+            service.verify(new DatabaseBackupService.VerificationInput("10.0.0.8", 22, "dmdba", "secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote",
+                    temporaryDirectory.resolve("auto-success-backup").toString()), "admin");
+            ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+            schedule.setEnabled(true); schedule.setCycle("DAILY"); schedule.setHour(0);
+            schedule.setRetentionCopies(3); schedule.setRetentionDays(7);
+            schedule.setNextRunAt(Instant.now().minusSeconds(1).toString());
+
+            service.runScheduledCheck();
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (service.view().isRunning() && System.currentTimeMillis() < deadline) Thread.sleep(10L);
+
+            assertThat(runtime.attempts).isEqualTo(1);
+            assertThat(service.view().getRecords()).anySatisfy(record -> {
+                assertThat(record.getKind()).isEqualTo("SCHEMA_AUTO");
+                assertThat(record.getStatus()).isEqualTo("SUCCEEDED");
+            });
+            assertThat(temporaryDirectory.resolve("work/database-backup/automatic-running.json")).doesNotExist();
+        } finally {
+            service.close();
+        }
+    }
+
+    @Test
+    void preservesAFutureAutomaticRunAcrossProcessRestarts() throws Exception {
+        ToolkitConfig config = configured();
+        Instant now = Instant.parse("2026-09-27T08:00:00Z");
+        Instant future = Instant.parse("2026-09-29T00:00:00Z");
+        ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+        schedule.setEnabled(true); schedule.setCycle("THREE_DAYS"); schedule.setHour(0);
+        schedule.setRetentionCopies(3); schedule.setRetentionDays(7); schedule.setNextRunAt(future.toString());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-future.yml"));
+        store.save(config);
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("future-records")));
+        NotificationService notifications = new NotificationService(
+                new JsonNotificationRepository(temporaryDirectory.resolve("future-notifications.json")),
+                ResourceAlertThresholds.defaults(), () -> now);
+
+        DatabaseBackupService service = service(config, store, new FakeRuntime(), Runnable::run,
+                () -> now, records, notifications);
+        try {
+            assertThat(service.view().getSettings().getNextRunAt()).isEqualTo(future.toString());
+            assertThat(store.load().getDatabaseBackup().getSchedule().getNextRunAt()).isEqualTo(future.toString());
+            assertThat(notifications.view().getEvents()).isEmpty();
+        } finally {
+            service.close();
+        }
+    }
+
+    private DatabaseBackupService service(ToolkitConfig config, YamlConfigStore store, FakeRuntime runtime, Executor executor) {
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records")));
+        NotificationService notifications = new NotificationService(new JsonNotificationRepository(temporaryDirectory.resolve("notifications.json")),
+                ResourceAlertThresholds.defaults(), Instant::now);
+        return service(config, store, runtime, executor, Instant::now, records, notifications);
+    }
+
+    private DatabaseBackupService service(ToolkitConfig config, YamlConfigStore store, FakeRuntime runtime, Executor executor,
+                                          Supplier<Instant> clock, ExecutionRecordService records,
+                                          NotificationService notifications) {
+        return new DatabaseBackupService(config, store, temporaryDirectory.resolve("work"), runtime, records,
+                notifications, executor, clock);
+    }
+
+    private static ToolkitConfig configured() {
+        ToolkitConfig config = ToolkitConfig.defaults(); config.setInitializationState("READY");
+        config.getInitialization().setDatabaseVerified(true); config.getInitialization().setDatabaseType("DM");
+        ToolkitConfig.Database database = config.getInitialization().getDatabase();
+        database.setType("DM"); database.setHost("127.0.0.1"); database.setPort(5236);
+        database.setDatabase("HR3"); database.setUsername("HR3"); database.setPassword("Admin1234");
+        return config;
+    }
+
+    private final class FakeRuntime implements DmBackupRuntime {
+        BackupCommand lastCommand;
+        Path lastLocalTarget;
+        volatile boolean failBackup;
+        volatile int attempts;
+        @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
+            Files.createDirectories(request.getPrivateKeyPath().getParent());
+            Files.write(request.getPrivateKeyPath(), "private-key".getBytes(StandardCharsets.UTF_8));
+            return new Verification("Linux x86_64", "DM8");
+        }
+        @Override public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
+            attempts++;
+            if (failBackup) throw new IOException("simulated export failure");
+            lastCommand = command; lastLocalTarget = localTarget; listener.onLine("成功终止导出过程");
+            Files.createDirectories(localTarget.getParent());
+            Files.write(localTarget, "dmp-content".getBytes(StandardCharsets.UTF_8));
+            return new RunResult(0, Files.size(localTarget));
+        }
+        @Override public RunResult restore(RestoreCommand command, LineListener listener) { return new RunResult(0, 0L); }
+    }
+}

@@ -1,0 +1,180 @@
+package com.hrtoolkit.console.features.packages;
+
+import com.hrtoolkit.console.features.middleware.MiddlewareRuntime;
+import com.hrtoolkit.console.features.notifications.JsonNotificationRepository;
+import com.hrtoolkit.console.features.notifications.NotificationService;
+import com.hrtoolkit.console.features.records.ExecutionRecordService;
+import com.hrtoolkit.console.features.records.ExecutionRecordFilter;
+import com.hrtoolkit.console.features.records.JsonExecutionRecordRepository;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.config.YamlConfigStore;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PackageUpgradeServiceTest {
+    @TempDir Path temporaryDirectory;
+
+    @Test
+    void uploadsChecksAndDeploysAFrontEndPackageWithAVisibleBaseline() throws Exception {
+        Path frontend = temporaryDirectory.resolve("webapp"); Files.createDirectories(frontend);
+        Files.write(frontend.resolve("index.html"), "old".getBytes(StandardCharsets.UTF_8));
+        PackageUpgradeService service = service(frontend);
+        Path zip = zip("index.html", "new");
+        PackageUpgradeView.Upload upload = service.beginUpload("FRONTEND", "webapp.zip", Files.size(zip));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(zip)); service.completeUpload(upload.getId());
+
+        PackageUpgradeView result = service.start("FRONTEND", false, "admin");
+
+        assertThat(new String(Files.readAllBytes(frontend.resolve("index.html")), StandardCharsets.UTF_8)).isEqualTo("new");
+        assertThat(result.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(result.getRecords()).extracting(PackageUpgradeView.Record::getMessage)
+                .contains("程序包操作完成", "升级前版本");
+    }
+
+    @Test
+    void rejectsDoubleWebappDirectoryInsteadOfSilentlyRepairingIt() throws Exception {
+        PackageUpgradeService service = service(temporaryDirectory.resolve("webapp"));
+        Path zip = zip("webapp/webapp/index.html", "bad");
+        PackageUpgradeView.Upload upload = service.beginUpload("FRONTEND", "webapp.zip", Files.size(zip));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(zip));
+        assertThatThrownBy(() -> service.completeUpload(upload.getId())).hasMessageContaining("双层目录");
+    }
+
+    @Test
+    void verifiesAndPersistsInterfacePackageSettingsWithoutStartingIt() throws Exception {
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("webapp-settings"));
+        Path jar = zip("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n");
+        Path application = temporaryDirectory.resolve("interface-application.yml");
+        Files.write(application, "server:\n  port: 19090\n".getBytes(StandardCharsets.UTF_8));
+        ToolkitConfig config = ToolkitConfig.defaults(); config.setInitializationState("READY");
+        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        Path configPath = temporaryDirectory.resolve("hr-toolkit.yml");
+        YamlConfigStore store = new YamlConfigStore(configPath); store.save(config);
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records-settings")));
+        PackageUpgradeService service = new PackageUpgradeService(config, store, temporaryDirectory.resolve("work-settings"),
+                new FakeMiddleware(), new FakeInterface(), records, Runnable::run, Instant::now);
+
+        PackageUpgradeView view = service.saveInterfaceSettings(true, jar.toString(), application.toString(),
+                "nohup java -jar interface.jar > nohup.out 2>&1 &", 19090,
+                "http://127.0.0.1:19090/health");
+
+        assertThat(view.getPackages().get("INTERFACE").isAvailable()).isTrue();
+        assertThat(store.load().getInitialization().getInterfacePackage().isVerified()).isTrue();
+        assertThat(store.load().getInitialization().getInterfacePackage().getConfigPath()).isEqualTo(application.toString());
+    }
+
+    @Test
+    void verifiesTheInjectedApplicationConfigurationInsteadOfOnlyRehashingTheOutputWar() throws Exception {
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("webapp-inject"));
+        Path externalConfig = temporaryDirectory.resolve("application.yml");
+        Files.write(externalConfig, "spring:\n  profiles: hr3\n".getBytes(StandardCharsets.UTF_8));
+        Path injectionDirectory = Files.createDirectories(temporaryDirectory.resolve("injected"));
+        Path war = zip("WEB-INF/classes/application.yml", "old: value\n");
+
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setApplicationConfigPath(externalConfig.toString());
+        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+        config.getInitialization().getPaths().setInjectionDirectory(injectionDirectory.toString());
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("records-inject")));
+        PackageUpgradeService service = new PackageUpgradeService(config, temporaryDirectory.resolve("work-inject"),
+                new FakeMiddleware(), new FakeInterface(), records, Runnable::run, Instant::now);
+
+        PackageUpgradeView.Upload upload = service.beginUpload("INJECT", "longshine.war", Files.size(war));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(war));
+        service.completeUpload(upload.getId());
+        PackageUpgradeView result = service.start("INJECT", false, "admin");
+
+        Path output = injectionDirectory.resolve("longshine.war");
+        try (ZipFile zip = new ZipFile(output.toFile())) {
+            byte[] actual = readAll(zip, zip.getEntry("WEB-INF/classes/application.yml"));
+            assertThat(actual).isEqualTo(Files.readAllBytes(externalConfig));
+        }
+        assertThat(result.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(result.getActiveJob().getLog()).contains("配置文件 SHA-256", "输出 WAR SHA-256");
+    }
+
+    @Test
+    void closesWorkerAndRemovesAnIncompleteUpload() throws Exception {
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("webapp-close"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        PackageUpgradeService service = new PackageUpgradeService(config, temporaryDirectory.resolve("work-close"),
+                new FakeMiddleware(), new FakeInterface(),
+                new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records-close"))),
+                worker, Instant::now);
+        service.beginUpload("FRONTEND", "webapp.zip", 8L);
+
+        service.close();
+
+        assertThat(worker.isShutdown()).isTrue();
+        assertThat(temporaryDirectory.resolve("work-close/package-upgrade/uploads/frontend.uploading")).doesNotExist();
+    }
+
+    @Test
+    void recordsAnInterruptedPackageOperationFromThePreviousProcess() throws Exception {
+        Path work = temporaryDirectory.resolve("work-interrupted");
+        Path marker = work.resolve("package-upgrade/active-job.json");
+        Files.createDirectories(marker.getParent());
+        Files.write(marker, ("{\"id\":\"package-job-1\",\"kind\":\"WAR\",\"operation\":\"UPGRADE\"," +
+                "\"executor\":\"admin\",\"startedAt\":\"2026-09-27T01:02:03Z\"}")
+                .getBytes(StandardCharsets.UTF_8));
+        ToolkitConfig config = ToolkitConfig.defaults(); config.setInitializationState("READY");
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("records-interrupted")));
+
+        PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(),
+                new FakeInterface(), records, Runnable::run, Instant::now);
+
+        assertThat(marker).doesNotExist();
+        assertThat(service.view().getRecords()).singleElement().satisfies(record -> {
+            assertThat(record.getStatus()).isEqualTo("INTERRUPTED");
+            assertThat(record.getKind()).isEqualTo("WAR");
+        });
+        assertThat(records.query(new ExecutionRecordFilter(null, null, "PACKAGE", null,
+                "INTERRUPTED", null, null, 1, 20)).getRecords())
+                .singleElement().satisfies(record -> assertThat(record.getErrorCategory()).isEqualTo("INTERRUPTED"));
+    }
+
+    private PackageUpgradeService service(Path frontend) throws Exception {
+        Files.createDirectories(frontend); ToolkitConfig config = ToolkitConfig.defaults(); config.setInitializationState("READY");
+        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records")));
+        return new PackageUpgradeService(config, temporaryDirectory.resolve("work"), new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now);
+    }
+    private Path zip(String name,String value)throws Exception{Path file=temporaryDirectory.resolve("package-"+System.nanoTime()+".zip");try(ZipOutputStream out=new ZipOutputStream(Files.newOutputStream(file))){out.putNextEntry(new ZipEntry(name));out.write(value.getBytes(StandardCharsets.UTF_8));out.closeEntry();}return file;}
+    private static byte[] readAll(ZipFile zip, ZipEntry entry) throws Exception {
+        try (java.io.InputStream input = zip.getInputStream(entry);
+             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[1024];
+            int read;
+            while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
+            return output.toByteArray();
+        }
+    }
+    private static final class FakeMiddleware implements MiddlewareRuntime {
+        public TomcatStatus tomcatStatus(ToolkitConfig config){return new TomcatStatus("RUNNING",8080,"appuser",null);}public RedisStatus redisStatus(ToolkitConfig.Redis config){return new RedisStatus("RUNNING",null);}public void operateTomcat(ToolkitConfig config,String action,OperationListener listener){listener.onStage("TOMCAT","SUCCEEDED",action);}public void flushRedis(ToolkitConfig.Redis config){}
+    }
+    private static final class FakeInterface implements InterfacePackageRuntime {public Status status(ToolkitConfig.InterfacePackage config){return new Status(true,true,true,"ok");}public void stop(ToolkitConfig.InterfacePackage config,LineListener listener){}public void start(ToolkitConfig.InterfacePackage config,Path workingDirectory,LineListener listener){}}
+}

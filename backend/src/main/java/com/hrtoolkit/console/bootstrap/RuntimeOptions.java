@@ -1,0 +1,109 @@
+package com.hrtoolkit.console.bootstrap;
+
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+public final class RuntimeOptions {
+    private static final Pattern SAFE_BASE_PATH = Pattern.compile("/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*");
+
+    private final String host;
+    private final int port;
+    private final String basePath;
+    private final Path configPath;
+    private final Path workDir;
+
+    private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir) {
+        this.host = host;
+        this.port = port;
+        this.basePath = basePath;
+        this.configPath = configPath;
+        this.workDir = workDir;
+    }
+
+    public static RuntimeOptions parse(String[] args, Path applicationDirectory) {
+        Map<String, String> values = new HashMap<String, String>();
+        for (String argument : args) {
+            if (!argument.startsWith("--") || argument.indexOf('=') < 3) {
+                throw new IllegalArgumentException("invalid runtime option: " + argument);
+            }
+            int separator = argument.indexOf('=');
+            String name = argument.substring(2, separator);
+            if (!isSupported(name)) {
+                throw new IllegalArgumentException("unsupported runtime option: " + name);
+            }
+            values.put(name, argument.substring(separator + 1));
+        }
+
+        String host = valueOrDefault(values, "host", "127.0.0.1").trim();
+        if (host.isEmpty()) {
+            throw new IllegalArgumentException("host must not be empty");
+        }
+        int port = parsePort(valueOrDefault(values, "port", "18080"));
+        String basePath = normalizeBasePath(valueOrDefault(values, "base-path", ""));
+        Path base = applicationDirectory.toAbsolutePath().normalize();
+        Path configPath = resolve(base, valueOrDefault(values, "config", "hr-toolkit.yml"));
+        Path workDir = resolve(base, valueOrDefault(values, "work-dir", "work"));
+        return new RuntimeOptions(host, port, basePath, configPath, workDir);
+    }
+
+    private static boolean isSupported(String name) {
+        return "host".equals(name) || "port".equals(name) || "base-path".equals(name)
+                || "config".equals(name) || "work-dir".equals(name);
+    }
+
+    private static String valueOrDefault(Map<String, String> values, String key, String fallback) {
+        String value = values.get(key);
+        return value == null ? fallback : value;
+    }
+
+    private static int parsePort(String raw) {
+        try {
+            int port = Integer.parseInt(raw);
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("port must be between 1 and 65535");
+            }
+            return port;
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException("port must be a number", exception);
+        }
+    }
+
+    private static String normalizeBasePath(String raw) {
+        String value = raw == null ? "" : raw.trim();
+        if (value.isEmpty() || "/".equals(value)) {
+            return "";
+        }
+        if (!value.startsWith("/")) {
+            value = "/" + value;
+        }
+        while (value.endsWith("/") && value.length() > 1) {
+            value = value.substring(0, value.length() - 1);
+        }
+        if (!SAFE_BASE_PATH.matcher(value).matches() || containsTraversalSegment(value)) {
+            throw new IllegalArgumentException("base-path contains unsafe characters");
+        }
+        return value;
+    }
+
+    private static boolean containsTraversalSegment(String value) {
+        for (String segment : value.substring(1).split("/")) {
+            if (".".equals(segment) || "..".equals(segment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Path resolve(Path base, String raw) {
+        Path candidate = java.nio.file.Paths.get(raw);
+        return (candidate.isAbsolute() ? candidate : base.resolve(candidate)).toAbsolutePath().normalize();
+    }
+
+    public String getHost() { return host; }
+    public int getPort() { return port; }
+    public String getBasePath() { return basePath; }
+    public Path getConfigPath() { return configPath; }
+    public Path getWorkDir() { return workDir; }
+}

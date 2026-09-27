@@ -1,0 +1,81 @@
+package com.hrtoolkit.console.features.database.backup;
+
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+
+import java.nio.file.Path;
+
+public interface DmBackupRuntime {
+    Verification verifyAndInstallKey(VerificationRequest request) throws Exception;
+    RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception;
+    RunResult restore(RestoreCommand command, LineListener listener) throws Exception;
+
+    interface LineListener { void onLine(String line); }
+
+    final class VerificationRequest {
+        private final String host, username, password, dexpPath, dimpPath, remoteDirectory;
+        private final int port;
+        private final Path privateKeyPath, localDirectory;
+
+        public VerificationRequest(String host, int port, String username, String password, String dexpPath,
+                                   String dimpPath, String remoteDirectory, Path privateKeyPath, Path localDirectory) {
+            this.host = host; this.port = port; this.username = username; this.password = password;
+            this.dexpPath = dexpPath; this.dimpPath = dimpPath; this.remoteDirectory = remoteDirectory;
+            this.privateKeyPath = privateKeyPath; this.localDirectory = localDirectory;
+        }
+        public String getHost() { return host; }
+        public int getPort() { return port; }
+        public String getUsername() { return username; }
+        public String getPassword() { return password; }
+        public String getDexpPath() { return dexpPath; }
+        public String getDimpPath() { return dimpPath; }
+        public String getRemoteDirectory() { return remoteDirectory; }
+        public Path getPrivateKeyPath() { return privateKeyPath; }
+        public Path getLocalDirectory() { return localDirectory; }
+    }
+
+    final class Verification {
+        private final String serverIdentity, dexpVersion;
+        public Verification(String serverIdentity, String dexpVersion) {
+            this.serverIdentity = serverIdentity; this.dexpVersion = dexpVersion;
+        }
+        public String getServerIdentity() { return serverIdentity; }
+        public String getDexpVersion() { return dexpVersion; }
+    }
+
+    final class BackupCommand {
+        private final ToolkitConfig.DatabaseBackup connection;
+        private final String command, remoteDmp, remoteLog;
+        public BackupCommand(ToolkitConfig.DatabaseBackup connection, String command, String remoteDmp, String remoteLog) {
+            this.connection = connection; this.command = command; this.remoteDmp = remoteDmp; this.remoteLog = remoteLog;
+        }
+        public ToolkitConfig.DatabaseBackup getConnection() { return connection; }
+        public String getCommand() { return command; }
+        public String getRemoteDmp() { return remoteDmp; }
+        public String getRemoteLog() { return remoteLog; }
+    }
+
+    final class RestoreCommand {
+        private final ToolkitConfig.DatabaseBackup connection;
+        private final String command;
+        private final Path localSource;
+        private final String remoteDmp, remoteLog;
+        public RestoreCommand(ToolkitConfig.DatabaseBackup connection, String command, Path localSource,
+                              String remoteDmp, String remoteLog) {
+            this.connection = connection; this.command = command; this.localSource = localSource;
+            this.remoteDmp = remoteDmp; this.remoteLog = remoteLog;
+        }
+        public ToolkitConfig.DatabaseBackup getConnection() { return connection; }
+        public String getCommand() { return command; }
+        public Path getLocalSource() { return localSource; }
+        public String getRemoteDmp() { return remoteDmp; }
+        public String getRemoteLog() { return remoteLog; }
+    }
+
+    final class RunResult {
+        private final int exitCode;
+        private final long remoteSize;
+        public RunResult(int exitCode, long remoteSize) { this.exitCode = exitCode; this.remoteSize = remoteSize; }
+        public int getExitCode() { return exitCode; }
+        public long getRemoteSize() { return remoteSize; }
+    }
+}

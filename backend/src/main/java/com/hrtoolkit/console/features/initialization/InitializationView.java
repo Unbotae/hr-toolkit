@@ -1,0 +1,96 @@
+package com.hrtoolkit.console.features.initialization;
+
+public final class InitializationView {
+    private final String state;
+    private final InitializationProject project;
+    private final ApplicationConfigView applicationConfig;
+    private final PathsView paths;
+
+    public InitializationView(String state, InitializationProject project,
+                              ApplicationConfigView applicationConfig, PathsView paths) {
+        this.state = state;
+        this.project = project;
+        this.applicationConfig = applicationConfig;
+        this.paths = paths;
+    }
+
+    public String getState() { return state; }
+    public InitializationProject getProject() { return project; }
+    public ApplicationConfigView getApplicationConfig() { return applicationConfig; }
+    public PathsView getPaths() { return paths; }
+
+    public static final class ApplicationConfigView {
+        private final String path;
+        private final String fingerprint;
+        private final String selectedDatabaseId;
+        private final String databaseType;
+        private final String databaseHost;
+        private final int databasePort;
+        private final String databaseName;
+        private final String databaseUsername;
+        private final String databasePassword;
+        private final String redisHost;
+        private final int redisPort;
+        private final int redisDatabase;
+        private final boolean redisPasswordConfigured;
+        private final String logDirectory;
+
+        public ApplicationConfigView(String path, String fingerprint, String selectedDatabaseId,
+                                     String databaseType, String databaseHost, int databasePort,
+                                     String databaseName, String databaseUsername,
+                                     String redisHost, int redisPort, int redisDatabase,
+                                     boolean redisPasswordConfigured, String logDirectory) {
+            this.path = path;
+            this.fingerprint = fingerprint;
+            this.selectedDatabaseId = selectedDatabaseId;
+            this.databaseType = databaseType;
+            this.databaseHost = databaseHost;
+            this.databasePort = databasePort;
+            this.databaseName = databaseName;
+            this.databaseUsername = databaseUsername;
+            this.databasePassword = null;
+            this.redisHost = redisHost;
+            this.redisPort = redisPort;
+            this.redisDatabase = redisDatabase;
+            this.redisPasswordConfigured = redisPasswordConfigured;
+            this.logDirectory = logDirectory;
+        }
+
+        public String getPath() { return path; }
+        public String getFingerprint() { return fingerprint; }
+        public String getSelectedDatabaseId() { return selectedDatabaseId; }
+        public String getDatabaseType() { return databaseType; }
+        public String getDatabaseHost() { return databaseHost; }
+        public int getDatabasePort() { return databasePort; }
+        public String getDatabaseName() { return databaseName; }
+        public String getDatabaseUsername() { return databaseUsername; }
+        public String getDatabasePassword() { return databasePassword; }
+        public String getRedisHost() { return redisHost; }
+        public int getRedisPort() { return redisPort; }
+        public int getRedisDatabase() { return redisDatabase; }
+        public boolean isRedisPasswordConfigured() { return redisPasswordConfigured; }
+        public String getLogDirectory() { return logDirectory; }
+    }
+
+    public static final class PathsView {
+        private final InitializationPaths values;
+        private final boolean workDirectoriesVerified;
+        private final boolean tomcatVerified;
+
+        public PathsView(InitializationPaths values, boolean workDirectoriesVerified, boolean tomcatVerified) {
+            this.values = values;
+            this.workDirectoriesVerified = workDirectoriesVerified;
+            this.tomcatVerified = tomcatVerified;
+        }
+
+        public String getTomcatHome() { return values.getTomcatHome(); }
+        public String getFrontendDirectory() { return values.getFrontendDirectory(); }
+        public String getUploadDirectory() { return values.getUploadDirectory(); }
+        public String getBackupDirectory() { return values.getBackupDirectory(); }
+        public String getPackageDirectory() { return values.getPackageDirectory(); }
+        public String getInjectionDirectory() { return values.getInjectionDirectory(); }
+        public String getNginxReferencePath() { return values.getNginxReferencePath(); }
+        public boolean isWorkDirectoriesVerified() { return workDirectoriesVerified; }
+        public boolean isTomcatVerified() { return tomcatVerified; }
+    }
+}

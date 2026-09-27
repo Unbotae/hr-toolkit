@@ -1,0 +1,1 @@
+将目录放到 Linux 服务器，确认 Java 8 可用后执行 deploy/start.sh；Nginx 合并示例 location 并重载，通过 /hr-toolkit/ 访问。

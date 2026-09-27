@@ -1,0 +1,186 @@
+package com.hrtoolkit.console.platform.capability;
+
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.config.YamlConfigStore;
+import com.hrtoolkit.console.features.initialization.ApplicationConfigDetector;
+import com.hrtoolkit.console.features.initialization.ConfigurationDriftService;
+import com.hrtoolkit.console.features.initialization.InitializationDependencyVerifier;
+import com.hrtoolkit.console.features.notifications.JsonNotificationRepository;
+import com.hrtoolkit.console.features.notifications.NotificationService;
+import com.hrtoolkit.console.features.notifications.ResourceAlertThresholds;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.time.Instant;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class CapabilityServiceTest {
+    @TempDir
+    Path temporaryDirectory;
+
+    @Test
+    void keepsEveryCapabilityUnavailableBeforeInitializationCompletes() throws Exception {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"));
+
+        Map<String, CapabilityDecision> snapshot = service.snapshot();
+
+        assertThat(snapshot).containsKeys("host.read", "db.update", "shell.open");
+        assertThat(snapshot.values()).allMatch(decision -> !decision.isAvailable());
+        assertThat(snapshot.get("host.read").getReasonCode()).isEqualTo("INITIALIZATION_REQUIRED");
+    }
+
+    @Test
+    void exposesSafeAndVerifiedComponentCapabilitiesAfterInitialization() throws Exception {
+        Path logs = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path uploads = Files.createDirectories(temporaryDirectory.resolve("uploads"));
+        Path packages = Files.createDirectories(temporaryDirectory.resolve("packages"));
+        Path injections = Files.createDirectories(temporaryDirectory.resolve("injected"));
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("webapp"));
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
+        Path applicationConfig = temporaryDirectory.resolve("application.yml");
+        Files.write(applicationConfig, "spring: {}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Files.createDirectories(tomcat.resolve("logs"));
+
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().setRedisEnabled(true);
+        config.getInitialization().setDatabaseVerified(true);
+        config.getInitialization().setRedisVerified(true);
+        config.getInitialization().setLogDirectory(logs.toString());
+        config.getInitialization().setApplicationConfigPath(applicationConfig.toString());
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        config.getInitialization().getPaths().setUploadDirectory(uploads.toString());
+        config.getInitialization().getPaths().setPackageDirectory(packages.toString());
+        config.getInitialization().getPaths().setInjectionDirectory(injections.toString());
+        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+
+        Map<String, CapabilityDecision> snapshot = new CapabilityService(
+                config, temporaryDirectory.resolve("hr-toolkit.yml")).snapshot();
+
+        assertAvailable(snapshot, "host.read", "metrics.read", "logs.read", "logs.cleanup.app",
+                "logs.cleanup.tomcat", "tomcat.control",
+                "redis.flushdb", "db.update", "db.terminal", "package.frontend",
+                "package.war", "package.inject", "file.browse", "file.write");
+        assertThat(snapshot.get("db.backup.mode").isAvailable()).isFalse();
+        assertThat(snapshot.get("db.backup.mode").getReasonCode()).isEqualTo("DATABASE_SSH_NOT_VERIFIED");
+        assertThat(snapshot.get("shell.open").isAvailable()).isTrue();
+    }
+
+    @Test
+    void requiresTheVerifiedTomcatLogDirectoryToBeWritableForCleanup() throws Exception {
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat-without-logs"));
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+
+        CapabilityDecision decision = new CapabilityService(
+                config, temporaryDirectory.resolve("hr-toolkit.yml"))
+                .decision(CapabilityKey.LOGS_CLEANUP_TOMCAT);
+
+        assertThat(decision.isAvailable()).isFalse();
+        assertThat(decision.getReasonCode()).isEqualTo("TOMCAT_LOG_DIRECTORY_NOT_WRITABLE");
+    }
+
+    @Test
+    void doesNotEnableTomcatOrRedisOperationsFromSelectionAlone() throws Exception {
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().setRedisEnabled(true);
+
+        Map<String, CapabilityDecision> snapshot = new CapabilityService(
+                config, temporaryDirectory.resolve("hr-toolkit.yml")).snapshot();
+
+        assertThat(snapshot.get("tomcat.control").isAvailable()).isFalse();
+        assertThat(snapshot.get("tomcat.control").getReasonCode()).isEqualTo("TOMCAT_NOT_VERIFIED");
+        assertThat(snapshot.get("redis.flushdb").isAvailable()).isFalse();
+        assertThat(snapshot.get("redis.flushdb").getReasonCode()).isEqualTo("REDIS_NOT_VERIFIED");
+    }
+
+    @Test
+    void reportsMiddlewareTypeAsTheReasonWhenTomcatControlDoesNotApply() throws Exception {
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setMiddlewareType("TONGWEB");
+
+        CapabilityDecision decision = new CapabilityService(
+                config, temporaryDirectory.resolve("hr-toolkit.yml")).decision(CapabilityKey.TOMCAT_CONTROL);
+
+        assertThat(decision.isAvailable()).isFalse();
+        assertThat(decision.getReasonCode()).isEqualTo("MIDDLEWARE_NOT_TOMCAT");
+        assertThat(decision.getReason()).contains("仅 Tomcat");
+    }
+
+    @Test
+    void requireAvailableRejectsWithTheSameDecisionReturnedToTheUi() throws Exception {
+        ToolkitConfig config = readyConfig();
+        CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"));
+
+        CapabilityUnavailableException failure = org.assertj.core.api.Assertions.catchThrowableOfType(
+                () -> service.requireAvailable(CapabilityKey.DB_BACKUP_MODE),
+                CapabilityUnavailableException.class);
+
+        assertThat(failure.getDecision().getReasonCode()).isEqualTo("DATABASE_SSH_NOT_VERIFIED");
+        assertThat(failure.getMessage()).isEqualTo(failure.getDecision().getReason());
+    }
+
+    @Test
+    void databaseConfigurationDriftDisablesOnlyDatabaseCapabilities() throws Exception {
+        Path application = temporaryDirectory.resolve("application-drift.yml");
+        Files.write(application, applicationYaml(5236).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setDatabaseType("DM");
+        config.getInitialization().setRedisEnabled(true);
+        config.getInitialization().setApplicationConfigPath(application.toString());
+        config.getInitialization().setLogDirectory(".");
+        ToolkitConfig.Database database = config.getInitialization().getDatabase();
+        database.setType("DM"); database.setHost("127.0.0.1"); database.setPort(5236); database.setDatabase("HR3");
+        database.setUsername("HR3"); database.setPassword("db-pass"); database.setUrl("jdbc:dm://127.0.0.1:5236/HR3");
+        database.setSourcePath("spring.datasource.primary"); config.getInitialization().setDatabaseVerified(true);
+        ToolkitConfig.Redis redis = config.getInitialization().getRedis(); redis.setHost("127.0.0.1"); redis.setPort(6379);
+        redis.setDatabase(2); redis.setPassword("redis-pass"); config.getInitialization().setRedisVerified(true);
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml")); store.save(config);
+        NotificationService notifications = new NotificationService(new JsonNotificationRepository(
+                temporaryDirectory.resolve("notifications.json")), ResourceAlertThresholds.defaults(), Instant::now);
+        ConfigurationDriftService drift = new ConfigurationDriftService(config, store, new ApplicationConfigDetector(),
+                new NoOpVerifier(), notifications, Instant::now);
+        Files.write(application, applicationYaml(5237).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        drift.checkNow();
+
+        CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"), drift);
+
+        assertThat(service.decision(CapabilityKey.DB_TERMINAL).getReasonCode()).isEqualTo("CONFIG_DRIFT_DETECTED");
+        assertThat(service.decision(CapabilityKey.REDIS_FLUSHDB).isAvailable()).isTrue();
+        assertThat(service.decision(CapabilityKey.LOGS_READ).isAvailable()).isTrue();
+    }
+
+    private ToolkitConfig readyConfig() {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setVerifiedAt("2026-09-24T10:00:00Z");
+        return config;
+    }
+
+    private static void assertAvailable(Map<String, CapabilityDecision> snapshot, String... keys) {
+        for (String key : keys) {
+            assertThat(snapshot.get(key).isAvailable()).as(key).isTrue();
+        }
+    }
+
+    private static String applicationYaml(int port) {
+        return "spring:\n  datasource:\n    primary:\n      url: jdbc:dm://127.0.0.1:" + port + "/HR3\n" +
+                "      username: HR3\n      password: db-pass\n  redis:\n    host: 127.0.0.1\n    port: 6379\n" +
+                "    database: 2\n    password: redis-pass\nlogging:\n  file:\n    path: .\n";
+    }
+
+    private static final class NoOpVerifier implements InitializationDependencyVerifier {
+        public void verifyDatabase(ToolkitConfig.Database database) { }
+        public void verifyRedis(ToolkitConfig.Redis redis) { }
+    }
+}

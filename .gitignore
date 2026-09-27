@@ -1,0 +1,38 @@
+/frontend/node_modules/
+/frontend/dist/
+/frontend/*.tsbuildinfo
+/frontend/vite.config.js
+/frontend/vite.config.d.ts
+/target/
+/.runtime-smoke/
+/work/
+/logs/
+/hr-toolkit.yml
+/tools/apache-maven-3.9.9-bin.zip
+/tools/apache-maven-3.9.9-bin.zip.sha512
+/tools/apache-maven-3.9.9/
+
+# Local runtime and release artifacts
+/releases/
+/.runtime-smoke/
+/.release-smoke/
+/.remote-deploy/
+/.visual-run-*/
+/.codex-tmp/
+
+# Local agent metadata
+/.agents/
+/.codex/
+/.superpowers/
+
+# Generated validation outputs
+/spikes/platform-smoke/build/
+**/__pycache__/
+*.pyc
+*.class
+
+# Editor and operating-system files
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,97 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "org.jetbrains.pty4j",
+    "module": "pty4j",
+    "version": "0.12.10-jdk8",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "7.5.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 8,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api"
+      },
+      "files": [
+        {
+          "name": "pty4j-0.12.10-jdk8.jar",
+          "url": "pty4j-0.12.10-jdk8.jar",
+          "size": 1581888,
+          "sha512": "a2ce4da4d347ab9b34260a9920fd83856b4f3d7981f5fb0feb70599af51103c78211daaf0acbd0880cb197f4280cee545f32275e8e510299c052aaf6692e34b7",
+          "sha256": "c511dbee25a4be4fcc1342461db26b23a31d94b800c758e06a517aeb27e0650b",
+          "sha1": "b2023b48676b945cfe77d87b34bd163e7cebdcc3",
+          "md5": "ef2764b392d7e82bd602682d8e5628fe"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 8,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.pty4j",
+          "module": "purejavacomm",
+          "version": {
+            "requires": "0.0.11.1"
+          }
+        },
+        {
+          "group": "org.jetbrains",
+          "module": "annotations",
+          "version": {
+            "requires": "20.1.0"
+          }
+        },
+        {
+          "group": "org.slf4j",
+          "module": "slf4j-api",
+          "version": {
+            "requires": "1.7.36"
+          }
+        },
+        {
+          "group": "net.java.dev.jna",
+          "module": "jna",
+          "version": {
+            "requires": "5.12.1"
+          }
+        },
+        {
+          "group": "net.java.dev.jna",
+          "module": "jna-platform",
+          "version": {
+            "requires": "5.12.1"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "pty4j-0.12.10-jdk8.jar",
+          "url": "pty4j-0.12.10-jdk8.jar",
+          "size": 1581888,
+          "sha512": "a2ce4da4d347ab9b34260a9920fd83856b4f3d7981f5fb0feb70599af51103c78211daaf0acbd0880cb197f4280cee545f32275e8e510299c052aaf6692e34b7",
+          "sha256": "c511dbee25a4be4fcc1342461db26b23a31d94b800c758e06a517aeb27e0650b",
+          "sha1": "b2023b48676b945cfe77d87b34bd163e7cebdcc3",
+          "md5": "ef2764b392d7e82bd602682d8e5628fe"
+        }
+      ]
+    }
+  ]
+}

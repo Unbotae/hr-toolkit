@@ -1,0 +1,1561 @@
+package com.hrtoolkit.console.platform.http;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hrtoolkit.console.features.components.ApplicationComponentsService;
+import com.hrtoolkit.console.features.database.upgrade.DatabaseUpgradeService;
+import com.hrtoolkit.console.features.database.terminal.DatabaseTerminalService;
+import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
+import com.hrtoolkit.console.features.files.FileTransferService;
+import com.hrtoolkit.console.features.terminal.TerminalService;
+import com.hrtoolkit.console.features.host.HostProbe;
+import com.hrtoolkit.console.features.host.HostEnvironmentService;
+import com.hrtoolkit.console.features.initialization.InitializationPaths;
+import com.hrtoolkit.console.features.initialization.InitializationCompletion;
+import com.hrtoolkit.console.features.initialization.InitializationProject;
+import com.hrtoolkit.console.features.initialization.InitializationService;
+import com.hrtoolkit.console.features.initialization.ConfigurationDriftService;
+import com.hrtoolkit.console.features.metrics.MetricRange;
+import com.hrtoolkit.console.features.metrics.ResourceMetricsService;
+import com.hrtoolkit.console.features.middleware.MiddlewareControlService;
+import com.hrtoolkit.console.features.logs.LogCenterService;
+import com.hrtoolkit.console.features.logs.LogCleanupRule;
+import com.hrtoolkit.console.features.logs.LogCleanupService;
+import com.hrtoolkit.console.features.logs.LogSearchRequest;
+import com.hrtoolkit.console.features.notifications.NotificationService;
+import com.hrtoolkit.console.features.packages.PackageUpgradeService;
+import com.hrtoolkit.console.features.records.ExecutionRecordFilter;
+import com.hrtoolkit.console.features.records.ExecutionRecordInput;
+import com.hrtoolkit.console.features.records.ExecutionRecordService;
+import com.hrtoolkit.console.features.records.ExecutionStep;
+import com.hrtoolkit.console.platform.auth.Session;
+import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
+import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
+import com.hrtoolkit.console.platform.auth.SessionService;
+import com.hrtoolkit.console.platform.capability.CapabilityKey;
+import com.hrtoolkit.console.platform.capability.CapabilityService;
+import com.hrtoolkit.console.platform.capability.RiskOperationDeniedException;
+import com.hrtoolkit.console.platform.capability.RiskOperationGuard;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.settings.PlatformSettingsService;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.DefaultHttpResponse;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http.QueryStringDecoder;
+import io.netty.handler.codec.http.cookie.Cookie;
+import io.netty.handler.codec.http.cookie.ServerCookieDecoder;
+import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.PingWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.PongWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.WebSocketFrame;
+import io.netty.handler.codec.http.websocketx.WebSocketServerHandshaker;
+import io.netty.handler.codec.http.websocketx.WebSocketServerHandshakerFactory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.net.InetSocketAddress;
+import java.io.ByteArrayOutputStream;
+import java.io.RandomAccessFile;
+import java.io.InputStream;
+import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+public final class ToolkitHttpServer implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(ToolkitHttpServer.class);
+    private static final String SESSION_COOKIE = "HR_TOOLKIT_SESSION";
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    private final String host;
+    private final int port;
+    private final String basePath;
+    private final ToolkitConfig config;
+    private final SessionService sessions;
+    private final SecondaryUnlockService unlocks;
+    private final SecondaryPasswordRecoveryService recovery;
+    private final HostProbe hostProbe;
+    private final InitializationService initialization;
+    private final CapabilityService capabilities;
+    private final RiskOperationGuard riskOperations;
+    private final ResourceMetricsService metrics;
+    private final HostEnvironmentService hostEnvironment;
+    private final ApplicationComponentsService components;
+    private final NotificationService notifications;
+    private final LogCenterService logs;
+    private final LogCleanupService logCleanup;
+    private final ExecutionRecordService records;
+    private final MiddlewareControlService middleware;
+    private final FileTransferService files;
+    private final TerminalService terminal;
+    private final DatabaseUpgradeService databaseUpgrade;
+    private final DatabaseTerminalService databaseTerminal;
+    private final DatabaseBackupService databaseBackup;
+    private final PackageUpgradeService packageUpgrade;
+    private final PlatformSettingsService platformSettings;
+    private final ConfigurationDriftService configurationDrift;
+    private EventLoopGroup bossGroup;
+    private EventLoopGroup workerGroup;
+    private Channel channel;
+
+    public ToolkitHttpServer(String host, int port, String basePath, ToolkitConfig config,
+                             SessionService sessions, SecondaryUnlockService unlocks,
+                             SecondaryPasswordRecoveryService recovery, HostProbe hostProbe,
+                             InitializationService initialization, CapabilityService capabilities,
+                             ResourceMetricsService metrics, HostEnvironmentService hostEnvironment,
+                             ApplicationComponentsService components, NotificationService notifications,
+                             LogCenterService logs, LogCleanupService logCleanup, ExecutionRecordService records,
+                             MiddlewareControlService middleware, FileTransferService files, TerminalService terminal,
+                             DatabaseUpgradeService databaseUpgrade, DatabaseTerminalService databaseTerminal,
+                             DatabaseBackupService databaseBackup, PackageUpgradeService packageUpgrade) {
+        this(host, port, basePath, config, sessions, unlocks, recovery, hostProbe, initialization, capabilities,
+                metrics, hostEnvironment, components, notifications, logs, logCleanup, records, middleware, files,
+                terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade, null, null);
+    }
+
+    public ToolkitHttpServer(String host, int port, String basePath, ToolkitConfig config,
+                             SessionService sessions, SecondaryUnlockService unlocks,
+                             SecondaryPasswordRecoveryService recovery, HostProbe hostProbe,
+                             InitializationService initialization, CapabilityService capabilities,
+                             ResourceMetricsService metrics, HostEnvironmentService hostEnvironment,
+                             ApplicationComponentsService components, NotificationService notifications,
+                             LogCenterService logs, LogCleanupService logCleanup, ExecutionRecordService records,
+                             MiddlewareControlService middleware, FileTransferService files, TerminalService terminal,
+                             DatabaseUpgradeService databaseUpgrade, DatabaseTerminalService databaseTerminal,
+                             DatabaseBackupService databaseBackup, PackageUpgradeService packageUpgrade,
+                             PlatformSettingsService platformSettings, ConfigurationDriftService configurationDrift) {
+        this.host = host;
+        this.port = port;
+        this.basePath = basePath == null ? "" : basePath;
+        this.config = config;
+        this.sessions = sessions;
+        this.unlocks = unlocks;
+        this.recovery = recovery;
+        this.hostProbe = hostProbe;
+        this.initialization = initialization;
+        this.capabilities = capabilities;
+        this.riskOperations = new RiskOperationGuard(unlocks, capabilities);
+        this.metrics = metrics;
+        this.hostEnvironment = hostEnvironment;
+        this.components = components;
+        this.notifications = notifications;
+        this.logs = logs;
+        this.logCleanup = logCleanup;
+        this.records = records;
+        this.middleware = middleware;
+        this.files = files;
+        this.terminal = terminal;
+        this.databaseUpgrade = databaseUpgrade;
+        this.databaseTerminal = databaseTerminal;
+        this.databaseBackup = databaseBackup;
+        this.packageUpgrade = packageUpgrade;
+        this.platformSettings = platformSettings;
+        this.configurationDrift = configurationDrift;
+    }
+
+    public synchronized int start() throws InterruptedException {
+        if (channel != null) {
+            return ((InetSocketAddress) channel.localAddress()).getPort();
+        }
+        bossGroup = new NioEventLoopGroup(1);
+        workerGroup = new NioEventLoopGroup();
+        ServerBootstrap bootstrap = new ServerBootstrap();
+        bootstrap.group(bossGroup, workerGroup)
+                .channel(NioServerSocketChannel.class)
+                .childOption(ChannelOption.TCP_NODELAY, true)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel socketChannel) {
+                        socketChannel.pipeline().addLast(new HttpServerCodec());
+                        socketChannel.pipeline().addLast(new HttpObjectAggregator(1024 * 1024));
+                        socketChannel.pipeline().addLast(new RequestHandler());
+                    }
+                });
+        channel = bootstrap.bind(host, port).sync().channel();
+        return ((InetSocketAddress) channel.localAddress()).getPort();
+    }
+
+    public void awaitClose() throws InterruptedException {
+        Channel current = channel;
+        if (current != null) {
+            current.closeFuture().sync();
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        if (channel != null) {
+            channel.close().syncUninterruptibly();
+            channel = null;
+        }
+        logCleanup.close();
+        middleware.close();
+        files.close();
+        terminal.close();
+        logs.close();
+        databaseUpgrade.close();
+        databaseTerminal.close();
+        databaseBackup.close();
+        packageUpgrade.close();
+        metrics.close();
+        if (configurationDrift != null) configurationDrift.close();
+        if (platformSettings != null) platformSettings.close();
+        if (workerGroup != null) {
+            workerGroup.shutdownGracefully(0L, 5L, TimeUnit.SECONDS).syncUninterruptibly();
+            workerGroup = null;
+        }
+        if (bossGroup != null) {
+            bossGroup.shutdownGracefully(0L, 5L, TimeUnit.SECONDS).syncUninterruptibly();
+            bossGroup = null;
+        }
+    }
+
+    private final class RequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
+        @Override
+        public void exceptionCaught(ChannelHandlerContext context, Throwable cause) {
+            if (!(cause instanceof java.io.IOException)) {
+                LOG.warn("HTTP connection failed", cause);
+            }
+            context.close();
+        }
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext context, FullHttpRequest request) {
+            boolean keepAlive = HttpUtil.isKeepAlive(request);
+            try {
+                route(context, request, keepAlive);
+            } catch (SecondaryUnlockService.UnlockDeniedException exception) {
+                writeJson(context,
+                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : HttpResponseStatus.UNAUTHORIZED,
+                        error(exception.isRateLimited() ? "UNLOCK_RATE_LIMITED" : "INVALID_SECONDARY_PASSWORD",
+                                exception.getMessage()), keepAlive, null);
+            } catch (SecondaryPasswordRecoveryService.RecoveryDeniedException exception) {
+                writeJson(context,
+                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : HttpResponseStatus.UNAUTHORIZED,
+                        error(exception.isRateLimited() ? "RECOVERY_RATE_LIMITED" : "INVALID_SECURITY_ANSWER",
+                                exception.getMessage()), keepAlive, null);
+            } catch (RiskOperationDeniedException exception) {
+                writeJson(context, HttpResponseStatus.FORBIDDEN,
+                        error(exception.getReasonCode(), exception.getMessage()), keepAlive, null);
+            } catch (IllegalArgumentException exception) {
+                writeJson(context, HttpResponseStatus.BAD_REQUEST,
+                        error("VALIDATION_ERROR", exception.getMessage()), keepAlive, null);
+            } catch (Exception exception) {
+                writeJson(context, HttpResponseStatus.INTERNAL_SERVER_ERROR,
+                        error("INTERNAL_ERROR", "工作台处理请求失败"), keepAlive, null);
+            }
+        }
+    }
+
+    private void route(ChannelHandlerContext context, FullHttpRequest request, boolean keepAlive) throws Exception {
+        QueryStringDecoder decoder = new QueryStringDecoder(request.uri());
+        String rawPath = decoder.path();
+        if (!belongsToBasePath(rawPath)) {
+            writeJson(context, HttpResponseStatus.NOT_FOUND, error("NOT_FOUND", "请求地址不存在"), keepAlive, null);
+            return;
+        }
+        String path = stripBasePath(rawPath);
+        if (HttpMethod.GET.equals(request.method()) && "/api/terminal/ws".equals(path)) {
+            String ticket = requiredQueryParameter(decoder.parameters(), "ticket", "终端票据不能为空");
+            int columns = (int) parseLong(firstQueryParameter(decoder.parameters(), "columns"), 120L, "终端列数无效");
+            int rows = (int) parseLong(firstQueryParameter(decoder.parameters(), "rows"), 32L, "终端行数无效");
+            openTerminalWebSocket(context, request, ticket, columns, rows);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/health".equals(path)) {
+            Map<String, Object> body = new LinkedHashMap<String, Object>();
+            body.put("status", "UP");
+            body.put("version", "2.0.0-SNAPSHOT");
+            writeJson(context, HttpResponseStatus.OK, body, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/readiness".equals(path)) {
+            writeJson(context, HttpResponseStatus.OK, Collections.<String, Object>singletonMap("status", "READY"), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/bootstrap".equals(path)) {
+            Optional<Session> session = currentSession(request);
+            Map<String, Object> body = new LinkedHashMap<String, Object>();
+            body.put("authenticated", session.isPresent());
+            body.put("initializationState", config.getInitializationState());
+            if (session.isPresent()) {
+                body.put("username", session.get().getUsername());
+                body.put("csrfToken", session.get().getCsrfToken());
+            }
+            writeJson(context, HttpResponseStatus.OK, body, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/capabilities".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, capabilities.snapshot(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/settings/platform".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            if (platformSettings == null) throw new IllegalArgumentException("平台设置服务未启用");
+            writeJson(context, HttpResponseStatus.OK, platformSettings.view(), keepAlive, null); return;
+        }
+        if (HttpMethod.PUT.equals(request.method()) && "/api/settings/thresholds".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
+            if (!session.isPresent()) return;
+            if (platformSettings == null) throw new IllegalArgumentException("平台设置服务未启用");
+            Map<String, Object> body = readObjectBody(request);
+            PlatformSettingsService.ThresholdInput input = new PlatformSettingsService.ThresholdInput();
+            input.cpuReminder = requiredDouble(body, "cpuReminder", "CPU 提醒阈值无效");
+            input.cpuWarning = requiredDouble(body, "cpuWarning", "CPU 警告阈值无效");
+            input.memoryReminder = requiredDouble(body, "memoryReminder", "内存提醒阈值无效");
+            input.memoryWarning = requiredDouble(body, "memoryWarning", "内存警告阈值无效");
+            input.diskReminder = requiredDouble(body, "diskReminder", "磁盘提醒阈值无效");
+            input.diskWarning = requiredDouble(body, "diskWarning", "磁盘警告阈值无效");
+            writeJson(context, HttpResponseStatus.OK,
+                    platformSettings.saveThresholds(input, session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.PUT.equals(request.method()) && "/api/settings/retention".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
+            if (!session.isPresent()) return;
+            if (platformSettings == null) throw new IllegalArgumentException("平台设置服务未启用");
+            Map<String, Object> body = readObjectBody(request);
+            PlatformSettingsService.RetentionInput input = new PlatformSettingsService.RetentionInput();
+            input.executionRecordDays = requiredInt(body, "executionRecordDays", "执行记录保留天数无效");
+            input.notificationDays = requiredInt(body, "notificationDays", "提醒记录保留天数无效");
+            writeJson(context, HttpResponseStatus.OK,
+                    platformSettings.saveRetention(input, session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/settings/configuration".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            if (configurationDrift == null) throw new IllegalArgumentException("配置检查服务未启用");
+            writeJson(context, HttpResponseStatus.OK, configurationDrift.view(), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/settings/configuration/check".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
+            if (configurationDrift == null) throw new IllegalArgumentException("配置检查服务未启用");
+            writeJson(context, HttpResponseStatus.OK, configurationDrift.checkNow(), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/settings/configuration/revalidate".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
+            if (!session.isPresent()) return;
+            if (configurationDrift == null) throw new IllegalArgumentException("配置检查服务未启用");
+            java.time.Instant startedAt = java.time.Instant.now();
+            Object result = configurationDrift.revalidate();
+            records.record(new ExecutionRecordInput("PLATFORM", "核心配置", "重新验证", "application.yml",
+                    session.get().getUsername(), "SUCCEEDED", "核心配置重新验证完成", null,
+                    Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(),
+                    Collections.<ExecutionStep>emptyList(), "configuration revalidated",
+                    Collections.<String>emptyList(), Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),
+                    startedAt, java.time.Instant.now()));
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null); return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/metrics".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            String requestedRange = firstQueryParameter(decoder.parameters(), "range");
+            MetricRange range = MetricRange.parse(requestedRange == null ? "60s" : requestedRange);
+            writeJson(context, HttpResponseStatus.OK, metrics.view(range), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/metrics/refresh".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            metrics.refresh();
+            writeJson(context, HttpResponseStatus.OK, metrics.view(MetricRange.SIXTY_SECONDS), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/host/environment".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, hostEnvironment.collect(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/host/environment/refresh".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, hostEnvironment.collect(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/components".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, components.collect(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/components/refresh".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, components.collect(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/middleware".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, middleware.view(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/middleware/tomcat/")) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.TOMCAT_CONTROL);
+            if (!session.isPresent()) return;
+            String action = path.substring("/api/middleware/tomcat/".length()).toUpperCase(java.util.Locale.ROOT);
+            writeJson(context, HttpResponseStatus.OK,
+                    middleware.startTomcat(action, session.get().getUsername()), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/middleware/redis/flush".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.REDIS_FLUSHDB);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            if (!Boolean.TRUE.equals(body.get("confirmed"))) {
+                throw new IllegalArgumentException("请确认后再清理 Redis 缓存");
+            }
+            writeJson(context, HttpResponseStatus.OK,
+                    middleware.flushRedis(session.get().getUsername()), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/files".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK,
+                    files.browse(firstQueryParameter(decoder.parameters(), "path")), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/files/search".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String root = requiredQueryParameter(decoder.parameters(), "path", "搜索目录不能为空");
+            String query = requiredQueryParameter(decoder.parameters(), "query", "请输入搜索关键字");
+            boolean recursive = Boolean.parseBoolean(firstQueryParameter(decoder.parameters(), "recursive"));
+            writeJson(context, HttpResponseStatus.OK, files.search(root, query, recursive), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/files/preview".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String file = requiredQueryParameter(decoder.parameters(), "path", "文件路径不能为空");
+            writeJson(context, HttpResponseStatus.OK,
+                    files.preview(file, firstQueryParameter(decoder.parameters(), "encoding")), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/files/download".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_BROWSE);
+            if (!session.isPresent()) return;
+            String file = requiredQueryParameter(decoder.parameters(), "path", "文件路径不能为空");
+            writeFileDownload(context, files.download(file, session.get().getUsername()),
+                    "application/octet-stream", keepAlive);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/files/rename".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_WRITE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            writeJson(context, HttpResponseStatus.OK, files.rename(String.valueOf(body.get("path")),
+                    String.valueOf(body.get("newName")), session.get().getUsername()), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/files/upload/init".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_WRITE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            Object size = body.get("size");
+            if (!(size instanceof Number)) throw new IllegalArgumentException("文件大小无效");
+            writeJson(context, HttpResponseStatus.OK, files.beginUpload(String.valueOf(body.get("directory")),
+                    String.valueOf(body.get("name")), ((Number) size).longValue(),
+                    Boolean.TRUE.equals(body.get("overwrite")), session.get().getUsername()), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/files/upload/")) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_WRITE);
+            if (!session.isPresent()) return;
+            String suffix = path.substring("/api/files/upload/".length());
+            int separator = suffix.indexOf('/');
+            if (separator <= 0) throw new IllegalArgumentException("上传会话无效");
+            String uploadId = suffix.substring(0, separator);
+            String action = suffix.substring(separator + 1);
+            Object result;
+            if ("chunk".equals(action)) {
+                long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), -1L, "上传偏移无效");
+                if (offset < 0L) throw new IllegalArgumentException("上传偏移无效");
+                byte[] bytes = new byte[request.content().readableBytes()];
+                request.content().getBytes(request.content().readerIndex(), bytes);
+                result = files.appendUpload(uploadId, offset, bytes);
+            } else if ("complete".equals(action)) result = files.completeUpload(uploadId);
+            else if ("cancel".equals(action)) result = files.cancelUpload(uploadId);
+            else throw new IllegalArgumentException("未知上传操作");
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/terminal/ticket".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SHELL_OPEN);
+            if (!session.isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, terminal.issueTicket(session.get().getUsername()), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/database/upgrade".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, databaseUpgrade.view(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/database/upgrade/upload/init".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            Object size = body.get("size"); if (!(size instanceof Number)) throw new IllegalArgumentException("文件大小无效");
+            writeJson(context, HttpResponseStatus.OK, databaseUpgrade.beginUpload(String.valueOf(body.get("name")),
+                    ((Number) size).longValue(), session.get().getUsername()), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/database/upgrade/upload/")) {
+            if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE).isPresent()) return;
+            String suffix = path.substring("/api/database/upgrade/upload/".length());
+            int separator = suffix.indexOf('/'); if (separator <= 0) throw new IllegalArgumentException("上传会话无效");
+            String id = suffix.substring(0, separator); String action = suffix.substring(separator + 1); Object result;
+            if ("chunk".equals(action)) {
+                long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), -1L, "上传偏移无效");
+                if (offset < 0L) throw new IllegalArgumentException("上传偏移无效");
+                byte[] bytes = new byte[request.content().readableBytes()];
+                request.content().getBytes(request.content().readerIndex(), bytes);
+                result = databaseUpgrade.appendUpload(id, offset, bytes);
+            } else if ("complete".equals(action)) result = databaseUpgrade.completeUpload(id);
+            else if ("cancel".equals(action)) result = databaseUpgrade.cancelUpload(id);
+            else throw new IllegalArgumentException("未知上传操作");
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null); return;
+        }
+        if (HttpMethod.DELETE.equals(request.method()) && "/api/database/upgrade/file".equals(path)) {
+            if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, databaseUpgrade.removeFile(), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/database/upgrade/start".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            writeJson(context, HttpResponseStatus.OK, databaseUpgrade.start(String.valueOf(body.get("mode")),
+                    nullableString(body.get("begin")), nullableString(body.get("end")), session.get().getUsername()),
+                    keepAlive, null); return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/database/upgrade/jobs/")) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String suffix = path.substring("/api/database/upgrade/jobs/".length());
+            if (suffix.endsWith("/log")) writeFileDownload(context,
+                    databaseUpgrade.fullLog(suffix.substring(0, suffix.length() - 4)), "text/plain; charset=utf-8", keepAlive);
+            else if (suffix.endsWith("/failures")) writeFileDownload(context,
+                    databaseUpgrade.failureLog(suffix.substring(0, suffix.length() - 9)), "text/plain; charset=utf-8", keepAlive);
+            else throw new IllegalArgumentException("日志地址无效");
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/database/backup".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, databaseBackup.view(), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/database/backup/verify".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            DatabaseBackupService.VerificationInput input = new DatabaseBackupService.VerificationInput(
+                    nullableString(body.get("host")), requiredInt(body, "sshPort", "SSH 端口无效"),
+                    nullableString(body.get("username")), nullableString(body.get("password")),
+                    nullableString(body.get("dexpPath")), nullableString(body.get("dimpPath")),
+                    nullableString(body.get("remoteDirectory")), nullableString(body.get("localDirectory")));
+            writeJson(context, HttpResponseStatus.OK, databaseBackup.verify(input, session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/database/backup/schema".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_MODE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            writeJson(context, HttpResponseStatus.OK, databaseBackup.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput(nullableString(body.get("databaseHost")),
+                            nullableInt(body.get("databasePort")), nullableString(body.get("databaseUsername")),
+                            nullableString(body.get("databasePassword")), nullableString(body.get("schema")),
+                            nullableString(body.get("fileName")), nullableString(body.get("localDirectory")),
+                            nullableString(body.get("remoteDirectory")), nullableString(body.get("fileVersion"))),
+                    session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/database/backup/table".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_TABLE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            writeJson(context, HttpResponseStatus.OK, databaseBackup.startTableBackup(nullableString(body.get("table")),
+                    nullableString(body.get("fileVersion")), session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.PUT.equals(request.method()) && "/api/database/backup/schedule".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_SCHEDULE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            DatabaseBackupService.ScheduleInput input = new DatabaseBackupService.ScheduleInput();
+            input.enabled = Boolean.TRUE.equals(body.get("enabled")); input.cycle = nullableString(body.get("cycle"));
+            input.weekday = requiredInt(body, "weekday", "每周备份日期无效"); input.hour = requiredInt(body, "hour", "备份时间无效");
+            input.retentionCopies = requiredInt(body, "retentionCopies", "保留份数无效");
+            input.retentionDays = requiredInt(body, "retentionDays", "保留天数无效"); input.fileVersion = nullableString(body.get("fileVersion"));
+            writeJson(context, HttpResponseStatus.OK, databaseBackup.saveSchedule(input, session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/database/backup/records/") && path.endsWith("/restore")) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_RESTORE_TABLE);
+            if (!session.isPresent()) return;
+            String id = path.substring("/api/database/backup/records/".length(), path.length() - "/restore".length());
+            writeJson(context, HttpResponseStatus.OK, databaseBackup.restoreTable(id, session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.DELETE.equals(request.method()) && path.startsWith("/api/database/backup/records/")) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_MODE);
+            if (!session.isPresent()) return;
+            String id = path.substring("/api/database/backup/records/".length());
+            databaseBackup.deleteBackup(id, session.get().getUsername());
+            writeJson(context, HttpResponseStatus.OK, databaseBackup.view(), keepAlive, null); return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/database/backup/records/")) {
+            if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_MODE).isPresent()) return;
+            String suffix = path.substring("/api/database/backup/records/".length());
+            if (suffix.endsWith("/dmp")) writeFileDownload(context, databaseBackup.backupFile(
+                    suffix.substring(0, suffix.length() - 4)), "application/octet-stream", keepAlive);
+            else if (suffix.endsWith("/log")) writeFileDownload(context, databaseBackup.logFile(
+                    suffix.substring(0, suffix.length() - 4)), "text/plain; charset=utf-8", keepAlive);
+            else throw new IllegalArgumentException("备份文件地址无效");
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/packages".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, packageUpgrade.view(), keepAlive, null); return;
+        }
+        if (HttpMethod.PUT.equals(request.method()) && "/api/packages/interface/settings".equals(path)) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
+            if (!session.isPresent()) return;
+            Map<String, Object> body = readObjectBody(request);
+            writeJson(context, HttpResponseStatus.OK, packageUpgrade.saveInterfaceSettings(
+                    Boolean.TRUE.equals(body.get("enabled")), nullableString(body.get("jarPath")),
+                    nullableString(body.get("configPath")), nullableString(body.get("startCommand")),
+                    nullableInt(body.get("port")), nullableString(body.get("healthUrl"))), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/packages/upload/init".equals(path)) {
+            Map<String, Object> body = readObjectBody(request);
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive,
+                    packageCapability(nullableString(body.get("kind"))));
+            if (!session.isPresent()) return;
+            Object size = body.get("size");
+            if (!(size instanceof Number)) throw new IllegalArgumentException("程序包大小无效");
+            writeJson(context, HttpResponseStatus.OK, packageUpgrade.beginUpload(
+                    nullableString(body.get("kind")), nullableString(body.get("name")),
+                    ((Number) size).longValue()), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/upload/")) {
+            String suffix = path.substring("/api/packages/upload/".length());
+            int separator = suffix.indexOf('/');
+            if (separator <= 0) throw new IllegalArgumentException("程序包上传会话无效");
+            String uploadId = suffix.substring(0, separator);
+            String action = suffix.substring(separator + 1);
+            String kind = requiredQueryParameter(decoder.parameters(), "kind", "程序包类型不能为空");
+            if (!packageUpgrade.uploadKind(uploadId).equalsIgnoreCase(kind)) {
+                throw new IllegalArgumentException("程序包上传类型不一致");
+            }
+            if (!requireRiskOperation(context, request, keepAlive, packageCapability(kind)).isPresent()) return;
+            Object result;
+            if ("chunk".equals(action)) {
+                long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), -1L, "上传偏移无效");
+                if (offset < 0L) throw new IllegalArgumentException("上传偏移无效");
+                byte[] bytes = new byte[request.content().readableBytes()];
+                request.content().getBytes(request.content().readerIndex(), bytes);
+                result = packageUpgrade.appendUpload(uploadId, offset, bytes);
+            } else if ("complete".equals(action)) result = packageUpgrade.completeUpload(uploadId);
+            else if ("cancel".equals(action)) result = packageUpgrade.cancelUpload(uploadId);
+            else throw new IllegalArgumentException("未知程序包上传操作");
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/") && path.endsWith("/start")) {
+            String kind = path.substring("/api/packages/".length(), path.length() - "/start".length());
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, packageCapability(kind));
+            if (!session.isPresent()) return;
+            Map<String, Object> body = readObjectBody(request);
+            writeJson(context, HttpResponseStatus.OK, packageUpgrade.start(kind,
+                    Boolean.TRUE.equals(body.get("clearRedis")), session.get().getUsername()), keepAlive, null); return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/records/")
+                && path.endsWith("/rollback")) {
+            String id = path.substring("/api/packages/records/".length(), path.length() - "/rollback".length());
+            String kind = nullableString(readObjectBody(request).get("kind"));
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, packageCapability(kind));
+            if (!session.isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, packageUpgrade.rollback(id, session.get().getUsername()),
+                    keepAlive, null); return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/packages/records/")
+                && path.endsWith("/log")) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String id = path.substring("/api/packages/records/".length(), path.length() - "/log".length());
+            writeFileDownload(context, packageUpgrade.log(id), "text/plain; charset=utf-8", keepAlive); return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/packages/injected/download".equals(path)) {
+            if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT).isPresent()) return;
+            writeFileDownload(context, packageUpgrade.injectedWar(), "application/java-archive", keepAlive); return;
+        }
+        if (path.startsWith("/api/database/terminal")) {
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_TERMINAL);
+            if (!session.isPresent()) return;
+            String windowId = requiredHeader(request, "X-Browser-Window-Id", "浏览器窗口标识不能为空");
+            String sessionId = session.get().getToken();
+            if (HttpMethod.GET.equals(request.method()) && "/api/database/terminal".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.status(sessionId, windowId), keepAlive, null); return;
+            }
+            if (HttpMethod.GET.equals(request.method()) && "/api/database/terminal/objects".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.objects(sessionId, windowId,
+                        firstQueryParameter(decoder.parameters(), "q")), keepAlive, null); return;
+            }
+            if (HttpMethod.GET.equals(request.method()) && "/api/database/terminal/definition".equals(path)) {
+                Map<String, Object> result = new LinkedHashMap<String, Object>();
+                result.put("definition", databaseTerminal.definition(sessionId, windowId,
+                        requiredQueryParameter(decoder.parameters(), "kind", "对象类型不能为空"),
+                        requiredQueryParameter(decoder.parameters(), "name", "对象名称不能为空")));
+                writeJson(context, HttpResponseStatus.OK, result, keepAlive, null); return;
+            }
+            if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/database/terminal/results/")) {
+                String resultId = path.substring("/api/database/terminal/results/".length());
+                if (resultId.isEmpty() || resultId.indexOf('/') >= 0) throw new IllegalArgumentException("查询结果编号无效");
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.page(sessionId, windowId, resultId,
+                        Integer.parseInt(requiredQueryParameter(decoder.parameters(), "page", "结果页码不能为空"))),
+                        keepAlive, null); return;
+            }
+            Map<String, Object> body = request.content().isReadable()
+                    ? JSON.readValue(request.content().toString(StandardCharsets.UTF_8), new TypeReference<Map<String, Object>>() { })
+                    : Collections.<String, Object>emptyMap();
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/connect".equals(path)) {
+                boolean temporary = Boolean.TRUE.equals(body.get("temporary"));
+                writeJson(context, HttpResponseStatus.OK, temporary
+                        ? databaseTerminal.connectTemporary(sessionId, windowId, nullableString(body.get("username")), nullableString(body.get("password")))
+                        : databaseTerminal.connectDefault(sessionId, windowId), keepAlive, null); return;
+            }
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/disconnect".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.disconnect(sessionId, windowId), keepAlive, null); return;
+            }
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/execute".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.execute(sessionId, windowId,
+                        nullableString(body.get("sql")), requiredInt(body, "pageSize", "每页条数无效"),
+                        session.get().getUsername()), keepAlive, null); return;
+            }
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/export".equals(path)) {
+                writeFileDownload(context, databaseTerminal.export(sessionId, windowId,
+                        nullableString(body.get("sql")), nullableString(body.get("name"))),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", keepAlive, true); return;
+            }
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/cancel".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.cancel(sessionId, windowId), keepAlive, null); return;
+            }
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/transaction".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.setAutoCommit(sessionId, windowId,
+                        Boolean.TRUE.equals(body.get("autoCommit"))), keepAlive, null); return;
+            }
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/commit".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.commit(sessionId, windowId), keepAlive, null); return;
+            }
+            if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/rollback".equals(path)) {
+                writeJson(context, HttpResponseStatus.OK, databaseTerminal.rollback(sessionId, windowId), keepAlive, null); return;
+            }
+            throw new IllegalArgumentException("数据库终端地址无效");
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/notifications".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, notifications.view(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/notifications/read-all".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            notifications.markAllRead();
+            writeJson(context, HttpResponseStatus.OK, notifications.view(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/notifications/")
+                && (path.endsWith("/read") || path.endsWith("/handle"))) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            String suffix = path.endsWith("/read") ? "/read" : "/handle";
+            String id = path.substring("/api/notifications/".length(), path.length() - suffix.length());
+            if (id.isEmpty() || id.indexOf('/') >= 0) {
+                throw new IllegalArgumentException("提醒记录编号无效");
+            }
+            if ("/read".equals(suffix)) notifications.markRead(id);
+            else notifications.handle(id);
+            writeJson(context, HttpResponseStatus.OK, notifications.view(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/sources".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            Map<String, Object> body = new LinkedHashMap<String, Object>();
+            body.put("sources", logs.sources());
+            body.put("polledAt", java.time.Instant.now().toString());
+            writeJson(context, HttpResponseStatus.OK, body, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/chunk".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String sourceId = requiredQueryParameter(decoder.parameters(), "sourceId", "日志来源不能为空");
+            long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), -1L, "日志读取位置无效");
+            writeJson(context, HttpResponseStatus.OK, logs.read(sourceId, offset), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/logs/custom/validate".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
+            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            String requestedPath = body.get("path");
+            if (requestedPath == null || requestedPath.trim().isEmpty()) {
+                throw new IllegalArgumentException("自定义日志路径不能为空");
+            }
+            writeJson(context, HttpResponseStatus.OK,
+                    logs.validateCustom(java.nio.file.Paths.get(requestedPath)), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/recent".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String sourceId = requiredQueryParameter(decoder.parameters(), "sourceId", "日志来源不能为空");
+            int lines = (int) parseLong(firstQueryParameter(decoder.parameters(), "lines"), 200L, "下载行数无效");
+            writeDownload(context, logs.recentLines(sourceId, lines), "text/plain; charset=UTF-8",
+                    "recent-log.txt", keepAlive);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/history/files".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            Map<String, Object> body = new LinkedHashMap<String, Object>();
+            body.put("files", logs.historyFiles());
+            body.put("polledAt", java.time.Instant.now().toString());
+            writeJson(context, HttpResponseStatus.OK, body, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/history/chunk".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String fileId = requiredQueryParameter(decoder.parameters(), "fileId", "历史日志不能为空");
+            long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), 0L, "日志读取位置无效");
+            writeJson(context, HttpResponseStatus.OK, logs.readHistory(fileId, offset), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/history/find".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String fileId = requiredQueryParameter(decoder.parameters(), "fileId", "历史日志不能为空");
+            String query = requiredQueryParameter(decoder.parameters(), "query", "请输入查找内容");
+            long fromOffset = parseLong(firstQueryParameter(decoder.parameters(), "fromOffset"), 0L,
+                    "日志查找位置无效");
+            boolean forward = !"previous".equalsIgnoreCase(firstQueryParameter(decoder.parameters(), "direction"));
+            boolean caseSensitive = Boolean.parseBoolean(firstQueryParameter(decoder.parameters(), "caseSensitive"));
+            writeJson(context, HttpResponseStatus.OK,
+                    logs.findHistory(fileId, query, fromOffset, forward, caseSensitive), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/history/time".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String fileId = requiredQueryParameter(decoder.parameters(), "fileId", "历史日志不能为空");
+            String target = requiredQueryParameter(decoder.parameters(), "target", "请输入定位时间");
+            writeJson(context, HttpResponseStatus.OK,
+                    Collections.<String, Object>singletonMap("offset", logs.findHistoryTime(fileId, target)),
+                    keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/history/download".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String fileId = requiredQueryParameter(decoder.parameters(), "fileId", "历史日志不能为空");
+            writeFileDownload(context, logs.historyDownload(fileId), "text/plain; charset=UTF-8", keepAlive);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/logs/search".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
+            LogSearchRequest body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    LogSearchRequest.class);
+            writeJson(context, HttpResponseStatus.OK, logs.startSearch(body), keepAlive, null);
+            return;
+        }
+        if (path.startsWith("/api/logs/search/")) {
+            String suffix = path.substring("/api/logs/search/".length());
+            boolean stop = suffix.endsWith("/stop");
+            String id = stop ? suffix.substring(0, suffix.length() - "/stop".length()) : suffix;
+            if (id.isEmpty() || id.indexOf('/') >= 0) throw new IllegalArgumentException("日志检索任务编号无效");
+            if (stop && HttpMethod.POST.equals(request.method())) {
+                if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
+                writeJson(context, HttpResponseStatus.OK, logs.stopSearch(id), keepAlive, null);
+                return;
+            }
+            if (!stop && HttpMethod.GET.equals(request.method())) {
+                if (!requireSession(context, request, keepAlive).isPresent()) return;
+                writeJson(context, HttpResponseStatus.OK, logs.searchView(id), keepAlive, null);
+                return;
+            }
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/logs/cleanup".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, logCleanup.view(), keepAlive, null);
+            return;
+        }
+        if (path.startsWith("/api/logs/cleanup/")) {
+            String suffix = path.substring("/api/logs/cleanup/".length());
+            String[] parts = suffix.split("/");
+            if (parts.length != 2 || !("app".equals(parts[0]) || "tomcat".equals(parts[0]))) {
+                throw new IllegalArgumentException("日志清理请求无效");
+            }
+            String scope = parts[0];
+            String action = parts[1];
+            if ("preview".equals(action) && HttpMethod.POST.equals(request.method())) {
+                if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
+                Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                        new TypeReference<Map<String, Object>>() { });
+                writeJson(context, HttpResponseStatus.OK,
+                        logCleanup.preview(scope, requiredInt(body, "retentionDays", "保留天数无效")),
+                        keepAlive, null);
+                return;
+            }
+            CapabilityKey capability = "app".equals(scope)
+                    ? CapabilityKey.LOGS_CLEANUP_APP : CapabilityKey.LOGS_CLEANUP_TOMCAT;
+            if ("rule".equals(action) && HttpMethod.PUT.equals(request.method())) {
+                Optional<Session> session = requireRiskOperation(context, request, keepAlive, capability);
+                if (!session.isPresent()) return;
+                LogCleanupRule body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                        LogCleanupRule.class);
+                java.time.Instant started = java.time.Instant.now();
+                Object saved = logCleanup.saveRule(scope, body);
+                Map<String, String> parameters = new LinkedHashMap<String, String>();
+                parameters.put("enabled", String.valueOf(body.isEnabled()));
+                parameters.put("retentionDays", String.valueOf(body.getRetentionDays()));
+                parameters.put("dailyTime", body.getDailyTime());
+                records.record(new ExecutionRecordInput("LOGS", "日志清理", "保存清理设置",
+                        "app".equals(scope) ? "应用日志" : "Tomcat 日志", session.get().getUsername(),
+                        "SUCCEEDED", body.isEnabled() ? "自动清理已开启" : "自动清理已关闭", null,
+                        parameters, Collections.<String, String>emptyMap(),
+                        Collections.singletonList(new ExecutionStep("保存设置", "SUCCEEDED",
+                                java.time.Instant.now().toString(), "配置已写入")),
+                        "scope=" + scope + "\nenabled=" + body.isEnabled() + "\nretentionDays="
+                                + body.getRetentionDays() + "\ndailyTime=" + body.getDailyTime() + "\n",
+                        Collections.<String>emptyList(),
+                        Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),
+                        started, java.time.Instant.now()));
+                writeJson(context, HttpResponseStatus.OK, saved, keepAlive, null);
+                return;
+            }
+            if ("run".equals(action) && HttpMethod.POST.equals(request.method())) {
+                Optional<Session> session = requireRiskOperation(context, request, keepAlive, capability);
+                if (!session.isPresent()) return;
+                Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                        new TypeReference<Map<String, Object>>() { });
+                if (!Boolean.TRUE.equals(body.get("confirmed"))) {
+                    throw new IllegalArgumentException("请确认后再执行日志清理");
+                }
+                writeJson(context, HttpResponseStatus.OK,
+                        logCleanup.runNow(scope, requiredInt(body, "retentionDays", "保留天数无效"), "MANUAL",
+                                session.get().getUsername()),
+                        keepAlive, null);
+                return;
+            }
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/records".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.OK, records.query(recordFilter(decoder)), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/records/export".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            writeDownload(context, records.exportCsv(recordFilter(decoder)), "text/csv; charset=UTF-8",
+                    "execution-records.csv", keepAlive);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/records/")) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String suffix = path.substring("/api/records/".length());
+            boolean log = suffix.endsWith("/log");
+            String id = log ? suffix.substring(0, suffix.length() - 4) : suffix;
+            if (id.isEmpty() || id.indexOf('/') >= 0) throw new IllegalArgumentException("执行记录编号无效");
+            if (log) writeFileDownload(context, records.logFile(id), "text/plain; charset=UTF-8", keepAlive);
+            else writeJson(context, HttpResponseStatus.OK, records.detail(id), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/auth/login".equals(path)) {
+            Map<String, String> credentials = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            Optional<Session> session = sessions.login(credentials.get("username"), credentials.get("password"));
+            if (!session.isPresent()) {
+                writeJson(context, HttpResponseStatus.UNAUTHORIZED,
+                        error("INVALID_CREDENTIALS", "用户名或密码错误"), keepAlive, null);
+                return;
+            }
+            Map<String, Object> body = new LinkedHashMap<String, Object>();
+            body.put("authenticated", true);
+            body.put("username", session.get().getUsername());
+            body.put("csrfToken", session.get().getCsrfToken());
+            body.put("initializationState", config.getInitializationState());
+            if (configurationDrift != null) configurationDrift.checkNow();
+            writeJson(context, HttpResponseStatus.OK, body, keepAlive,
+                    sessionCookie(session.get().getToken(), isSecureProxy(request)));
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/init/host".equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, hostProbe.probe(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/init/draft".equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) {
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK, initialization.view(), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.PUT.equals(request.method()) && "/api/init/project".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            InitializationProject project = JSON.readValue(
+                    request.content().toString(StandardCharsets.UTF_8), InitializationProject.class);
+            writeJson(context, HttpResponseStatus.OK, initialization.saveProject(project), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/init/application/detect".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            writeJson(context, HttpResponseStatus.OK,
+                    initialization.detectApplication(java.nio.file.Paths.get(body.get("path"))), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/init/application/select".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            writeJson(context, HttpResponseStatus.OK,
+                    initialization.selectDatabase(body.get("candidateId")), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.PUT.equals(request.method()) && "/api/init/paths".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            InitializationPaths paths = JSON.readValue(
+                    request.content().toString(StandardCharsets.UTF_8), InitializationPaths.class);
+            writeJson(context, HttpResponseStatus.OK,
+                    initialization.saveAndValidatePaths(paths), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/init/complete".equals(path)) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            InitializationCompletion completion = JSON.readValue(
+                    request.content().toString(StandardCharsets.UTF_8), InitializationCompletion.class);
+            Object completed = initialization.complete(completion);
+            metrics.refreshLogUsage();
+            if (configurationDrift != null) configurationDrift.checkNow();
+            writeJson(context, HttpResponseStatus.OK, completed, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/security/unlock".equals(path)) {
+            Optional<Session> session = requireMutationSession(context, request, keepAlive);
+            if (!session.isPresent()) {
+                return;
+            }
+            if (!"READY".equals(config.getInitializationState())) {
+                writeJson(context, HttpResponseStatus.CONFLICT,
+                        error("INITIALIZATION_REQUIRED", "请先完成工作台初始化"), keepAlive, null);
+                return;
+            }
+            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            SecondaryUnlockService.UnlockGrant grant = unlocks.unlock(
+                    session.get(), body.get("windowId"), body.get("password"));
+            Map<String, Object> response = new LinkedHashMap<String, Object>();
+            response.put("unlocked", true);
+            response.put("unlockToken", grant.getToken());
+            writeJson(context, HttpResponseStatus.OK, response, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/security/unlock".equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) {
+                return;
+            }
+            String windowId = firstQueryParameter(decoder.parameters(), "windowId");
+            boolean unlocked = unlocks.isUnlocked(
+                    session.get(), windowId, request.headers().get("X-Unlock-Token"));
+            writeJson(context, HttpResponseStatus.OK,
+                    Collections.<String, Object>singletonMap("unlocked", unlocked), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/security/lock".equals(path)) {
+            Optional<Session> session = requireMutationSession(context, request, keepAlive);
+            if (!session.isPresent()) {
+                return;
+            }
+            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            unlocks.lock(session.get(), body.get("windowId"));
+            writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && "/api/security/recovery-question".equals(path)) {
+            if (!requireSession(context, request, keepAlive).isPresent()) {
+                return;
+            }
+            if (!"READY".equals(config.getInitializationState())) {
+                writeJson(context, HttpResponseStatus.CONFLICT,
+                        error("INITIALIZATION_REQUIRED", "请先完成工作台初始化"), keepAlive, null);
+                return;
+            }
+            writeJson(context, HttpResponseStatus.OK,
+                    Collections.<String, Object>singletonMap("question", recovery.question()), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/security/reset".equals(path)) {
+            Optional<Session> session = requireMutationSession(context, request, keepAlive);
+            if (!session.isPresent()) {
+                return;
+            }
+            if (!"READY".equals(config.getInitializationState())) {
+                writeJson(context, HttpResponseStatus.CONFLICT,
+                        error("INITIALIZATION_REQUIRED", "请先完成工作台初始化"), keepAlive, null);
+                return;
+            }
+            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            recovery.reset(session.get(), body.get("answer"), body.get("newPassword"), body.get("confirmation"));
+            writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/auth/logout".equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) {
+                return;
+            }
+            if (!sessions.isValidCsrf(session.get(), request.headers().get("X-CSRF-Token"))) {
+                writeJson(context, HttpResponseStatus.FORBIDDEN,
+                        error("INVALID_CSRF", "请求校验失败"), keepAlive, null);
+                return;
+            }
+            unlocks.revokeSession(session.get().getToken());
+            sessions.logout(session.get().getToken());
+            writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive,
+                    expiredSessionCookie(isSecureProxy(request)));
+            return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && serveFrontend(context, path, keepAlive)) {
+            return;
+        }
+        writeJson(context, HttpResponseStatus.NOT_FOUND, error("NOT_FOUND", "请求地址不存在"), keepAlive, null);
+    }
+
+    private boolean serveFrontend(ChannelHandlerContext context, String path, boolean keepAlive) throws Exception {
+        if (path.contains("..")) {
+            return false;
+        }
+        String relative = path.startsWith("/") ? path.substring(1) : path;
+        boolean clientRoute = relative.isEmpty() || relative.indexOf('.') < 0;
+        String resource = clientRoute ? "web/index.html" : "web/" + relative;
+        InputStream stream = ToolkitHttpServer.class.getClassLoader().getResourceAsStream(resource);
+        if (stream == null && clientRoute) {
+            stream = ToolkitHttpServer.class.getClassLoader().getResourceAsStream("web/index.html");
+        }
+        if (stream == null) {
+            return false;
+        }
+        try {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = stream.read(buffer)) >= 0) {
+                output.write(buffer, 0, read);
+            }
+            byte[] bytes = output.toByteArray();
+            if (resource.endsWith("index.html")) {
+                bytes = prepareIndex(bytes);
+            }
+            writeBytes(context, HttpResponseStatus.OK, bytes, contentType(resource), keepAlive);
+            return true;
+        } finally {
+            stream.close();
+        }
+    }
+
+    private byte[] prepareIndex(byte[] source) {
+        String html = new String(source, StandardCharsets.UTF_8);
+        String runtimeBase = basePath.isEmpty() ? "/" : basePath + "/";
+        if (html.contains("<base href=\"/\"")) {
+            html = html.replace("<base href=\"/\"", "<base href=\"" + runtimeBase + "\"");
+        } else {
+            html = html.replace("<head>", "<head>\n    <base href=\"" + runtimeBase + "\" />");
+        }
+        html = html.replace("src=\"/assets/", "src=\"" + runtimeBase + "assets/")
+                .replace("href=\"/assets/", "href=\"" + runtimeBase + "assets/");
+        return html.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static String contentType(String resource) {
+        if (resource.endsWith(".html")) { return "text/html; charset=UTF-8"; }
+        if (resource.endsWith(".css")) { return "text/css; charset=UTF-8"; }
+        if (resource.endsWith(".js")) { return "text/javascript; charset=UTF-8"; }
+        if (resource.endsWith(".svg")) { return "image/svg+xml"; }
+        if (resource.endsWith(".png")) { return "image/png"; }
+        if (resource.endsWith(".ico")) { return "image/x-icon"; }
+        return "application/octet-stream";
+    }
+
+    private Optional<Session> requireSession(ChannelHandlerContext context, FullHttpRequest request, boolean keepAlive) {
+        Optional<Session> session = currentSession(request);
+        if (!session.isPresent()) {
+            writeJson(context, HttpResponseStatus.UNAUTHORIZED,
+                    error("AUTH_REQUIRED", "请先登录"), keepAlive, null);
+        }
+        return session;
+    }
+
+    private void openTerminalWebSocket(ChannelHandlerContext context, FullHttpRequest request,
+                                       String ticket, int columns, int rows) throws Exception {
+        TerminalService.Session session = terminal.open(ticket, columns, rows);
+        String location = ("https".equalsIgnoreCase(request.headers().get("X-Forwarded-Proto")) ? "wss://" : "ws://")
+                + request.headers().get(HttpHeaderNames.HOST) + request.uri();
+        WebSocketServerHandshaker handshaker = new WebSocketServerHandshakerFactory(location, null, true, 1024 * 1024)
+                .newHandshaker(request);
+        if (handshaker == null) {
+            session.close("DISCONNECTED");
+            WebSocketServerHandshakerFactory.sendUnsupportedVersionResponse(context.channel());
+            return;
+        }
+        TerminalWebSocketHandler handler = new TerminalWebSocketHandler(session, handshaker);
+        context.pipeline().addLast(handler);
+        handshaker.handshake(context.channel(), request).addListener(future -> {
+            if (!future.isSuccess()) { session.close("DISCONNECTED"); context.close(); }
+            else handler.start(context);
+        });
+    }
+
+    private static final class TerminalWebSocketHandler extends SimpleChannelInboundHandler<WebSocketFrame> {
+        private final TerminalService.Session session;
+        private final WebSocketServerHandshaker handshaker;
+        private TerminalWebSocketHandler(TerminalService.Session session, WebSocketServerHandshaker handshaker) {
+            this.session = session; this.handshaker = handshaker;
+        }
+        private void start(ChannelHandlerContext context) {
+            session.streamTo(bytes -> {
+                if (context.channel().isActive()) context.writeAndFlush(new BinaryWebSocketFrame(Unpooled.wrappedBuffer(bytes)));
+            }, () -> {
+                if (context.channel().isActive()) context.writeAndFlush(new CloseWebSocketFrame(1000, "Shell 已结束"));
+            });
+        }
+        @Override protected void channelRead0(ChannelHandlerContext context, WebSocketFrame frame) throws Exception {
+            if (frame instanceof BinaryWebSocketFrame) {
+                byte[] bytes = new byte[frame.content().readableBytes()]; frame.content().readBytes(bytes); session.write(bytes); return;
+            }
+            if (frame instanceof TextWebSocketFrame) {
+                String text = ((TextWebSocketFrame) frame).text();
+                if (text.startsWith("resize:")) {
+                    String[] dimensions = text.substring(7).split("x", 2);
+                    if (dimensions.length != 2) throw new IllegalArgumentException("终端尺寸无效");
+                    session.resize(Integer.parseInt(dimensions[0]), Integer.parseInt(dimensions[1]));
+                }
+                return;
+            }
+            if (frame instanceof PingWebSocketFrame) {
+                context.writeAndFlush(new PongWebSocketFrame(frame.content().retain())); return;
+            }
+            if (frame instanceof CloseWebSocketFrame) {
+                session.close("DISCONNECTED"); handshaker.close(context.channel(), ((CloseWebSocketFrame) frame).retain());
+            }
+        }
+        @Override public void handlerRemoved(ChannelHandlerContext context) { session.close("DISCONNECTED"); }
+        @Override public void exceptionCaught(ChannelHandlerContext context, Throwable cause) {
+            session.close("DISCONNECTED"); context.close();
+        }
+    }
+
+    private Optional<Session> requireMutationSession(ChannelHandlerContext context,
+                                                     FullHttpRequest request, boolean keepAlive) {
+        Optional<Session> session = requireSession(context, request, keepAlive);
+        if (!session.isPresent()) {
+            return session;
+        }
+        if (!sessions.isValidCsrf(session.get(), request.headers().get("X-CSRF-Token"))) {
+            writeJson(context, HttpResponseStatus.FORBIDDEN,
+                    error("INVALID_CSRF", "请求校验失败"), keepAlive, null);
+            return Optional.empty();
+        }
+        return session;
+    }
+
+    private Optional<Session> requireRiskOperation(ChannelHandlerContext context, FullHttpRequest request,
+                                                   boolean keepAlive, CapabilityKey capability) {
+        Optional<Session> session = requireMutationSession(context, request, keepAlive);
+        if (!session.isPresent()) {
+            return session;
+        }
+        riskOperations.require(session.get(), request.headers().get("X-Browser-Window-Id"),
+                request.headers().get("X-Unlock-Token"), capability);
+        return session;
+    }
+
+    private Optional<Session> currentSession(FullHttpRequest request) {
+        String cookieHeader = request.headers().get(HttpHeaderNames.COOKIE);
+        if (cookieHeader == null) {
+            return Optional.empty();
+        }
+        Set<Cookie> cookies = ServerCookieDecoder.STRICT.decode(cookieHeader);
+        for (Cookie cookie : cookies) {
+            if (SESSION_COOKIE.equals(cookie.name())) {
+                return sessions.find(cookie.value());
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static String firstQueryParameter(Map<String, List<String>> parameters, String name) {
+        List<String> values = parameters.get(name);
+        return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    private static String requiredQueryParameter(Map<String, List<String>> parameters, String name, String message) {
+        String value = firstQueryParameter(parameters, name);
+        if (value == null || value.trim().isEmpty()) throw new IllegalArgumentException(message);
+        return value;
+    }
+
+    private static String nullableString(Object value) {
+        return value == null ? null : String.valueOf(value);
+    }
+
+    private static String requiredHeader(FullHttpRequest request, String name, String message) {
+        String value = request.headers().get(name);
+        if (value == null || value.trim().isEmpty()) throw new IllegalArgumentException(message);
+        return value.trim();
+    }
+
+    private static long parseLong(String value, long defaultValue, String message) {
+        if (value == null || value.trim().isEmpty()) return defaultValue;
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException(message);
+        }
+    }
+
+    private static int requiredInt(Map<String, Object> body, String name, String message) {
+        Object value = body.get(name);
+        if (value instanceof Number) return ((Number) value).intValue();
+        throw new IllegalArgumentException(message);
+    }
+
+    private static double requiredDouble(Map<String, Object> body, String name, String message) {
+        Object value = body.get(name);
+        if (value instanceof Number) return ((Number) value).doubleValue();
+        throw new IllegalArgumentException(message);
+    }
+
+    private static Integer nullableInt(Object value) {
+        if (value == null || "".equals(value)) return null;
+        if (value instanceof Number) return ((Number) value).intValue();
+        try { return Integer.valueOf(String.valueOf(value)); }
+        catch (NumberFormatException exception) { throw new IllegalArgumentException("数值格式无效"); }
+    }
+
+    private static Map<String, Object> readObjectBody(FullHttpRequest request) throws Exception {
+        if (!request.content().isReadable()) return Collections.emptyMap();
+        return JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                new TypeReference<Map<String, Object>>() { });
+    }
+
+    private static CapabilityKey packageCapability(String rawKind) {
+        String kind = rawKind == null ? "" : rawKind.trim().toUpperCase(java.util.Locale.ROOT);
+        if ("FRONTEND".equals(kind)) return CapabilityKey.PACKAGE_FRONTEND;
+        if ("WAR".equals(kind)) return CapabilityKey.PACKAGE_WAR;
+        if ("INTERFACE".equals(kind)) return CapabilityKey.PACKAGE_INTERFACE;
+        if ("INJECT".equals(kind)) return CapabilityKey.PACKAGE_INJECT;
+        throw new IllegalArgumentException("程序包类型无效");
+    }
+
+    private static ExecutionRecordFilter recordFilter(QueryStringDecoder decoder) {
+        Map<String, List<String>> values = decoder.parameters();
+        return new ExecutionRecordFilter(firstQueryParameter(values, "from"), firstQueryParameter(values, "to"),
+                firstQueryParameter(values, "module"), firstQueryParameter(values, "operation"),
+                firstQueryParameter(values, "result"), firstQueryParameter(values, "executor"),
+                firstQueryParameter(values, "keyword"),
+                (int) parseLong(firstQueryParameter(values, "page"), 1L, "页码无效"),
+                (int) parseLong(firstQueryParameter(values, "pageSize"), 50L, "每页数量无效"));
+    }
+
+    private boolean belongsToBasePath(String path) {
+        return basePath.isEmpty() || path.equals(basePath) || path.startsWith(basePath + "/");
+    }
+
+    private String stripBasePath(String path) {
+        String stripped = basePath.isEmpty() ? path : path.substring(basePath.length());
+        return stripped.isEmpty() ? "/" : stripped;
+    }
+
+    private String sessionCookie(String token, boolean secure) {
+        return SESSION_COOKIE + "=" + token + "; Path=" + cookiePath()
+                + "; HttpOnly; SameSite=Lax" + (secure ? "; Secure" : "");
+    }
+
+    private String expiredSessionCookie(boolean secure) {
+        return SESSION_COOKIE + "=; Path=" + cookiePath()
+                + "; Max-Age=0; HttpOnly; SameSite=Lax" + (secure ? "; Secure" : "");
+    }
+
+    private static boolean isSecureProxy(FullHttpRequest request) {
+        String value = request.headers().get("X-Forwarded-Proto");
+        if (value == null) return false;
+        int comma = value.indexOf(',');
+        return "https".equalsIgnoreCase((comma < 0 ? value : value.substring(0, comma)).trim());
+    }
+
+    private String cookiePath() {
+        return basePath.isEmpty() ? "/" : basePath;
+    }
+
+    private static Map<String, Object> error(String code, String message) {
+        Map<String, Object> details = new LinkedHashMap<String, Object>();
+        details.put("code", code);
+        details.put("message", message);
+        details.put("retryable", false);
+        return Collections.<String, Object>singletonMap("error", details);
+    }
+
+    private static void writeJson(ChannelHandlerContext context, HttpResponseStatus status, Object body,
+                                  boolean keepAlive, String setCookie) {
+        try {
+            byte[] bytes = JSON.writeValueAsBytes(body);
+            ByteBuf content = Unpooled.wrappedBuffer(bytes);
+            FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content);
+            response.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=UTF-8");
+            finishResponse(context, response, keepAlive, setCookie);
+        } catch (Exception exception) {
+            context.close();
+        }
+    }
+
+    private static void writeEmpty(ChannelHandlerContext context, HttpResponseStatus status,
+                                   boolean keepAlive, String setCookie) {
+        FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, Unpooled.EMPTY_BUFFER);
+        finishResponse(context, response, keepAlive, setCookie);
+    }
+
+    private static void writeBytes(ChannelHandlerContext context, HttpResponseStatus status, byte[] bytes,
+                                   String contentType, boolean keepAlive) {
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, status, Unpooled.wrappedBuffer(bytes));
+        response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+        finishResponse(context, response, keepAlive, null);
+    }
+
+    private static void writeDownload(ChannelHandlerContext context, byte[] bytes, String contentType,
+                                      String fileName, boolean keepAlive) {
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(bytes));
+        response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+        response.headers().set(HttpHeaderNames.CONTENT_DISPOSITION, "attachment; filename=\"" + fileName + "\"");
+        finishResponse(context, response, keepAlive, null);
+    }
+
+    private static void writeFileDownload(ChannelHandlerContext context, Path file, String contentType,
+                                          boolean keepAlive) {
+        writeFileDownload(context, file, contentType, keepAlive, false);
+    }
+
+    private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
+                                          boolean keepAlive, final boolean deleteAfter) {
+        try {
+            final RandomAccessFile input = new RandomAccessFile(file.toFile(), "r");
+            long length = input.length();
+            DefaultHttpResponse response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+            response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+            response.headers().set(HttpHeaderNames.CONTENT_LENGTH, length);
+            response.headers().set(HttpHeaderNames.CONTENT_DISPOSITION,
+                    "attachment; filename=\"" + safeDownloadName(file.getFileName().toString()) + "\"");
+            response.headers().set("X-Content-Type-Options", "nosniff");
+            response.headers().set("X-Frame-Options", "DENY");
+            response.headers().set("Cache-Control", "no-store");
+            addSecurityHeaders(response);
+            if (keepAlive) response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
+            context.write(response);
+            context.write(new io.netty.channel.DefaultFileRegion(input.getChannel(), 0, length));
+            ChannelFuture completion = context.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
+            completion.addListener(future -> {
+                input.close();
+                if (deleteAfter) Files.deleteIfExists(file);
+            });
+            if (!keepAlive) completion.addListener(io.netty.channel.ChannelFutureListener.CLOSE);
+        } catch (Exception exception) {
+            throw new IllegalArgumentException("日志下载失败：" + exception.getMessage());
+        }
+    }
+
+    private static String safeDownloadName(String fileName) {
+        return fileName.replace("\\", "_").replace("/", "_").replace("\"", "_")
+                .replace("\r", "_").replace("\n", "_");
+    }
+
+    private static void finishResponse(ChannelHandlerContext context, FullHttpResponse response,
+                                       boolean keepAlive, String setCookie) {
+        response.headers().set(HttpHeaderNames.CONTENT_LENGTH, response.content().readableBytes());
+        response.headers().set("X-Content-Type-Options", "nosniff");
+        response.headers().set("X-Frame-Options", "DENY");
+        response.headers().set("Cache-Control", "no-store");
+        addSecurityHeaders(response);
+        if (setCookie != null) {
+            response.headers().set(HttpHeaderNames.SET_COOKIE, setCookie);
+        }
+        if (keepAlive) {
+            response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
+            context.writeAndFlush(response);
+        } else {
+            context.writeAndFlush(response).addListener(io.netty.channel.ChannelFutureListener.CLOSE);
+        }
+    }
+
+    private static void addSecurityHeaders(HttpResponse response) {
+        response.headers().set("Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                        + "img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; "
+                        + "object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
+        response.headers().set("Referrer-Policy", "no-referrer");
+        response.headers().set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    }
+}

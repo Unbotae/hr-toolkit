@@ -1,0 +1,40 @@
+# HR 运维工作台 V2 开发文档
+
+本目录是 V2 正式开发的入口。文档描述已经确认的产品基线和实现边界；标为“待技术验证”的目标能力仍须按首版范围实现，但在取得对应真实环境证据前只能表述为“已实现、待环境复测”，不能表述为已完成兼容验收。
+
+## 阅读顺序
+
+1. [开发基线](01-development-baseline.md)
+2. [信息架构与导航](02-information-architecture-and-navigation.md)
+3. [页面与功能详细规格](03-page-and-feature-specification.md)
+4. [权限、能力、状态与记录模型](04-capability-security-state-and-audit.md)
+5. [技术架构](architecture/05-technical-architecture.md)
+6. [测试与视觉验收](06-test-and-visual-acceptance.md)
+7. [开发计划](07-development-plan.md)
+8. [待验证事项](08-open-decisions-and-technical-spikes.md)
+
+## 设计文件
+
+- [产品级设计约束](../DESIGN.md)
+- [设计系统主文件](../design-system/hr运维工作台/MASTER.md)
+- [UI/UX Pro Max 检索取舍](ui/ui-ux-pro-max-research.md)
+- [页面布局蓝图](ui/page-layout-blueprints.md)
+
+## 文档状态词
+
+- `已确认`：用户已经明确决定，可进入实现。
+- `开发基线`：为满足已确认约束而制定的工程规则，除非实测证明不可行，否则实现必须遵循。
+- `待技术验证`：方向和开发范围已确定；当前缺少环境时继续实现并保留验证入口，取得真实环境后补验收。
+- `未纳入首版`：不得在首版顺手添加。
+
+## 首版不做
+
+- 独立首页、营销式概览和健康评分。
+- 防火墙信息、端口开放监控、Nginx 启停或配置控制。
+- AI 日志分析。
+- TongWeb/BES 自动启停和自动部署。
+- Redis 集群、数据库主备或多应用切换。
+- 远程文件管理和远程通用 Shell。
+- 完整数据库管理器、数据库用户/权限管理。
+- 文件夹上传下载、批量文件传输、断点续传。
+- 独立任务中心和人工删除执行记录。
