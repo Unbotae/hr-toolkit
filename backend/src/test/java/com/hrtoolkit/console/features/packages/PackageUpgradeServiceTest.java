@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -42,6 +43,46 @@ class PackageUpgradeServiceTest {
         assertThat(result.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
         assertThat(result.getRecords()).extracting(PackageUpgradeView.Record::getMessage)
                 .contains("程序包操作完成", "升级前版本");
+    }
+
+    @Test
+    void acceptsAndDeploysTheHrFrontendEntryNameCaseInsensitively() throws Exception {
+        Path frontend = temporaryDirectory.resolve("case-webapp"); Files.createDirectories(frontend);
+        Files.write(frontend.resolve("Login.html"), "old".getBytes(StandardCharsets.UTF_8));
+        PackageUpgradeService service = service(frontend);
+        Path zip = zip("webapp/Login.html", "new");
+        PackageUpgradeView.Upload upload = service.beginUpload("FRONTEND", "webapp.zip", Files.size(zip));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(zip));
+
+        service.completeUpload(upload.getId());
+        PackageUpgradeView result = service.start("FRONTEND", false, "admin");
+
+        assertThat(new String(Files.readAllBytes(frontend.resolve("Login.html")), StandardCharsets.UTF_8)).isEqualTo("new");
+        assertThat(result.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void acceptsAFrontendZipWithLegacyGbkEntryNames() throws Exception {
+        Path frontend = temporaryDirectory.resolve("gbk-webapp"); Files.createDirectories(frontend);
+        Files.write(frontend.resolve("index.html"), "old".getBytes(StandardCharsets.UTF_8));
+        PackageUpgradeService service = service(frontend);
+        Path zip = temporaryDirectory.resolve("gbk-webapp.zip");
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(zip), Charset.forName("GBK"))) {
+            out.putNextEntry(new ZipEntry("webapp/中文目录/说明.txt"));
+            out.write("说明".getBytes(StandardCharsets.UTF_8));
+            out.closeEntry();
+            out.putNextEntry(new ZipEntry("webapp/Login.html"));
+            out.write("new".getBytes(StandardCharsets.UTF_8));
+            out.closeEntry();
+        }
+        PackageUpgradeView.Upload upload = service.beginUpload("FRONTEND", "webapp.zip", Files.size(zip));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(zip));
+
+        service.completeUpload(upload.getId());
+        PackageUpgradeView result = service.start("FRONTEND", false, "admin");
+
+        assertThat(result.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(frontend.resolve("中文目录/说明.txt")).isRegularFile();
     }
 
     @Test

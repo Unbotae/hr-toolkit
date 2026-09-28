@@ -111,7 +111,7 @@ export function FileTransferPage({ csrfToken, unlocked = false, unlockToken = ""
         }
         const chunk = file.slice(offset, Math.min(offset + CHUNK_SIZE, file.size));
         session = await api.appendFileUpload(session.id, offset, chunk, csrfToken, windowId, unlockToken);
-        offset = session.uploaded; setUpload(session);
+        offset = session.uploadedBytes; setUpload(session);
         setUploadSpeed(offset / Math.max(0.1, (performance.now() - started) / 1000));
       }
       session = await api.completeFileUpload(session.id, csrfToken, windowId, unlockToken);
@@ -122,8 +122,8 @@ export function FileTransferPage({ csrfToken, unlocked = false, unlockToken = ""
     } finally { setUploading(false); }
   };
 
-  const progress = upload?.total ? Math.min(100, upload.uploaded / upload.total * 100) : 0;
-  const remaining = upload && uploadSpeed > 0 ? Math.max(0, (upload.total - upload.uploaded) / uploadSpeed) : null;
+  const progress = upload?.totalBytes ? Math.min(100, upload.uploadedBytes / upload.totalBytes * 100) : 0;
+  const remaining = upload && uploadSpeed > 0 ? Math.max(0, (upload.totalBytes - upload.uploadedBytes) / uploadSpeed) : null;
 
   return <div className="file-page">
     <header className="page-heading file-heading"><div><h1>文件传输</h1></div>
@@ -147,11 +147,11 @@ export function FileTransferPage({ csrfToken, unlocked = false, unlockToken = ""
     </div>
 
     {error && <div className="file-error" role="alert">{error}<button type="button" aria-label="关闭错误" onClick={() => setError(null)}><X size={14} /></button></div>}
-    {upload && <div className={`upload-strip upload-strip--${upload.status.toLowerCase()}`}>
-      <div><strong>{upload.name}</strong><span>{upload.message}</span></div>
+    {upload && <div className={`upload-strip upload-strip--${upload.state.toLowerCase()}`}>
+      <div><strong>{upload.fileName}</strong><span>{upload.message}</span></div>
       <div className="upload-track"><i style={{ width: `${progress}%` }} /></div>
       <span>{progress.toFixed(0)}%</span><span>{uploadSpeed > 0 ? `${sizeText(uploadSpeed)}/s` : "-"}</span>
-      <span>{remaining === null || upload.status !== "UPLOADING" ? "" : `约 ${Math.ceil(remaining)} 秒`}</span>
+      <span>{remaining === null || upload.state !== "UPLOADING" ? "" : `约 ${Math.ceil(remaining)} 秒`}</span>
       {uploading && <button type="button" onClick={() => { cancelUpload.current = true; }}>取消</button>}
     </div>}
 

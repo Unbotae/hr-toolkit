@@ -59,7 +59,7 @@ cd /home/hrtoolkit
 sh deploy/stop.sh
 ```
 
-脚本默认监听 `127.0.0.1:18080`，基础路径为 `/hr-toolkit`。可通过 `HR_TOOLKIT_HOST`、`HR_TOOLKIT_PORT`、`HR_TOOLKIT_BASE_PATH`、`JAVA_BIN`、`HR_TOOLKIT_CONFIG` 和 `HR_TOOLKIT_WORK_DIR` 覆盖。`deploy/nginx-location.conf` 是 Nginx 子路径示例；`deploy/hr-toolkit.service.example` 是可选 systemd 示例，不要求必须使用 root 或 systemd。
+脚本默认监听 `127.0.0.1:18080`，基础路径为 `/hr-toolkit`。可通过 `HR_TOOLKIT_HOST`、`HR_TOOLKIT_PORT`、`HR_TOOLKIT_BASE_PATH`、`JAVA_BIN`、`HR_TOOLKIT_CONFIG` 和 `HR_TOOLKIT_WORK_DIR` 覆盖。`deploy/nginx-location.conf` 是 Nginx 子路径示例；`deploy/hr-toolkit.service.example` 是可选 systemd 示例，不要求必须使用 root 或 systemd。该示例使用 `KillMode=process`，避免只重启工作台时连带停止由工作台启动的 Tomcat。
 
 直接启动也可：
 

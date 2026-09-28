@@ -117,40 +117,57 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         long cursor = offset;
         while (System.currentTimeMillis() < deadline) {
             cursor = emitLog(log, cursor, listener);
-            int status = httpStatus("http://127.0.0.1:" + port + "/longshine/");
-            if (status > 0 && status != 404 && status < 500) return;
+            if (applicationReady(port)) return;
             Thread.sleep(1500L);
         }
         listener.onStage("APPLICATION", "FAILED", "HR 应用未在限定时间内响应");
         throw new IllegalStateException("HR 应用启动超时");
     }
 
-    private static void verifyFrontend(ToolkitConfig config, OperationListener listener) {
+    static void verifyFrontend(ToolkitConfig config, OperationListener listener) {
         String directory = config.getInitialization().getPaths().getFrontendDirectory();
         if (blank(directory)) {
             listener.onStage("FRONTEND", "SKIPPED", "未配置前端目录");
             return;
         }
         Path root = Paths.get(directory).toAbsolutePath().normalize();
-        if (Files.isRegularFile(root.resolve("index.html")) && Files.isReadable(root.resolve("index.html"))) {
+        boolean entryFound = false;
+        try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(root)) {
+            for (Path entry : entries) {
+                String name = entry.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                if (("index.html".equals(name) || "login.html".equals(name) || "home.html".equals(name))
+                        && Files.isRegularFile(entry) && Files.isReadable(entry)) {
+                    entryFound = true;
+                    break;
+                }
+            }
+        } catch (IOException exception) {
+            throw new IllegalStateException("前端目录读取失败：" + message(exception), exception);
+        }
+        if (entryFound) {
             listener.onStage("FRONTEND", "SUCCEEDED", "前端入口文件已就绪");
         } else {
-            listener.onStage("FRONTEND", "FAILED", "前端目录中未找到可读取的 index.html");
+            listener.onStage("FRONTEND", "FAILED", "前端目录中未找到可读取的入口文件");
             throw new IllegalStateException("前端资源校验失败");
         }
     }
 
-    private static int httpStatus(String address) {
+    static boolean applicationReady(int port) {
         HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL(address).openConnection();
+            connection = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + port + "/longshine/api/Com/GetCustTag").openConnection();
             connection.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
             connection.setReadTimeout(CONNECT_TIMEOUT_MILLIS);
             connection.setInstanceFollowRedirects(false);
-            connection.setRequestMethod("GET");
-            return connection.getResponseCode();
+            connection.setRequestMethod("POST");
+            connection.setDoOutput(true);
+            connection.setFixedLengthStreamingMode(0);
+            connection.getOutputStream().close();
+            if (connection.getResponseCode() != 200) return false;
+            return "hcm".equalsIgnoreCase(readLimited(connection.getInputStream(), 64).trim());
         } catch (Exception ignored) {
-            return -1;
+            return false;
         } finally {
             if (connection != null) connection.disconnect();
         }

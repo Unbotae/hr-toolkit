@@ -4,6 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
+# Tomcat started from the console must survive a console-only restart.
+KillMode=process
 User=appuser
 WorkingDirectory=/home/hrtoolkit
 Environment=HR_TOOLKIT_LOG_DIR=/home/hrtoolkit/logs

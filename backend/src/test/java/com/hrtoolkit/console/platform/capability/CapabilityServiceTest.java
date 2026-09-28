@@ -44,7 +44,7 @@ class CapabilityServiceTest {
         Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
         Path applicationConfig = temporaryDirectory.resolve("application.yml");
         Files.write(applicationConfig, "spring: {}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        Files.createDirectories(tomcat.resolve("logs"));
+        createControllableTomcat(tomcat);
 
         ToolkitConfig config = readyConfig();
         config.getInitialization().setMiddlewareType("TOMCAT");
@@ -87,6 +87,27 @@ class CapabilityServiceTest {
 
         assertThat(decision.isAvailable()).isFalse();
         assertThat(decision.getReasonCode()).isEqualTo("TOMCAT_LOG_DIRECTORY_NOT_WRITABLE");
+    }
+
+    @Test
+    void disablesTomcatControlWhenRuntimePathsCannotBeWritten() throws Exception {
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat-unwritable-runtime"));
+        Files.createDirectories(tomcat.resolve("bin"));
+        Files.createDirectories(tomcat.resolve("logs"));
+        Files.createDirectories(tomcat.resolve("temp"));
+        Files.createDirectories(tomcat.resolve("webapps"));
+        Files.write(tomcat.resolve("work"), "not-a-directory".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+
+        CapabilityDecision decision = new CapabilityService(
+                config, temporaryDirectory.resolve("hr-toolkit.yml")).decision(CapabilityKey.TOMCAT_CONTROL);
+
+        assertThat(decision.isAvailable()).isFalse();
+        assertThat(decision.getReasonCode()).isEqualTo("TOMCAT_RUNTIME_PERMISSION_DENIED");
+        assertThat(decision.getReason()).contains("当前用户");
     }
 
     @Test
@@ -165,6 +186,19 @@ class CapabilityServiceTest {
         config.setInitializationState("READY");
         config.getInitialization().setVerifiedAt("2026-09-24T10:00:00Z");
         return config;
+    }
+
+    private static void createControllableTomcat(Path tomcat) throws Exception {
+        Path bin = Files.createDirectories(tomcat.resolve("bin"));
+        Files.write(bin.resolve("startup.sh"), "#!/bin/sh\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Files.write(bin.resolve("shutdown.sh"), "#!/bin/sh\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        bin.resolve("startup.sh").toFile().setExecutable(true);
+        bin.resolve("shutdown.sh").toFile().setExecutable(true);
+        Files.createDirectories(tomcat.resolve("logs"));
+        Files.createDirectories(tomcat.resolve("temp"));
+        Files.createDirectories(tomcat.resolve("work"));
+        Path webapps = Files.createDirectories(tomcat.resolve("webapps"));
+        Files.write(webapps.resolve("longshine.war"), "war".getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private static void assertAvailable(Map<String, CapabilityDecision> snapshot, String... keys) {

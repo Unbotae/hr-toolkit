@@ -117,7 +117,7 @@ public final class MiddlewareControlService implements AutoCloseable {
                 }
                 @Override public void onLog(String line) { target.appendLog(line); }
             });
-            target.finish("SUCCEEDED", actionName(target.action) + "完成", clock.get());
+            target.finish("SUCCEEDED", actionName(target.action) + " 完成", clock.get());
         } catch (Exception exception) {
             target.finish("FAILED", message(exception), clock.get());
         }

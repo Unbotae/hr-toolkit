@@ -12,6 +12,12 @@ const capabilitySnapshot = {
 };
 
 function renderApp(initialEntry = "/server/status") {
+  vi.spyOn(api, "initializationDraft").mockResolvedValue({
+    state: "READY",
+    project: { applicationName: "HR2", middlewareType: "TOMCAT", databaseType: "DM", redisEnabled: true, interfaceEnabled: false },
+    applicationConfig: {},
+    paths: { uploadDirectory: "/work/uploads", backupDirectory: "/work/backups", packageDirectory: "/work/packages", injectionDirectory: "/work/injected" },
+  });
   vi.spyOn(api, "capabilities").mockResolvedValue(capabilitySnapshot);
   vi.spyOn(api, "resourceMetrics").mockResolvedValue({
     range: "60s", startAt: 0, endAt: 60_000, gapThresholdMillis: 15_000, cpuCores: 4,
@@ -44,10 +50,12 @@ function jsonResponse(body: unknown, status = 200) {
 describe("App", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("opens on resource usage with the expanded text navigation", () => {
+  it("opens on resource usage with the configured project identity", async () => {
     renderApp();
 
     expect(screen.getByRole("heading", { name: "资源使用" })).toBeInTheDocument();
+    expect(await screen.findByText("HR2")).toBeInTheDocument();
+    expect(screen.queryByText("HR3 测试系统")).not.toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "主导航" })).toHaveAttribute("data-collapsed", "false");
     expect(screen.getByText("数据库终端")).toBeInTheDocument();
   });

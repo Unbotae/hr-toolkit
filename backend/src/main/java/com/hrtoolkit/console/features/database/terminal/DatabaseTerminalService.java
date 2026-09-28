@@ -189,7 +189,7 @@ public final class DatabaseTerminalService implements AutoCloseable {
             for (int index = 0; index < statements.size(); index++)
                 result = executeOne(workspace, statements.get(index), index + 1, statements.size(), pageSize,
                         startedAt, index == statements.size() - 1);
-            workspace.result = result; record(workspace, result, source, executor, startedAt); clearMarker(marker); return view(workspace);
+            workspace.result = result; record(workspace, result, source, executor, startedAt); clearMarker(marker);
         } catch (SQLException exception) {
             Instant finished = clock.get();
             result = new DatabaseTerminalView.QueryResult(UUID.randomUUID().toString(), "FAILED",
@@ -197,10 +197,11 @@ public final class DatabaseTerminalService implements AutoCloseable {
                     exception.getSQLState(), exception.getErrorCode(), -1, 1, pageSize, false,
                     workspace.cancelRequested, Duration.between(startedAt, finished).toMillis(), startedAt.toString(),
                     finished.toString(), Collections.<DatabaseTerminalView.Column>emptyList(), Collections.<List<Object>>emptyList());
-            workspace.result = result; record(workspace, result, source, executor, startedAt); clearMarker(marker); return view(workspace);
+            workspace.result = result; record(workspace, result, source, executor, startedAt); clearMarker(marker);
         } finally {
             workspace.runningStatement = null; workspace.executing = false; workspace.currentSql = "";
         }
+        return view(workspace);
     }
 
     public DatabaseTerminalView page(String sessionId, String windowId, String resultId, int page) {

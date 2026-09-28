@@ -47,6 +47,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   const [notifications, setNotifications] = useState<NotificationView | null>(null);
   const [notificationsLoading, setNotificationsLoading] = useState(true);
   const [notificationsError, setNotificationsError] = useState<string | null>(null);
+  const [applicationName, setApplicationName] = useState("HR 应用");
   const unlockTriggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -97,6 +98,17 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   }, []);
 
   useEffect(() => { void loadCapabilities(); }, [loadCapabilities]);
+
+  useEffect(() => {
+    let active = true;
+    void api.initializationDraft()
+      .then((draft) => {
+        const name = draft.project.applicationName?.trim();
+        if (active && name) setApplicationName(name);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => window.localStorage.setItem("hr-shell-collapsed", String(collapsed)), [collapsed]);
   useEffect(() => setMobileOpen(false), [location.pathname]);
@@ -171,6 +183,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   return (
     <>
       <AppShell
+        applicationName={applicationName}
         groups={groups}
         referenceItem={referenceItem}
         collapsed={collapsed}

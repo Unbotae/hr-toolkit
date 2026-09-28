@@ -50,12 +50,12 @@ describe("FileTransferPage", () => {
     vi.spyOn(api, "browseFiles").mockResolvedValue(directory);
     vi.spyOn(api, "renameFile").mockResolvedValue({ ...directory.entries[1], name: "application.bak",
       path: "/app/hr3/application.bak" });
-    vi.spyOn(api, "beginFileUpload").mockResolvedValue({ id: "upload-1", name: "note.log", total: 5,
-      uploaded: 0, status: "UPLOADING", message: "等待上传" });
-    vi.spyOn(api, "appendFileUpload").mockResolvedValue({ id: "upload-1", name: "note.log", total: 5,
-      uploaded: 5, status: "UPLOADING", message: "上传中" });
-    vi.spyOn(api, "completeFileUpload").mockResolvedValue({ id: "upload-1", name: "note.log", total: 5,
-      uploaded: 5, status: "COMPLETED", message: "上传完成" });
+    vi.spyOn(api, "beginFileUpload").mockResolvedValue({ id: "upload-1", fileName: "note.log", targetPath: "/app/hr3/note.log",
+      totalBytes: 5, uploadedBytes: 0, state: "UPLOADING", message: "等待上传" });
+    vi.spyOn(api, "appendFileUpload").mockResolvedValue({ id: "upload-1", fileName: "note.log", targetPath: "/app/hr3/note.log",
+      totalBytes: 5, uploadedBytes: 5, state: "UPLOADING", message: "上传中" });
+    vi.spyOn(api, "completeFileUpload").mockResolvedValue({ id: "upload-1", fileName: "note.log", targetPath: "/app/hr3/note.log",
+      totalBytes: 5, uploadedBytes: 5, state: "COMPLETED", message: "上传完成" });
     const user = userEvent.setup();
     render(<FileTransferPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window-a" />);
 

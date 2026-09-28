@@ -203,8 +203,26 @@ public final class ToolkitHttpServer implements AutoCloseable {
                         socketChannel.pipeline().addLast(new RequestHandler());
                     }
                 });
-        channel = bootstrap.bind(host, port).sync().channel();
-        return ((InetSocketAddress) channel.localAddress()).getPort();
+        try {
+            ChannelFuture bind = bootstrap.bind(host, port).await();
+            if (!bind.isSuccess()) {
+                Throwable cause = bind.cause();
+                close();
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                if (cause instanceof Error) {
+                    throw (Error) cause;
+                }
+                throw new IllegalStateException("HTTP 端口绑定失败: " + host + ":" + port, cause);
+            }
+            channel = bind.channel();
+            return ((InetSocketAddress) channel.localAddress()).getPort();
+        } catch (InterruptedException exception) {
+            close();
+            Thread.currentThread().interrupt();
+            throw exception;
+        }
     }
 
     public void awaitClose() throws InterruptedException {

@@ -440,8 +440,8 @@ export type FileSearch = {
 };
 export type FilePreview = { path: string; name: string; sizeBytes: number; encoding: string; content: string };
 export type FileUpload = {
-  id: string; name: string; total: number; uploaded: number;
-  status: "UPLOADING" | "COMPLETED" | "CANCELED"; message: string;
+  id: string; fileName: string; targetPath: string; totalBytes: number; uploadedBytes: number;
+  state: "UPLOADING" | "COMPLETED" | "CANCELED"; message: string;
 };
 export type TerminalTicket = { ticket: string; expiresAt: string };
 

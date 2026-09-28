@@ -145,7 +145,16 @@ class ToolkitHttpServerTest {
         config.getInitialization().setLogDirectory(applicationLogs.getParent().toString());
         config.getInitialization().setRedisEnabled(true);
         Path tomcatHome = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
+        Path tomcatBin = Files.createDirectories(tomcatHome.resolve("bin"));
+        Files.write(tomcatBin.resolve("startup.sh"), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+        Files.write(tomcatBin.resolve("shutdown.sh"), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+        tomcatBin.resolve("startup.sh").toFile().setExecutable(true);
+        tomcatBin.resolve("shutdown.sh").toFile().setExecutable(true);
         Files.createDirectories(tomcatHome.resolve("logs"));
+        Files.createDirectories(tomcatHome.resolve("work"));
+        Files.createDirectories(tomcatHome.resolve("temp"));
+        Path webapps = Files.createDirectories(tomcatHome.resolve("webapps"));
+        Files.write(webapps.resolve("longshine.war"), "war".getBytes(StandardCharsets.UTF_8));
         config.getInitialization().getPaths().setTomcatHome(tomcatHome.toString());
         config.getInitialization().getPaths().setTomcatVerified(true);
         config.getInitialization().getDatabase().setType("DM");

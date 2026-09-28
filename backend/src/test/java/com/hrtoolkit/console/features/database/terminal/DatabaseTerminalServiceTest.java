@@ -75,6 +75,7 @@ class DatabaseTerminalServiceTest {
         DatabaseTerminalView cachedFirst = service.page("session-a", "window-a", first.getResult().getId(), 1);
 
         assertThat(first.getResult().getRows()).hasSize(50);
+        assertThat(first.getConnection().isExecuting()).isFalse();
         assertThat(first.getResult().isHasMore()).isTrue();
         assertThat(second.getResult().getRows()).hasSize(50);
         assertThat(second.getResult().getRows().get(0)).containsExactly("51");

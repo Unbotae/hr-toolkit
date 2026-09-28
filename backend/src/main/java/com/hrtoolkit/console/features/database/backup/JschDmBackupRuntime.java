@@ -32,7 +32,8 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         passwordSession.connect(CONNECT_TIMEOUT);
         String checks = "set -e; test -x " + shell(request.getDexpPath()) + "; test -x " + shell(request.getDimpPath())
                 + "; mkdir -p " + shell(request.getRemoteDirectory()) + "; test -w " + shell(request.getRemoteDirectory())
-                + "; uname -srm; " + shell(request.getDexpPath()) + " HELP 2>&1 | head -n 3";
+                + "; uname -srm; " + withToolEnvironment(request.getDexpPath(), shell(request.getDexpPath()) + " HELP >/dev/null 2>&1")
+                + "; " + withToolEnvironment(request.getDimpPath(), shell(request.getDimpPath()) + " HELP >/dev/null 2>&1");
         ExecResult checked = exec(passwordSession, checks, null);
         if (checked.exitCode != 0) throw new IllegalArgumentException("远端工具或目录校验失败：" + checked.output.trim());
 
@@ -68,8 +69,8 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         Session session = keySession(command.getConnection());
         try {
             String remoteDirectory = parent(command.getRemoteDmp());
-            String run = "set -o pipefail 2>/dev/null || true; mkdir -p " + shell(remoteDirectory) + "; cd "
-                    + shell(remoteDirectory) + "; " + command.getCommand() + " 2>&1";
+            String run = "mkdir -p " + shell(remoteDirectory) + "; cd "
+                    + shell(remoteDirectory) + "; " + withToolEnvironment(command.getConnection().getDexpPath(), command.getCommand()) + " 2>&1";
             ExecResult result = exec(session, run, listener);
             long remoteSize = remoteSize(session, command.getRemoteDmp());
             if (result.exitCode == 0 && remoteSize > 0L) {
@@ -91,7 +92,8 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
             try { sftp.connect(CONNECT_TIMEOUT); sftp.put(command.getLocalSource().toString(), command.getRemoteDmp()); }
             finally { sftp.disconnect(); }
-            ExecResult result = exec(session, "cd " + shell(parent(command.getRemoteDmp())) + "; " + command.getCommand() + " 2>&1", listener);
+            ExecResult result = exec(session, "cd " + shell(parent(command.getRemoteDmp())) + "; "
+                    + withToolEnvironment(command.getConnection().getDimpPath(), command.getCommand()) + " 2>&1", listener);
             removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
             return new RunResult(result.exitCode, 0L);
         } finally { session.disconnect(); }
@@ -152,6 +154,10 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
     private static String parent(String path) { int slash = path.lastIndexOf('/'); return slash <= 0 ? "." : path.substring(0, slash); }
     private static String firstLine(String value) { int newline = value.indexOf('\n'); return newline < 0 ? value.trim() : value.substring(0, newline).trim(); }
+    static String withToolEnvironment(String executablePath, String command) {
+        String directory = parent(executablePath);
+        return "export LD_LIBRARY_PATH=" + shell(directory) + ":${LD_LIBRARY_PATH:-}; " + command;
+    }
     private static String shell(String value) { return DmBackupCommandBuilder.shell(value); }
     private static boolean blank(String value) { return value == null || value.trim().isEmpty(); }
     private static final class ExecResult { final int exitCode; final String output; ExecResult(int exitCode, String output){this.exitCode=exitCode;this.output=output;} }

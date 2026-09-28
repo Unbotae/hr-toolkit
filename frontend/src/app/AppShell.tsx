@@ -17,6 +17,7 @@ import type { NavigationGroup, NavigationItem } from "./navigation";
 
 type AppShellProps = {
   children: ReactNode;
+  applicationName: string;
   groups: NavigationGroup[];
   referenceItem: NavigationItem;
   collapsed: boolean;
@@ -88,7 +89,7 @@ export function AppShell(props: AppShellProps) {
         <header className="topbar">
           <div className="topbar__context">
             <button className="icon-button topbar__menu" type="button" aria-label="打开导航" onClick={props.onToggleMobile}><Menu size={19} /></button>
-            <div><strong>HR3 测试系统</strong><span>hr3-app · 111.228.1.214</span></div>
+            <div><strong>{props.applicationName}</strong></div>
             <ChevronRight size={15} aria-hidden="true" />
             <span className="topbar__current">{currentLabel}</span>
           </div>

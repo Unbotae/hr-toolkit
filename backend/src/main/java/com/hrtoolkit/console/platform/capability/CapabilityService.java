@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 public final class CapabilityService {
     private final ToolkitConfig config;
@@ -216,15 +217,59 @@ public final class CapabilityService {
         if (!"TOMCAT".equalsIgnoreCase(initialization.getMiddlewareType())) {
             return unavailable(key, "MIDDLEWARE_NOT_TOMCAT", "此功能仅 Tomcat 环境可用", "middleware.tomcat");
         }
-        return tomcatAvailable(initialization)
-                ? available(key, "middleware.tomcat")
-                : unavailable(key, "TOMCAT_NOT_VERIFIED", "Tomcat 安装目录尚未验证", "middleware.tomcat");
+        if (!tomcatAvailable(initialization)) {
+            return unavailable(key, "TOMCAT_NOT_VERIFIED", "Tomcat 安装目录尚未验证", "middleware.tomcat");
+        }
+        if (!tomcatRuntimeControllable(initialization.getPaths().getTomcatHome())) {
+            return unavailable(key, "TOMCAT_RUNTIME_PERMISSION_DENIED",
+                    "当前用户无法完整读写 Tomcat 运行目录或执行启停脚本",
+                    "middleware.tomcat", "runtime.user");
+        }
+        return available(key, "middleware.tomcat", "runtime.user");
     }
 
     private boolean tomcatAvailable(ToolkitConfig.Initialization initialization) {
         return "TOMCAT".equalsIgnoreCase(initialization.getMiddlewareType())
                 && initialization.getPaths().isTomcatVerified()
                 && readableDirectory(initialization.getPaths().getTomcatHome());
+    }
+
+    private static boolean tomcatRuntimeControllable(String value) {
+        if (blank(value)) return false;
+        try {
+            Path home = Paths.get(value).toAbsolutePath().normalize();
+            Path bin = home.resolve("bin");
+            if (!Files.isExecutable(bin.resolve("startup.sh")) || !Files.isExecutable(bin.resolve("shutdown.sh"))) {
+                return false;
+            }
+            if (!writableTree(home.resolve("logs")) || !writableTree(home.resolve("work"))
+                    || !writableTree(home.resolve("temp")) || !writableDirectory(home.resolve("webapps").toString())) {
+                return false;
+            }
+            Path application = home.resolve("webapps").resolve("longshine");
+            Path archive = home.resolve("webapps").resolve("longshine.war");
+            return (Files.isRegularFile(archive) && Files.isReadable(archive))
+                    || (Files.isDirectory(application) && readableTree(application));
+        } catch (RuntimeException exception) {
+            return false;
+        }
+    }
+
+    private static boolean writableTree(Path root) {
+        if (!Files.isDirectory(root) || !Files.isReadable(root) || !Files.isWritable(root)) return false;
+        try (Stream<Path> entries = Files.walk(root)) {
+            return entries.allMatch(path -> Files.isReadable(path) && Files.isWritable(path));
+        } catch (Exception exception) {
+            return false;
+        }
+    }
+
+    private static boolean readableTree(Path root) {
+        try (Stream<Path> entries = Files.walk(root)) {
+            return entries.allMatch(Files::isReadable);
+        } catch (Exception exception) {
+            return false;
+        }
     }
 
     private CapabilityDecision available(CapabilityKey key, String... dependencies) {
