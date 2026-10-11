@@ -30,7 +30,8 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const [error, setError] = useState<string | null>(null); const [notice, setNotice] = useState<string | null>(null);
   const load = async () => { setLoading(true); setError(null); try {
     const [result, packages, platformSettings, configuration, initializationView] = await Promise.all([
-      api.databaseBackup(), api.packageUpgrade(), api.platformSettings(), api.configurationDrift(), api.initializationDraft(),
+      api.databaseBackup(), api.packageUpgrade(), api.platformSettings(), api.configurationDrift(),
+      api.initializationDraft().catch(() => null),
     ]); setView(result); setPlatform(platformSettings); setDrift(configuration); setInitialization(initializationView); setForm({ host: result.settings.host,
       sshPort: result.settings.sshPort || 22, username: result.settings.username || "dmdba", password: "",
       dexpPath: result.settings.dexpPath, dimpPath: result.settings.dexpPath.replace(/dexp$/, "dimp"),
