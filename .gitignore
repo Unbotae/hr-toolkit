@@ -36,3 +36,5 @@
 /.vscode/
 .DS_Store
 Thumbs.db
+# Local linked worktrees used for isolated implementation sessions.
+.worktrees/
