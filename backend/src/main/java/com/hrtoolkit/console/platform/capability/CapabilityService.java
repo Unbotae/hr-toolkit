@@ -43,6 +43,16 @@ public final class CapabilityService {
         }
 
         ToolkitConfig.Initialization initialization = config.getInitialization();
+        if (!initialization.getModules().isEmpty()) {
+            for (String module : requiredModules(key)) {
+                ToolkitConfig.ModuleState state = initialization.getModules().get(module);
+                if (state == null || !"PASSED".equals(state.getStatus())) {
+                    return unavailable(key, "MODULE_NOT_VERIFIED", state != null && !blank(state.getMessage())
+                            ? state.getMessage() : "对应模块未验证，请在设置中验证",
+                            "initialization." + module.toLowerCase(java.util.Locale.ROOT));
+                }
+            }
+        }
         ToolkitConfig.Paths paths = initialization.getPaths();
         CapabilityDecision driftDecision = driftDecision(key);
         if (driftDecision != null) return driftDecision;
@@ -159,6 +169,41 @@ public final class CapabilityService {
                 : null;
     }
 
+    private static String moduleFor(CapabilityKey key) {
+        switch (key) {
+            case DB_UPDATE: case DB_TERMINAL: return "DATABASE";
+            case REDIS_FLUSHDB: return "REDIS";
+            case LOGS_READ: case LOGS_CLEANUP_APP: return "LOGS";
+            case LOGS_CLEANUP_TOMCAT: case TOMCAT_CONTROL: return "MIDDLEWARE";
+            case PACKAGE_FRONTEND: return "FRONTEND";
+            case PACKAGE_WAR: return "WAR";
+            case PACKAGE_INTERFACE: return "INTERFACE";
+            case PACKAGE_INJECT: return "INJECTION";
+            case FILE_BROWSE: case FILE_WRITE: return "FILES";
+            case SHELL_OPEN: return "TERMINAL";
+            case DB_BACKUP_MODE: case DB_BACKUP_TABLE: case DB_BACKUP_SCHEDULE: case DB_RESTORE_TABLE: return "BACKUP";
+            default: return null;
+        }
+    }
+
+    private static List<String> requiredModules(CapabilityKey key) {
+        switch (key) {
+            case LOGS_CLEANUP_TOMCAT: return Arrays.asList("MIDDLEWARE", "LOGS");
+            case PACKAGE_FRONTEND: return Arrays.asList("WORKSPACE", "FRONTEND");
+            case PACKAGE_WAR: return Arrays.asList("MIDDLEWARE", "WAR");
+            case PACKAGE_INTERFACE: return Arrays.asList("WORKSPACE", "INTERFACE");
+            case PACKAGE_INJECT: return Arrays.asList("WORKSPACE", "INJECTION");
+            case FILE_WRITE: return Arrays.asList("WORKSPACE", "FILES");
+            case DB_BACKUP_MODE:
+            case DB_BACKUP_SCHEDULE:
+            case DB_BACKUP_TABLE:
+            case DB_RESTORE_TABLE: return Arrays.asList("DATABASE", "BACKUP");
+            default:
+                String module = moduleFor(key);
+                return module == null ? Collections.<String>emptyList() : Collections.singletonList(module);
+        }
+    }
+
     private static String componentLabel(String component) {
         if ("DATABASE".equals(component)) return "数据库";
         if ("REDIS".equals(component)) return "Redis";
@@ -234,7 +279,7 @@ public final class CapabilityService {
                 && readableDirectory(initialization.getPaths().getTomcatHome());
     }
 
-    private static boolean tomcatRuntimeControllable(String value) {
+    public static boolean tomcatRuntimeControllable(String value) {
         if (blank(value)) return false;
         try {
             Path home = Paths.get(value).toAbsolutePath().normalize();

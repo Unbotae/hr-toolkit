@@ -44,8 +44,22 @@ export type InitializationPaths = {
   tomcatVerified?: boolean;
 };
 
+export type InitializationModuleKey = "WORKSPACE" | "DATABASE" | "REDIS" | "LOGS" | "MIDDLEWARE" | "FRONTEND" | "WAR" | "INTERFACE" | "INJECTION" | "FILES" | "TERMINAL" | "BACKUP";
+export type InitializationModuleStatus = "UNVERIFIED" | "PASSED" | "FAILED" | "SKIPPED";
+export type InitializationModule = {
+  key: InitializationModuleKey;
+  label: string;
+  status: InitializationModuleStatus;
+  message: string;
+  detail: string | null;
+  verifiedAt: string | null;
+  features: string[];
+};
+
 export type InitializationView = {
   state: string;
+  bindingVerified?: boolean;
+  modules?: InitializationModule[];
   project: InitializationProject;
   applicationConfig: {
     path?: string | null;
@@ -77,6 +91,7 @@ export type DatabaseCandidate = {
 };
 
 export type ApplicationDetection = {
+  applicationName?: string | null;
   databases: DatabaseCandidate[];
   redis?: {
     host: string;
@@ -95,6 +110,7 @@ export type InitializationCompletion = {
   secondaryPasswordConfirmation: string;
   securityQuestion: string;
   securityAnswer: string;
+  acceptUnavailable?: boolean;
 };
 
 export type UnlockGrant = {
@@ -500,7 +516,7 @@ export type DatabaseBackupView = {
 };
 
 export type DatabaseBackupVerification = {
-  host: string; sshPort: number; username: string; password: string; dexpPath: string; dimpPath: string;
+  host: string; sshPort: number; username: string; password: string; installationDirectory?: string; dexpPath?: string; dimpPath?: string;
   remoteDirectory: string; localDirectory: string;
 };
 export type ManualSchemaBackupInput = {
@@ -599,6 +615,10 @@ async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
 
 function riskHeaders(csrfToken: string, windowId: string, unlockToken: string) {
   return { "X-CSRF-Token": csrfToken, "X-Browser-Window-Id": windowId, "X-Unlock-Token": unlockToken };
+}
+
+function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: string, unlockToken?: string) {
+  return settingsMode ? riskHeaders(csrfToken, windowId ?? "", unlockToken ?? "") : { "X-CSRF-Token": csrfToken };
 }
 
 export const api = {
@@ -874,6 +894,41 @@ export const api = {
   }),
   hostSnapshot: () => request<HostSnapshot>("api/init/host"),
   initializationDraft: () => request<InitializationView>("api/init/draft"),
+  initializationBind: (input: { path: string; applicationName?: string; candidateId?: string; middlewareType: "TOMCAT" | "TONGWEB" | "BES" | "OTHER"; databaseType: "DM" | "MYSQL"; interfaceEnabled: boolean }, csrfToken: string, settingsMode = false, windowId?: string, unlockToken?: string) =>
+    request<{ view: InitializationView; detection: ApplicationDetection }>(`${settingsMode ? "api/settings/initialization" : "api/init"}/bind`, {
+      method: "POST",
+      headers: operationHeaders(csrfToken, settingsMode, windowId, unlockToken),
+      body: JSON.stringify(input),
+    }),
+  initializationSelect: (candidateId: string, csrfToken: string, settingsMode = false, windowId?: string, unlockToken?: string) =>
+    request<InitializationView>(settingsMode ? "api/settings/initialization/select" : "api/init/application/select", {
+      method: "POST",
+      headers: operationHeaders(csrfToken, settingsMode, windowId, unlockToken),
+      body: JSON.stringify({ candidateId }),
+    }),
+  initializationVerify: (key: InitializationModuleKey, input: {
+    paths?: InitializationPaths;
+    middlewareType?: "TOMCAT" | "TONGWEB" | "BES" | "OTHER";
+    interfacePackage?: InterfacePackageSettings;
+    backup?: DatabaseBackupVerification;
+  }, csrfToken: string, settingsMode = false, windowId?: string, unlockToken?: string) =>
+    request<InitializationView>(`${settingsMode ? "api/settings/initialization" : "api/init"}/modules/${encodeURIComponent(key)}/verify`, {
+      method: "POST",
+      headers: operationHeaders(csrfToken, settingsMode, windowId, unlockToken),
+      body: JSON.stringify(input),
+    }),
+  initializationSkip: (key: InitializationModuleKey, csrfToken: string, settingsMode = false, windowId?: string, unlockToken?: string) =>
+    request<InitializationView>(`${settingsMode ? "api/settings/initialization" : "api/init"}/modules/${encodeURIComponent(key)}/skip`, {
+      method: "POST",
+      headers: operationHeaders(csrfToken, settingsMode, windowId, unlockToken),
+      body: JSON.stringify({}),
+    }),
+  initializationComplete: (completion: Partial<InitializationCompletion> & { acceptUnavailable: boolean }, csrfToken: string, settingsMode = false, windowId?: string, unlockToken?: string) =>
+    request<InitializationView>(`${settingsMode ? "api/settings/initialization" : "api/init"}/complete`, {
+      method: "POST",
+      headers: operationHeaders(csrfToken, settingsMode, windowId, unlockToken),
+      body: JSON.stringify(completion),
+    }),
   saveInitializationProject: (project: InitializationProject, csrfToken: string) =>
     request<InitializationView>("api/init/project", {
       method: "PUT",
@@ -896,16 +951,7 @@ export const api = {
     request<InitializationView>("api/init/paths", {
       method: "PUT",
       headers: { "X-CSRF-Token": csrfToken },
-      body: JSON.stringify({
-        applicationLogDirectory: paths.applicationLogDirectory,
-        tomcatHome: paths.tomcatHome,
-        frontendDirectory: paths.frontendDirectory,
-        uploadDirectory: paths.uploadDirectory,
-        backupDirectory: paths.backupDirectory,
-        packageDirectory: paths.packageDirectory,
-        injectionDirectory: paths.injectionDirectory,
-        nginxReferencePath: paths.nginxReferencePath,
-      }),
+      body: JSON.stringify(paths),
     }),
   completeInitialization: (completion: InitializationCompletion, csrfToken: string) =>
     request<InitializationView>("api/init/complete", {

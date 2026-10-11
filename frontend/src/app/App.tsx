@@ -103,7 +103,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
     let active = true;
     void api.initializationDraft()
       .then((draft) => {
-        const name = draft.project.applicationName?.trim();
+        const name = draft.project?.applicationName?.trim();
         if (active && name) setApplicationName(name);
       })
       .catch(() => undefined);

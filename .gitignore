@@ -19,6 +19,8 @@
 /.remote-deploy/
 /.visual-run-*/
 /.codex-tmp/
+/\.vite/
+/tmp-ui-run/
 
 # Local agent metadata
 /.agents/

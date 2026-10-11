@@ -1,5 +1,8 @@
 package com.hrtoolkit.console.platform.config;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 public class ToolkitConfig {
     private int version = 1;
     private Login login = new Login();
@@ -72,6 +75,8 @@ public class ToolkitConfig {
         private boolean databaseVerified;
         private boolean redisVerified;
         private String verifiedAt;
+        private boolean bindingVerified;
+        private Map<String, ModuleState> modules = new LinkedHashMap<String, ModuleState>();
 
         public String getApplicationName() { return applicationName; }
         public void setApplicationName(String applicationName) { this.applicationName = applicationName; }
@@ -107,6 +112,35 @@ public class ToolkitConfig {
         public void setDatabaseVerified(boolean databaseVerified) { this.databaseVerified = databaseVerified; }
         public boolean isRedisVerified() { return redisVerified; }
         public void setRedisVerified(boolean redisVerified) { this.redisVerified = redisVerified; }
+        public String getVerifiedAt() { return verifiedAt; }
+        public void setVerifiedAt(String verifiedAt) { this.verifiedAt = verifiedAt; }
+        public boolean isBindingVerified() { return bindingVerified; }
+        public void setBindingVerified(boolean bindingVerified) { this.bindingVerified = bindingVerified; }
+        public Map<String, ModuleState> getModules() { return modules; }
+        public void setModules(Map<String, ModuleState> modules) {
+            this.modules = modules == null ? new LinkedHashMap<String, ModuleState>() : modules;
+        }
+    }
+
+    public static class ModuleState {
+        private String status = "UNVERIFIED";
+        private String message;
+        private String detail;
+        private String verifiedAt;
+
+        public ModuleState() { }
+        public ModuleState(String status, String message, String detail, String verifiedAt) {
+            this.status = status;
+            this.message = message;
+            this.detail = detail;
+            this.verifiedAt = verifiedAt;
+        }
+        public String getStatus() { return status; }
+        public void setStatus(String status) { this.status = status; }
+        public String getMessage() { return message; }
+        public void setMessage(String message) { this.message = message; }
+        public String getDetail() { return detail; }
+        public void setDetail(String detail) { this.detail = detail; }
         public String getVerifiedAt() { return verifiedAt; }
         public void setVerifiedAt(String verifiedAt) { this.verifiedAt = verifiedAt; }
     }

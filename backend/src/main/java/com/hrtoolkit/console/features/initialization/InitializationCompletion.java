@@ -1,10 +1,14 @@
 package com.hrtoolkit.console.features.initialization;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
+@JsonIgnoreProperties(ignoreUnknown = true)
 public final class InitializationCompletion {
     private String secondaryPassword;
     private String secondaryPasswordConfirmation;
     private String securityQuestion;
     private String securityAnswer;
+    private boolean acceptUnavailable;
 
     public InitializationCompletion() { }
 
@@ -28,4 +32,6 @@ public final class InitializationCompletion {
     public void setSecurityQuestion(String securityQuestion) { this.securityQuestion = securityQuestion; }
     public String getSecurityAnswer() { return securityAnswer; }
     public void setSecurityAnswer(String securityAnswer) { this.securityAnswer = securityAnswer; }
+    public boolean isAcceptUnavailable() { return acceptUnavailable; }
+    public void setAcceptUnavailable(boolean acceptUnavailable) { this.acceptUnavailable = acceptUnavailable; }
 }

@@ -13,6 +13,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Arrays;
 
 public final class InitializationService {
     private final ToolkitConfig config;
@@ -41,6 +44,166 @@ public final class InitializationService {
     }
 
     public synchronized InitializationView view() {
+        return toView();
+    }
+
+    /** Binds the workbench to the one effective application.yml before any module is tested. */
+    public synchronized InitializationBindingResult bindApplication(String applicationName, String middlewareType,
+                                                            String databaseType, boolean interfaceEnabled,
+                                                            Path path) throws IOException {
+        InitializationProject project = new InitializationProject(applicationName, middlewareType,
+                databaseType, true, interfaceEnabled);
+        saveProject(project);
+        ApplicationConfigDetection detection = detector.detect(path);
+        List<ApplicationConfigDetection.DatabaseCandidate> candidates = matchingCandidates(detection, databaseType);
+        if (candidates.isEmpty()) {
+            throw new IllegalArgumentException("配置中未识别到所选数据库连接");
+        }
+        ToolkitConfig.Initialization draft = config.getInitialization();
+        draft.setApplicationConfigPath(path.toAbsolutePath().normalize().toString());
+        draft.setApplicationConfigFingerprint(detection.getConfigFingerprint());
+        draft.setLogDirectory(detection.getLogDirectory());
+        draft.setLogSourcePath(detection.getLogSourcePath());
+        draft.setBindingVerified(false);
+        if (candidates.size() == 1) saveDatabase(candidates.get(0));
+        else draft.setDatabase(new ToolkitConfig.Database());
+        if (detection.getRedis() != null) saveRedis(detection.getRedis());
+        else draft.setRedis(new ToolkitConfig.Redis());
+        resetModules();
+        config.setInitializationState("DRAFT");
+        store.save(config);
+        if (candidates.size() == 1) draft.setBindingVerified(true);
+        store.save(config);
+        return new InitializationBindingResult(toView(), detection);
+    }
+
+    public synchronized InitializationView skipModule(String rawKey) throws IOException {
+        InitializationModuleKey key = moduleKey(rawKey);
+        if (!config.getInitialization().isBindingVerified()) throw new IllegalArgumentException("请先绑定 application.yml");
+        setModule(key, "SKIPPED", "已跳过此模块", "该模块不会启用相关功能");
+        store.save(config);
+        return toView();
+    }
+
+    public synchronized InitializationView verifyModule(String rawKey, InitializationModuleRequest request) throws IOException {
+        InitializationModuleKey key = moduleKey(rawKey);
+        ToolkitConfig.Initialization draft = config.getInitialization();
+        if (!draft.isBindingVerified()) throw new IllegalArgumentException("请先绑定 application.yml");
+        try {
+            switch (key) {
+                case WORKSPACE:
+                    validateWorkspace(request == null ? null : request.getPaths());
+                    passModule(key, "工作目录已通过读写校验");
+                    break;
+                case DATABASE:
+                    dependencyVerifier.verifyDatabase(draft.getDatabase());
+                    draft.setDatabaseVerified(true);
+                    passModule(key, "数据库连接已验证");
+                    break;
+                case REDIS:
+                    dependencyVerifier.verifyRedis(draft.getRedis());
+                    draft.setRedisVerified(true);
+                    passModule(key, "Redis 连接已验证");
+                    break;
+                case LOGS:
+                    verifyReadableDirectory(draft.getLogDirectory(), "应用日志目录");
+                    passModule(key, "应用日志目录可读取");
+                    break;
+                case MIDDLEWARE:
+                    verifyMiddleware(request);
+                    passModule(key, "中间件配置已验证");
+                    break;
+                case FRONTEND:
+                    verifyOptionalWritable(request == null ? null : request.getPaths(), "前端部署目录");
+                    passModule(key, "前端部署目录已验证");
+                    break;
+                case WAR:
+                    if (!"TOMCAT".equalsIgnoreCase(draft.getMiddlewareType())) {
+                        skipModuleInternal(key, "当前中间件不提供工作台自动升级");
+                    } else {
+                        verifyTomcat(draft.getPaths().getTomcatHome());
+                        passModule(key, "Tomcat WAR 部署目录已验证");
+                    }
+                    break;
+                case INTERFACE:
+                    if (request != null && request.getInterfacePackage() != null) {
+                        draft.setInterfaceEnabled(request.getInterfacePackage().isEnabled());
+                        if (request.getInterfacePackage().isEnabled()) verifyInterface(request.getInterfacePackage());
+                        else skipModuleInternal(key, "项目未启用接口包");
+                    } else if (!draft.isInterfaceEnabled()) skipModuleInternal(key, "项目未启用接口包");
+                    else verifyInterface(draft.getInterfacePackage());
+                    break;
+                case INJECTION:
+                    verifyInjection(request == null ? null : request.getPaths());
+                    passModule(key, "WAR 注入目录和配置文件已验证");
+                    break;
+                case FILES:
+                    verifyWritable(draft.getPaths().getUploadDirectory(), "文件传输目录");
+                    passModule(key, "文件传输目录已验证");
+                    break;
+                case TERMINAL:
+                    verifyTerminal();
+                    passModule(key, "命令行终端运行环境已验证");
+                    break;
+                case BACKUP:
+                    throw new IllegalArgumentException("数据库备份需要单独配置数据库服务器 SSH，当前可跳过");
+                default:
+                    throw new IllegalArgumentException("未知初始化模块");
+            }
+        } catch (RuntimeException exception) {
+            failModule(key, safeMessage(exception));
+        }
+        store.save(config);
+        return toView();
+    }
+
+    public synchronized InitializationView completeModules(InitializationCompletion completion,
+                                                            boolean acceptUnavailable) throws IOException {
+        ToolkitConfig.Initialization draft = config.getInitialization();
+        if (!draft.isBindingVerified()) throw new IllegalArgumentException("请先绑定 application.yml");
+        for (InitializationModuleKey key : InitializationModuleKey.values()) {
+            ToolkitConfig.ModuleState state = draft.getModules().get(key.name());
+            if (state == null || "UNVERIFIED".equals(state.getStatus())) {
+                throw new IllegalArgumentException("请先验证或跳过“" + moduleLabel(key) + "”");
+            }
+        }
+        if (!acceptUnavailable && draft.getModules().values().stream()
+                .anyMatch(state -> "FAILED".equals(state.getStatus()) || "SKIPPED".equals(state.getStatus()))) {
+            throw new IllegalArgumentException("仍有未启用模块，请确认后继续");
+        }
+        validateCompletion(completion);
+        saveSecurity(completion);
+        config.setInitializationState("READY");
+        draft.setVerifiedAt(Instant.now().toString());
+        store.save(config);
+        return toView();
+    }
+
+    public synchronized InitializationView completeModulesIfConfigured(InitializationCompletion completion) throws IOException {
+        return config.getInitialization().getModules().isEmpty()
+                ? complete(completion) : completeModules(completion, completion != null && completion.isAcceptUnavailable());
+    }
+
+    /**
+     * Settings revalidation changes module availability without recreating the
+     * secondary password. The initial wizard is the only place that creates it.
+     */
+    public synchronized InitializationView confirmModules(boolean acceptUnavailable) throws IOException {
+        ToolkitConfig.Initialization draft = config.getInitialization();
+        if (!draft.isBindingVerified()) throw new IllegalArgumentException("请先绑定 application.yml");
+        for (InitializationModuleKey key : InitializationModuleKey.values()) {
+            ToolkitConfig.ModuleState state = draft.getModules().get(key.name());
+            if (state == null || "UNVERIFIED".equals(state.getStatus())) {
+                throw new IllegalArgumentException("请先验证或跳过“" + moduleLabel(key) + "”");
+            }
+        }
+        if (!acceptUnavailable && draft.getModules().values().stream()
+                .anyMatch(state -> "FAILED".equals(state.getStatus()) || "SKIPPED".equals(state.getStatus()))) {
+            throw new IllegalArgumentException("仍有未启用模块，请确认后继续");
+        }
+        draft.setVerifiedAt(Instant.now().toString());
+        config.setInitializationState("READY");
+        store.save(config);
         return toView();
     }
 
@@ -108,6 +271,7 @@ public final class InitializationService {
                     && draft.getDatabaseType().equalsIgnoreCase(candidate.getType())) {
                 saveDatabase(candidate);
                 clearVerification();
+                if (!draft.getModules().isEmpty()) draft.setBindingVerified(true);
                 store.save(config);
                 return toView();
             }
@@ -150,6 +314,9 @@ public final class InitializationService {
     }
 
     public synchronized InitializationView complete(InitializationCompletion completion) throws IOException {
+        if (!config.getInitialization().getModules().isEmpty()) {
+            return completeModules(completion, true);
+        }
         ensureApplicationDetected();
         validateCompletion(completion);
         ToolkitConfig.Initialization draft = config.getInitialization();
@@ -175,15 +342,7 @@ public final class InitializationService {
             dependencyVerifier.verifyRedis(draft.getRedis());
         }
 
-        SecretHasher.HashedSecret password = secretHasher.hash(completion.getSecondaryPassword());
-        SecretHasher.HashedSecret answer = secretHasher.hash(completion.getSecurityAnswer().trim());
-        ToolkitConfig.Security security = draft.getSecurity();
-        security.setSecondaryPasswordSalt(password.getSalt());
-        security.setSecondaryPasswordHash(password.getHash());
-        security.setIterations(password.getIterations());
-        security.setSecurityQuestion(completion.getSecurityQuestion().trim());
-        security.setSecurityAnswerSalt(answer.getSalt());
-        security.setSecurityAnswerHash(answer.getHash());
+        saveSecurity(completion);
         draft.setDatabaseVerified(true);
         draft.setRedisVerified(true);
         draft.setVerifiedAt(Instant.now().toString());
@@ -194,6 +353,117 @@ public final class InitializationService {
 
     public InitializationPaths defaultPaths() {
         return InitializationPaths.defaults(workDirectory);
+    }
+
+    private void saveSecurity(InitializationCompletion completion) {
+        SecretHasher.HashedSecret password = secretHasher.hash(completion.getSecondaryPassword());
+        SecretHasher.HashedSecret answer = secretHasher.hash(completion.getSecurityAnswer().trim());
+        ToolkitConfig.Security security = config.getInitialization().getSecurity();
+        security.setSecondaryPasswordSalt(password.getSalt());
+        security.setSecondaryPasswordHash(password.getHash());
+        security.setIterations(password.getIterations());
+        security.setSecurityQuestion(completion.getSecurityQuestion().trim());
+        security.setSecurityAnswerSalt(answer.getSalt());
+        security.setSecurityAnswerHash(answer.getHash());
+    }
+
+    private void validateWorkspace(InitializationPaths paths) throws IOException {
+        if (paths != null) copyPaths(paths, config.getInitialization().getPaths());
+        InitializationPaths values = pathsFrom(config.getInitialization().getPaths());
+        InitializationPaths defaults = defaultPaths();
+        if (!notBlank(values.getUploadDirectory())) values.setUploadDirectory(defaults.getUploadDirectory());
+        if (!notBlank(values.getBackupDirectory())) values.setBackupDirectory(defaults.getBackupDirectory());
+        if (!notBlank(values.getPackageDirectory())) values.setPackageDirectory(defaults.getPackageDirectory());
+        if (!notBlank(values.getInjectionDirectory())) values.setInjectionDirectory(defaults.getInjectionDirectory());
+        verifyWritable(values.getUploadDirectory(), "文件上传目录");
+        verifyWritable(values.getBackupDirectory(), "数据库备份目录");
+        verifyWritable(values.getPackageDirectory(), "升级包目录");
+        verifyWritable(values.getInjectionDirectory(), "WAR 注入目录");
+        copyPaths(values, config.getInitialization().getPaths());
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+    }
+
+    private void verifyOptionalWritable(InitializationPaths paths, String label) throws IOException {
+        String value = paths == null ? config.getInitialization().getPaths().getFrontendDirectory() : paths.getFrontendDirectory();
+        if (!notBlank(value)) throw new IllegalArgumentException(label + "未填写");
+        verifyWritable(value, label);
+        config.getInitialization().getPaths().setFrontendDirectory(value);
+    }
+
+    private void verifyMiddleware(InitializationModuleRequest request) {
+        String type = request != null && notBlank(request.getMiddlewareType())
+                ? request.getMiddlewareType() : config.getInitialization().getMiddlewareType();
+        config.getInitialization().setMiddlewareType(normalize(type));
+        if ("TOMCAT".equalsIgnoreCase(type)) {
+            String home = request != null && request.getPaths() != null ? request.getPaths().getTomcatHome()
+                    : config.getInitialization().getPaths().getTomcatHome();
+            verifyTomcat(home);
+            config.getInitialization().getPaths().setTomcatHome(home);
+            config.getInitialization().getPaths().setTomcatVerified(true);
+        }
+    }
+
+    private void verifyInterface(ToolkitConfig.InterfacePackage value) {
+        if (value == null || !notBlank(value.getJarPath()) || !notBlank(value.getConfigPath())
+                || !notBlank(value.getStartCommand())) throw new IllegalArgumentException("接口包路径、配置文件和启动语句不能为空");
+        if (!Files.isRegularFile(Paths.get(value.getJarPath())) || !Files.isReadable(Paths.get(value.getJarPath())))
+            throw new IllegalArgumentException("接口包不可读取");
+        if (!Files.isRegularFile(Paths.get(value.getConfigPath())) || !Files.isReadable(Paths.get(value.getConfigPath())))
+            throw new IllegalArgumentException("接口配置文件不可读取");
+        config.getInitialization().setInterfacePackage(value);
+        value.setVerified(true);
+        passModule(InitializationModuleKey.INTERFACE, "接口包配置已验证");
+    }
+
+    private void verifyInjection(InitializationPaths paths) throws IOException {
+        String value = paths == null ? config.getInitialization().getPaths().getInjectionDirectory() : paths.getInjectionDirectory();
+        verifyWritable(value, "WAR 注入目录");
+        if (!notBlank(config.getInitialization().getApplicationConfigPath()))
+            throw new IllegalArgumentException("应用配置文件不可读取");
+        if (!Files.isReadable(Paths.get(config.getInitialization().getApplicationConfigPath())))
+            throw new IllegalArgumentException("应用配置文件不可读取");
+        config.getInitialization().getPaths().setInjectionDirectory(value);
+    }
+
+    private void verifyTerminal() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!(os.contains("linux") || os.contains("windows"))) throw new IllegalArgumentException("当前系统不支持命令行终端");
+        Path parent = workDirectory.getParent();
+        if (parent == null || !Files.isDirectory(parent) || !Files.isReadable(parent)) throw new IllegalArgumentException("工作台运行目录不可读取");
+        try { TerminalAvailabilityProbe.verify(workDirectory); }
+        catch (Exception exception) { throw new IllegalArgumentException("终端实际启动校验失败"); }
+    }
+
+    private void resetModules() {
+        config.getInitialization().getModules().clear();
+        for (InitializationModuleKey key : InitializationModuleKey.values()) {
+            config.getInitialization().getModules().put(key.name(), new ToolkitConfig.ModuleState());
+        }
+    }
+
+    private void passModule(InitializationModuleKey key, String message) { setModule(key, "PASSED", message, null); }
+    private void failModule(InitializationModuleKey key, String message) { setModule(key, "FAILED", message, message); }
+    private void skipModuleInternal(InitializationModuleKey key, String message) { setModule(key, "SKIPPED", message, null); }
+    private void setModule(InitializationModuleKey key, String status, String message, String detail) {
+        config.getInitialization().getModules().put(key.name(), new ToolkitConfig.ModuleState(status, message, detail, Instant.now().toString()));
+    }
+
+    private static InitializationModuleKey moduleKey(String rawKey) {
+        try { return InitializationModuleKey.valueOf(rawKey == null ? "" : rawKey.trim().toUpperCase(Locale.ROOT)); }
+        catch (IllegalArgumentException ex) { throw new IllegalArgumentException("模块编号无效"); }
+    }
+    private static String moduleLabel(InitializationModuleKey key) {
+        switch (key) {
+            case WORKSPACE: return "工作目录"; case DATABASE: return "数据库"; case REDIS: return "Redis";
+            case LOGS: return "应用日志"; case MIDDLEWARE: return "中间件"; case FRONTEND: return "前端包";
+            case WAR: return "WAR 包"; case INTERFACE: return "接口包"; case INJECTION: return "WAR 注入";
+            case FILES: return "文件传输"; case TERMINAL: return "命令行终端"; default: return "数据库备份";
+        }
+    }
+    private static String safeMessage(RuntimeException exception) {
+        String message = exception.getMessage();
+        if (message == null || message.trim().isEmpty()) return "验证失败";
+        return message.replaceAll("(?i)(password|passwd|pwd)=?[^ ,;]+", "$1=***");
     }
 
     private void saveDatabase(ApplicationConfigDetection.DatabaseCandidate candidate) {
@@ -208,6 +478,16 @@ public final class InitializationService {
         database.setUrl(candidate.getUrl());
         database.setSourcePath(candidate.getSourcePath());
         config.getInitialization().setDatabase(database);
+    }
+
+    private static List<ApplicationConfigDetection.DatabaseCandidate> matchingCandidates(
+            ApplicationConfigDetection detection, String databaseType) {
+        List<ApplicationConfigDetection.DatabaseCandidate> matching =
+                new ArrayList<ApplicationConfigDetection.DatabaseCandidate>();
+        for (ApplicationConfigDetection.DatabaseCandidate candidate : detection.getDatabases()) {
+            if (databaseType != null && databaseType.equalsIgnoreCase(candidate.getType())) matching.add(candidate);
+        }
+        return matching;
     }
 
     private void saveRedis(ApplicationConfigDetection.RedisCandidate candidate) {
@@ -336,8 +616,33 @@ public final class InitializationService {
             defaults.setApplicationLogDirectory(draft.getLogDirectory());
             paths = defaults;
         }
+        java.util.List<InitializationModuleView> moduleViews = new ArrayList<InitializationModuleView>();
+        for (InitializationModuleKey key : InitializationModuleKey.values()) {
+            ToolkitConfig.ModuleState state = draft.getModules().get(key.name());
+            if (state == null) state = new ToolkitConfig.ModuleState();
+            moduleViews.add(new InitializationModuleView(key.name(), moduleLabel(key), state.getStatus(),
+                    state.getMessage(), state.getDetail(), state.getVerifiedAt(), moduleFeatures(key)));
+        }
         return new InitializationView(config.getInitializationState(), project, application,
-                new InitializationView.PathsView(paths, savedPaths.isWorkDirectoriesVerified(), savedPaths.isTomcatVerified()));
+                new InitializationView.PathsView(paths, savedPaths.isWorkDirectoriesVerified(), savedPaths.isTomcatVerified()),
+                draft.isBindingVerified(), moduleViews);
+    }
+
+    private static String[] moduleFeatures(InitializationModuleKey key) {
+        switch (key) {
+            case DATABASE: return new String[] {"数据库升级", "数据库终端"};
+            case REDIS: return new String[] {"清理缓存"};
+            case LOGS: return new String[] {"日志查看", "日志清理"};
+            case MIDDLEWARE: return new String[] {"Tomcat 控制"};
+            case FRONTEND: return new String[] {"前端包升级"};
+            case WAR: return new String[] {"Tomcat WAR 升级"};
+            case INTERFACE: return new String[] {"接口包升级"};
+            case INJECTION: return new String[] {"WAR 配置注入"};
+            case FILES: return new String[] {"文件传输"};
+            case TERMINAL: return new String[] {"命令行终端"};
+            case BACKUP: return new String[] {"数据库备份"};
+            default: return new String[0];
+        }
     }
 
     private static InitializationPaths pathsFrom(ToolkitConfig.Paths source) {

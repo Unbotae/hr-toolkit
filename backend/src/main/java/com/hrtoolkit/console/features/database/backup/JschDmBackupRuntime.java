@@ -6,6 +6,7 @@ import com.jcraft.jsch.JSch;
 import com.jcraft.jsch.KeyPair;
 import com.jcraft.jsch.Session;
 import com.jcraft.jsch.SftpATTRS;
+import com.jcraft.jsch.ChannelSftp.LsEntry;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -30,10 +31,14 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         Session passwordSession = session(passwordClient, request.getHost(), request.getPort(), request.getUsername());
         passwordSession.setPassword(request.getPassword());
         passwordSession.connect(CONNECT_TIMEOUT);
-        String checks = "set -e; test -x " + shell(request.getDexpPath()) + "; test -x " + shell(request.getDimpPath())
-                + "; mkdir -p " + shell(request.getRemoteDirectory()) + "; test -w " + shell(request.getRemoteDirectory())
-                + "; uname -srm; " + withToolEnvironment(request.getDexpPath(), shell(request.getDexpPath()) + " HELP >/dev/null 2>&1")
-                + "; " + withToolEnvironment(request.getDimpPath(), shell(request.getDimpPath()) + " HELP >/dev/null 2>&1");
+        String dexpPath = request.getDexpPath();
+        String dimpPath = request.getDimpPath();
+        if (blank(dexpPath) || blank(dimpPath)) {
+            String[] discovered = discoverNativeTools(passwordSession, request.getInstallationDirectory());
+            if (blank(dexpPath)) dexpPath = discovered[0];
+            if (blank(dimpPath)) dimpPath = discovered[1];
+        }
+        String checks = verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory());
         ExecResult checked = exec(passwordSession, checks, null);
         if (checked.exitCode != 0) throw new IllegalArgumentException("远端工具或目录校验失败：" + checked.output.trim());
 
@@ -57,10 +62,10 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         Session keySession = session(keyClient, request.getHost(), request.getPort(), request.getUsername());
         try {
             keySession.connect(CONNECT_TIMEOUT);
-            ExecResult result = exec(keySession, checks, null);
+            ExecResult result = exec(keySession, verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory()), null);
             if (result.exitCode != 0) throw new IllegalArgumentException("专用 SSH 密钥复验失败：" + result.output.trim());
             String first = firstLine(result.output);
-            return new Verification(first, result.output.trim());
+            return new Verification(first, result.output.trim(), dexpPath, dimpPath);
         } finally { keySession.disconnect(); }
     }
 
@@ -157,6 +162,34 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     static String withToolEnvironment(String executablePath, String command) {
         String directory = parent(executablePath);
         return "export LD_LIBRARY_PATH=" + shell(directory) + ":${LD_LIBRARY_PATH:-}; " + command;
+    }
+    static String verificationCommand(String dexpPath, String dimpPath, String remoteDirectory) {
+        return "set -e; test -x " + shell(dexpPath) + "; test -x " + shell(dimpPath)
+                + "; mkdir -p " + shell(remoteDirectory) + "; test -w " + shell(remoteDirectory)
+                + "; uname -srm; " + withToolEnvironment(dexpPath, shell(dexpPath) + " HELP >/dev/null 2>&1")
+                + "; " + withToolEnvironment(dimpPath, shell(dimpPath) + " HELP >/dev/null 2>&1");
+    }
+    private static String[] discoverNativeTools(Session session, String installationDirectory) throws Exception {
+        if (blank(installationDirectory)) throw new IllegalArgumentException("DM 安装目录不能为空");
+        String root = installationDirectory.trim().replaceAll("/+$", "");
+        String bin = root.endsWith("/bin") ? root : root + "/bin";
+        ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
+        try {
+            sftp.connect(CONNECT_TIMEOUT);
+            String dexp = null, dimp = null;
+            @SuppressWarnings("unchecked")
+            java.util.Vector<LsEntry> entries = sftp.ls(bin);
+            for (LsEntry entry : entries) {
+                String name = entry.getFilename();
+                SftpATTRS attrs = entry.getAttrs();
+                if (attrs == null || (attrs.getPermissions() & 0111) == 0) continue;
+                if ("dexp".equals(name)) dexp = bin + "/dexp";
+                if ("dimp".equals(name)) dimp = bin + "/dimp";
+            }
+            if (dexp == null || dimp == null)
+                throw new IllegalArgumentException("DM 安装目录的 bin 中未同时发现可执行 dexp 和 dimp");
+            return new String[] { dexp, dimp };
+        } finally { sftp.disconnect(); }
     }
     private static String shell(String value) { return DmBackupCommandBuilder.shell(value); }
     private static boolean blank(String value) { return value == null || value.trim().isEmpty(); }

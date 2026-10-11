@@ -5,19 +5,32 @@ public final class InitializationView {
     private final InitializationProject project;
     private final ApplicationConfigView applicationConfig;
     private final PathsView paths;
+    private final boolean bindingVerified;
+    private final java.util.List<InitializationModuleView> modules;
 
     public InitializationView(String state, InitializationProject project,
                               ApplicationConfigView applicationConfig, PathsView paths) {
+        this(state, project, applicationConfig, paths, false, java.util.Collections.<InitializationModuleView>emptyList());
+    }
+
+    public InitializationView(String state, InitializationProject project,
+                              ApplicationConfigView applicationConfig, PathsView paths,
+                              boolean bindingVerified, java.util.List<InitializationModuleView> modules) {
         this.state = state;
         this.project = project;
         this.applicationConfig = applicationConfig;
         this.paths = paths;
+        this.bindingVerified = bindingVerified;
+        this.modules = modules == null ? java.util.Collections.<InitializationModuleView>emptyList()
+                : java.util.Collections.unmodifiableList(modules);
     }
 
     public String getState() { return state; }
     public InitializationProject getProject() { return project; }
     public ApplicationConfigView getApplicationConfig() { return applicationConfig; }
     public PathsView getPaths() { return paths; }
+    public boolean isBindingVerified() { return bindingVerified; }
+    public java.util.List<InitializationModuleView> getModules() { return modules; }
 
     public static final class ApplicationConfigView {
         private final String path;

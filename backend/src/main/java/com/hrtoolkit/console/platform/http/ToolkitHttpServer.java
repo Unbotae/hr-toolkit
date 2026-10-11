@@ -14,6 +14,7 @@ import com.hrtoolkit.console.features.initialization.InitializationPaths;
 import com.hrtoolkit.console.features.initialization.InitializationCompletion;
 import com.hrtoolkit.console.features.initialization.InitializationProject;
 import com.hrtoolkit.console.features.initialization.InitializationService;
+import com.hrtoolkit.console.features.initialization.InitializationModuleRequest;
 import com.hrtoolkit.console.features.initialization.ConfigurationDriftService;
 import com.hrtoolkit.console.features.metrics.MetricRange;
 import com.hrtoolkit.console.features.metrics.ResourceMetricsService;
@@ -305,6 +306,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         String path = stripBasePath(rawPath);
+        String initPath = path.startsWith("/api/settings/initialization")
+                ? "/api/init" + path.substring("/api/settings/initialization".length()) : path;
         if (HttpMethod.GET.equals(request.method()) && "/api/terminal/ws".equals(path)) {
             String ticket = requiredQueryParameter(decoder.parameters(), "ticket", "终端票据不能为空");
             int columns = (int) parseLong(firstQueryParameter(decoder.parameters(), "columns"), 120L, "终端列数无效");
@@ -1057,6 +1060,58 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, initialization.view(), keepAlive, null);
             return;
         }
+        if (HttpMethod.POST.equals(request.method()) && "/api/init/bind".equals(initPath)) {
+            Optional<Session> mutation = path.startsWith("/api/settings/initialization")
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE)
+                    : requireMutationSession(context, request, keepAlive);
+            if (!mutation.isPresent()) return;
+            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, Object>>() { });
+            String applicationName = nullableString(body.get("applicationName"));
+            String middlewareType = nullableString(body.get("middlewareType"));
+            String databaseType = nullableString(body.get("databaseType"));
+            boolean interfaceEnabled = Boolean.TRUE.equals(body.get("interfaceEnabled"));
+            writeJson(context, HttpResponseStatus.OK, initialization.bindApplication(applicationName, middlewareType,
+                    databaseType, interfaceEnabled, java.nio.file.Paths.get(nullableString(body.get("path")))), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && initPath.startsWith("/api/init/modules/")
+                && initPath.endsWith("/verify")) {
+            Optional<Session> mutation = path.startsWith("/api/settings/initialization")
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE)
+                    : requireMutationSession(context, request, keepAlive);
+            if (!mutation.isPresent()) return;
+            String key = initPath.substring("/api/init/modules/".length(), initPath.length() - "/verify".length());
+            InitializationModuleRequest moduleRequest = JSON.readValue(
+                    request.content().toString(StandardCharsets.UTF_8), InitializationModuleRequest.class);
+            writeJson(context, HttpResponseStatus.OK, initialization.verifyModule(key, moduleRequest), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && initPath.startsWith("/api/init/modules/")
+                && initPath.endsWith("/skip")) {
+            Optional<Session> mutation = path.startsWith("/api/settings/initialization")
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE)
+                    : requireMutationSession(context, request, keepAlive);
+            if (!mutation.isPresent()) return;
+            String key = initPath.substring("/api/init/modules/".length(), initPath.length() - "/skip".length());
+            writeJson(context, HttpResponseStatus.OK, initialization.skipModule(key), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && "/api/init/modules/complete".equals(initPath)) {
+            Optional<Session> mutation = path.startsWith("/api/settings/initialization")
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE)
+                    : requireMutationSession(context, request, keepAlive);
+            if (!mutation.isPresent()) return;
+            com.fasterxml.jackson.databind.JsonNode body = JSON.readTree(request.content().toString(StandardCharsets.UTF_8));
+            InitializationCompletion completion = new InitializationCompletion(
+                    body.path("secondaryPassword").asText(null),
+                    body.path("secondaryPasswordConfirmation").asText(null),
+                    body.path("securityQuestion").asText(null),
+                    body.path("securityAnswer").asText(null));
+            writeJson(context, HttpResponseStatus.OK, initialization.completeModules(completion,
+                    body.path("acceptUnavailable").asBoolean(false)), keepAlive, null);
+            return;
+        }
         if (HttpMethod.PUT.equals(request.method()) && "/api/init/project".equals(path)) {
             if (!requireMutationSession(context, request, keepAlive).isPresent()) {
                 return;
@@ -1076,8 +1131,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     initialization.detectApplication(java.nio.file.Paths.get(body.get("path"))), keepAlive, null);
             return;
         }
-        if (HttpMethod.POST.equals(request.method()) && "/api/init/application/select".equals(path)) {
-            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+        if (HttpMethod.POST.equals(request.method()) && ("/api/init/application/select".equals(initPath)
+                || "/api/init/select".equals(initPath))) {
+            Optional<Session> mutation = path.startsWith("/api/settings/initialization")
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE)
+                    : requireMutationSession(context, request, keepAlive);
+            if (!mutation.isPresent()) {
                 return;
             }
             Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
@@ -1096,13 +1155,19 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     initialization.saveAndValidatePaths(paths), keepAlive, null);
             return;
         }
-        if (HttpMethod.POST.equals(request.method()) && "/api/init/complete".equals(path)) {
-            if (!requireMutationSession(context, request, keepAlive).isPresent()) {
+        if (HttpMethod.POST.equals(request.method()) && "/api/init/complete".equals(initPath)) {
+            Optional<Session> mutation = path.startsWith("/api/settings/initialization")
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE)
+                    : requireMutationSession(context, request, keepAlive);
+            if (!mutation.isPresent()) {
                 return;
             }
             InitializationCompletion completion = JSON.readValue(
                     request.content().toString(StandardCharsets.UTF_8), InitializationCompletion.class);
-            Object completed = initialization.complete(completion);
+            boolean settingsInitialization = path.startsWith("/api/settings/initialization");
+            Object completed = settingsInitialization
+                    ? initialization.confirmModules(completion.isAcceptUnavailable())
+                    : initialization.completeModulesIfConfigured(completion);
             metrics.refreshLogUsage();
             if (configurationDrift != null) configurationDrift.checkNow();
             writeJson(context, HttpResponseStatus.OK, completed, keepAlive, null);

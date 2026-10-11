@@ -116,13 +116,18 @@ public final class DatabaseBackupService implements AutoCloseable {
             Path local = Paths.get(input.getLocalDirectory()).toAbsolutePath().normalize();
             Files.createDirectories(local);
             if (!Files.isDirectory(local) || !Files.isWritable(local)) throw new IllegalArgumentException("本地备份目录不可写");
-            runtime.verifyAndInstallKey(new DmBackupRuntime.VerificationRequest(input.getHost(), input.getSshPort(),
-                    input.getUsername(), input.getPassword(), input.getDexpPath(), input.getDimpPath(),
-                    input.getRemoteDirectory(), keyFile, local));
+            DmBackupRuntime.Verification verification = runtime.verifyAndInstallKey(
+                    new DmBackupRuntime.VerificationRequest(input.getHost(), input.getSshPort(),
+                            input.getUsername(), input.getPassword(), input.getInstallationDirectory(),
+                            input.getDexpPath(), input.getDimpPath(), input.getRemoteDirectory(), keyFile, local));
+            String dexpPath = blank(verification.getDexpPath()) ? input.getDexpPath() : verification.getDexpPath();
+            String dimpPath = blank(verification.getDimpPath()) ? input.getDimpPath() : verification.getDimpPath();
+            if (blank(dexpPath) || blank(dimpPath)) throw new IllegalArgumentException("未发现可用的 dexp 或 dimp");
             ToolkitConfig.DatabaseBackup target = config.getDatabaseBackup();
             target.setHost(input.getHost().trim()); target.setSshPort(input.getSshPort());
-            target.setUsername(input.getUsername().trim()); target.setDexpPath(input.getDexpPath().trim());
-            target.setDimpPath(input.getDimpPath().trim()); target.setRemoteDirectory(input.getRemoteDirectory().trim());
+            target.setUsername(input.getUsername().trim());
+            target.setDexpPath(dexpPath.trim()); target.setDimpPath(dimpPath.trim());
+            target.setRemoteDirectory(input.getRemoteDirectory().trim());
             target.setLocalDirectory(local.toString()); target.setPrivateKeyPath(keyFile.toString());
             target.setVerified(true); target.setVerifiedAt(clock.get().toString());
             configStore.save(config);
@@ -411,8 +416,10 @@ public final class DatabaseBackupService implements AutoCloseable {
     private void validateVerification(VerificationInput input) {
         if (blank(input.host) || blank(input.username) || blank(input.password)) throw new IllegalArgumentException("SSH 地址、用户名和密码不能为空");
         if (input.sshPort < 1 || input.sshPort > 65535) throw new IllegalArgumentException("SSH 端口无效");
-        if (blank(input.dexpPath) || blank(input.dimpPath) || blank(input.remoteDirectory) || blank(input.localDirectory))
-            throw new IllegalArgumentException("dexp、dimp 和备份目录不能为空");
+        if (blank(input.remoteDirectory) || blank(input.localDirectory))
+            throw new IllegalArgumentException("备份目录不能为空");
+        if ((blank(input.dexpPath) || blank(input.dimpPath)) && blank(input.installationDirectory))
+            throw new IllegalArgumentException("DM 安装目录不能为空");
     }
     private ToolkitConfig.Database taskDatabase(SchemaBackupInput input) {
         ToolkitConfig.Database database = copyDatabase(config.getInitialization().getDatabase());
@@ -656,12 +663,16 @@ public final class DatabaseBackupService implements AutoCloseable {
     void runScheduledCheck() { tick(); }
 
     public static final class VerificationInput {
-        private final String host, username, password, dexpPath, dimpPath, remoteDirectory, localDirectory; private final int sshPort;
+        private final String host, username, password, installationDirectory, dexpPath, dimpPath, remoteDirectory, localDirectory; private final int sshPort;
         public VerificationInput(String host, int sshPort, String username, String password, String dexpPath, String dimpPath,
                                  String remoteDirectory, String localDirectory) { this.host=host; this.sshPort=sshPort; this.username=username; this.password=password;
-            this.dexpPath=dexpPath; this.dimpPath=dimpPath; this.remoteDirectory=remoteDirectory; this.localDirectory=localDirectory; }
+            this.installationDirectory=null; this.dexpPath=dexpPath; this.dimpPath=dimpPath; this.remoteDirectory=remoteDirectory; this.localDirectory=localDirectory; }
+        public VerificationInput(String host, int sshPort, String username, String password, String installationDirectory,
+                                 String remoteDirectory, String localDirectory) { this.host=host; this.sshPort=sshPort; this.username=username; this.password=password;
+            this.installationDirectory=installationDirectory; this.dexpPath=null; this.dimpPath=null; this.remoteDirectory=remoteDirectory; this.localDirectory=localDirectory; }
         public String getHost(){return host;} public int getSshPort(){return sshPort;} public String getUsername(){return username;}
         public String getPassword(){return password;} public String getDexpPath(){return dexpPath;} public String getDimpPath(){return dimpPath;}
+        public String getInstallationDirectory(){return installationDirectory;}
         public String getRemoteDirectory(){return remoteDirectory;} public String getLocalDirectory(){return localDirectory;}
     }
     public static final class SchemaBackupInput {

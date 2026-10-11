@@ -51,6 +51,42 @@ class DatabaseBackupServiceTest {
     }
 
     @Test
+    void discoversNativeDmExecutablesFromInstallationDirectoryWithoutPersistingSshPassword() throws Exception {
+        ToolkitConfig config = configured();
+        Path configFile = temporaryDirectory.resolve("hr-toolkit-discovery.yml");
+        YamlConfigStore store = new YamlConfigStore(configFile);
+        store.save(config);
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseBackupService service = service(config, store, runtime, Runnable::run);
+
+        service.verify(new DatabaseBackupService.VerificationInput(
+                "10.0.0.8", 22, "dmdba", "server-secret", "/opt/dmdbms",
+                "/home/dmdba/hr-toolkit", temporaryDirectory.resolve("backups").toString()), "admin");
+
+        assertThat(runtime.lastVerificationRequest.getInstallationDirectory()).isEqualTo("/opt/dmdbms");
+        assertThat(runtime.lastVerificationRequest.getDexpPath()).isBlank();
+        assertThat(runtime.lastVerificationRequest.getDimpPath()).isBlank();
+        assertThat(config.getDatabaseBackup().getDexpPath()).isEqualTo("/opt/dmdbms/bin/dexp");
+        assertThat(config.getDatabaseBackup().getDimpPath()).isEqualTo("/opt/dmdbms/bin/dimp");
+        assertThat(new String(Files.readAllBytes(configFile), StandardCharsets.UTF_8))
+                .doesNotContain("server-secret");
+    }
+
+    @Test
+    void exposesVerificationBeforeInitializationIsComplete() throws Exception {
+        ToolkitConfig config = configured();
+        config.setInitializationState("UNINITIALIZED");
+        config.getInitialization().setDatabaseVerified(false);
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-uninitialized.yml"));
+        store.save(config);
+        DatabaseBackupService service = service(config, store, new FakeRuntime(), Runnable::run);
+
+        assertThat(service.verify(new DatabaseBackupService.VerificationInput(
+                "10.0.0.8", 22, "dmdba", "secret", "/dm/bin/dexp", "/dm/bin/dimp",
+                "/remote", temporaryDirectory.resolve("backup").toString()), "admin").isConfigured()).isTrue();
+    }
+
+    @Test
     void manualSchemaBackupUsesTaskOverridesWithoutPersistingTheDatabasePassword() throws Exception {
         ToolkitConfig config = configured();
         Path configFile = temporaryDirectory.resolve("hr-toolkit-manual.yml");
@@ -314,11 +350,18 @@ class DatabaseBackupServiceTest {
     private final class FakeRuntime implements DmBackupRuntime {
         BackupCommand lastCommand;
         Path lastLocalTarget;
+        VerificationRequest lastVerificationRequest;
         volatile boolean failBackup;
         volatile int attempts;
         @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
+            lastVerificationRequest = request;
             Files.createDirectories(request.getPrivateKeyPath().getParent());
             Files.write(request.getPrivateKeyPath(), "private-key".getBytes(StandardCharsets.UTF_8));
+            String installationDirectory = request.getInstallationDirectory();
+            if (installationDirectory != null && !installationDirectory.trim().isEmpty()) {
+                return new Verification("Linux x86_64", "DM8", installationDirectory + "/bin/dexp",
+                        installationDirectory + "/bin/dimp");
+            }
             return new Verification("Linux x86_64", "DM8");
         }
         @Override public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {

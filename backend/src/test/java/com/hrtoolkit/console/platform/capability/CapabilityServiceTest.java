@@ -23,6 +23,21 @@ class CapabilityServiceTest {
     Path temporaryDirectory;
 
     @Test
+    void explicitModuleSkipOverridesOldFlagsWithoutDisablingOtherModules() {
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setDatabaseVerified(true);
+        config.getInitialization().setRedisEnabled(true);
+        config.getInitialization().setRedisVerified(true);
+        config.getInitialization().getModules().put("DATABASE", new ToolkitConfig.ModuleState("PASSED", "已通过", null, null));
+        config.getInitialization().getModules().put("REDIS", new ToolkitConfig.ModuleState("SKIPPED", "已跳过", null, null));
+        CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"));
+        assertThat(service.decision(CapabilityKey.DB_TERMINAL).isAvailable()).isTrue();
+        assertThat(service.decision(CapabilityKey.REDIS_FLUSHDB).isAvailable()).isFalse();
+        assertThat(service.decision(CapabilityKey.HOST_READ).isAvailable()).isTrue();
+        assertThat(service.decision(CapabilityKey.SHELL_OPEN).isAvailable()).isFalse();
+    }
+
+    @Test
     void keepsEveryCapabilityUnavailableBeforeInitializationCompletes() throws Exception {
         ToolkitConfig config = ToolkitConfig.defaults();
         CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"));

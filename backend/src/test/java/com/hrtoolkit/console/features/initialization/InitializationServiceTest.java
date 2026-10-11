@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -204,5 +205,46 @@ class InitializationServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("发生变化");
         assertThat(config.getInitializationState()).isEqualTo("DRAFT");
+    }
+
+    @Test
+    void moduleWorkflowKeepsFailedModulesLocalAndCompletesAfterExplicitSkips() throws Exception {
+        Path configPath = temporaryDirectory.resolve("hr-toolkit.yml");
+        YamlConfigStore store = new YamlConfigStore(configPath);
+        ToolkitConfig config = ToolkitConfig.defaults();
+        store.save(config);
+        Path work = temporaryDirectory.resolve("work");
+        Files.createDirectories(work);
+        InitializationDependencyVerifier verifier = new InitializationDependencyVerifier() {
+            @Override public void verifyDatabase(ToolkitConfig.Database database) { }
+            @Override public void verifyRedis(ToolkitConfig.Redis redis) { }
+        };
+        InitializationService service = new InitializationService(config, store, work,
+                new ApplicationConfigDetector(), verifier, new SecretHasher());
+        Path logs = temporaryDirectory.resolve("logs");
+        Files.createDirectories(logs);
+        Path application = temporaryDirectory.resolve("application.yml");
+        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n" +
+                "spring.datasource.username: HR\n" +
+                "spring.datasource.password: db-secret\n" +
+                "spring.redis.host: 127.0.0.1\n" +
+                "spring.redis.port: 6379\n" +
+                "logging.file.path: " + logs.toString().replace("\\", "\\\\") + "\n")
+                .getBytes(StandardCharsets.UTF_8));
+
+        InitializationBindingResult bound = service.bindApplication("HR", "OTHER", "DM", false, application);
+        assertThat(bound.getView().isBindingVerified()).isTrue();
+        service.verifyModule("LOGS", new InitializationModuleRequest());
+        service.verifyModule("DATABASE", new InitializationModuleRequest());
+        service.verifyModule("REDIS", new InitializationModuleRequest());
+        service.skipModule("WORKSPACE");
+        for (InitializationModuleKey key : InitializationModuleKey.values()) {
+            if (!Arrays.asList("LOGS", "DATABASE", "REDIS", "WORKSPACE").contains(key.name())) service.skipModule(key.name());
+        }
+        InitializationView done = service.completeModules(new InitializationCompletion(
+                "secondary-secret", "部署项目名称", "HR"), true);
+        assertThat(done.getState()).isEqualTo("READY");
+        assertThat(done.getModules()).anyMatch(module -> "DATABASE".equals(module.getKey()) && "PASSED".equals(module.getStatus()));
+        assertThat(done.getModules()).anyMatch(module -> "WAR".equals(module.getKey()) && "SKIPPED".equals(module.getStatus()));
     }
 }

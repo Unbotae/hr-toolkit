@@ -1,208 +1,315 @@
-import { useEffect, useMemo, useState } from "react";
-import { Check, Database, FolderCheck, KeyRound, LoaderCircle, RefreshCw, Server, ShieldCheck, Waypoints } from "lucide-react";
-import { api, type ApplicationDetection, type HostSnapshot, type InitializationCompletion, type InitializationPaths, type InitializationProject, type InitializationView } from "../api/client";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AlertCircle, Check, ChevronLeft, ChevronRight, CircleHelp, Database, Folder, LoaderCircle, LockKeyhole, Server, ShieldCheck, Waypoints } from "lucide-react";
+import { api, type ApplicationDetection, type DatabaseBackupVerification, type InitializationCompletion, type InitializationModule, type InitializationModuleKey, type InitializationModuleStatus, type InitializationPaths, type InitializationView, type InterfacePackageSettings } from "../api/client";
 import "./onboarding.css";
 
-const steps = ["项目环境", "应用配置", "目录验证", "安全设置"];
-const blankProject: InitializationProject = { applicationName: "", middlewareType: null, databaseType: null, redisEnabled: false, interfaceEnabled: false };
+export type InitializationPageMode = "initialization" | "settings";
 
-function bytes(value: number) {
-  if (!value) return "未识别";
-  return `${(value / 1024 / 1024 / 1024).toFixed(value >= 10 * 1024 ** 3 ? 0 : 1)} GB`;
-}
+const MODULES: Array<{ key: InitializationModuleKey; label: string }> = [
+  { key: "WORKSPACE", label: "工作目录" }, { key: "DATABASE", label: "数据库" }, { key: "REDIS", label: "Redis" },
+  { key: "LOGS", label: "应用日志" }, { key: "MIDDLEWARE", label: "中间件" }, { key: "FRONTEND", label: "前端升级" },
+  { key: "WAR", label: "WAR升级" }, { key: "INTERFACE", label: "接口升级" }, { key: "INJECTION", label: "WAR注入" },
+  { key: "FILES", label: "文件传输" }, { key: "TERMINAL", label: "终端" }, { key: "BACKUP", label: "数据库备份" },
+];
 
-function determineStep(draft: InitializationView) {
-  if (draft.paths?.workDirectoriesVerified) return 3;
-  if (draft.applicationConfig?.selectedDatabaseId) return 2;
-  if (draft.project?.applicationName) return 1;
-  return 0;
-}
-
-const blankCompletion: InitializationCompletion = {
-  secondaryPassword: "",
-  secondaryPasswordConfirmation: "",
-  securityQuestion: "",
-  securityAnswer: "",
+const emptyPaths: InitializationPaths = {
+  applicationLogDirectory: "", tomcatHome: "", frontendDirectory: "", uploadDirectory: "/work/uploads",
+  backupDirectory: "/work/backups", packageDirectory: "/work/packages", injectionDirectory: "/work/packages/war-injected",
 };
 
-export function InitializationPage({ csrfToken, onCompleted = () => undefined }: { csrfToken: string; onCompleted?: () => void }) {
-  const [step, setStep] = useState(0);
-  const [draft, setDraft] = useState<InitializationView | null>(null);
-  const [snapshot, setSnapshot] = useState<HostSnapshot | null>(null);
-  const [project, setProject] = useState<InitializationProject>(blankProject);
-  const [configPath, setConfigPath] = useState("");
+function emptyModules(): InitializationModule[] {
+  return MODULES.map(({ key, label }) => ({ key, label, status: "UNVERIFIED", message: "待验证", detail: null, verifiedAt: null, features: [] }));
+}
+
+function emptyView(bindingVerified = false): InitializationView {
+  return { state: "UNINITIALIZED", bindingVerified, modules: emptyModules(), paths: { ...emptyPaths }, project: { applicationName: "HR应用", middlewareType: "OTHER", databaseType: "DM", redisEnabled: false, interfaceEnabled: false }, applicationConfig: {} };
+}
+
+function normalizeModules(view: InitializationView | null) {
+  return view?.modules?.length ? view.modules : emptyModules();
+}
+
+function errorMessage(reason: unknown, fallback: string) {
+  return reason instanceof Error ? reason.message : fallback;
+}
+
+function statusLabel(status: InitializationModuleStatus) {
+  return { UNVERIFIED: "未验证", PASSED: "已通过", FAILED: "验证失败", SKIPPED: "已跳过" }[status];
+}
+
+type FormState = {
+  paths: InitializationPaths;
+  middlewareType: "TOMCAT" | "TONGWEB" | "BES" | "OTHER";
+  interfacePackage: InterfacePackageSettings;
+  backup: DatabaseBackupVerification;
+};
+
+function createForm(detection: ApplicationDetection | null, draft: InitializationView | null = null): FormState {
+  const db = detection?.databases?.[0];
+  const logDirectory = detection?.logDirectory ?? draft?.applicationConfig.logDirectory ?? "";
+  const savedPaths = draft?.paths ?? {};
+  return {
+    paths: { ...emptyPaths, ...savedPaths, applicationLogDirectory: logDirectory, uploadDirectory: savedPaths.uploadDirectory ?? emptyPaths.uploadDirectory, backupDirectory: savedPaths.backupDirectory ?? emptyPaths.backupDirectory, packageDirectory: savedPaths.packageDirectory ?? emptyPaths.packageDirectory, injectionDirectory: savedPaths.injectionDirectory ?? emptyPaths.injectionDirectory },
+    middlewareType: draft?.project?.middlewareType ?? "OTHER",
+    interfacePackage: { enabled: draft?.project?.interfaceEnabled ?? false, jarPath: "", configPath: "", startCommand: "java -jar interface.jar", port: null, healthUrl: "" },
+    backup: {
+      host: db?.host ?? draft?.applicationConfig.databaseHost ?? "", sshPort: 22, username: db?.username ?? draft?.applicationConfig.databaseUsername ?? "", password: "", installationDirectory: "",
+      dexpPath: "", dimpPath: "", remoteDirectory: "/home/hr/backups", localDirectory: emptyPaths.backupDirectory,
+    },
+  };
+}
+
+export function InitializationPage({
+  csrfToken,
+  mode = "initialization",
+  onCompleted = () => undefined,
+  initialView,
+  windowId = "",
+  unlockToken = "",
+}: {
+  csrfToken: string;
+  mode?: InitializationPageMode;
+  onCompleted?: () => void;
+  initialView?: InitializationView;
+  windowId?: string;
+  unlockToken?: string;
+}) {
+  const settingsMode = mode === "settings";
+  const [view, setView] = useState<InitializationView | null>(() => initialView ?? (settingsMode ? emptyView(true) : null));
   const [detection, setDetection] = useState<ApplicationDetection | null>(null);
-  const [selectedDatabase, setSelectedDatabase] = useState("");
-  const [paths, setPaths] = useState<InitializationPaths | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [path, setPath] = useState("");
+  const [applicationName, setApplicationName] = useState("HR应用");
+  const [bindMiddleware, setBindMiddleware] = useState<"TOMCAT" | "TONGWEB" | "BES" | "OTHER">("OTHER");
+  const [bindDatabase, setBindDatabase] = useState<"DM" | "MYSQL">("DM");
+  const [bindInterfaceEnabled, setBindInterfaceEnabled] = useState(false);
+  const [candidateId, setCandidateId] = useState("");
+  const [currentIndex, setCurrentIndex] = useState(settingsMode ? 0 : -1);
+  const [visited, setVisited] = useState<Set<number>>(() => new Set(settingsMode ? [0] : []));
+  const [form, setForm] = useState<FormState>(() => createForm(null, initialView ?? null));
+  const [completion, setCompletion] = useState<InitializationCompletion>({ secondaryPassword: "", secondaryPasswordConfirmation: "", securityQuestion: "", securityAnswer: "", acceptUnavailable: false });
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [completion, setCompletion] = useState<InitializationCompletion>(blankCompletion);
+  const [host, setHost] = useState<{ hostname?: string; currentUser?: string } | null>(null);
+  const bindingGeneration = useRef(0);
 
-  const load = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const current = await api.initializationDraft();
-      setDraft(current);
-      setProject({ ...blankProject, ...current.project });
-      setConfigPath(current.applicationConfig?.path ?? "");
-      setPaths(current.paths);
-      setStep(determineStep(current));
-      setSnapshot(await api.hostSnapshot());
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "初始化信息读取失败");
-    } finally {
-      setLoading(false);
+  const modules = normalizeModules(view);
+  const current = currentIndex >= 0 ? modules[currentIndex] : null;
+  const isBinding = !view || !view.bindingVerified || currentIndex < 0;
+  const isSummary = currentIndex >= modules.length;
+  const candidates = detection?.databases ?? [];
+  const needsCandidate = Boolean(detection && candidates.length > 1 && !view?.bindingVerified);
+  const unavailable = modules.filter((item) => item.status === "FAILED" || item.status === "SKIPPED");
+  const allResolved = modules.every((item) => item.status !== "UNVERIFIED");
+  const securityReady = settingsMode || (completion.secondaryPassword.length >= 8 && completion.secondaryPassword === completion.secondaryPasswordConfirmation && Boolean(completion.securityQuestion.trim()) && completion.securityAnswer.trim().length >= 2);
+
+  useEffect(() => {
+    if (initialView) {
+      setView(initialView);
+      setForm(createForm(null, initialView));
+      setApplicationName(initialView.project?.applicationName || "HR应用");
+      setPath(initialView.bindingVerified || settingsMode ? (initialView.applicationConfig.path || "") : "");
+      setBindMiddleware(initialView.project?.middlewareType ?? "OTHER");
+      setBindDatabase(initialView.project?.databaseType ?? "DM");
+      setBindInterfaceEnabled(Boolean(initialView.project?.interfaceEnabled));
+      if (initialView.bindingVerified) { setCurrentIndex(0); setVisited(new Set([0])); }
+      return;
     }
+    let active = true;
+    setLoading(true);
+    void api.initializationDraft().then((draft) => {
+      if (!active) return;
+      setView(draft);
+      setApplicationName(draft.project?.applicationName || "HR应用");
+      setPath(draft.applicationConfig.path || "");
+      setForm(createForm(null, draft));
+      setBindMiddleware(draft.project?.middlewareType ?? "OTHER");
+      setBindDatabase(draft.project?.databaseType ?? "DM");
+      setBindInterfaceEnabled(Boolean(draft.project?.interfaceEnabled));
+      if (draft.bindingVerified) { setCurrentIndex(0); setVisited(new Set([0])); }
+      else setCurrentIndex(-1);
+    }).catch((reason) => { if (active) setError(errorMessage(reason, "初始化信息读取失败")); }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [initialView]);
+
+  useEffect(() => {
+    if (current?.key !== "TERMINAL" || host) return;
+    let active = true;
+    void api.hostSnapshot().then((snapshot) => { if (active) setHost({ hostname: snapshot.hostname }); }).catch(() => undefined);
+    return () => { active = false; };
+  }, [current?.key, host]);
+
+  const updateView = (next: InitializationView) => {
+    setView({ ...next, modules: normalizeModules(next) });
   };
 
-  useEffect(() => { void load(); }, []);
-
-  const matchingDatabases = useMemo(() => detection?.databases.filter((item) => item.type === project.databaseType) ?? [], [detection, project.databaseType]);
-  const projectReady = Boolean(project.applicationName?.trim() && project.middlewareType && project.databaseType);
-  const configReady = Boolean(detection && selectedDatabase);
-  const completionReady = completion.secondaryPassword.length >= 8
-    && completion.secondaryPassword === completion.secondaryPasswordConfirmation
-    && Boolean(completion.securityQuestion.trim())
-    && completion.securityAnswer.trim().length >= 2;
-
-  const saveProject = async () => {
-    setSaving(true); setError(null);
+  const bind = async () => {
+    if (!path.trim()) { setError("请输入有效的 application.yml 路径"); return; }
+    setLoading(true); setError(null);
+    const generation = ++bindingGeneration.current;
     try {
-      const next = await api.saveInitializationProject(project, csrfToken);
-      setDraft(next); setPaths(next.paths); setStep(1);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "项目环境保存失败"); }
-    finally { setSaving(false); }
+      const result = await api.initializationBind({ path: path.trim(), applicationName: applicationName.trim() || "HR应用", middlewareType: bindMiddleware, databaseType: bindDatabase, interfaceEnabled: bindInterfaceEnabled, ...(candidateId ? { candidateId } : {}) }, csrfToken, settingsMode, windowId, unlockToken);
+      if (generation !== bindingGeneration.current) return;
+      updateView(result.view); setDetection(result.detection); setForm(createForm(result.detection, result.view)); setBindMiddleware(result.view.project?.middlewareType ?? bindMiddleware); setBindDatabase(result.view.project?.databaseType ?? bindDatabase);
+      if (result.view.bindingVerified) { setCurrentIndex(0); setVisited(new Set([0])); }
+    } catch (reason) { setError(errorMessage(reason, "应用绑定失败")); }
+    finally { setLoading(false); }
   };
 
-  const detectConfig = async () => {
-    setSaving(true); setError(null);
+  const selectCandidate = async () => {
+    if (!candidateId) { setError("请选择一个当前数据库配置"); return; }
+    setLoading(true); setError(null);
+    const generation = bindingGeneration.current;
     try {
-      const result = await api.detectApplicationConfig(configPath, csrfToken);
-      setDetection(result);
-      const matches = result.databases.filter((item) => item.type === project.databaseType);
-      setSelectedDatabase(matches.length === 1 ? matches[0].id : "");
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "应用配置识别失败"); }
-    finally { setSaving(false); }
+      const next = await api.initializationSelect(candidateId, csrfToken, settingsMode, windowId, unlockToken);
+      if (generation !== bindingGeneration.current) return;
+      updateView({ ...next, bindingVerified: true }); setCurrentIndex(0); setVisited(new Set([0]));
+    } catch (reason) { setError(errorMessage(reason, "数据库配置绑定失败")); }
+    finally { setLoading(false); }
   };
 
-  const continueFromConfig = async () => {
-    if (!detection) return;
-    setSaving(true); setError(null);
+  const markDirty = () => {
+    setView((previous) => previous ? { ...previous, modules: normalizeModules(previous).map((item, index) => index === currentIndex ? { ...item, status: "UNVERIFIED", message: "已修改，待重新验证", verifiedAt: null } : item) } : previous);
+  };
+
+  const updatePaths = (patch: Partial<InitializationPaths>) => { setForm((previous) => ({ ...previous, paths: { ...previous.paths, ...patch } })); markDirty(); };
+  const updateInterface = (patch: Partial<InterfacePackageSettings>) => { setForm((previous) => ({ ...previous, interfacePackage: { ...previous.interfacePackage, ...patch } })); markDirty(); };
+  const updateBackup = (patch: Partial<DatabaseBackupVerification>) => { setForm((previous) => ({ ...previous, backup: { ...previous.backup, ...patch } })); markDirty(); };
+
+  const verify = async () => {
+    if (!current) return;
+    setLoading(true); setError(null);
+    const paths = ["WORKSPACE", "LOGS", "MIDDLEWARE", "FRONTEND", "INJECTION", "FILES", "WAR"].includes(current.key) ? form.paths : undefined;
+    const payload = {
+      ...(paths ? { paths } : {}),
+      ...(current.key === "MIDDLEWARE" ? { middlewareType: form.middlewareType } : {}),
+      ...(current.key === "INTERFACE" ? { interfacePackage: form.interfacePackage } : {}),
+      ...(current.key === "BACKUP" ? { backup: form.backup } : {}),
+    };
+    try { updateView(await api.initializationVerify(current.key, payload, csrfToken, settingsMode, windowId, unlockToken)); }
+    catch (reason) { setError(errorMessage(reason, "模块验证请求失败")); }
+    finally { setLoading(false); }
+  };
+
+  const skip = async () => {
+    if (!current) return;
+    setLoading(true); setError(null);
+    try { updateView(await api.initializationSkip(current.key, csrfToken, settingsMode, windowId, unlockToken)); goNext(); }
+    catch (reason) { setError(errorMessage(reason, "跳过模块失败")); }
+    finally { setLoading(false); }
+  };
+
+  const goNext = () => {
+    if (currentIndex < 0) return;
+    const next = currentIndex + 1;
+    setVisited((previous) => new Set(previous).add(next));
+    setCurrentIndex(next);
+  };
+
+  const next = () => {
+    if (!current) return;
+    if (current.status === "FAILED") return;
+    if (current.status === "UNVERIFIED") { setError("请先验证当前模块；可主动跳过可选模块"); return; }
+    goNext();
+  };
+
+  const openModule = (index: number) => {
+    if (visited.has(index)) { setCurrentIndex(index); setError(null); }
+  };
+
+  const changeBinding = () => {
+    bindingGeneration.current += 1;
+    setCurrentIndex(-1); setDetection(null); setCandidateId(""); setView(emptyView(false)); setError(null);
+  };
+
+  const complete = async () => {
+    if (!allResolved) { setError("仍有模块未验证，请完成验证或跳过"); return; }
+    if (!securityReady) { setError("请填写有效的二级密码和安全问题答案"); return; }
+    if (unavailable.length && !completion.acceptUnavailable) { setError("请确认失败或跳过的功能当前不可用"); return; }
+    setLoading(true); setError(null);
+    const body = settingsMode
+      ? { acceptUnavailable: Boolean(unavailable.length) || Boolean(completion.acceptUnavailable) }
+      : { ...completion, acceptUnavailable: Boolean(unavailable.length) && Boolean(completion.acceptUnavailable) };
     try {
-      const next = matchingDatabases.length > 1
-        ? await api.selectInitializationDatabase(selectedDatabase, csrfToken)
-        : await api.initializationDraft();
-      setDraft(next); setPaths(next.paths); setStep(2);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "数据库配置保存失败"); }
-    finally { setSaving(false); }
+      const nextView = await api.initializationComplete(body, csrfToken, settingsMode, windowId, unlockToken);
+      updateView(nextView);
+      if (settingsMode || nextView.state === "READY") onCompleted();
+    } catch (reason) { setError(errorMessage(reason, "保存验证结果失败")); }
+    finally { setLoading(false); }
   };
 
-  const validatePaths = async () => {
-    if (!paths) return;
-    setSaving(true); setError(null);
-    try {
-      const next = await api.saveInitializationPaths(paths, csrfToken);
-      setDraft(next); setPaths(next.paths); setStep(3);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "目录验证失败"); }
-    finally { setSaving(false); }
-  };
+  const displayDatabase = detection?.databases.find((item) => item.id === candidateId) ?? detection?.databases[0];
 
-  const completeInitialization = async () => {
-    setSaving(true); setError(null);
-    try {
-      const next = await api.completeInitialization(completion, csrfToken);
-      setDraft(next);
-      if (next.state === "READY") onCompleted();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "初始化验证失败"); }
-    finally { setSaving(false); }
-  };
-
-  return <main className="setup-page">
+  return <main className="setup-page initialization-page">
     <aside className="setup-rail">
-      <div className="product-sign product-sign-light"><span>HR</span><strong>工作台初始化</strong></div>
-      <nav aria-label="初始化进度">{steps.map((label, index) => <div key={label} className={`setup-step ${index === step ? "is-active" : ""} ${index < step ? "is-done" : ""}`}><span>{index < step ? <Check size={15} /> : index + 1}</span><div><strong>{label}</strong><small>{index < step ? "已完成" : index === step ? "当前步骤" : "待配置"}</small></div></div>)}</nav>
+      <div className="product-sign product-sign-light"><span>HR</span><strong>{settingsMode ? "设置验证" : "工作台初始化"}</strong></div>
     </aside>
     <section className="setup-content">
-      <header className="setup-header"><span>步骤 {step + 1} / 4</span><strong>{steps[step]}</strong></header>
-      <div className="setup-main">
-        {loading && <div className="detect-state" role="status"><LoaderCircle className="spin" size={22} />正在读取初始化信息</div>}
-
-        {!loading && step === 0 && <>
-          <div className="setup-title"><div><h1>项目环境</h1><p>确认本项目使用的组件。</p></div><button className="secondary-action" type="button" onClick={() => void load()}><RefreshCw size={16} />重新检测</button></div>
-          {snapshot && <section className="host-strip"><span className="host-strip-icon"><Server size={18} /></span><div><small>当前主机</small><strong>{snapshot.hostname}</strong></div><dl><div><dt>系统</dt><dd>{snapshot.operatingSystem} {snapshot.operatingSystemVersion}</dd></div><div><dt>架构</dt><dd>{snapshot.architecture}</dd></div><div><dt>资源</dt><dd>{snapshot.cpuCores} 核 / {bytes(snapshot.memoryTotalBytes)}</dd></div></dl><span className="status-ok"><Check size={14} />检测完成</span></section>}
-          <section className="setup-form-panel">
-            <label className="field full"><span>应用名称</span><input value={project.applicationName ?? ""} onChange={(event) => setProject({ ...project, applicationName: event.target.value })} placeholder="例如 HR3" /></label>
-            <ChoiceField legend="应用中间件" value={project.middlewareType} choices={[["TOMCAT", "Tomcat"], ["TONGWEB", "TongWeb"], ["BES", "BES"], ["OTHER", "其他"]]} onChange={(value) => setProject({ ...project, middlewareType: value as InitializationProject["middlewareType"] })} />
-            <ChoiceField legend="数据库" value={project.databaseType} choices={[["DM", "达梦"], ["MYSQL", "MySQL"]]} onChange={(value) => setProject({ ...project, databaseType: value as InitializationProject["databaseType"] })} />
-            <div className="toggle-row full"><label><input type="checkbox" checked={project.redisEnabled} onChange={(event) => setProject({ ...project, redisEnabled: event.target.checked })} />使用 Redis</label><label><input type="checkbox" checked={project.interfaceEnabled} onChange={(event) => setProject({ ...project, interfaceEnabled: event.target.checked })} />使用接口包</label></div>
-          </section>
-        </>}
-
-        {!loading && step === 1 && <>
-          <div className="setup-title"><div><h1>应用配置</h1><p>读取当前实际生效的配置文件。</p></div></div>
-          <section className="setup-form-panel compact-form"><label className="field full"><span>application.yml 路径</span><div className="inline-field"><input value={configPath} onChange={(event) => setConfigPath(event.target.value)} placeholder="/app/hr3/config/application.yml" /><button className="primary-action" type="button" onClick={() => void detectConfig()} disabled={!configPath.trim() || saving}>{saving ? <LoaderCircle className="spin" size={16} /> : <Waypoints size={16} />}识别配置</button></div></label></section>
-          {detection && <section className="detection-grid">
-            <div className="detection-card detection-wide"><header><Database size={17} /><strong>数据库连接</strong></header>{matchingDatabases.map((item) => <label className="candidate-row" key={item.id}><input type="radio" name="database" checked={selectedDatabase === item.id} onChange={() => setSelectedDatabase(item.id)} /><span><strong>{item.database}</strong><small>{item.host}:{item.port}</small></span><em>{item.username}</em></label>)}</div>
-            {project.redisEnabled && detection.redis && <div className="detection-card"><header><Waypoints size={17} /><strong>Redis</strong></header><b>{detection.redis.host}:{detection.redis.port} / DB {detection.redis.database}</b><small>{detection.redis.passwordConfigured ? "密码已配置" : "无密码"}</small></div>}
-            <div className="detection-card"><header><FolderCheck size={17} /><strong>应用日志</strong></header><b>{detection.logDirectory || "未识别，下一步填写"}</b></div>
-          </section>}
-        </>}
-
-        {!loading && step === 2 && paths && <>
-          <div className="setup-title"><div><h1>目录验证</h1><p>验证工作台需要读写的实际目录。</p></div></div>
-          <section className="setup-form-panel path-form">
-            <PathField label="应用日志目录" value={paths.applicationLogDirectory ?? ""} onChange={(value) => setPaths({ ...paths, applicationLogDirectory: value })} full />
-            {project.middlewareType === "TOMCAT" && <PathField label="Tomcat 安装目录" value={paths.tomcatHome ?? ""} onChange={(value) => setPaths({ ...paths, tomcatHome: value })} full />}
-            <PathField label="前端部署目录（选填）" value={paths.frontendDirectory ?? ""} onChange={(value) => setPaths({ ...paths, frontendDirectory: value })} full />
-            <PathField label="文件上传目录" value={paths.uploadDirectory} onChange={(value) => setPaths({ ...paths, uploadDirectory: value })} />
-            <PathField label="数据库备份目录" value={paths.backupDirectory} onChange={(value) => setPaths({ ...paths, backupDirectory: value })} />
-            <PathField label="升级包目录" value={paths.packageDirectory} onChange={(value) => setPaths({ ...paths, packageDirectory: value })} />
-            <PathField label="WAR 注入目录" value={paths.injectionDirectory} onChange={(value) => setPaths({ ...paths, injectionDirectory: value })} />
-          </section>
-        </>}
-
-        {!loading && step === 3 && draft && <>
-          <div className="setup-title"><div><h1>安全设置</h1><p>验证当前连接并设置高级功能密码。</p></div></div>
-          <div className="security-layout">
-            <section className="verification-panel">
-              <header><ShieldCheck size={18} /><strong>启用前校验</strong></header>
-              <VerificationRow icon={<Database size={16} />} label="数据库" value={`${draft.applicationConfig.databaseHost}:${draft.applicationConfig.databasePort}`} />
-              {project.redisEnabled && <VerificationRow icon={<Waypoints size={16} />} label="Redis" value={`${draft.applicationConfig.redisHost}:${draft.applicationConfig.redisPort} / DB ${draft.applicationConfig.redisDatabase}`} />}
-              <VerificationRow icon={<FolderCheck size={16} />} label="应用日志" value={draft.applicationConfig.logDirectory ?? "未识别"} />
-              <VerificationRow icon={<FolderCheck size={16} />} label="工作目录" value="已验证读写权限" ready />
+      <header className="setup-header"><div><span>{settingsMode ? "设置中心" : "首次配置"}</span><strong>{isBinding ? "绑定应用" : isSummary ? "验证摘要" : current?.label}</strong></div>{view?.bindingVerified && <button className="secondary-action header-change" type="button" onClick={changeBinding}>更改绑定</button>}</header>
+      <div className="setup-main initialization-main">
+        {isBinding && <BindingPanel path={path} applicationName={applicationName} middleware={bindMiddleware} database={bindDatabase} interfaceEnabled={bindInterfaceEnabled} setPath={(value) => { bindingGeneration.current += 1; setPath(value); setDetection(null); setCandidateId(""); setView((previous) => previous ? { ...previous, bindingVerified: false } : previous); }} setApplicationName={setApplicationName} setMiddleware={setBindMiddleware} setDatabase={setBindDatabase} setInterfaceEnabled={setBindInterfaceEnabled} detection={detection} candidateId={candidateId} setCandidateId={setCandidateId} needsCandidate={needsCandidate} onBind={() => void bind()} onSelect={() => void selectCandidate()} loading={loading} />}
+        {!isBinding && <>
+          {detection && <DetectionSummary detection={detection} candidateId={candidateId} setCandidateId={setCandidateId} needsCandidate={false} onSelect={() => undefined} loading={loading} />}
+          <ModuleBar modules={modules} currentIndex={currentIndex} visited={visited} onOpen={openModule} />
+          {isSummary ? <SummaryPanel modules={modules} unavailable={unavailable} settingsMode={settingsMode} completion={completion} setCompletion={setCompletion} acceptUnavailable={completion.acceptUnavailable ?? false} setAcceptUnavailable={(value) => setCompletion((previous) => ({ ...previous, acceptUnavailable: value }))} onRetry={(index) => { setCurrentIndex(index); setError(null); }} /> : current && <>
+            <div className="setup-title module-title"><div><div className="eyebrow">模块 {currentIndex + 1} / {modules.length}</div><h1>{current.label}</h1><p>{current.message || "验证结果会保留在当前模块，成功后不会自动跳转。"}</p></div><StatusPill status={current.status} /></div>
+            <section className="module-panel">
+              <ModuleForm module={current} form={form} detection={detection} config={view?.applicationConfig} displayDatabase={displayDatabase} host={host} onPaths={updatePaths} onInterface={updateInterface} onBackup={updateBackup} onMiddleware={(value) => { setForm((previous) => ({ ...previous, middlewareType: value })); markDirty(); }} />
+              {current.status === "FAILED" && <div className="module-result failed" role="alert"><AlertCircle size={17} /><div><strong>验证失败</strong><span>{current.detail || current.message || "后端未通过此项检查"}</span></div></div>}
+              {current.status === "PASSED" && <div className="module-result passed" role="status"><Check size={17} /><div><strong>验证成功</strong><span>{current.detail || current.message || "当前模块可用"}</span></div></div>}
             </section>
-            <section className="setup-form-panel security-form">
-              <div className="security-form-title"><span><KeyRound size={17} /></span><strong>二级密码</strong></div>
-              <label className="field"><span>二级密码</span><input type="password" autoComplete="new-password" value={completion.secondaryPassword} onChange={(event) => setCompletion({ ...completion, secondaryPassword: event.target.value })} /></label>
-              <label className="field"><span>确认二级密码</span><input type="password" autoComplete="new-password" value={completion.secondaryPasswordConfirmation} onChange={(event) => setCompletion({ ...completion, secondaryPasswordConfirmation: event.target.value })} /></label>
-              <label className="field full"><span>安全问题</span><input value={completion.securityQuestion} onChange={(event) => setCompletion({ ...completion, securityQuestion: event.target.value })} /></label>
-              <label className="field full"><span>安全问题答案</span><input type="password" value={completion.securityAnswer} onChange={(event) => setCompletion({ ...completion, securityAnswer: event.target.value })} /></label>
-            </section>
-          </div>
+          </>}
         </>}
         {error && <div className="form-error setup-error" role="alert">{error}</div>}
       </div>
-      <footer className="setup-footer">
-        <button className="secondary-action" type="button" disabled={step === 0 || saving} onClick={() => setStep((value) => Math.max(0, value - 1))}>上一步</button>
-        {step === 0 && <button className="primary-action" type="button" disabled={!projectReady || saving} onClick={() => void saveProject()}>{saving ? "保存中" : "保存并继续"}</button>}
-        {step === 1 && <button className="primary-action" type="button" disabled={!configReady || saving} onClick={() => void continueFromConfig()}>下一步</button>}
-        {step === 2 && <button className="primary-action" type="button" disabled={saving} onClick={() => void validatePaths()}>{saving ? "验证中" : "验证目录"}</button>}
-        {step === 3 && <button className="primary-action" type="button" disabled={!completionReady || saving} onClick={() => void completeInitialization()}>{saving ? <><LoaderCircle className="spin" size={16} />正在验证</> : "验证并启用"}</button>}
+      <footer className="setup-footer initialization-footer">
+        {isBinding ? <span>application.yml 是唯一必填项</span> : <button className="secondary-action" type="button" onClick={() => setCurrentIndex((value) => Math.max(0, value - 1))} disabled={currentIndex <= 0 || loading}> <ChevronLeft size={16} />上一步</button>}
+        {!isBinding && !isSummary && <div className="footer-actions">{current?.status === "FAILED" ? <><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}重新验证</button><button className="primary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块，下一步</button></> : <><button className="secondary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块</button><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}开始验证</button><button className="primary-action" type="button" onClick={next} disabled={loading}>下一步<ChevronRight size={16} /></button></>}</div>}
+        {!isBinding && isSummary && <div className="footer-actions"><button className="secondary-action" type="button" onClick={() => setCurrentIndex(modules.length - 1)} disabled={loading}>返回最后模块</button><button className="primary-action" type="button" onClick={() => void complete()} disabled={loading || !allResolved}>{loading ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}{settingsMode ? "保存验证结果" : "完成初始化"}</button></div>}
       </footer>
     </section>
   </main>;
 }
 
-function VerificationRow({ icon, label, value, ready = false }: { icon: React.ReactNode; label: string; value: string; ready?: boolean }) {
-  return <div className="verification-row"><span>{icon}</span><div><small>{label}</small><strong>{value}</strong></div><em className={ready ? "is-ready" : ""}>{ready ? "已通过" : "待验证"}</em></div>;
+function BindingPanel({ path, applicationName, middleware, database, interfaceEnabled, setPath, setApplicationName, setMiddleware, setDatabase, setInterfaceEnabled, detection, candidateId, setCandidateId, needsCandidate, onBind, onSelect, loading }: { path: string; applicationName: string; middleware: "TOMCAT" | "TONGWEB" | "BES" | "OTHER"; database: "DM" | "MYSQL"; interfaceEnabled: boolean; setPath: (value: string) => void; setApplicationName: (value: string) => void; setMiddleware: (value: "TOMCAT" | "TONGWEB" | "BES" | "OTHER") => void; setDatabase: (value: "DM" | "MYSQL") => void; setInterfaceEnabled: (value: boolean) => void; detection: ApplicationDetection | null; candidateId: string; setCandidateId: (value: string) => void; needsCandidate: boolean; onBind: () => void; onSelect: () => void; loading: boolean }) {
+  return <div className="binding-layout"><div className="setup-title"><div><div className="eyebrow">第一步</div><h1>绑定应用</h1></div><LockKeyhole size={24} className="title-icon" /></div><section className="binding-panel"><label className="field full"><span>application.yml 路径 <b>必填</b></span><input aria-label="application.yml 路径" value={path} onChange={(event) => setPath(event.target.value)} placeholder="/app/hr/config/application.yml" /></label><label className="field"><span>应用名称 <em>可选</em></span><input value={applicationName} onChange={(event) => setApplicationName(event.target.value)} placeholder="HR应用" /></label><ChoiceField label="应用中间件" value={middleware} choices={[["TOMCAT", "Tomcat"], ["TONGWEB", "TongWeb"], ["BES", "BES"], ["OTHER", "其他"]]} onChange={setMiddleware} /><ChoiceField label="数据库类型" value={database} choices={[["DM", "达梦"], ["MYSQL", "MySQL"]]} onChange={setDatabase} /><label className="toggle-field binding-toggle"><input type="checkbox" checked={interfaceEnabled} onChange={(event) => setInterfaceEnabled(event.target.checked)} /><span>启用接口包升级</span></label><button className="primary-action bind-button" type="button" onClick={onBind} disabled={!path.trim() || loading}>{loading ? <LoaderCircle className="spin" size={16} /> : <Waypoints size={16} />}绑定应用</button></section>{detection && <DetectionSummary detection={detection} candidateId={candidateId} setCandidateId={setCandidateId} needsCandidate={needsCandidate} onSelect={onSelect} loading={loading} />}</div>;
 }
 
-function ChoiceField({ legend, value, choices, onChange }: { legend: string; value: string | null; choices: string[][]; onChange: (value: string) => void }) {
-  return <fieldset className="field full"><legend>{legend}</legend><div className="choice-row">{choices.map(([key, label]) => <button type="button" key={key} aria-pressed={value === key} onClick={() => onChange(key)}>{label}</button>)}</div></fieldset>;
+function DetectionSummary({ detection, candidateId, setCandidateId, needsCandidate, onSelect, loading }: { detection: ApplicationDetection; candidateId: string; setCandidateId: (value: string) => void; needsCandidate: boolean; onSelect: () => void; loading: boolean }) {
+  return <section className="binding-summary"><div className="summary-heading"><Database size={17} /><strong>检测摘要</strong></div><div className="summary-grid"><div><small>数据库配置</small><strong>{detection.databases.length} 个候选</strong></div><div><small>Redis</small><strong>{detection.redis ? `${detection.redis.host}:${detection.redis.port} / DB ${detection.redis.database}` : "未配置"}</strong></div><div><small>应用日志</small><strong>{detection.logDirectory || "未识别"}</strong></div></div>{needsCandidate && <div className="candidate-list"><div className="candidate-title">选择当前数据库</div>{detection.databases.map((candidate) => <label className="candidate-row" key={candidate.id}><input type="radio" name="database-candidate" checked={candidateId === candidate.id} onChange={() => setCandidateId(candidate.id)} /><span><strong>{candidate.type === "MYSQL" ? "MySQL" : candidate.type}</strong><small>{candidate.host}:{candidate.port} / {candidate.database}</small></span><em>{candidate.username}</em></label>)}<button className="primary-action" type="button" onClick={onSelect} disabled={!candidateId || loading}>绑定当前数据库</button></div>}</section>;
 }
 
-function PathField({ label, value, onChange, full = false }: { label: string; value: string; onChange: (value: string) => void; full?: boolean }) {
-  return <label className={`field ${full ? "full" : ""}`}><span>{label}</span><input value={value} onChange={(event) => onChange(event.target.value)} /></label>;
+function ModuleBar({ modules, currentIndex, visited, onOpen }: { modules: InitializationModule[]; currentIndex: number; visited: Set<number>; onOpen: (index: number) => void }) {
+  return <nav className="module-bar" aria-label="初始化模块">{modules.map((module, index) => <button type="button" key={module.key} className={`module-tab status-${module.status.toLowerCase()} ${index === currentIndex ? "is-current" : ""}`} disabled={!visited.has(index)} onClick={() => onOpen(index)}><span>{index + 1}</span><strong>{module.label}</strong><small>{statusLabel(module.status)}</small></button>)}</nav>;
+}
+
+function StatusPill({ status }: { status: InitializationModuleStatus }) {
+  return <span className={`status-pill status-${status.toLowerCase()}`}><i />{statusLabel(status)}</span>;
+}
+
+function ModuleForm({ module, form, detection, config, displayDatabase, host, onPaths, onInterface, onBackup, onMiddleware }: { module: InitializationModule; form: FormState; detection: ApplicationDetection | null; config?: InitializationView["applicationConfig"]; displayDatabase?: ApplicationDetection["databases"][number]; host: { hostname?: string; currentUser?: string } | null; onPaths: (patch: Partial<InitializationPaths>) => void; onInterface: (patch: Partial<InterfacePackageSettings>) => void; onBackup: (patch: Partial<DatabaseBackupVerification>) => void; onMiddleware: (value: FormState["middlewareType"]) => void }) {
+  const input = (label: string, value: string | number | null | undefined, onChange: (value: string) => void, extra = "") => <label className="field"><span>{label}</span><input className={extra} value={value ?? ""} onChange={(event) => onChange(event.target.value)} /></label>;
+  if (module.key === "DATABASE") return <ReadOnlyModule icon={<Database size={18} />} title="当前数据库配置" rows={displayDatabase ? [["类型", displayDatabase.type], ["地址", `${displayDatabase.host}:${displayDatabase.port}`], ["数据库", displayDatabase.database], ["用户", displayDatabase.username]] : config?.databaseHost ? [["类型", config.databaseType || "未知"], ["地址", `${config.databaseHost}:${config.databasePort ?? ""}`], ["数据库", config.databaseName || ""], ["用户", config.databaseUsername || ""]] : [["状态", "绑定后由后端读取"]]} />;
+  if (module.key === "REDIS") return <ReadOnlyModule icon={<Waypoints size={18} />} title="Redis 连接" rows={detection?.redis ? [["地址", `${detection.redis.host}:${detection.redis.port}`], ["逻辑库", String(detection.redis.database)], ["密码", detection.redis.passwordConfigured ? "已配置" : "未配置"]] : config?.redisHost ? [["地址", `${config.redisHost}:${config.redisPort ?? ""}`], ["逻辑库", String(config.redisDatabase ?? "")], ["密码", config.redisPasswordConfigured ? "已配置" : "未配置"]] : [["状态", "未配置"]]} />;
+  if (module.key === "TERMINAL") return <ReadOnlyModule icon={<Server size={18} />} title="终端环境" rows={[["主机", host?.hostname || "当前主机"], ["当前用户", host?.currentUser || "工作台启动用户"], ["验证方式", "后端终端验证"]]} />;
+  if (module.key === "MIDDLEWARE") return <div className="form-grid"><ChoiceField label="中间件类型" value={form.middlewareType} choices={[["TOMCAT", "Tomcat"], ["TONGWEB", "TongWeb"], ["BES", "BES"], ["OTHER", "其他"]]} onChange={onMiddleware} />{form.middlewareType === "TOMCAT" && input("Tomcat 安装目录", form.paths.tomcatHome, (value) => onPaths({ tomcatHome: value }))}</div>;
+  if (module.key === "FRONTEND") return <div className="form-grid">{input("前端部署目录", form.paths.frontendDirectory, (value) => onPaths({ frontendDirectory: value }))}</div>;
+  if (module.key === "WAR") return <ReadOnlyModule icon={<Folder size={18} />} title="WAR 升级前置条件" rows={[["中间件", form.middlewareType], ["Tomcat 目录", form.paths.tomcatHome || "先通过中间件模块验证"], ["状态", form.middlewareType === "TOMCAT" ? "等待中间件验证" : "当前类型不提供 Tomcat 升级"]]} />;
+  if (module.key === "INTERFACE") return <div className="form-grid"><label className="toggle-field wide"><input type="checkbox" checked={form.interfacePackage.enabled} onChange={(event) => onInterface({ enabled: event.target.checked })} /><span>启用接口包</span></label>{input("接口 JAR 路径", form.interfacePackage.jarPath, (value) => onInterface({ jarPath: value, startCommand: form.interfacePackage.startCommand || `java -jar ${value}` }))}{input("接口 application.yml", form.interfacePackage.configPath, (value) => onInterface({ configPath: value }))}{input("启动命令", form.interfacePackage.startCommand, (value) => onInterface({ startCommand: value }), "wide")}{input("端口", form.interfacePackage.port ?? "", (value) => onInterface({ port: value ? Number(value) : null }))}{input("健康检查地址", form.interfacePackage.healthUrl, (value) => onInterface({ healthUrl: value }))}</div>;
+  if (module.key === "BACKUP") return <div className="form-grid">{input("数据库服务器", form.backup.host, (value) => onBackup({ host: value }))}{input("SSH 端口", form.backup.sshPort, (value) => onBackup({ sshPort: Number(value) || 22 }))}{input("SSH 用户名", form.backup.username, (value) => onBackup({ username: value }))}{input("SSH 密码", form.backup.password, (value) => onBackup({ password: value }))}{input("DM 安装目录", form.backup.installationDirectory, (value) => onBackup({ installationDirectory: value }), "wide")}{input("远程备份目录", form.backup.remoteDirectory, (value) => onBackup({ remoteDirectory: value }))}{input("本地备份目录", form.backup.localDirectory, (value) => onBackup({ localDirectory: value }))}<div className="field-note wide">dexp / dimp 路径留空时由服务器自动解析。</div></div>;
+  if (module.key === "LOGS") return <div className="form-grid">{input("应用日志目录", form.paths.applicationLogDirectory, (value) => onPaths({ applicationLogDirectory: value }))}</div>;
+  if (module.key === "FILES") return <div className="form-grid">{input("文件上传目录", form.paths.uploadDirectory, (value) => onPaths({ uploadDirectory: value }))}</div>;
+  if (module.key === "INJECTION") return <div className="form-grid">{input("WAR 注入目录", form.paths.injectionDirectory, (value) => onPaths({ injectionDirectory: value }))}</div>;
+  return <div className="form-grid">{input("文件上传目录", form.paths.uploadDirectory, (value) => onPaths({ uploadDirectory: value }))}{input("数据库备份目录", form.paths.backupDirectory, (value) => onPaths({ backupDirectory: value }))}{input("升级包目录", form.paths.packageDirectory, (value) => onPaths({ packageDirectory: value }))}{input("WAR 注入目录", form.paths.injectionDirectory, (value) => onPaths({ injectionDirectory: value }))}</div>;
+}
+
+function ChoiceField({ label, value, choices, onChange }: { label: string; value: string; choices: Array<[string, string]>; onChange: (value: any) => void }) {
+  return <fieldset className="choice-field"><legend>{label}</legend><div className="choice-row">{choices.map(([key, text]) => <button type="button" key={key} aria-pressed={value === key} onClick={() => onChange(key)}>{text}</button>)}</div></fieldset>;
+}
+
+function ReadOnlyModule({ icon, title, rows }: { icon: ReactNode; title: string; rows: Array<[string, string]> }) {
+  return <div className="readonly-module"><header>{icon}<strong>{title}</strong><span>只读</span></header><dl>{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl></div>;
+}
+
+function SummaryPanel({ modules, unavailable, settingsMode, completion, setCompletion, acceptUnavailable, setAcceptUnavailable, onRetry }: { modules: InitializationModule[]; unavailable: InitializationModule[]; settingsMode: boolean; completion: InitializationCompletion; setCompletion: (value: InitializationCompletion) => void; acceptUnavailable: boolean; setAcceptUnavailable: (value: boolean) => void; onRetry: (index: number) => void }) {
+  return <div className="summary-panel"><div className="setup-title"><div><div className="eyebrow">最后一步</div><h1>验证摘要</h1><p>确认失败或跳过的功能暂不可用后完成。</p></div><CircleHelp size={24} className="title-icon" /></div><div className="summary-status-list">{modules.map((module, index) => <div className="summary-status-row" key={module.key}><StatusPill status={module.status} /><div><strong>{module.label}</strong><span>{module.message || statusLabel(module.status)}</span></div>{(module.status === "FAILED" || module.status === "SKIPPED") && <button className="text-action" type="button" onClick={() => onRetry(index)}>重试</button>}</div>)}</div>{!settingsMode && <div className="security-fields"><div className="security-fields-title"><LockKeyhole size={17} />安全设置</div><label className="field"><span>二级密码</span><input type="password" value={completion.secondaryPassword} onChange={(event) => setCompletion({ ...completion, secondaryPassword: event.target.value })} /></label><label className="field"><span>确认二级密码</span><input type="password" value={completion.secondaryPasswordConfirmation} onChange={(event) => setCompletion({ ...completion, secondaryPasswordConfirmation: event.target.value })} /></label><label className="field"><span>安全问题</span><input value={completion.securityQuestion} onChange={(event) => setCompletion({ ...completion, securityQuestion: event.target.value })} /></label><label className="field"><span>安全问题答案</span><input value={completion.securityAnswer} onChange={(event) => setCompletion({ ...completion, securityAnswer: event.target.value })} /></label></div>}{unavailable.length > 0 && <label className="confirm-unavailable"><input type="checkbox" checked={acceptUnavailable} onChange={(event) => setAcceptUnavailable(event.target.checked)} />我确认上述失败/跳过功能当前不可用，仍然完成保存</label>}</div>;
 }

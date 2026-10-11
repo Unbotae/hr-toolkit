@@ -1,7 +1,8 @@
 import { Activity, AlertCircle, Cable, CheckCircle2, FileClock, KeyRound, LoaderCircle, RotateCcw, Save, Settings2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type ConfigurationDriftView, type DatabaseBackupVerification, type DatabaseBackupView,
-  type InterfacePackageSettings, type PlatformSettingsView } from "../api/client";
+  type InitializationView, type InterfacePackageSettings, type PlatformSettingsView } from "../api/client";
+import { InitializationPage } from "./InitializationPage";
 import { SettingsCorePanel } from "./SettingsCorePanel";
 import { SettingsRetentionPanel } from "./SettingsRetentionPanel";
 import { SettingsThresholdPanel } from "./SettingsThresholdPanel";
@@ -19,6 +20,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const [section, setSection] = useState<"core" | "thresholds" | "retention" | "backup" | "interface">("core");
   const [platform, setPlatform] = useState<PlatformSettingsView | null>(null);
   const [drift, setDrift] = useState<ConfigurationDriftView | null>(null);
+  const [initialization, setInitialization] = useState<InitializationView | null>(null);
   const [interfaceForm, setInterfaceForm] = useState<InterfacePackageSettings>({ enabled: false, jarPath: "", configPath: "",
     startCommand: "nohup java -Dfile.encoding=UTF-8 -Dspring.config.location=/path/application.yml -Xms1024M -Xmx4096M -jar /path/longshine-api.jar > nohup.out 2>&1 &",
     port: null, healthUrl: "" });
@@ -27,9 +29,9 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null); const [notice, setNotice] = useState<string | null>(null);
   const load = async () => { setLoading(true); setError(null); try {
-    const [result, packages, platformSettings, configuration] = await Promise.all([
-      api.databaseBackup(), api.packageUpgrade(), api.platformSettings(), api.configurationDrift(),
-    ]); setView(result); setPlatform(platformSettings); setDrift(configuration); setForm({ host: result.settings.host,
+    const [result, packages, platformSettings, configuration, initializationView] = await Promise.all([
+      api.databaseBackup(), api.packageUpgrade(), api.platformSettings(), api.configurationDrift(), api.initializationDraft(),
+    ]); setView(result); setPlatform(platformSettings); setDrift(configuration); setInitialization(initializationView); setForm({ host: result.settings.host,
       sshPort: result.settings.sshPort || 22, username: result.settings.username || "dmdba", password: "",
       dexpPath: result.settings.dexpPath, dimpPath: result.settings.dexpPath.replace(/dexp$/, "dimp"),
       remoteDirectory: result.settings.remoteDirectory, localDirectory: result.settings.localDirectory });
@@ -89,8 +91,10 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
       <div className="settings-content">
       {error && <div className="settings-message is-error" role="alert"><AlertCircle size={14} />{error}</div>}
       {notice && <div className="settings-message is-success"><CheckCircle2 size={14} />{notice}</div>}
-      {section === "core" && <SettingsCorePanel view={drift} loading={loading} saving={saving}
-        onCheck={checkConfiguration} onRevalidate={revalidateConfiguration} />}
+      {section === "core" && (initialization ? <InitializationPage mode="settings" initialView={initialization}
+        csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}
+        onCompleted={() => { void load(); onCapabilitiesChanged(); }} /> : <SettingsCorePanel view={drift} loading={loading} saving={saving}
+        onCheck={checkConfiguration} onRevalidate={revalidateConfiguration} />)}
       {section === "thresholds" && <SettingsThresholdPanel value={platform?.thresholds ?? null} saving={saving}
         onChange={(thresholds) => setPlatform((current) => current ? { ...current, thresholds } : current)} onSave={saveThresholds} />}
       {section === "retention" && <SettingsRetentionPanel value={platform?.retention ?? null} saving={saving}

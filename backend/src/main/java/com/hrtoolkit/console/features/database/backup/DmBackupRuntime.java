@@ -12,13 +12,20 @@ public interface DmBackupRuntime {
     interface LineListener { void onLine(String line); }
 
     final class VerificationRequest {
-        private final String host, username, password, dexpPath, dimpPath, remoteDirectory;
+        private final String host, username, password, installationDirectory, dexpPath, dimpPath, remoteDirectory;
         private final int port;
         private final Path privateKeyPath, localDirectory;
 
         public VerificationRequest(String host, int port, String username, String password, String dexpPath,
                                    String dimpPath, String remoteDirectory, Path privateKeyPath, Path localDirectory) {
+            this(host, port, username, password, null, dexpPath, dimpPath, remoteDirectory, privateKeyPath, localDirectory);
+        }
+
+        public VerificationRequest(String host, int port, String username, String password, String installationDirectory,
+                                   String dexpPath, String dimpPath, String remoteDirectory, Path privateKeyPath,
+                                   Path localDirectory) {
             this.host = host; this.port = port; this.username = username; this.password = password;
+            this.installationDirectory = installationDirectory;
             this.dexpPath = dexpPath; this.dimpPath = dimpPath; this.remoteDirectory = remoteDirectory;
             this.privateKeyPath = privateKeyPath; this.localDirectory = localDirectory;
         }
@@ -26,6 +33,7 @@ public interface DmBackupRuntime {
         public int getPort() { return port; }
         public String getUsername() { return username; }
         public String getPassword() { return password; }
+        public String getInstallationDirectory() { return installationDirectory; }
         public String getDexpPath() { return dexpPath; }
         public String getDimpPath() { return dimpPath; }
         public String getRemoteDirectory() { return remoteDirectory; }
@@ -34,12 +42,18 @@ public interface DmBackupRuntime {
     }
 
     final class Verification {
-        private final String serverIdentity, dexpVersion;
+        private final String serverIdentity, dexpVersion, dexpPath, dimpPath;
         public Verification(String serverIdentity, String dexpVersion) {
+            this(serverIdentity, dexpVersion, null, null);
+        }
+        public Verification(String serverIdentity, String dexpVersion, String dexpPath, String dimpPath) {
             this.serverIdentity = serverIdentity; this.dexpVersion = dexpVersion;
+            this.dexpPath = dexpPath; this.dimpPath = dimpPath;
         }
         public String getServerIdentity() { return serverIdentity; }
         public String getDexpVersion() { return dexpVersion; }
+        public String getDexpPath() { return dexpPath; }
+        public String getDimpPath() { return dimpPath; }
     }
 
     final class BackupCommand {

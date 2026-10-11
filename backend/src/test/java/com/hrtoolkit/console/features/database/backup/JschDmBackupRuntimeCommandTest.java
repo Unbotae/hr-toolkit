@@ -13,4 +13,16 @@ class JschDmBackupRuntimeCommandTest {
         assertThat(command).contains("LD_LIBRARY_PATH='/app/dmdba/dmdbms/bin'");
         assertThat(command).endsWith("'/app/dmdba/dmdbms/bin/dexp' HELP");
     }
+
+    @Test
+    void buildsAProbeThatUsesTheDiscoveredNativeExecutables() {
+        String command = JschDmBackupRuntime.verificationCommand(
+                "/opt/dmdbms/bin/dexp", "/opt/dmdbms/bin/dimp", "/remote/backups");
+
+        assertThat(command).contains("test -x '/opt/dmdbms/bin/dexp'")
+                .contains("test -x '/opt/dmdbms/bin/dimp'")
+                .contains("'/opt/dmdbms/bin/dexp' HELP")
+                .contains("'/opt/dmdbms/bin/dimp' HELP")
+                .contains("mkdir -p '/remote/backups'");
+    }
 }
