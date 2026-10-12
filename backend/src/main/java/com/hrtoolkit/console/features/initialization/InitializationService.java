@@ -106,6 +106,11 @@ public final class InitializationService {
                     passModule(key, "Redis 连接已验证");
                     break;
                 case LOGS:
+                    if (request != null && request.getPaths() != null
+                            && notBlank(request.getPaths().getApplicationLogDirectory())) {
+                        draft.setLogDirectory(Paths.get(request.getPaths().getApplicationLogDirectory())
+                                .toAbsolutePath().normalize().toString());
+                    }
                     verifyReadableDirectory(draft.getLogDirectory(), "应用日志目录");
                     passModule(key, "应用日志目录可读取");
                     break;

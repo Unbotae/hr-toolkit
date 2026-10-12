@@ -454,7 +454,7 @@ export type FileSearch = {
   root: string; query: string; recursive: boolean; truncated: boolean;
   results: FileSearchResult[]; errors: string[];
 };
-export type FilePreview = { path: string; name: string; sizeBytes: number; encoding: string; content: string };
+export type FilePreview = { path: string; fileName: string; sizeBytes: number; encoding: string; content: string };
 export type FileUpload = {
   id: string; fileName: string; targetPath: string; totalBytes: number; uploadedBytes: number;
   state: "UPLOADING" | "COMPLETED" | "CANCELED"; message: string;

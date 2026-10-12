@@ -71,4 +71,17 @@ class LinuxMiddlewareRuntimeTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void passesTheBoundApplicationConfigToTomcatScripts() {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().setApplicationConfigPath("/opt/hr3/config/application.yml");
+        ProcessBuilder builder = new ProcessBuilder("sh", "-c", "true");
+        builder.environment().put("CATALINA_OPTS", "-Xmx256m");
+
+        LinuxMiddlewareRuntime.applyExternalApplicationConfig(builder, config);
+
+        assertThat(builder.environment().get("CATALINA_OPTS"))
+                .isEqualTo("-Xmx256m -Dspring.config.location=/opt/hr3/config/application.yml");
+    }
 }

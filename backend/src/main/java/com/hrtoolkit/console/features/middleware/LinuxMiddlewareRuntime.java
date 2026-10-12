@@ -52,7 +52,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         long logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
         if ("STOP".equals(action) || "RESTART".equals(action)) {
             listener.onStage("TOMCAT", "RUNNING", "正在停止 Tomcat");
-            runScript(home.resolve("bin").resolve("shutdown.sh"), home, listener);
+            runScript(home.resolve("bin").resolve("shutdown.sh"), home, config, listener);
             awaitTomcat(config, false, STOP_TIMEOUT_MILLIS, catalina, logOffset, listener);
             listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 已停止");
             if ("STOP".equals(action)) return;
@@ -61,7 +61,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         listener.onStage("APPLICATION", "WAITING", "等待 HR 应用响应");
         listener.onStage("FRONTEND", "WAITING", "等待前端资源就绪");
         logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
-        runScript(home.resolve("bin").resolve("startup.sh"), home, listener);
+        runScript(home.resolve("bin").resolve("startup.sh"), home, config, listener);
         awaitTomcat(config, true, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
         listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 进程和端口已就绪");
         awaitApplication(config, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
@@ -83,10 +83,12 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         }
     }
 
-    private static void runScript(Path script, Path home, OperationListener listener) throws Exception {
+    private static void runScript(Path script, Path home, ToolkitConfig config, OperationListener listener) throws Exception {
         if (!Files.isRegularFile(script)) throw new IllegalArgumentException("未找到脚本：" + script);
         if (!Files.isExecutable(script)) throw new IllegalArgumentException("脚本不可执行：" + script);
-        Process process = new ProcessBuilder(script.toString()).directory(home.toFile()).redirectErrorStream(true).start();
+        ProcessBuilder builder = new ProcessBuilder(script.toString()).directory(home.toFile()).redirectErrorStream(true);
+        applyExternalApplicationConfig(builder, config);
+        Process process = builder.start();
         String output = readLimited(process.getInputStream(), 128 * 1024);
         if (!process.waitFor(30, TimeUnit.SECONDS)) {
             process.destroy();
@@ -94,6 +96,19 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         }
         if (!output.trim().isEmpty()) listener.onLog(output.trim());
         if (process.exitValue() != 0) throw new IllegalStateException("Tomcat 脚本退出码 " + process.exitValue());
+    }
+
+    static void applyExternalApplicationConfig(ProcessBuilder builder, ToolkitConfig config) {
+        if (builder == null || config == null || config.getInitialization() == null) return;
+        String applicationConfig = config.getInitialization().getApplicationConfigPath();
+        if (blank(applicationConfig)) return;
+        String option = "-Dspring.config.location=" + applicationConfig.trim();
+        String existing = builder.environment().get("CATALINA_OPTS");
+        if (existing == null || existing.trim().isEmpty()) {
+            builder.environment().put("CATALINA_OPTS", option);
+        } else if (!existing.contains("-Dspring.config.location=")) {
+            builder.environment().put("CATALINA_OPTS", existing + " " + option);
+        }
     }
 
     private void awaitTomcat(ToolkitConfig config, boolean running, long timeout, Path log, long offset,

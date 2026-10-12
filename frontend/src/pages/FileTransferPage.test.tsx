@@ -21,7 +21,7 @@ describe("FileTransferPage", () => {
   it("browses folders and previews a readable text file", async () => {
     vi.spyOn(api, "browseFiles").mockResolvedValue(directory);
     vi.spyOn(api, "previewFile").mockResolvedValue({ path: "/app/hr3/application.yml",
-      name: "application.yml", sizeBytes: 1280, encoding: "UTF-8", content: "spring:\n  profiles: prod" });
+      fileName: "application.yml", sizeBytes: 1280, encoding: "UTF-8", content: "spring:\n  profiles: prod" });
     const user = userEvent.setup();
     render(<FileTransferPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window-a" />);
 

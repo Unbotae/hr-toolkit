@@ -186,8 +186,8 @@ export function FileTransferPage({ csrfToken, unlocked = false, unlockToken = ""
       </aside>}
     </div>
 
-    {preview && <div className="file-drawer-backdrop" onMouseDown={() => setPreview(null)}><aside className="file-preview" role="dialog" aria-modal="true" aria-label={`预览 ${preview.name}`} onMouseDown={(event) => event.stopPropagation()}>
-      <header><div><FileText size={17} /><span><strong>{preview.name}</strong><small>{sizeText(preview.sizeBytes)} · {preview.encoding}</small></span></div><button type="button" aria-label="关闭预览" onClick={() => setPreview(null)}><X size={17} /></button></header>
+    {preview && <div className="file-drawer-backdrop" onMouseDown={() => setPreview(null)}><aside className="file-preview" role="dialog" aria-modal="true" aria-label={`预览 ${preview.fileName}`} onMouseDown={(event) => event.stopPropagation()}>
+      <header><div><FileText size={17} /><span><strong>{preview.fileName}</strong><small>{sizeText(preview.sizeBytes)} · {preview.encoding}</small></span></div><button type="button" aria-label="关闭预览" onClick={() => setPreview(null)}><X size={17} /></button></header>
       <pre>{preview.content}</pre>
     </aside></div>}
 

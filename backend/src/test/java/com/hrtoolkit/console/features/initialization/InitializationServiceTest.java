@@ -247,4 +247,36 @@ class InitializationServiceTest {
         assertThat(done.getModules()).anyMatch(module -> "DATABASE".equals(module.getKey()) && "PASSED".equals(module.getStatus()));
         assertThat(done.getModules()).anyMatch(module -> "WAR".equals(module.getKey()) && "SKIPPED".equals(module.getStatus()));
     }
+
+    @Test
+    void moduleLogVerificationUsesThePathSubmittedByTheCurrentStep() throws Exception {
+        Path configPath = temporaryDirectory.resolve("hr-toolkit.yml");
+        YamlConfigStore store = new YamlConfigStore(configPath);
+        ToolkitConfig config = ToolkitConfig.defaults();
+        store.save(config);
+        Path work = temporaryDirectory.resolve("work");
+        Files.createDirectories(work);
+        InitializationService service = new InitializationService(config, store, work,
+                new ApplicationConfigDetector(), new InitializationDependencyVerifier() {
+                    @Override public void verifyDatabase(ToolkitConfig.Database database) { }
+                    @Override public void verifyRedis(ToolkitConfig.Redis redis) { }
+                }, new SecretHasher());
+
+        Path application = temporaryDirectory.resolve("application.yml");
+        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n" +
+                "spring.datasource.username: HR\n").getBytes(StandardCharsets.UTF_8));
+        service.bindApplication("HR", "OTHER", "DM", false, application);
+        Path logs = temporaryDirectory.resolve("manual-log-path");
+        Files.createDirectories(logs);
+        InitializationModuleRequest request = new InitializationModuleRequest();
+        InitializationPaths paths = InitializationPaths.defaults(work);
+        paths.setApplicationLogDirectory(logs.toString());
+        request.setPaths(paths);
+
+        InitializationView result = service.verifyModule("LOGS", request);
+
+        assertThat(result.getModules()).anyMatch(module -> "LOGS".equals(module.getKey())
+                && "PASSED".equals(module.getStatus()));
+        assertThat(store.load().getInitialization().getLogDirectory()).isEqualTo(logs.toString());
+    }
 }

@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 public final class PtyTerminalProcessFactory implements TerminalProcessFactory {
     private final Path workingDirectory;
@@ -38,7 +39,11 @@ public final class PtyTerminalProcessFactory implements TerminalProcessFactory {
             @Override public OutputStream input() { return process.getOutputStream(); }
             @Override public void resize(int valueColumns, int valueRows) { process.setWinSize(new WinSize(valueColumns, valueRows)); }
             @Override public boolean isAlive() { return process.isAlive(); }
-            @Override public void close() { process.destroy(); }
+            @Override public void close() {
+                process.destroy();
+                try { process.waitFor(1, TimeUnit.SECONDS); }
+                catch (Exception ignored) { }
+            }
         };
     }
 }
