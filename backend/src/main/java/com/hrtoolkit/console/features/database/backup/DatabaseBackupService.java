@@ -130,11 +130,30 @@ public final class DatabaseBackupService implements AutoCloseable {
             target.setRemoteDirectory(input.getRemoteDirectory().trim());
             target.setLocalDirectory(local.toString()); target.setPrivateKeyPath(keyFile.toString());
             target.setVerified(true); target.setVerifiedAt(clock.get().toString());
+            markBackupModule("PASSED", "数据库服务器 SSH 与备份目录已验证", null);
             configStore.save(config);
             recordSettings("验证数据库备份环境", "SUCCEEDED", "SSH、dexp 和备份目录验证通过", executorName);
             return view();
         } catch (Exception exception) {
+            markBackupModule("FAILED", "数据库备份环境验证失败", message(exception));
             throw new IllegalArgumentException("数据库备份环境验证失败：" + message(exception), exception);
+        }
+    }
+
+    /**
+     * Settings revalidation must be reflected in the initialization capability
+     * gate. Otherwise a successful backup verification remains blocked by the
+     * earlier initialization-time SKIPPED state.
+     */
+    private void markBackupModule(String status, String message, String detail) {
+        if (!config.getInitialization().getModules().containsKey("BACKUP")) return;
+        config.getInitialization().getModules().put("BACKUP",
+                new ToolkitConfig.ModuleState(status, message, detail, clock.get().toString()));
+        try {
+            configStore.save(config);
+        } catch (IOException ignored) {
+            // The caller still reports the actual verification result; the
+            // normal success path persists the complete configuration below.
         }
     }
 

@@ -25,4 +25,14 @@ class JschDmBackupRuntimeCommandTest {
                 .contains("'/opt/dmdbms/bin/dimp' HELP")
                 .contains("mkdir -p '/remote/backups'");
     }
+
+    @Test
+    void recognizesACompletedExportThatReturnsWarnings() {
+        assertThat(JschDmBackupRuntime.exportCompletedWithWarnings(
+                "terminate export success with 2194 warnings")).isTrue();
+        assertThat(JschDmBackupRuntime.exportCompletedWithWarnings(
+                "successfully exported NO.1 SCHEMA : GD")).isTrue();
+        assertThat(JschDmBackupRuntime.exportCompletedWithWarnings(
+                "export failed: connection refused")).isFalse();
+    }
 }

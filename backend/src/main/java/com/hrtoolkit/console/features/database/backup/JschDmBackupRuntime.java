@@ -78,14 +78,17 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
                     + shell(remoteDirectory) + "; " + withToolEnvironment(command.getConnection().getDexpPath(), command.getCommand()) + " 2>&1";
             ExecResult result = exec(session, run, listener);
             long remoteSize = remoteSize(session, command.getRemoteDmp());
-            if (result.exitCode == 0 && remoteSize > 0L) {
+            boolean completed = result.exitCode == 0
+                    || remoteSize > 0L && exportCompletedWithWarnings(result.output);
+            int normalizedExitCode = completed ? 0 : result.exitCode;
+            if (completed && remoteSize > 0L) {
                 Files.createDirectories(localTarget.getParent());
                 ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
                 try { sftp.connect(CONNECT_TIMEOUT); sftp.get(command.getRemoteDmp(), localTarget.toString()); }
                 finally { sftp.disconnect(); }
             }
             removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
-            return new RunResult(result.exitCode, remoteSize);
+            return new RunResult(normalizedExitCode, remoteSize);
         } finally { session.disconnect(); }
     }
 
@@ -168,6 +171,12 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
                 + "; mkdir -p " + shell(remoteDirectory) + "; test -w " + shell(remoteDirectory)
                 + "; uname -srm; " + withToolEnvironment(dexpPath, shell(dexpPath) + " HELP >/dev/null 2>&1")
                 + "; " + withToolEnvironment(dimpPath, shell(dimpPath) + " HELP >/dev/null 2>&1");
+    }
+
+    static boolean exportCompletedWithWarnings(String output) {
+        String value = output == null ? "" : output.toLowerCase(java.util.Locale.ROOT);
+        return value.contains("terminate export success with")
+                || value.contains("successfully exported no.");
     }
     private static String[] discoverNativeTools(Session session, String installationDirectory) throws Exception {
         if (blank(installationDirectory)) throw new IllegalArgumentException("DM 安装目录不能为空");

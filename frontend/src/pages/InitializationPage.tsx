@@ -47,7 +47,7 @@ type FormState = {
 function createForm(detection: ApplicationDetection | null, draft: InitializationView | null = null): FormState {
   const db = detection?.databases?.[0];
   const logDirectory = detection?.logDirectory ?? draft?.applicationConfig.logDirectory ?? "";
-  const savedPaths = draft?.paths ?? {};
+  const savedPaths: Partial<InitializationPaths> = draft?.paths ?? {};
   return {
     paths: { ...emptyPaths, ...savedPaths, applicationLogDirectory: logDirectory, uploadDirectory: savedPaths.uploadDirectory ?? emptyPaths.uploadDirectory, backupDirectory: savedPaths.backupDirectory ?? emptyPaths.backupDirectory, packageDirectory: savedPaths.packageDirectory ?? emptyPaths.packageDirectory, injectionDirectory: savedPaths.injectionDirectory ?? emptyPaths.injectionDirectory },
     middlewareType: draft?.project?.middlewareType ?? "OTHER",

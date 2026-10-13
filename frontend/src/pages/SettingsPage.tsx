@@ -116,7 +116,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
             <label><span>dexp 路径</span><input value={form.dexpPath} onChange={(e) => update("dexpPath", e.target.value)} placeholder="/home/dmdba/dmdbms/bin/dexp" /></label>
             <label><span>dimp 路径</span><input value={form.dimpPath} onChange={(e) => update("dimpPath", e.target.value)} placeholder="/home/dmdba/dmdbms/bin/dimp" /></label>
             <label><span>数据库服务器临时目录</span><input value={form.remoteDirectory} onChange={(e) => update("remoteDirectory", e.target.value)} placeholder="/home/dmdba/hr-toolkit-backup" /></label>
-            <label><span>应用服务器保存目录</span><input value={form.localDirectory} onChange={(e) => update("localDirectory", e.target.value)} placeholder="/home/hr-toolkit/backups" /></label>
+            <label><span>应用服务器数据库备份保存路径</span><input value={form.localDirectory} onChange={(e) => update("localDirectory", e.target.value)} placeholder="/home/hr-toolkit/backups" /></label>
           </div>
           <footer><span>{view?.settings.verifiedAt ? `上次验证 ${new Date(view.settings.verifiedAt).toLocaleString()}` : ""}</span>
             <button className="button button--primary" disabled={saving} type="submit">{saving ? <LoaderCircle size={15} className="is-spinning" /> : <Save size={15} />}{saving ? "正在验证" : "验证并保存"}</button></footer>

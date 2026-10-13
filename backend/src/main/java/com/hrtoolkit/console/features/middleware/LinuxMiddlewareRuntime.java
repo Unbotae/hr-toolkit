@@ -19,11 +19,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.DirectoryStream;
 import java.util.concurrent.TimeUnit;
 
 public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     private static final int CONNECT_TIMEOUT_MILLIS = 3000;
     private static final long TOMCAT_TIMEOUT_MILLIS = 120000L;
+    // HR cold starts can spend several minutes deploying the WAR and opening the first datasource.
+    private static final long APPLICATION_TIMEOUT_MILLIS = 900000L;
     private static final long STOP_TIMEOUT_MILLIS = 60000L;
     private final RuntimeComponentProbe componentProbe;
 
@@ -61,10 +64,11 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         listener.onStage("APPLICATION", "WAITING", "等待 HR 应用响应");
         listener.onStage("FRONTEND", "WAITING", "等待前端资源就绪");
         logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
+        long startupStartedAt = System.currentTimeMillis();
         runScript(home.resolve("bin").resolve("startup.sh"), home, config, listener);
         awaitTomcat(config, true, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
         listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 进程和端口已就绪");
-        awaitApplication(config, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
+        awaitApplication(config, APPLICATION_TIMEOUT_MILLIS, home, catalina, logOffset, startupStartedAt, listener);
         listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
         verifyFrontend(config, listener);
     }
@@ -124,14 +128,22 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         throw new IllegalStateException(running ? "Tomcat 启动超时" : "Tomcat 停止超时");
     }
 
-    private void awaitApplication(ToolkitConfig config, long timeout, Path log, long offset,
-                                  OperationListener listener) throws Exception {
+    private void awaitApplication(ToolkitConfig config, long timeout, Path home, Path log, long offset,
+                                   long startupStartedAt, OperationListener listener) throws Exception {
         Integer port = tomcatStatus(config).getPort();
         if (port == null) throw new IllegalStateException("无法识别 Tomcat HTTP 端口");
         long deadline = System.currentTimeMillis() + timeout;
         long cursor = offset;
         while (System.currentTimeMillis() < deadline) {
             cursor = emitLog(log, cursor, listener);
+            if (!tomcatProcessAlive(home)) {
+                Path crashLog = latestJvmCrashLog(home, startupStartedAt);
+                if (crashLog != null) {
+                    listener.onLog("Tomcat JVM 崩溃日志：" + crashLog + "\n" + readTail(crashLog, 32 * 1024));
+                    throw new IllegalStateException("Tomcat JVM 进程已退出，检测到崩溃日志：" + crashLog.getFileName());
+                }
+                throw new IllegalStateException("Tomcat 进程已退出，HR 应用未启动");
+            }
             if (applicationReady(port)) return;
             Thread.sleep(1500L);
         }
@@ -176,16 +188,88 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
             connection.setReadTimeout(CONNECT_TIMEOUT_MILLIS);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestMethod("POST");
+            String origin = "http://127.0.0.1:" + port;
+            connection.setRequestProperty("Referer", origin + "/longshine/login.html");
+            connection.setRequestProperty("Accept", "text/plain, */*");
             connection.setDoOutput(true);
             connection.setFixedLengthStreamingMode(0);
             connection.getOutputStream().close();
             if (connection.getResponseCode() != 200) return false;
-            return "hcm".equalsIgnoreCase(readLimited(connection.getInputStream(), 64).trim());
+            String body = readLimited(connection.getInputStream(), 512).trim();
+            if (body.isEmpty()) return false;
+            String contentType = connection.getHeaderField("Content-Type");
+            return contentType == null || !contentType.toLowerCase(java.util.Locale.ROOT).contains("text/html");
         } catch (Exception ignored) {
             return false;
         } finally {
             if (connection != null) connection.disconnect();
         }
+    }
+
+    static boolean isTomcatCommandLine(String commandLine, Path home) {
+        if (commandLine == null || home == null) return false;
+        String normalized = commandLine.replace('\0', ' ');
+        String root = home.toAbsolutePath().normalize().toString();
+        return normalized.contains("org.apache.catalina.startup.Bootstrap")
+                && (normalized.contains("-Dcatalina.base=" + root)
+                || normalized.contains("-Dcatalina.home=" + root));
+    }
+
+    private static boolean tomcatProcessAlive(Path home) {
+        Path proc = Paths.get("/proc");
+        if (!Files.isDirectory(proc)) return true;
+        boolean sawProcessEntry = false;
+        boolean readProcessEntry = false;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(proc)) {
+            for (Path entry : entries) {
+                String name = entry.getFileName().toString();
+                if (!isNumeric(name)) continue;
+                sawProcessEntry = true;
+                try {
+                    String commandLine = new String(Files.readAllBytes(entry.resolve("cmdline")), StandardCharsets.UTF_8);
+                    readProcessEntry = true;
+                    if (isTomcatCommandLine(commandLine, home)) return true;
+                } catch (IOException ignored) { }
+            }
+        } catch (IOException ignored) { }
+        // hidepid and per-user proc policies can hide another account's cmdline. In that case
+        // let the HTTP probe decide instead of reporting a false JVM crash immediately.
+        if (sawProcessEntry && !readProcessEntry) return true;
+        return false;
+    }
+
+    private static Path latestJvmCrashLog(Path home, long startedAt) {
+        Path latest = null;
+        long latestModified = 0L;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(home, "hs_err_pid*.log")) {
+            for (Path entry : entries) {
+                if (!Files.isRegularFile(entry)) continue;
+                long modified = Files.getLastModifiedTime(entry).toMillis();
+                if (modified >= startedAt - 1000L && modified >= latestModified) {
+                    latest = entry;
+                    latestModified = modified;
+                }
+            }
+        } catch (IOException ignored) { }
+        return latest;
+    }
+
+    private static String readTail(Path file, int limit) {
+        try {
+            byte[] bytes = Files.readAllBytes(file);
+            int start = Math.max(0, bytes.length - limit);
+            return new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8);
+        } catch (IOException exception) {
+            return "无法读取崩溃日志：" + exception.getMessage();
+        }
+    }
+
+    private static boolean isNumeric(String value) {
+        if (value == null || value.isEmpty()) return false;
+        for (int index = 0; index < value.length(); index++) {
+            if (!Character.isDigit(value.charAt(index))) return false;
+        }
+        return true;
     }
 
     private static long emitLog(Path file, long offset, OperationListener listener) {

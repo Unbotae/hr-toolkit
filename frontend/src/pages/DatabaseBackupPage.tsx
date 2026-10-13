@@ -70,7 +70,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
               <label><span>数据库密码</span><input type="password" autoComplete="new-password" value={manual.databasePassword} onChange={(e)=>setManual({...manual,databasePassword:e.target.value})} placeholder="留空使用应用配置"/></label>
               <label><span>备份模式</span><input value={manual.schema} onChange={(e)=>setManual({...manual,schema:e.target.value})}/></label>
               <label><span>DMP 文件名</span><input value={manual.fileName} onChange={(e)=>setManual({...manual,fileName:e.target.value})} placeholder="留空自动命名"/></label>
-              <label className="backup-wide"><span>应用服务器保存目录</span><input value={manual.localDirectory} onChange={(e)=>setManual({...manual,localDirectory:e.target.value})}/></label>
+              <label className="backup-wide"><span>应用服务器数据库备份保存路径</span><input value={manual.localDirectory} onChange={(e)=>setManual({...manual,localDirectory:e.target.value})}/></label>
               <label className="backup-wide"><span>数据库服务器临时目录</span><input value={manual.remoteDirectory} onChange={(e)=>setManual({...manual,remoteDirectory:e.target.value})}/></label>
               <label className="backup-wide"><span>FILE_VERSION</span><input value={manual.fileVersion} onChange={(e)=>setManual({...manual,fileVersion:e.target.value})} placeholder="留空使用当前版本"/></label>
             </div>

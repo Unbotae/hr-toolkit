@@ -73,6 +73,23 @@ class DatabaseBackupServiceTest {
     }
 
     @Test
+    void reEnablesTheBackupModuleAfterSettingsVerification() throws Exception {
+        ToolkitConfig config = configured();
+        config.getInitialization().getModules().put("BACKUP",
+                new ToolkitConfig.ModuleState("SKIPPED", "已跳过此模块", "该模块不会启用相关功能", "before"));
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit-module.yml"));
+        store.save(config);
+        DatabaseBackupService service = service(config, store, new FakeRuntime(), Runnable::run);
+
+        service.verify(new DatabaseBackupService.VerificationInput(
+                "10.0.0.8", 22, "dmdba", "server-secret", "/dm/bin/dexp", "/dm/bin/dimp",
+                "/home/dmdba/hr-toolkit", temporaryDirectory.resolve("backups").toString()), "admin");
+
+        assertThat(config.getInitialization().getModules().get("BACKUP").getStatus()).isEqualTo("PASSED");
+        assertThat(store.load().getInitialization().getModules().get("BACKUP").getStatus()).isEqualTo("PASSED");
+    }
+
+    @Test
     void exposesVerificationBeforeInitializationIsComplete() throws Exception {
         ToolkitConfig config = configured();
         config.setInitializationState("UNINITIALIZED");

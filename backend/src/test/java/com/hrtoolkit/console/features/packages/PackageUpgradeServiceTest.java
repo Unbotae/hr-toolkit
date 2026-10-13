@@ -46,6 +46,73 @@ class PackageUpgradeServiceTest {
     }
 
     @Test
+    void keepsTheNewPackageAndUpgradeBaselineAsDifferentRollbackArtifacts() throws Exception {
+        Path frontend = temporaryDirectory.resolve("webapp-artifacts"); Files.createDirectories(frontend);
+        Files.write(frontend.resolve("index.html"), "old".getBytes(StandardCharsets.UTF_8));
+        PackageUpgradeService service = service(frontend);
+        Path zip = zip("index.html", "new");
+        PackageUpgradeView.Upload upload = service.beginUpload("FRONTEND", "webapp.zip", Files.size(zip));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(zip));
+        service.completeUpload(upload.getId());
+
+        PackageUpgradeView result = service.start("FRONTEND", false, "admin");
+
+        assertThat(result.getRecords()).filteredOn(record -> "FRONTEND".equals(record.getKind()))
+                .hasSize(2)
+                .extracting(PackageUpgradeView.Record::getPackagePath)
+                .doesNotHaveDuplicates();
+        PackageUpgradeView.Record baseline = result.getRecords().stream()
+                .filter(record -> "BASELINE".equals(record.getOperation())).findFirst().get();
+        PackageUpgradeView rolledBack = service.rollback(baseline.getId(), "admin");
+        assertThat(rolledBack.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(new String(Files.readAllBytes(frontend.resolve("index.html")), StandardCharsets.UTF_8))
+                .isEqualTo("old");
+    }
+
+    @Test
+    void removesUnreferencedWarBackupWhenAnUpgradeFailsAfterBackup() throws Exception {
+        Path tomcat = temporaryDirectory.resolve("tomcat-failed-upgrade");
+        Path webapps = Files.createDirectories(tomcat.resolve("webapps"));
+        Files.write(webapps.resolve("longshine.war"), "current".getBytes(StandardCharsets.UTF_8));
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("webapp-failed-upgrade"));
+        Path work = temporaryDirectory.resolve("work-failed-upgrade");
+        Path versions = Files.createDirectories(work.resolve("package-upgrade/versions/war"));
+        Path orphan = versions.resolve("war_old.war.bak");
+        Files.write(orphan, "orphan".getBytes(StandardCharsets.UTF_8));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("records-failed-upgrade")));
+        PackageUpgradeService service = new PackageUpgradeService(config, work,
+                new FailingTomcatMiddleware(), new FakeInterface(), records, Runnable::run, Instant::now);
+        Path war = zip("WEB-INF/web.xml", "<web-app/>\n");
+        PackageUpgradeView.Upload upload = service.beginUpload("WAR", "longshine.war", Files.size(war));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(war));
+        service.completeUpload(upload.getId());
+
+        PackageUpgradeView result = service.start("WAR", false, "admin");
+
+        assertThat(result.getActiveJob().getStatus()).isEqualTo("FAILED");
+        assertThat(orphan).doesNotExist();
+        PackageUpgradeView.Record baseline = result.getRecords().stream()
+                .filter(record -> "BASELINE".equals(record.getOperation())).findFirst().get();
+        assertThat(java.nio.file.Paths.get(baseline.getPackagePath())).isRegularFile();
+        try (java.util.stream.Stream<Path> files = Files.list(versions)) {
+            assertThat(files.count()).isEqualTo(1L);
+        }
+        assertThat(result.getActiveJob().getStages()).filteredOn(stage -> "BACKUP".equals(stage.getKey()))
+                .singleElement().satisfies(stage -> assertThat(stage.getStatus()).isEqualTo("SUCCEEDED"));
+        assertThat(result.getActiveJob().getStages()).filteredOn(stage -> "STOP".equals(stage.getKey()))
+                .singleElement().satisfies(stage -> assertThat(stage.getStatus()).isEqualTo("FAILED"));
+        assertThat(result.getActiveJob().getLog()).contains("备份当前版本", "停止现有进程", "stop failed");
+    }
+
+    @Test
     void acceptsAndDeploysTheHrFrontendEntryNameCaseInsensitively() throws Exception {
         Path frontend = temporaryDirectory.resolve("case-webapp"); Files.createDirectories(frontend);
         Files.write(frontend.resolve("Login.html"), "old".getBytes(StandardCharsets.UTF_8));
@@ -214,8 +281,14 @@ class PackageUpgradeServiceTest {
             return output.toByteArray();
         }
     }
-    private static final class FakeMiddleware implements MiddlewareRuntime {
+    private static class FakeMiddleware implements MiddlewareRuntime {
         public TomcatStatus tomcatStatus(ToolkitConfig config){return new TomcatStatus("RUNNING",8080,"appuser",null);}public RedisStatus redisStatus(ToolkitConfig.Redis config){return new RedisStatus("RUNNING",null);}public void operateTomcat(ToolkitConfig config,String action,OperationListener listener){listener.onStage("TOMCAT","SUCCEEDED",action);}public void flushRedis(ToolkitConfig.Redis config){}
+    }
+    private static final class FailingTomcatMiddleware extends FakeMiddleware {
+        @Override public void operateTomcat(ToolkitConfig config,String action,OperationListener listener){
+            if ("STOP".equals(action)) throw new IllegalStateException("stop failed");
+            super.operateTomcat(config, action, listener);
+        }
     }
     private static final class FakeInterface implements InterfacePackageRuntime {public Status status(ToolkitConfig.InterfacePackage config){return new Status(true,true,true,"ok");}public void stop(ToolkitConfig.InterfacePackage config,LineListener listener){}public void start(ToolkitConfig.InterfacePackage config,Path workingDirectory,LineListener listener){}}
 }
