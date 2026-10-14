@@ -10,6 +10,8 @@ import com.hrtoolkit.console.features.notifications.NotificationService;
 import com.hrtoolkit.console.features.notifications.ResourceAlertThresholds;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -194,6 +196,102 @@ class CapabilityServiceTest {
         assertThat(service.decision(CapabilityKey.DB_TERMINAL).getReasonCode()).isEqualTo("CONFIG_DRIFT_DETECTED");
         assertThat(service.decision(CapabilityKey.REDIS_FLUSHDB).isAvailable()).isTrue();
         assertThat(service.decision(CapabilityKey.LOGS_READ).isAvailable()).isTrue();
+    }
+
+    @Test
+    void pendingUnrelatedSettingsKeepVerifiedLogReadingButGateEveryRiskCapability() throws Exception {
+        ToolkitConfig config = pendingLogsConfig();
+        config.getInitialization().getModules().put("WORKSPACE", new ToolkitConfig.ModuleState("UNVERIFIED", null, null, null));
+        CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"));
+
+        assertThat(service.decision(CapabilityKey.LOGS_READ).isAvailable()).isTrue();
+        assertThat(service.decision(CapabilityKey.HOST_READ).isAvailable()).isTrue();
+        assertThat(service.decision(CapabilityKey.METRICS_READ).isAvailable()).isTrue();
+        assertThat(service.decision(CapabilityKey.SETTINGS_WRITE).isAvailable()).isTrue();
+        for (CapabilityKey key : CapabilityKey.values()) {
+            if (key == CapabilityKey.HOST_READ || key == CapabilityKey.METRICS_READ
+                    || key == CapabilityKey.LOGS_READ || key == CapabilityKey.SETTINGS_WRITE) continue;
+            CapabilityDecision decision = service.decision(key);
+            assertThat(decision.isAvailable()).as(key.name()).isFalse();
+            assertThat(decision.getReasonCode()).as(key.name()).isEqualTo("CONFIGURATION_CONFIRMATION_REQUIRED");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"UNVERIFIED", "FAILED", "SKIPPED", "MISSING", "NULL"})
+    void pendingSettingsDoNotBypassLogModuleVerification(String status) throws Exception {
+        ToolkitConfig config = pendingLogsConfig();
+        config.getInitialization().getModules().put("WORKSPACE", new ToolkitConfig.ModuleState("PASSED", null, null, null));
+        config.getInitialization().getModules().remove("LOGS");
+        if (!"MISSING".equals(status)) config.getInitialization().getModules().put("LOGS",
+                new ToolkitConfig.ModuleState("NULL".equals(status) ? null : status, null, null, null));
+
+        CapabilityDecision decision = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"))
+                .decision(CapabilityKey.LOGS_READ);
+
+        assertThat(decision.isAvailable()).isFalse();
+        assertThat(decision.getReasonCode()).isEqualTo("MODULE_NOT_VERIFIED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "file"})
+    void pendingSettingsDoNotBypassCurrentLogDirectoryAvailability(String changed) throws Exception {
+        ToolkitConfig config = pendingLogsConfig();
+        Path logs = java.nio.file.Paths.get(config.getInitialization().getLogDirectory());
+        CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"));
+        Files.delete(logs);
+        if ("file".equals(changed)) Files.write(logs, new byte[]{1});
+
+        CapabilityDecision decision = service.decision(CapabilityKey.LOGS_READ);
+
+        assertThat(decision.isAvailable()).isFalse();
+        assertThat(decision.getReasonCode()).isEqualTo("LOG_DIRECTORY_UNAVAILABLE");
+    }
+
+    @Test
+    void pendingSettingsStillBlockLogSpecificDriftAndAllowReadingWhenItRecovers() throws Exception {
+        ToolkitConfig config = pendingLogsConfig();
+        Path logs = java.nio.file.Paths.get(config.getInitialization().getLogDirectory());
+        Path replacement = Files.createDirectory(temporaryDirectory.resolve("replacement-logs"));
+        Path application = temporaryDirectory.resolve("log-drift-application.yml");
+        writeLogSource(application, logs);
+        config.getInitialization().setApplicationConfigPath(application.toString());
+        config.getInitialization().setLogSourcePath("logging.file.path");
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml"));
+        NotificationService notifications = new NotificationService(new JsonNotificationRepository(
+                temporaryDirectory.resolve("log-notifications.json")), ResourceAlertThresholds.defaults(), Instant::now);
+        try (ConfigurationDriftService drift = new ConfigurationDriftService(config, store, new ApplicationConfigDetector(),
+                new NoOpVerifier(), notifications, Instant::now)) {
+            CapabilityService service = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"), drift);
+            drift.checkNow();
+            assertThat(drift.isAffected("LOGS")).isFalse();
+            assertThat(service.decision(CapabilityKey.LOGS_READ).isAvailable()).isTrue();
+
+            writeLogSource(application, replacement);
+            drift.checkNow();
+            CapabilityDecision changed = service.decision(CapabilityKey.LOGS_READ);
+            assertThat(changed.isAvailable()).isFalse();
+            assertThat(changed.getReasonCode()).isEqualTo("CONFIG_DRIFT_DETECTED");
+
+            writeLogSource(application, logs);
+            drift.checkNow();
+            assertThat(service.decision(CapabilityKey.LOGS_READ).isAvailable()).isTrue();
+            assertThat(service.decision(CapabilityKey.LOGS_CLEANUP_APP).getReasonCode())
+                    .isEqualTo("CONFIGURATION_CONFIRMATION_REQUIRED");
+        }
+    }
+
+    private ToolkitConfig pendingLogsConfig() throws Exception {
+        ToolkitConfig config = readyConfig();
+        config.getInitialization().setRevalidationPending(true);
+        config.getInitialization().setLogDirectory(Files.createDirectory(temporaryDirectory.resolve("pending-logs")).toString());
+        config.getInitialization().getModules().put("LOGS", new ToolkitConfig.ModuleState("PASSED", null, null, null));
+        return config;
+    }
+
+    private static void writeLogSource(Path application, Path logs) throws Exception {
+        new com.fasterxml.jackson.databind.ObjectMapper(new com.fasterxml.jackson.dataformat.yaml.YAMLFactory())
+                .writeValue(application.toFile(), java.util.Collections.singletonMap("logging.file.path", logs.toString()));
     }
 
     private ToolkitConfig readyConfig() {

@@ -5,6 +5,7 @@ import java.util.Map;
 
 public class ToolkitConfig {
     private int version = 1;
+    private String instanceId;
     private Login login = new Login();
     private String initializationState = "UNINITIALIZED";
     private int sessionIdleMinutes = 30;
@@ -15,9 +16,13 @@ public class ToolkitConfig {
     private Retention retention = new Retention();
 
     public static ToolkitConfig defaults() {
-        return new ToolkitConfig();
+        ToolkitConfig config = new ToolkitConfig();
+        config.setInstanceId(java.util.UUID.randomUUID().toString());
+        return config;
     }
 
+    public String getInstanceId() { return instanceId; }
+    public void setInstanceId(String instanceId) { this.instanceId = instanceId; }
     public int getVersion() { return version; }
     public void setVersion(int version) { this.version = version; }
     public Login getLogin() { return login; }
@@ -76,6 +81,7 @@ public class ToolkitConfig {
         private boolean redisVerified;
         private String verifiedAt;
         private boolean bindingVerified;
+        private boolean revalidationPending;
         private Map<String, ModuleState> modules = new LinkedHashMap<String, ModuleState>();
 
         public String getApplicationName() { return applicationName; }
@@ -116,6 +122,8 @@ public class ToolkitConfig {
         public void setVerifiedAt(String verifiedAt) { this.verifiedAt = verifiedAt; }
         public boolean isBindingVerified() { return bindingVerified; }
         public void setBindingVerified(boolean bindingVerified) { this.bindingVerified = bindingVerified; }
+        public boolean isRevalidationPending() { return revalidationPending; }
+        public void setRevalidationPending(boolean value) { this.revalidationPending = value; }
         public Map<String, ModuleState> getModules() { return modules; }
         public void setModules(Map<String, ModuleState> modules) {
             this.modules = modules == null ? new LinkedHashMap<String, ModuleState>() : modules;
@@ -197,6 +205,7 @@ public class ToolkitConfig {
 
     public static class Paths {
         private String tomcatHome;
+        private int tomcatStartupTimeoutSeconds = 900;
         private String frontendDirectory;
         private String uploadDirectory;
         private String backupDirectory;
@@ -208,6 +217,8 @@ public class ToolkitConfig {
 
         public String getTomcatHome() { return tomcatHome; }
         public void setTomcatHome(String tomcatHome) { this.tomcatHome = tomcatHome; }
+        public int getTomcatStartupTimeoutSeconds() { return tomcatStartupTimeoutSeconds; }
+        public void setTomcatStartupTimeoutSeconds(int value) { this.tomcatStartupTimeoutSeconds = value; }
         public String getFrontendDirectory() { return frontendDirectory; }
         public void setFrontendDirectory(String frontendDirectory) { this.frontendDirectory = frontendDirectory; }
         public String getUploadDirectory() { return uploadDirectory; }
@@ -254,6 +265,7 @@ public class ToolkitConfig {
         private String startCommand;
         private Integer port;
         private String healthUrl;
+        private int startupTimeoutSeconds = 600;
         private boolean verified;
 
         public String getJarPath() { return jarPath; }
@@ -266,6 +278,8 @@ public class ToolkitConfig {
         public void setPort(Integer port) { this.port = port; }
         public String getHealthUrl() { return healthUrl; }
         public void setHealthUrl(String healthUrl) { this.healthUrl = healthUrl; }
+        public int getStartupTimeoutSeconds() { return startupTimeoutSeconds; }
+        public void setStartupTimeoutSeconds(int value) { this.startupTimeoutSeconds = value; }
         public boolean isVerified() { return verified; }
         public void setVerified(boolean verified) { this.verified = verified; }
     }

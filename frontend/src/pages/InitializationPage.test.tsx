@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InitializationPage } from "./InitializationPage";
@@ -43,6 +43,10 @@ const detection = {
     { id: "mysql-1", type: "MYSQL", host: "10.0.0.3", port: 3306, database: "HR", username: "hr", passwordConfigured: true, sourcePath: "spring.datasource.hikari" },
   ],
 };
+
+function passedView() {
+  return view({ statuses: Object.fromEntries(moduleKeys.map((key) => [key, "PASSED"])) });
+}
 
 describe("InitializationPage", () => {
   afterEach(() => vi.restoreAllMocks());
@@ -123,6 +127,123 @@ describe("InitializationPage", () => {
     await waitFor(() => expect(onCompleted).toHaveBeenCalledOnce());
   });
 
+  it("embeds settings without a second full-screen rail and opens any module directly", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<InitializationPage csrfToken="csrf" mode="settings" initialView={view()} />);
+    expect(container.querySelector(".initialization-page--embedded")).not.toBeNull();
+    expect(container.querySelector("main")).toBeNull();
+    expect(container.querySelector(".setup-rail")).toBeNull();
+    const middleware = screen.getByRole("button", { name: "5 中间件 未验证" });
+    expect(middleware).toBeEnabled();
+    await user.click(middleware);
+    expect(screen.getByLabelText("Tomcat 安装目录")).toHaveValue("/app/tomcat");
+  });
+
+  it("keeps dirty settings across other module responses until each edit is verified", async () => {
+    const fetchMock = vi.spyOn(window, "fetch").mockImplementation(() => jsonResponse(passedView()));
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
+    fireEvent.change(screen.getByLabelText("文件上传目录"), { target: { value: "/edited/uploads" } });
+    await user.click(screen.getByRole("button", { name: /^4 应用日志/ }));
+    fireEvent.change(screen.getByLabelText("应用日志目录"), { target: { value: "/edited/logs" } });
+    await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(await screen.findByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^4 应用日志 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.getByRole("button", { name: "保存验证结果" })).toBeDisabled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/complete"))).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: /^1 工作目录/ }));
+    expect(screen.getByLabelText("文件上传目录")).toHaveValue("/edited/uploads");
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(await screen.findByRole("button", { name: /^1 工作目录 已通过$/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^4 应用日志 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^4 应用日志/ }));
+    expect(screen.getByLabelText("应用日志目录")).toHaveValue("/edited/logs");
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(await screen.findByRole("button", { name: /^4 应用日志 已通过$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.getByRole("button", { name: "保存验证结果" })).toBeEnabled();
+    const requests = fetchMock.mock.calls.map(([, options]) => JSON.parse(String(options?.body)));
+    expect(requests[1]).toMatchObject({ paths: { uploadDirectory: "/edited/uploads" } });
+    expect(requests[2]).toMatchObject({ paths: { applicationLogDirectory: "/edited/logs" } });
+  });
+
+  it.each(["verify", "skip"] as const)("does not let an in-flight %s resolve newer edits in that module", async (action) => {
+    let resolve!: (response: Response) => void;
+    const fetchMock = vi.spyOn(window, "fetch")
+      .mockReturnValueOnce(new Promise<Response>((done) => { resolve = done; }))
+      .mockImplementation(() => jsonResponse(passedView()));
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
+    fireEvent.change(screen.getByLabelText("文件上传目录"), { target: { value: "/submitted/uploads" } });
+    await user.click(screen.getByRole("button", { name: action === "verify" ? "开始验证" : "跳过该模块" }));
+    fireEvent.change(screen.getByLabelText("文件上传目录"), { target: { value: "/newer/uploads" } });
+    const response = passedView();
+    if (action === "skip") response.modules[0].status = "SKIPPED";
+    await act(async () => { resolve(await jsonResponse(response)); });
+    expect(screen.getByRole("heading", { name: "工作目录" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
+    expect(screen.getByLabelText("文件上传目录")).toHaveValue("/newer/uploads");
+    await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(await screen.findByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.getByRole("button", { name: "保存验证结果" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /^1 工作目录/ }));
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(await screen.findByRole("button", { name: /^1 工作目录 已通过$/ })).toBeEnabled();
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({ paths: { uploadDirectory: "/newer/uploads" } });
+  });
+
+  it("preserves edits made in another module while verification is in flight", async () => {
+    let resolve!: (response: Response) => void;
+    vi.spyOn(window, "fetch").mockReturnValueOnce(new Promise<Response>((done) => { resolve = done; }));
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    await user.click(screen.getByRole("button", { name: /^4 应用日志/ }));
+    fireEvent.change(screen.getByLabelText("应用日志目录"), { target: { value: "/newer/logs" } });
+    await act(async () => { resolve(await jsonResponse(passedView())); });
+    expect(screen.getByRole("button", { name: /^1 工作目录 已通过$/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^4 应用日志 未验证$/ })).toBeEnabled();
+    expect(screen.getByLabelText("应用日志目录")).toHaveValue("/newer/logs");
+  });
+
+  it("keeps dirty values and their gate when the parent refreshes the server view", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
+    fireEvent.change(screen.getByLabelText("文件上传目录"), { target: { value: "/edited/uploads" } });
+    rerender(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
+    expect(screen.getByLabelText("文件上传目录")).toHaveValue("/edited/uploads");
+    expect(screen.getByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.getByRole("button", { name: "保存验证结果" })).toBeDisabled();
+  });
+
+  it("keeps another module dirty when skipping and accepts a current failed validation as failed", async () => {
+    const fetchMock = vi.spyOn(window, "fetch").mockImplementation((url) => jsonResponse(view({ statuses: {
+      ...Object.fromEntries(moduleKeys.map((key) => [key, "PASSED"])),
+      ...(String(url).includes("/skip") ? { DATABASE: "SKIPPED" } : { WORKSPACE: "FAILED" }),
+    } })));
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
+    fireEvent.change(screen.getByLabelText("文件上传目录"), { target: { value: "/bad/uploads" } });
+    await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
+    await user.click(screen.getByRole("button", { name: "跳过该模块" }));
+    expect(await screen.findByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^1 工作目录/ }));
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(await screen.findByRole("button", { name: /^1 工作目录 验证失败$/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "重新验证" })).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("loads the real draft, restores bound DB/Redis and backend directories", async () => {
     const fetchMock = vi.spyOn(window, "fetch").mockImplementation((url) => String(url).includes("/draft") ? jsonResponse(view()) : jsonResponse({ hostname: "hr3", currentUser: "appuser" }));
     const user = userEvent.setup();
@@ -155,8 +276,11 @@ describe("InitializationPage", () => {
     for (let index = 0; index < 4; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByRole("heading", { name: "中间件" })).toBeInTheDocument();
     expect(screen.getByLabelText("Tomcat 安装目录")).toHaveValue("/app/tomcat");
+    expect(screen.getByLabelText("应用启动等待（秒）")).toHaveValue(900);
+    await user.clear(screen.getByLabelText("应用启动等待（秒）"));
+    await user.type(screen.getByLabelText("应用启动等待（秒）"), "1800");
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ middlewareType: "TOMCAT", paths: { tomcatHome: "/app/tomcat" } });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ middlewareType: "TOMCAT", paths: { tomcatHome: "/app/tomcat", tomcatStartupTimeoutSeconds: 1800 } });
     await user.type(screen.getByLabelText("Tomcat 安装目录"), "2");
     await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByRole("alert")).toHaveTextContent("请先验证");

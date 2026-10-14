@@ -18,6 +18,45 @@ class LogCenterServiceTest {
     Path temporaryDirectory;
 
     @Test
+    void doesNotSplitUtf8CharactersBetweenIncrementalChunks() throws Exception {
+        Path root=Files.createDirectories(temporaryDirectory.resolve("unicode-chunks"));
+        Path file=root.resolve("longshine.error.log");
+        StringBuilder text=new StringBuilder("AB");
+        for(int n=0;n<200000;n++) text.append("中文");
+        text.append('\n');
+        Files.write(file,text.toString().getBytes(StandardCharsets.UTF_8));
+        LogCenterService service=service(root,null);
+        String id=service.sources().get(0).getId();
+        StringBuilder actual=new StringBuilder();
+        long offset=0;
+        while(offset<Files.size(file)) {
+            LogChunk chunk=service.read(id,offset);
+            assertThat(chunk.getEndOffset()).isGreaterThan(offset);
+            actual.append(chunk.getContent()); offset=chunk.getEndOffset();
+        }
+        assertThat(actual.toString().equals(text.toString())).as("UTF-8 chunk reconstruction must match the original text").isTrue();
+    }
+
+    @Test
+    void detectsALargerRotatedFileIndependentlyForEachReader() throws Exception {
+        Path root=Files.createDirectories(temporaryDirectory.resolve("rotation"));
+        Path file=root.resolve("longshine.error.log");
+        Files.write(file,"old\n".getBytes(StandardCharsets.UTF_8));
+        LogCenterService service=service(root,null);
+        String id=service.sources().get(0).getId();
+        LogChunk first=service.read(id,0);
+        org.junit.jupiter.api.Assumptions.assumeTrue(first.getFileKey()!=null,
+                "This filesystem does not expose file identity; verify inode rotation in the Linux lab");
+        Files.move(file,root.resolve("old.log"));
+        Files.write(file,"new line 1\nnew line 2\n".getBytes(StandardCharsets.UTF_8));
+        LogChunk rotated=service.read(id,first.getEndOffset(),first.getFileKey());
+        assertThat(rotated.isReset()).isTrue();
+        assertThat(rotated.getContent()).startsWith("new line 1");
+        assertThat(service.read(id,first.getEndOffset(),first.getFileKey()).isReset()).isTrue();
+        assertThat(service.read(id,rotated.getEndOffset(),rotated.getFileKey()).isReset()).isFalse();
+    }
+
+    @Test
     void discoversCurrentApplicationLogsAndTomcatLogWithoutArchivedDuplicates() throws Exception {
         Path logRoot = Files.createDirectories(temporaryDirectory.resolve("log_path"));
         Path error = Files.createDirectories(logRoot.resolve("error"));

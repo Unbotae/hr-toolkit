@@ -53,12 +53,13 @@ public final class InitializationService {
                                                             Path path) throws IOException {
         InitializationProject project = new InitializationProject(applicationName, middlewareType,
                 databaseType, true, interfaceEnabled);
-        saveProject(project);
+        validateProject(project);
         ApplicationConfigDetection detection = detector.detect(path);
         List<ApplicationConfigDetection.DatabaseCandidate> candidates = matchingCandidates(detection, databaseType);
         if (candidates.isEmpty()) {
             throw new IllegalArgumentException("配置中未识别到所选数据库连接");
         }
+        saveProject(project);
         ToolkitConfig.Initialization draft = config.getInitialization();
         draft.setApplicationConfigPath(path.toAbsolutePath().normalize().toString());
         draft.setApplicationConfigFingerprint(detection.getConfigFingerprint());
@@ -70,7 +71,7 @@ public final class InitializationService {
         if (detection.getRedis() != null) saveRedis(detection.getRedis());
         else draft.setRedis(new ToolkitConfig.Redis());
         resetModules();
-        config.setInitializationState("DRAFT");
+        markInitialDraft();
         store.save(config);
         if (candidates.size() == 1) draft.setBindingVerified(true);
         store.save(config);
@@ -89,6 +90,9 @@ public final class InitializationService {
         InitializationModuleKey key = moduleKey(rawKey);
         ToolkitConfig.Initialization draft = config.getInitialization();
         if (!draft.isBindingVerified()) throw new IllegalArgumentException("请先绑定 application.yml");
+        if ("READY".equals(config.getInitializationState()) && moduleInputChanged(key, request)) {
+            draft.setRevalidationPending(true);
+        }
         try {
             switch (key) {
                 case WORKSPACE:
@@ -112,6 +116,7 @@ public final class InitializationService {
                                 .toAbsolutePath().normalize().toString());
                     }
                     verifyReadableDirectory(draft.getLogDirectory(), "应用日志目录");
+                    updateVerifiedLogSource(draft);
                     passModule(key, "应用日志目录可读取");
                     break;
                 case MIDDLEWARE:
@@ -143,7 +148,11 @@ public final class InitializationService {
                     passModule(key, "WAR 注入目录和配置文件已验证");
                     break;
                 case FILES:
-                    verifyWritable(draft.getPaths().getUploadDirectory(), "文件传输目录");
+                    String uploadDirectory = request != null && request.getPaths() != null
+                            && request.getPaths().getUploadDirectory() != null
+                            ? request.getPaths().getUploadDirectory() : draft.getPaths().getUploadDirectory();
+                    verifyWritable(uploadDirectory, "文件传输目录");
+                    draft.getPaths().setUploadDirectory(Paths.get(uploadDirectory).toAbsolutePath().normalize().toString());
                     passModule(key, "文件传输目录已验证");
                     break;
                 case TERMINAL:
@@ -155,7 +164,7 @@ public final class InitializationService {
                 default:
                     throw new IllegalArgumentException("未知初始化模块");
             }
-        } catch (RuntimeException exception) {
+        } catch (IOException | RuntimeException exception) {
             failModule(key, safeMessage(exception));
         }
         store.save(config);
@@ -164,6 +173,7 @@ public final class InitializationService {
 
     public synchronized InitializationView completeModules(InitializationCompletion completion,
                                                             boolean acceptUnavailable) throws IOException {
+        if ("READY".equals(config.getInitializationState())) throw new IllegalArgumentException("初始化已完成，请通过设置确认验证结果");
         ToolkitConfig.Initialization draft = config.getInitialization();
         if (!draft.isBindingVerified()) throw new IllegalArgumentException("请先绑定 application.yml");
         for (InitializationModuleKey key : InitializationModuleKey.values()) {
@@ -177,7 +187,9 @@ public final class InitializationService {
             throw new IllegalArgumentException("仍有未启用模块，请确认后继续");
         }
         validateCompletion(completion);
+        verifyBindingUnchanged();
         saveSecurity(completion);
+        draft.setRevalidationPending(false);
         config.setInitializationState("READY");
         draft.setVerifiedAt(Instant.now().toString());
         store.save(config);
@@ -206,9 +218,20 @@ public final class InitializationService {
                 .anyMatch(state -> "FAILED".equals(state.getStatus()) || "SKIPPED".equals(state.getStatus()))) {
             throw new IllegalArgumentException("仍有未启用模块，请确认后继续");
         }
+        verifyBindingUnchanged();
+        boolean pending = draft.isRevalidationPending();
+        String verifiedAt = draft.getVerifiedAt();
+        String state = config.getInitializationState();
+        draft.setRevalidationPending(false);
         draft.setVerifiedAt(Instant.now().toString());
         config.setInitializationState("READY");
-        store.save(config);
+        try { store.save(config); }
+        catch (IOException exception) {
+            draft.setRevalidationPending(pending);
+            draft.setVerifiedAt(verifiedAt);
+            config.setInitializationState(state);
+            throw exception;
+        }
         return toView();
     }
 
@@ -221,7 +244,7 @@ public final class InitializationService {
         draft.setRedisEnabled(project.isRedisEnabled());
         draft.setInterfaceEnabled(project.isInterfaceEnabled());
         clearVerification();
-        config.setInitializationState("DRAFT");
+        markInitialDraft();
         store.save(config);
         return toView();
     }
@@ -260,7 +283,7 @@ public final class InitializationService {
             draft.setRedis(new ToolkitConfig.Redis());
         }
         clearVerification();
-        config.setInitializationState("DRAFT");
+        markInitialDraft();
         store.save(config);
         return detection;
     }
@@ -289,6 +312,10 @@ public final class InitializationService {
         if (paths == null) {
             throw new IllegalArgumentException("目录配置不能为空");
         }
+        if (paths.getTomcatStartupTimeoutSeconds() != null && (paths.getTomcatStartupTimeoutSeconds() < 60
+                || paths.getTomcatStartupTimeoutSeconds() > 3600)) {
+            throw new IllegalArgumentException("应用启动等待时间应为 60 至 3600 秒");
+        }
         String applicationLogDirectory = notBlank(paths.getApplicationLogDirectory())
                 ? paths.getApplicationLogDirectory() : config.getInitialization().getLogDirectory();
         verifyReadableDirectory(applicationLogDirectory, "应用日志目录");
@@ -311,6 +338,7 @@ public final class InitializationService {
         copyPaths(paths, target);
         config.getInitialization().setLogDirectory(
                 Paths.get(applicationLogDirectory).toAbsolutePath().normalize().toString());
+        updateVerifiedLogSource(config.getInitialization());
         target.setWorkDirectoriesVerified(true);
         target.setTomcatVerified(tomcat);
         clearVerification();
@@ -319,6 +347,7 @@ public final class InitializationService {
     }
 
     public synchronized InitializationView complete(InitializationCompletion completion) throws IOException {
+        if ("READY".equals(config.getInitializationState())) throw new IllegalArgumentException("初始化已完成，请通过设置确认验证结果");
         if (!config.getInitialization().getModules().isEmpty()) {
             return completeModules(completion, true);
         }
@@ -373,7 +402,7 @@ public final class InitializationService {
     }
 
     private void validateWorkspace(InitializationPaths paths) throws IOException {
-        if (paths != null) copyPaths(paths, config.getInitialization().getPaths());
+        if (paths != null) copyWorkPaths(paths, config.getInitialization().getPaths());
         InitializationPaths values = pathsFrom(config.getInitialization().getPaths());
         InitializationPaths defaults = defaultPaths();
         if (!notBlank(values.getUploadDirectory())) values.setUploadDirectory(defaults.getUploadDirectory());
@@ -384,7 +413,7 @@ public final class InitializationService {
         verifyWritable(values.getBackupDirectory(), "数据库备份目录");
         verifyWritable(values.getPackageDirectory(), "升级包目录");
         verifyWritable(values.getInjectionDirectory(), "WAR 注入目录");
-        copyPaths(values, config.getInitialization().getPaths());
+        copyWorkPaths(values, config.getInitialization().getPaths());
         config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
     }
 
@@ -402,9 +431,29 @@ public final class InitializationService {
         if ("TOMCAT".equalsIgnoreCase(type)) {
             String home = request != null && request.getPaths() != null ? request.getPaths().getTomcatHome()
                     : config.getInitialization().getPaths().getTomcatHome();
+            Integer requestedTimeout = request != null && request.getPaths() != null
+                    ? request.getPaths().getTomcatStartupTimeoutSeconds() : null;
+            int timeout = requestedTimeout == null ? config.getInitialization().getPaths().getTomcatStartupTimeoutSeconds()
+                    : requestedTimeout;
+            if (timeout < 60 || timeout > 3600) throw new IllegalArgumentException("应用启动等待时间应为 60 至 3600 秒");
             verifyTomcat(home);
             config.getInitialization().getPaths().setTomcatHome(home);
+            config.getInitialization().getPaths().setTomcatStartupTimeoutSeconds(timeout);
             config.getInitialization().getPaths().setTomcatVerified(true);
+        }
+    }
+
+    private void updateVerifiedLogSource(ToolkitConfig.Initialization draft) {
+        draft.setLogSourcePath(null);
+        if (!notBlank(draft.getApplicationConfigPath())) return;
+        try {
+            ApplicationConfigDetection detection = detector.detect(Paths.get(draft.getApplicationConfigPath()));
+            if (notBlank(detection.getLogDirectory()) && Paths.get(detection.getLogDirectory()).toAbsolutePath().normalize()
+                    .equals(Paths.get(draft.getLogDirectory()).toAbsolutePath().normalize())) {
+                draft.setLogSourcePath(detection.getLogSourcePath());
+            }
+        } catch (RuntimeException ignored) {
+            // A verified manual log directory remains usable when the application YAML is unavailable.
         }
     }
 
@@ -465,7 +514,7 @@ public final class InitializationService {
             case FILES: return "文件传输"; case TERMINAL: return "命令行终端"; default: return "数据库备份";
         }
     }
-    private static String safeMessage(RuntimeException exception) {
+    private static String safeMessage(Exception exception) {
         String message = exception.getMessage();
         if (message == null || message.trim().isEmpty()) return "验证失败";
         return message.replaceAll("(?i)(password|passwd|pwd)=?[^ ,;]+", "$1=***");
@@ -587,6 +636,64 @@ public final class InitializationService {
         draft.setDatabaseVerified(false);
         draft.setRedisVerified(false);
         draft.setVerifiedAt(null);
+        if ("READY".equals(config.getInitializationState())) {
+            draft.setRevalidationPending(true);
+            if (!draft.getModules().isEmpty()) resetModules();
+        }
+    }
+
+    private void verifyBindingUnchanged() throws IOException {
+        ToolkitConfig.Initialization draft = config.getInitialization();
+        ApplicationConfigDetection current = detector.detect(Paths.get(draft.getApplicationConfigPath()));
+        if (!current.getConfigFingerprint().equals(draft.getApplicationConfigFingerprint())) {
+            throw new IllegalArgumentException("application.yml 在识别后发生变化，请重新绑定");
+        }
+    }
+
+    private void markInitialDraft() {
+        // Rebinding an initialized installation resets module gates, not its login/security lifecycle.
+        if (!"READY".equals(config.getInitializationState())) config.setInitializationState("DRAFT");
+    }
+
+    private boolean moduleInputChanged(InitializationModuleKey key, InitializationModuleRequest request) {
+        if (request == null) return false;
+        ToolkitConfig.Initialization draft = config.getInitialization();
+        ToolkitConfig.Paths current = draft.getPaths();
+        InitializationPaths paths = request.getPaths();
+        switch (key) {
+            case WORKSPACE:
+                return paths != null && (changed(paths.getUploadDirectory(), current.getUploadDirectory())
+                        || changed(paths.getBackupDirectory(), current.getBackupDirectory())
+                        || changed(paths.getPackageDirectory(), current.getPackageDirectory())
+                        || changed(paths.getInjectionDirectory(), current.getInjectionDirectory()));
+            case LOGS: return paths != null && changed(paths.getApplicationLogDirectory(), draft.getLogDirectory());
+            case MIDDLEWARE:
+                return changed(request.getMiddlewareType(), draft.getMiddlewareType())
+                        || paths != null && changed(paths.getTomcatHome(), current.getTomcatHome());
+            case FRONTEND: return paths != null && changed(paths.getFrontendDirectory(), current.getFrontendDirectory());
+            case INJECTION: return paths != null && changed(paths.getInjectionDirectory(), current.getInjectionDirectory());
+            case FILES: return paths != null && changed(paths.getUploadDirectory(), current.getUploadDirectory());
+            case INTERFACE:
+                InitializationModuleRequest.InterfaceInput value = request.getInterfacePackage();
+                ToolkitConfig.InterfacePackage old = draft.getInterfacePackage();
+                return value != null && (value.isEnabled() != draft.isInterfaceEnabled()
+                        || changed(value.getJarPath(), old.getJarPath()) || changed(value.getConfigPath(), old.getConfigPath())
+                        || changed(value.getStartCommand(), old.getStartCommand()) || changed(value.getHealthUrl(), old.getHealthUrl())
+                        || !java.util.Objects.equals(value.getPort(), old.getPort())
+                        || value.getStartupTimeoutSeconds() != old.getStartupTimeoutSeconds());
+            default: return false;
+        }
+    }
+
+    private static boolean changed(String submitted, String existing) {
+        return submitted != null && !submitted.trim().equals(existing == null ? "" : existing.trim());
+    }
+
+    private static void copyWorkPaths(InitializationPaths source, ToolkitConfig.Paths target) {
+        if (source.getUploadDirectory() != null) target.setUploadDirectory(source.getUploadDirectory());
+        if (source.getBackupDirectory() != null) target.setBackupDirectory(source.getBackupDirectory());
+        if (source.getPackageDirectory() != null) target.setPackageDirectory(source.getPackageDirectory());
+        if (source.getInjectionDirectory() != null) target.setInjectionDirectory(source.getInjectionDirectory());
     }
 
     private void ensureProjectSaved() {
@@ -618,8 +725,10 @@ public final class InitializationService {
         paths.setApplicationLogDirectory(draft.getLogDirectory());
         if (!notBlank(paths.getUploadDirectory())) {
             InitializationPaths defaults = defaultPaths();
-            defaults.setApplicationLogDirectory(draft.getLogDirectory());
-            paths = defaults;
+            paths.setUploadDirectory(defaults.getUploadDirectory());
+            if (!notBlank(paths.getBackupDirectory())) paths.setBackupDirectory(defaults.getBackupDirectory());
+            if (!notBlank(paths.getPackageDirectory())) paths.setPackageDirectory(defaults.getPackageDirectory());
+            if (!notBlank(paths.getInjectionDirectory())) paths.setInjectionDirectory(defaults.getInjectionDirectory());
         }
         java.util.List<InitializationModuleView> moduleViews = new ArrayList<InitializationModuleView>();
         for (InitializationModuleKey key : InitializationModuleKey.values()) {
@@ -653,6 +762,7 @@ public final class InitializationService {
     private static InitializationPaths pathsFrom(ToolkitConfig.Paths source) {
         InitializationPaths paths = new InitializationPaths();
         paths.setTomcatHome(source.getTomcatHome());
+        paths.setTomcatStartupTimeoutSeconds(source.getTomcatStartupTimeoutSeconds());
         paths.setFrontendDirectory(source.getFrontendDirectory());
         paths.setUploadDirectory(source.getUploadDirectory());
         paths.setBackupDirectory(source.getBackupDirectory());
@@ -664,6 +774,8 @@ public final class InitializationService {
 
     private static void copyPaths(InitializationPaths source, ToolkitConfig.Paths target) {
         target.setTomcatHome(source.getTomcatHome());
+        if (source.getTomcatStartupTimeoutSeconds() != null)
+            target.setTomcatStartupTimeoutSeconds(source.getTomcatStartupTimeoutSeconds());
         target.setFrontendDirectory(source.getFrontendDirectory());
         target.setUploadDirectory(source.getUploadDirectory());
         target.setBackupDirectory(source.getBackupDirectory());

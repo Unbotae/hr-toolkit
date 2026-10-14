@@ -20,6 +20,17 @@ class LinuxMiddlewareRuntimeTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void usesTheConfiguredColdStartupWindowAndRejectsUnboundedValues() {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        assertThat(LinuxMiddlewareRuntime.applicationTimeoutMillis(config)).isEqualTo(900000L);
+        config.getInitialization().getPaths().setTomcatStartupTimeoutSeconds(1800);
+        assertThat(LinuxMiddlewareRuntime.applicationTimeoutMillis(config)).isEqualTo(1800000L);
+        config.getInitialization().getPaths().setTomcatStartupTimeoutSeconds(3601);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> LinuxMiddlewareRuntime.applicationTimeoutMillis(config))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("60 至 3600");
+    }
+
+    @Test
     void reservesEnoughTimeForColdHrApplicationStartup() throws Exception {
         Field timeout = LinuxMiddlewareRuntime.class.getDeclaredField("APPLICATION_TIMEOUT_MILLIS");
         timeout.setAccessible(true);
@@ -35,13 +46,15 @@ class LinuxMiddlewareRuntimeTest {
         ToolkitConfig config = ToolkitConfig.defaults();
         config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
         Map<String, String> stages = new LinkedHashMap<String, String>();
+        java.util.List<String> transitions = new java.util.ArrayList<String>();
 
         LinuxMiddlewareRuntime.verifyFrontend(config, new MiddlewareRuntime.OperationListener() {
-            @Override public void onStage(String key, String status, String message) { stages.put(key, status); }
+            @Override public void onStage(String key, String status, String message) { stages.put(key, status); transitions.add(key + ":" + status); }
             @Override public void onLog(String line) { }
         });
 
         assertThat(stages).containsEntry("FRONTEND", "SUCCEEDED");
+        assertThat(transitions).containsExactly("FRONTEND:RUNNING", "FRONTEND:SUCCEEDED");
     }
 
     @Test
@@ -80,6 +93,20 @@ class LinuxMiddlewareRuntimeTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void rejectsAJsonErrorEnvelopeEvenWhenTheProbeReturnsHttp200() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/longshine/api/Com/GetCustTag", exchange -> {
+            byte[] body = "{\"success\":false,\"message\":\"database connection failed\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body); exchange.close();
+        });
+        server.start();
+        try { assertThat(LinuxMiddlewareRuntime.applicationReady(server.getAddress().getPort())).isFalse(); }
+        finally { server.stop(0); }
     }
 
     @Test

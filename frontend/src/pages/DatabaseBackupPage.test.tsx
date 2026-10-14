@@ -39,6 +39,28 @@ test("renders four practical backup work areas and starts schema backup", async 
   "csrf", "window", "unlock");
 });
 
+test("shows native output while a backup is still running", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, running: true, activeJob: {
+    id: "live", kind: "SCHEMA_AUTO", status: "RUNNING", message: "正在远端导出",
+    startedAt: view.polledAt, finishedAt: null, stages: [], log: "正在导出模式 HR3\n已导出表 A01",
+  } } as never);
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" />);
+  expect(await screen.findByText("执行日志")).toBeInTheDocument();
+  expect(screen.getByText(/已导出表 A01/)).toBeInTheDocument();
+  await userEvent.setup().click(screen.getByRole("tab", { name: "自动备份" }));
+  expect(screen.getByText(/已导出表 A01/)).toBeInTheDocument();
+});
+
+test("keeps history and logs but disables file actions after backup retention cleanup", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, records: [{ ...view.records[0], fileAvailable: false }] } as never);
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" />);
+  await userEvent.setup().click(await screen.findByRole("tab", { name: "备份记录" }));
+  expect(screen.getByRole("button", { name: "下载 hr3.dmp" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "删除 hr3.dmp" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "下载 hr3.dmp 日志" })).toBeEnabled();
+  expect(screen.getByText("备份文件不可用")).toBeInTheDocument();
+});
+
 test("opens a backup detail drawer with paths command and the original log", async () => {
   vi.mocked(api.databaseBackup).mockResolvedValue(view);
   vi.mocked(api.downloadDatabaseBackupLog).mockResolvedValue(new Blob(["成功终止导出过程"], { type: "text/plain" }));

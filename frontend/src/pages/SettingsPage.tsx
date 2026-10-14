@@ -23,7 +23,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const [initialization, setInitialization] = useState<InitializationView | null>(null);
   const [interfaceForm, setInterfaceForm] = useState<InterfacePackageSettings>({ enabled: false, jarPath: "", configPath: "",
     startCommand: "nohup java -Dfile.encoding=UTF-8 -Dspring.config.location=/path/application.yml -Xms1024M -Xmx4096M -jar /path/longshine-api.jar > nohup.out 2>&1 &",
-    port: null, healthUrl: "" });
+    port: null, healthUrl: "", startupTimeoutSeconds: 600 });
   const [interfaceVerified, setInterfaceVerified] = useState(false);
   const [form, setForm] = useState<DatabaseBackupVerification>(empty);
   const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false);
@@ -38,7 +38,8 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
       remoteDirectory: result.settings.remoteDirectory, localDirectory: result.settings.localDirectory });
     setInterfaceForm({ enabled: packages.interfaceSettings.enabled, jarPath: packages.interfaceSettings.jarPath || "",
       configPath: packages.interfaceSettings.configPath || "", startCommand: packages.interfaceSettings.startCommand || "",
-      port: packages.interfaceSettings.port, healthUrl: packages.interfaceSettings.healthUrl || "" });
+      port: packages.interfaceSettings.port, healthUrl: packages.interfaceSettings.healthUrl || "",
+      startupTimeoutSeconds: packages.interfaceSettings.startupTimeoutSeconds ?? 600 });
     setInterfaceVerified(packages.interfaceSettings.verified);
   } catch (reason) { setError(reason instanceof Error ? reason.message : "设置读取失败"); } finally { setLoading(false); } };
   useEffect(() => { void load(); }, []);
@@ -132,6 +133,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
           <label><span>运行端口</span><input disabled={!interfaceForm.enabled} type="number" min={1} max={65535} value={interfaceForm.port ?? ""} onChange={(e)=>setInterfaceForm({...interfaceForm,port:e.target.value?Number(e.target.value):null})} placeholder="可留空"/></label>
           <label className="settings-span-2"><span>启动命令</span><textarea disabled={!interfaceForm.enabled} rows={4} value={interfaceForm.startCommand} onChange={(e)=>setInterfaceForm({...interfaceForm,startCommand:e.target.value})}/></label>
           <label className="settings-span-2"><span>健康检查地址</span><input disabled={!interfaceForm.enabled} value={interfaceForm.healthUrl} onChange={(e)=>setInterfaceForm({...interfaceForm,healthUrl:e.target.value})} placeholder="可留空，例如 http://127.0.0.1:19090/health"/></label>
+          <label><span>启动等待时间（秒）</span><input type="number" min={30} max={1800} disabled={!interfaceForm.enabled} value={interfaceForm.startupTimeoutSeconds ?? 600} onChange={(e)=>setInterfaceForm({...interfaceForm,startupTimeoutSeconds:Number(e.target.value)})}/></label>
         </div><footer><span></span><button className="button button--primary" disabled={saving} type="submit">{saving?<LoaderCircle size={15} className="is-spinning"/>:<Save size={15}/>}验证并保存</button></footer></form>
       </section>}
       </div>

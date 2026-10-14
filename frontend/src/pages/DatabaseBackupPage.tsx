@@ -78,7 +78,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
                 {activeBusy ? <LoaderCircle size={15} className="is-spinning" /> : <UploadCloud size={15} />}{activeBusy ? "正在备份" : "开始备份"}</button></div></section>
           <JobPanel job={view.activeJob} />
         </div>}
-        {tab === "schedule" && <section className="schedule-panel"><header><div><h2>自动模式备份</h2><span>始终使用当前应用连接和模式</span></div><label className="switch"><input type="checkbox" checked={schedule.enabled} onChange={(e) => setSchedule({ ...schedule, enabled: e.target.checked })} /><i /></label></header>
+        {tab === "schedule" && <div className="backup-operation-grid"><section className="schedule-panel"><header><div><h2>自动模式备份</h2><span>始终使用当前应用连接和模式</span></div><label className="switch"><input type="checkbox" checked={schedule.enabled} onChange={(e) => setSchedule({ ...schedule, enabled: e.target.checked })} /><i /></label></header>
           <div className="schedule-grid"><label><span>周期</span><select value={schedule.cycle} onChange={(e) => setSchedule({ ...schedule, cycle: e.target.value })}><option value="DAILY">每天</option><option value="THREE_DAYS">每三天</option><option value="WEEKLY">每周</option></select></label>
             {schedule.cycle === "WEEKLY" && <label><span>星期</span><select value={schedule.weekday} onChange={(e) => setSchedule({ ...schedule, weekday: Number(e.target.value) })}>{["一","二","三","四","五","六","日"].map((v,i)=><option value={i+1} key={v}>星期{v}</option>)}</select></label>}
             <label><span>执行时间</span><select value={schedule.hour} onChange={(e) => setSchedule({ ...schedule, hour: Number(e.target.value) })}>{Array.from({length:24},(_,i)=><option value={i} key={i}>{String(i).padStart(2,"0")}:00</option>)}</select></label>
@@ -86,7 +86,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
             <label><span>保留天数</span><input type="number" min={1} max={3650} value={schedule.retentionDays} onChange={(e)=>setSchedule({...schedule,retentionDays:Number(e.target.value)})}/></label>
             <label><span>FILE_VERSION</span><input value={schedule.fileVersion} onChange={(e)=>setSchedule({...schedule,fileVersion:e.target.value})} placeholder="可留空"/></label></div>
           <footer><div><span>下次执行</span><strong>{view.settings.nextRunAt ? new Date(view.settings.nextRunAt).toLocaleString() : "未安排"}</strong></div>
-            <button className="backup-primary" disabled={!view.available || busy} onClick={() => void operate(() => api.saveDatabaseBackupSchedule(schedule, csrfToken, windowId, unlockToken))}>保存计划</button></footer></section>}
+            <button className="backup-primary" disabled={!view.available || busy} onClick={() => void operate(() => api.saveDatabaseBackupSchedule(schedule, csrfToken, windowId, unlockToken))}>保存计划</button></footer></section><JobPanel job={view.activeJob}/></div>}
         {tab === "table" && <div className="table-backup-layout"><section><header><h2>单表备份</h2><span>执行前先校验表是否存在</span></header><div className="backup-form">
           <label><span>表名</span><input value={table} onChange={(e)=>setTable(e.target.value)} placeholder={`${view.schema || "SCHEMA"}.A01`} /></label>
           <label><span>FILE_VERSION</span><input value={fileVersion} onChange={(e)=>setFileVersion(e.target.value)} placeholder="可留空" /></label>
@@ -117,7 +117,9 @@ function Detail({ label, value, wide = false, mono = false }: { label: string; v
 }
 
 function JobPanel({ job }: { job: DatabaseBackupView["activeJob"] }) { return <section className="backup-progress"><header><h2>任务进度</h2><span className={job ? `is-${job.status.toLowerCase()}` : ""}>{job?.message ?? "暂无任务"}</span></header>
-  <div>{job ? job.stages.map((stage) => <div className={`backup-stage is-${stage.status.toLowerCase()}`} key={stage.key}><span>{stage.status === "RUNNING" ? <LoaderCircle className="is-spinning" size={14}/> : stage.status === "SUCCEEDED" ? <Check size={14}/> : null}</span><div><strong>{stage.label}</strong><small>{stage.message}</small></div></div>) : <div className="backup-empty">开始备份后在此查看进度</div>}</div></section>; }
+  <div>{job ? job.stages.map((stage) => <div className={`backup-stage is-${stage.status.toLowerCase()}`} key={stage.key}><span>{stage.status === "RUNNING" ? <LoaderCircle className="is-spinning" size={14}/> : stage.status === "SUCCEEDED" ? <Check size={14}/> : stage.status === "FAILED" ? <X size={14}/> : null}</span><div><strong>{stage.label}</strong><small>{stage.message}</small></div></div>) : <div className="backup-empty">开始备份后在此查看进度</div>}</div>
+  {job?.log && <details className="backup-live-log" open><summary><FileClock size={14}/>执行日志</summary><pre>{job.log}</pre></details>}
+  </section>; }
 
 function RecordRows({ records, compact = false, onDetail, onAction, onDownload, csrfToken, windowId, unlockToken }: { records: DatabaseBackupView["records"]; compact?: boolean;
   onDetail: (record: DatabaseBackupView["records"][number]) => Promise<void>;
@@ -125,9 +127,9 @@ function RecordRows({ records, compact = false, onDetail, onAction, onDownload, 
   onDownload: (loader: () => Promise<Blob>, name: string) => Promise<void>; csrfToken:string;windowId:string;unlockToken:string }) {
   if (!records.length) return <div className="backup-empty">暂无备份记录</div>;
   return <div className={`backup-record-list${compact ? " is-compact" : ""}`}>{records.map((record) => <article key={record.id}><div className={`record-status is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div>
-    <div className="record-main"><strong>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small>{record.message}</small></div>
-    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button title="下载 DMP" aria-label={`下载 ${record.fileName}`} onClick={() => void onDownload(()=>api.downloadDatabaseBackup(record.id,csrfToken,windowId,unlockToken),record.fileName)}><Download size={14}/></button>}
+    <div className="record-main"><strong>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small>{record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : record.message}</small></div>
+    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDownload(()=>api.downloadDatabaseBackup(record.id,csrfToken,windowId,unlockToken),record.fileName)}><Download size={14}/></button>}
       <button title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => void onDownload(()=>api.downloadDatabaseBackupLog(record.id,csrfToken,windowId,unlockToken),`${record.fileName}.log`)}><FileClock size={14}/></button>
-      {record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button title="还原该表" aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
-      <button title="删除文件" aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button></div></article>)}</div>;
+      {record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "还原该表"} aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
+      <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button></div></article>)}</div>;
 }

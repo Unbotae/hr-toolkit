@@ -41,8 +41,19 @@ public final class PtyTerminalProcessFactory implements TerminalProcessFactory {
             @Override public boolean isAlive() { return process.isAlive(); }
             @Override public void close() {
                 process.destroy();
-                try { process.waitFor(1, TimeUnit.SECONDS); }
-                catch (Exception ignored) { }
+                try {
+                    if (!process.waitFor(1, TimeUnit.SECONDS)) {
+                        process.destroyForcibly();
+                        process.waitFor(1, TimeUnit.SECONDS);
+                    }
+                } catch (InterruptedException interrupted) {
+                    process.destroyForcibly();
+                    Thread.currentThread().interrupt();
+                } finally {
+                    try { process.getInputStream().close(); } catch (Exception ignored) { }
+                    try { process.getOutputStream().close(); } catch (Exception ignored) { }
+                    try { process.getErrorStream().close(); } catch (Exception ignored) { }
+                }
             }
         };
     }

@@ -101,7 +101,10 @@ public final class HrToolkitApplication {
                 hostProbe, config, java.time.Instant::now, notifications);
         LogCenterService logs = new LogCenterService(config);
         LogCleanupService logCleanup = new LogCleanupService(
-                config, configStore, options.getWorkDir(), java.time.Instant::now, notifications, records);
+                config, configStore, options.getWorkDir(), java.time.Instant::now, notifications, records,
+                scope -> capabilities.decision("tomcat".equals(scope)
+                        ? com.hrtoolkit.console.platform.capability.CapabilityKey.LOGS_CLEANUP_TOMCAT
+                        : com.hrtoolkit.console.platform.capability.CapabilityKey.LOGS_CLEANUP_APP).isAvailable());
         LinuxMiddlewareRuntime middlewareRuntime = new LinuxMiddlewareRuntime(options.getWorkDir());
         MiddlewareControlService middleware = new MiddlewareControlService(
                 config, middlewareRuntime, records, options.getWorkDir().resolve("middleware"),
@@ -110,7 +113,7 @@ public final class HrToolkitApplication {
                     thread.setDaemon(true);
                     return thread;
                 }), java.time.Instant::now);
-        FileTransferService files = new FileTransferService(records, java.time.Instant::now);
+        FileTransferService files = new FileTransferService(records, java.time.Instant::now, options.getWorkDir());
         TerminalService terminal = new TerminalService(new PtyTerminalProcessFactory(options.getWorkDir()), records,
                 java.util.concurrent.Executors.newSingleThreadScheduledExecutor(runnable -> {
                     Thread thread = new Thread(runnable, "hr-toolkit-terminal-idle");

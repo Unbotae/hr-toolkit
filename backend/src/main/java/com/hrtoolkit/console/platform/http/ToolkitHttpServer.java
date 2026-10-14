@@ -49,6 +49,8 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
@@ -77,6 +79,8 @@ import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketServerHandshaker;
 import io.netty.handler.codec.http.websocketx.WebSocketServerHandshakerFactory;
+import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -93,11 +97,21 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.List;
+import java.util.ArrayDeque;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class ToolkitHttpServer implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ToolkitHttpServer.class);
-    private static final String SESSION_COOKIE = "HR_TOOLKIT_SESSION";
+    private final String sessionCookiePrefix;
+    private volatile String sessionCookieName;
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final String host;
@@ -127,6 +141,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final PackageUpgradeService packageUpgrade;
     private final PlatformSettingsService platformSettings;
     private final ConfigurationDriftService configurationDrift;
+    private final int httpWorkerThreads;
+    private final ThreadPoolExecutor sqlExecutor;
+    private final AtomicBoolean closing = new AtomicBoolean();
+    private final ConcurrentMap<String, SqlExecution> sqlExecutions = new ConcurrentHashMap<String, SqlExecution>();
+    private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
     private Channel channel;
@@ -157,10 +176,43 @@ public final class ToolkitHttpServer implements AutoCloseable {
                              DatabaseUpgradeService databaseUpgrade, DatabaseTerminalService databaseTerminal,
                              DatabaseBackupService databaseBackup, PackageUpgradeService packageUpgrade,
                              PlatformSettingsService platformSettings, ConfigurationDriftService configurationDrift) {
+        this(host, port, basePath, config, sessions, unlocks, recovery, hostProbe, initialization, capabilities,
+                metrics, hostEnvironment, components, notifications, logs, logCleanup, records, middleware, files,
+                terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade,
+                platformSettings, configurationDrift, 0, 4);
+    }
+
+    ToolkitHttpServer(String host, int port, String basePath, ToolkitConfig config,
+                      SessionService sessions, SecondaryUnlockService unlocks,
+                      SecondaryPasswordRecoveryService recovery, HostProbe hostProbe,
+                      InitializationService initialization, CapabilityService capabilities,
+                      ResourceMetricsService metrics, HostEnvironmentService hostEnvironment,
+                      ApplicationComponentsService components, NotificationService notifications,
+                      LogCenterService logs, LogCleanupService logCleanup, ExecutionRecordService records,
+                      MiddlewareControlService middleware, FileTransferService files, TerminalService terminal,
+                      DatabaseUpgradeService databaseUpgrade, DatabaseTerminalService databaseTerminal,
+                      DatabaseBackupService databaseBackup, PackageUpgradeService packageUpgrade,
+                      PlatformSettingsService platformSettings, ConfigurationDriftService configurationDrift,
+                      int httpWorkerThreads, int sqlThreads) {
+        if (httpWorkerThreads < 0 || sqlThreads < 1) throw new IllegalArgumentException("Invalid HTTP worker counts");
+        this.httpWorkerThreads = httpWorkerThreads;
+        AtomicInteger workerNumber = new AtomicInteger();
+        this.sqlExecutor = new ThreadPoolExecutor(sqlThreads, sqlThreads, 0L, TimeUnit.MILLISECONDS,
+                new SynchronousQueue<Runnable>(), runnable -> {
+                    Thread thread = new Thread(runnable, "hr-toolkit-http-sql-" + workerNumber.incrementAndGet());
+                    thread.setDaemon(true); return thread;
+                }, new ThreadPoolExecutor.AbortPolicy());
         this.host = host;
         this.port = port;
         this.basePath = basePath == null ? "" : basePath;
         this.config = config;
+        String instanceId = config.getInstanceId();
+        if (instanceId == null || instanceId.trim().isEmpty()) {
+            instanceId = java.util.UUID.randomUUID().toString();
+            config.setInstanceId(instanceId);
+        }
+        this.sessionCookiePrefix = "HR_TOOLKIT_SESSION_"
+                + java.util.UUID.fromString(instanceId).toString().replace("-", "");
         this.sessions = sessions;
         this.unlocks = unlocks;
         this.recovery = recovery;
@@ -187,18 +239,23 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     public synchronized int start() throws InterruptedException {
+        if (closing.get()) throw new IllegalStateException("HTTP server is closed");
         if (channel != null) {
             return ((InetSocketAddress) channel.localAddress()).getPort();
         }
         bossGroup = new NioEventLoopGroup(1);
-        workerGroup = new NioEventLoopGroup();
+        workerGroup = new NioEventLoopGroup(httpWorkerThreads);
         ServerBootstrap bootstrap = new ServerBootstrap();
         bootstrap.group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel.class)
+                .option(ChannelOption.SO_REUSEADDR, true)
                 .childOption(ChannelOption.TCP_NODELAY, true)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel socketChannel) {
+                        // Accepted sockets can arrive before the thread waiting on bind() resumes.
+                        sessionCookieName = sessionCookiePrefix + "_" + socketChannel.localAddress().getPort();
+                        connections.add(socketChannel);
                         socketChannel.pipeline().addLast(new HttpServerCodec());
                         socketChannel.pipeline().addLast(new HttpObjectAggregator(1024 * 1024));
                         socketChannel.pipeline().addLast(new RequestHandler());
@@ -218,7 +275,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 throw new IllegalStateException("HTTP 端口绑定失败: " + host + ":" + port, cause);
             }
             channel = bind.channel();
-            return ((InetSocketAddress) channel.localAddress()).getPort();
+            int boundPort = ((InetSocketAddress) channel.localAddress()).getPort();
+            sessionCookieName = sessionCookiePrefix + "_" + boundPort;
+            return boundPort;
         } catch (InterruptedException exception) {
             close();
             Thread.currentThread().interrupt();
@@ -235,33 +294,80 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
     @Override
     public synchronized void close() {
-        if (channel != null) {
-            channel.close().syncUninterruptibly();
-            channel = null;
-        }
-        logCleanup.close();
-        middleware.close();
-        files.close();
-        terminal.close();
-        logs.close();
-        databaseUpgrade.close();
-        databaseTerminal.close();
-        databaseBackup.close();
-        packageUpgrade.close();
-        metrics.close();
-        if (configurationDrift != null) configurationDrift.close();
-        if (platformSettings != null) platformSettings.close();
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully(0L, 5L, TimeUnit.SECONDS).syncUninterruptibly();
-            workerGroup = null;
-        }
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully(0L, 5L, TimeUnit.SECONDS).syncUninterruptibly();
-            bossGroup = null;
-        }
+        if (!closing.compareAndSet(false, true)) return;
+        closeResource("SQL executor admission", sqlExecutor::shutdown);
+        Channel listener = channel; channel = null;
+        if (listener != null) closeResource("HTTP listener", () -> listener.close().syncUninterruptibly());
+        closeResource("HTTP connections", () -> connections.close().awaitUninterruptibly());
+        closeResource("SQL executions", this::closeSqlExecutions);
+        closeResource("log cleanup", logCleanup::close);
+        closeResource("middleware", middleware::close);
+        closeResource("file transfers", files::close);
+        closeResource("terminal", terminal::close);
+        closeResource("log searches", logs::close);
+        closeResource("database upgrade", databaseUpgrade::close);
+        closeResource("database backup", databaseBackup::close);
+        closeResource("package upgrade", packageUpgrade::close);
+        closeResource("metrics", metrics::close);
+        if (configurationDrift != null) closeResource("configuration drift", configurationDrift::close);
+        if (platformSettings != null) closeResource("platform settings", platformSettings::close);
+        EventLoopGroup workers = workerGroup; workerGroup = null;
+        if (workers != null) closeResource("HTTP workers",
+                () -> workers.shutdownGracefully(0L, 5L, TimeUnit.SECONDS).syncUninterruptibly());
+        EventLoopGroup boss = bossGroup; bossGroup = null;
+        if (boss != null) closeResource("HTTP acceptor",
+                () -> boss.shutdownGracefully(0L, 5L, TimeUnit.SECONDS).syncUninterruptibly());
+    }
+
+    private static void closeResource(String name, Runnable close) {
+        try { close.run(); }
+        catch (Exception exception) { LOG.warn("Failed to close {}", name, exception); }
+    }
+
+    private void closeSqlExecutions() {
+        // Never close a JDBC connection underneath a worker, or wait forever on a driver ignoring interrupts.
+        Thread cleanup = new Thread(() -> {
+            try {
+                while (!sqlExecutor.isTerminated()) {
+                    for (SqlExecution execution : sqlExecutions.values()) {
+                        try { databaseTerminal.cancel(execution.sessionId, execution.windowId); }
+                        catch (RuntimeException ignored) { /* A worker may not have created its Statement yet. */ }
+                    }
+                    sqlExecutor.awaitTermination(50L, TimeUnit.MILLISECONDS);
+                }
+                databaseTerminal.close();
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException exception) {
+                LOG.warn("Database terminal shutdown failed", exception);
+            }
+        }, "hr-toolkit-http-sql-close");
+        cleanup.setDaemon(true); cleanup.start();
+        try { cleanup.join(5000L); }
+        catch (InterruptedException exception) { Thread.currentThread().interrupt(); }
+        if (cleanup.isAlive()) LOG.warn("Database terminal cleanup is still waiting for an in-flight JDBC operation");
     }
 
     private final class RequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
+        private final Queue<FullHttpRequest> pending = new ArrayDeque<FullHttpRequest>();
+        private boolean sqlInFlight;
+
+        @Override
+        public void channelInactive(ChannelHandlerContext context) throws Exception {
+            releasePending();
+            super.channelInactive(context);
+        }
+
+        @Override
+        public void handlerRemoved(ChannelHandlerContext context) {
+            releasePending();
+        }
+
+        private void releasePending() {
+            FullHttpRequest request;
+            while ((request = pending.poll()) != null) ReferenceCountUtil.release(request);
+        }
+
         @Override
         public void exceptionCaught(ChannelHandlerContext context, Throwable cause) {
             if (!(cause instanceof java.io.IOException)) {
@@ -272,6 +378,21 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
         @Override
         protected void channelRead0(ChannelHandlerContext context, FullHttpRequest request) {
+            if (closing.get()) {
+                // A later pipelined request must not send a 503 ahead of an already-running SQL response.
+                if (sqlInFlight) context.close();
+                else writeJson(context, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        error("SERVER_CLOSING", "工作台正在关闭"), false, null); return;
+            }
+            if (sqlInFlight) {
+                // Only requests already decoded before autoRead=false reach this bounded, event-loop-owned queue.
+                if (pending.size() >= 8) { context.close(); return; }
+                pending.add(request.retain()); return;
+            }
+            handleRequest(context, request);
+        }
+
+        private void handleRequest(ChannelHandlerContext context, FullHttpRequest request) {
             boolean keepAlive = HttpUtil.isKeepAlive(request);
             try {
                 route(context, request, keepAlive);
@@ -296,6 +417,77 @@ public final class ToolkitHttpServer implements AutoCloseable {
                         error("INTERNAL_ERROR", "工作台处理请求失败"), keepAlive, null);
             }
         }
+
+        private void executeSql(ChannelHandlerContext context, String sessionId, String windowId,
+                                String unlockToken, String sql, int pageSize, boolean keepAlive) {
+            SqlExecution execution = new SqlExecution(this, context, sessionId, windowId, unlockToken, sql, pageSize, keepAlive);
+            if (sqlExecutions.putIfAbsent(execution.key, execution) != null)
+                throw new IllegalArgumentException("当前连接正在执行 SQL");
+            sqlInFlight = true;
+            context.channel().config().setAutoRead(false);
+            try { sqlExecutor.execute(execution); }
+            catch (RejectedExecutionException exception) {
+                sqlExecutions.remove(execution.key, execution);
+                completeSql(context, keepAlive, null, exception);
+            }
+        }
+
+        private void completeSql(ChannelHandlerContext context, boolean keepAlive, Object result, Throwable failure) {
+            if (!context.channel().isActive()) { releasePending(); return; }
+            if (failure == null) writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
+            else if (failure instanceof RejectedExecutionException)
+                writeJson(context, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        error("SQL_EXECUTOR_BUSY", "SQL 执行资源忙，请稍后重试"), keepAlive, null);
+            else if (failure instanceof RiskOperationDeniedException) {
+                RiskOperationDeniedException denied = (RiskOperationDeniedException) failure;
+                writeJson(context, "AUTH_REQUIRED".equals(denied.getReasonCode())
+                                ? HttpResponseStatus.UNAUTHORIZED : HttpResponseStatus.FORBIDDEN,
+                        error(denied.getReasonCode(), denied.getMessage()), keepAlive, null);
+            } else if (failure instanceof IllegalArgumentException)
+                writeJson(context, HttpResponseStatus.BAD_REQUEST,
+                        error("VALIDATION_ERROR", failure.getMessage()), keepAlive, null);
+            else writeJson(context, HttpResponseStatus.INTERNAL_SERVER_ERROR,
+                        error("INTERNAL_ERROR", "工作台处理请求失败"), keepAlive, null);
+            sqlInFlight = false;
+            if (!keepAlive || closing.get()) { releasePending(); return; }
+            FullHttpRequest next;
+            while (!sqlInFlight && context.channel().isActive() && (next = pending.poll()) != null) {
+                boolean nextKeepAlive = HttpUtil.isKeepAlive(next);
+                try { handleRequest(context, next); }
+                finally { ReferenceCountUtil.release(next); }
+                if (!nextKeepAlive) { releasePending(); return; }
+            }
+            if (!sqlInFlight && context.channel().isActive()) context.channel().config().setAutoRead(true);
+        }
+    }
+
+    private final class SqlExecution implements Runnable {
+        private final RequestHandler handler;
+        private final ChannelHandlerContext context;
+        private final String key, sessionId, windowId, unlockToken, sql;
+        private final int pageSize;
+        private final boolean keepAlive;
+
+        private SqlExecution(RequestHandler handler, ChannelHandlerContext context, String sessionId, String windowId,
+                             String unlockToken, String sql, int pageSize, boolean keepAlive) {
+            this.handler = handler; this.context = context; this.sessionId = sessionId; this.windowId = windowId;
+            this.key = sessionId + ':' + windowId; this.unlockToken = unlockToken; this.sql = sql;
+            this.pageSize = pageSize; this.keepAlive = keepAlive;
+        }
+
+        @Override public void run() {
+            Object result = null; Throwable failure = null;
+            try {
+                if (closing.get()) throw new RejectedExecutionException("Server closing");
+                Session session = sessions.find(sessionId).orElse(null);
+                riskOperations.require(session, windowId, unlockToken, CapabilityKey.DB_TERMINAL);
+                result = databaseTerminal.execute(sessionId, windowId, sql, pageSize, session.getUsername());
+            } catch (Throwable exception) { failure = exception; }
+            finally { sqlExecutions.remove(key, this); }
+            final Object response = result; final Throwable error = failure;
+            try { context.executor().execute(() -> handler.completeSql(context, keepAlive, response, error)); }
+            catch (RejectedExecutionException ignored) { /* No response ByteBuf exists when the channel executor is gone. */ }
+        }
     }
 
     private void route(ChannelHandlerContext context, FullHttpRequest request, boolean keepAlive) throws Exception {
@@ -308,6 +500,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
         String path = stripBasePath(rawPath);
         String initPath = path.startsWith("/api/settings/initialization")
                 ? "/api/init" + path.substring("/api/settings/initialization".length()) : path;
+        if (path.startsWith("/api/init/") && !HttpMethod.GET.equals(request.method())
+                && "READY".equals(config.getInitializationState())) {
+            if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
+            writeJson(context, HttpResponseStatus.FORBIDDEN,
+                    error("INITIALIZATION_ALREADY_COMPLETED", "初始化已完成，请通过设置重新验证"), keepAlive, null);
+            return;
+        }
         if (HttpMethod.GET.equals(request.method()) && "/api/terminal/ws".equals(path)) {
             String ticket = requiredQueryParameter(decoder.parameters(), "ticket", "终端票据不能为空");
             int columns = (int) parseLong(firstQueryParameter(decoder.parameters(), "columns"), 120L, "终端列数无效");
@@ -610,7 +809,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!session.isPresent()) return;
             Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     new TypeReference<Map<String, Object>>() { });
-            DatabaseBackupService.VerificationInput input = new DatabaseBackupService.VerificationInput(
+            String installationDirectory = nullableString(body.get("installationDirectory"));
+            DatabaseBackupService.VerificationInput input = installationDirectory != null && !installationDirectory.trim().isEmpty()
+                    ? new DatabaseBackupService.VerificationInput(
+                    nullableString(body.get("host")), requiredInt(body, "sshPort", "SSH 端口无效"),
+                    nullableString(body.get("username")), nullableString(body.get("password")), installationDirectory,
+                    nullableString(body.get("remoteDirectory")), nullableString(body.get("localDirectory")))
+                    : new DatabaseBackupService.VerificationInput(
                     nullableString(body.get("host")), requiredInt(body, "sshPort", "SSH 端口无效"),
                     nullableString(body.get("username")), nullableString(body.get("password")),
                     nullableString(body.get("dexpPath")), nullableString(body.get("dimpPath")),
@@ -684,7 +889,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, packageUpgrade.saveInterfaceSettings(
                     Boolean.TRUE.equals(body.get("enabled")), nullableString(body.get("jarPath")),
                     nullableString(body.get("configPath")), nullableString(body.get("startCommand")),
-                    nullableInt(body.get("port")), nullableString(body.get("healthUrl"))), keepAlive, null); return;
+                    nullableInt(body.get("port")), nullableString(body.get("healthUrl")),
+                    nullableInt(body.get("startupTimeoutSeconds"))), keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/packages/upload/init".equals(path)) {
             Map<String, Object> body = readObjectBody(request);
@@ -752,6 +958,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!session.isPresent()) return;
             String windowId = requiredHeader(request, "X-Browser-Window-Id", "浏览器窗口标识不能为空");
             String sessionId = session.get().getToken();
+            if (sqlExecutions.containsKey(sessionId + ':' + windowId)
+                    && !(HttpMethod.GET.equals(request.method()) && "/api/database/terminal".equals(path))
+                    && !(HttpMethod.POST.equals(request.method()) && "/api/database/terminal/cancel".equals(path))) {
+                throw new IllegalArgumentException("当前连接正在执行 SQL");
+            }
             if (HttpMethod.GET.equals(request.method()) && "/api/database/terminal".equals(path)) {
                 writeJson(context, HttpResponseStatus.OK, databaseTerminal.status(sessionId, windowId), keepAlive, null); return;
             }
@@ -786,9 +997,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 writeJson(context, HttpResponseStatus.OK, databaseTerminal.disconnect(sessionId, windowId), keepAlive, null); return;
             }
             if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/execute".equals(path)) {
-                writeJson(context, HttpResponseStatus.OK, databaseTerminal.execute(sessionId, windowId,
-                        nullableString(body.get("sql")), requiredInt(body, "pageSize", "每页条数无效"),
-                        session.get().getUsername()), keepAlive, null); return;
+                String sql = nullableString(body.get("sql"));
+                int pageSize = requiredInt(body, "pageSize", "每页条数无效");
+                ((RequestHandler) context.handler()).executeSql(context, sessionId, windowId,
+                        request.headers().get("X-Unlock-Token"), sql, pageSize, keepAlive); return;
             }
             if (HttpMethod.POST.equals(request.method()) && "/api/database/terminal/export".equals(path)) {
                 writeFileDownload(context, databaseTerminal.export(sessionId, windowId,
@@ -852,7 +1064,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
             String sourceId = requiredQueryParameter(decoder.parameters(), "sourceId", "日志来源不能为空");
             long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), -1L, "日志读取位置无效");
-            writeJson(context, HttpResponseStatus.OK, logs.read(sourceId, offset), keepAlive, null);
+            writeJson(context, HttpResponseStatus.OK, logs.read(sourceId, offset,
+                    firstQueryParameter(decoder.parameters(), "fileKey")), keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/logs/custom/validate".equals(path)) {
@@ -1108,8 +1321,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     body.path("secondaryPasswordConfirmation").asText(null),
                     body.path("securityQuestion").asText(null),
                     body.path("securityAnswer").asText(null));
-            writeJson(context, HttpResponseStatus.OK, initialization.completeModules(completion,
-                    body.path("acceptUnavailable").asBoolean(false)), keepAlive, null);
+            Object completed = path.startsWith("/api/settings/initialization")
+                    ? initialization.confirmModules(body.path("acceptUnavailable").asBoolean(false))
+                    : initialization.completeModules(completion, body.path("acceptUnavailable").asBoolean(false));
+            metrics.refreshLogUsage();
+            if (configurationDrift != null) configurationDrift.checkNow();
+            writeJson(context, HttpResponseStatus.OK, completed, keepAlive, null);
             return;
         }
         if (HttpMethod.PUT.equals(request.method()) && "/api/init/project".equals(path)) {
@@ -1422,7 +1639,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
         }
         Set<Cookie> cookies = ServerCookieDecoder.STRICT.decode(cookieHeader);
         for (Cookie cookie : cookies) {
-            if (SESSION_COOKIE.equals(cookie.name())) {
+            if (sessionCookieName.equals(cookie.name())) {
                 return sessions.find(cookie.value());
             }
         }
@@ -1513,12 +1730,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     private String sessionCookie(String token, boolean secure) {
-        return SESSION_COOKIE + "=" + token + "; Path=" + cookiePath()
+        return sessionCookieName + "=" + token + "; Path=" + cookiePath()
                 + "; HttpOnly; SameSite=Lax" + (secure ? "; Secure" : "");
     }
 
     private String expiredSessionCookie(boolean secure) {
-        return SESSION_COOKIE + "=; Path=" + cookiePath()
+        return sessionCookieName + "=; Path=" + cookiePath()
                 + "; Max-Age=0; HttpOnly; SameSite=Lax" + (secure ? "; Secure" : "");
     }
 

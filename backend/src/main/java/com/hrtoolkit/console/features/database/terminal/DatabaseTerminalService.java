@@ -162,8 +162,12 @@ public final class DatabaseTerminalService implements AutoCloseable {
     public DatabaseTerminalView cancel(String sessionId, String windowId) {
         Workspace workspace = require(sessionId, windowId); Statement statement = workspace.runningStatement;
         if (statement == null) throw new IllegalArgumentException("当前没有正在执行的 SQL");
-        try { statement.cancel(); workspace.cancelRequested = true; return view(workspace); }
-        catch (SQLException exception) { throw new IllegalArgumentException("数据库未能取消当前语句：" + message(exception), exception); }
+        workspace.cancelRequested = true;
+        try { statement.cancel(); return view(workspace); }
+        catch (SQLException exception) {
+            workspace.cancelRequested = false;
+            throw new IllegalArgumentException("数据库未能取消当前语句：" + message(exception), exception);
+        }
     }
 
     public DatabaseTerminalView execute(String sessionId, String windowId, String sql, int pageSize, String executor) {
@@ -186,17 +190,21 @@ public final class DatabaseTerminalService implements AutoCloseable {
             throw new IllegalStateException("SQL 执行状态保存失败", exception);
         }
         try {
-            for (int index = 0; index < statements.size(); index++)
-                result = executeOne(workspace, statements.get(index), index + 1, statements.size(), pageSize,
-                        startedAt, index == statements.size() - 1);
-            workspace.result = result; record(workspace, result, source, executor, startedAt); clearMarker(marker);
-        } catch (SQLException exception) {
-            Instant finished = clock.get();
-            result = new DatabaseTerminalView.QueryResult(UUID.randomUUID().toString(), "FAILED",
-                    message(exception), currentSql(workspace, source), workspace.statementIndex, statements.size(),
-                    exception.getSQLState(), exception.getErrorCode(), -1, 1, pageSize, false,
-                    workspace.cancelRequested, Duration.between(startedAt, finished).toMillis(), startedAt.toString(),
-                    finished.toString(), Collections.<DatabaseTerminalView.Column>emptyList(), Collections.<List<Object>>emptyList());
+            try {
+                for (int index = 0; index < statements.size(); index++)
+                    result = executeOne(workspace, statements.get(index), index + 1, statements.size(), pageSize,
+                            startedAt, index == statements.size() - 1);
+            } catch (SQLException | RuntimeException exception) {
+                Instant finished = clock.get();
+                SQLException sqlException = exception instanceof SQLException ? (SQLException) exception : null;
+                result = new DatabaseTerminalView.QueryResult(UUID.randomUUID().toString(), "FAILED",
+                        message(exception), currentSql(workspace, source), workspace.statementIndex, statements.size(),
+                        sqlException == null ? null : sqlException.getSQLState(), sqlException == null ? 0 : sqlException.getErrorCode(),
+                        -1, 1, pageSize, false, workspace.cancelRequested,
+                        Duration.between(startedAt, finished).toMillis(), startedAt.toString(), finished.toString(),
+                        Collections.<DatabaseTerminalView.Column>emptyList(), Collections.<List<Object>>emptyList());
+            }
+            // Audit persistence failure retains the active marker instead of inventing a SQL failure.
             workspace.result = result; record(workspace, result, source, executor, startedAt); clearMarker(marker);
         } finally {
             workspace.runningStatement = null; workspace.executing = false; workspace.currentSql = "";
@@ -241,10 +249,11 @@ public final class DatabaseTerminalService implements AutoCloseable {
 
     private DatabaseTerminalView.QueryResult executeOne(Workspace workspace, String sql, int index, int count,
                                                          int pageSize, Instant startedAt, boolean keepCursor) throws SQLException {
+        workspace.statementIndex = index; workspace.currentSql = sql;
         Statement statement = workspace.connection.createStatement(); workspace.runningStatement = statement;
-        workspace.statementIndex = index; workspace.currentSql = sql; statement.setFetchSize(pageSize);
         try {
-            boolean query = statement.execute(sql); Instant finished = clock.get();
+            statement.setFetchSize(pageSize);
+            boolean query = statement.execute(sql); String warnings = statementWarnings(statement); Instant finished = clock.get();
             List<DatabaseTerminalView.Column> columns = new ArrayList<DatabaseTerminalView.Column>();
             List<List<Object>> rows = new ArrayList<List<Object>>(); boolean hasMore = false; int updateCount = -1;
             String resultId = UUID.randomUUID().toString();
@@ -261,13 +270,26 @@ public final class DatabaseTerminalService implements AutoCloseable {
                 statement.close();
             }
             return new DatabaseTerminalView.QueryResult(resultId, "SUCCEEDED",
-                    query ? "查询完成" : "执行完成，影响 " + Math.max(updateCount, 0) + " 行", sql, index, count,
+                    (query ? "查询完成" : "执行完成，影响 " + Math.max(updateCount, 0) + " 行")
+                            + (warnings.isEmpty() ? "" : "\n" + warnings), sql, index, count,
                     null, 0, updateCount, 1, pageSize, hasMore, false,
                     Duration.between(startedAt, finished).toMillis(), startedAt.toString(), finished.toString(), columns, rows);
-        } catch (SQLException exception) {
-            try { statement.close(); } catch (SQLException ignored) { }
+        } catch (SQLException | RuntimeException exception) {
+            try { statement.close(); } catch (SQLException | RuntimeException closeFailure) { exception.addSuppressed(closeFailure); }
             throw exception;
         }
+    }
+
+    private String statementWarnings(Statement statement) throws SQLException {
+        StringBuilder messages = new StringBuilder();
+        java.sql.SQLWarning warning = statement.getWarnings();
+        for (int count = 0; warning != null && count < 64; count++, warning = warning.getNextWarning()) {
+            if (type().toLowerCase(java.util.Locale.ROOT).contains("dm") && warning.getErrorCode() == 125)
+                throw new SQLException(warning.getMessage(), warning.getSQLState(), warning.getErrorCode());
+            if (messages.length() > 0) messages.append('\n');
+            messages.append(warning.getMessage());
+        }
+        return messages.toString();
     }
 
     private void record(Workspace workspace, DatabaseTerminalView.QueryResult result, String source, String executor, Instant startedAt) {
@@ -369,7 +391,16 @@ public final class DatabaseTerminalService implements AutoCloseable {
         String sql = "SHOW CREATE " + sqlKind + ' ' + DatabaseObjectSql.qualified("mysql", workspace.schema, name);
         try (Statement statement = workspace.connection.createStatement(); ResultSet resultSet = statement.executeQuery(sql)) {
             if (!resultSet.next()) throw new SQLException("数据库未返回对象定义");
-            ResultSetMetaData metadata = resultSet.getMetaData(); return resultSet.getString(Math.min(2, metadata.getColumnCount()));
+            ResultSetMetaData metadata = resultSet.getMetaData();
+            String sourceLabel = "TRIGGER".equals(sqlKind) ? "SQL Original Statement" : "Create " + sqlKind;
+            for (int column = 1; column <= metadata.getColumnCount(); column++) {
+                if (sourceLabel.equalsIgnoreCase(metadata.getColumnLabel(column))) {
+                    String source = resultSet.getString(column);
+                    if (source != null && !source.trim().isEmpty()) return source;
+                    throw new SQLException("当前账号没有读取该对象定义的权限");
+                }
+            }
+            throw new SQLException("数据库未返回可识别的对象定义列：" + sourceLabel);
         }
     }
     private String dmDefinition(Workspace workspace, String kind, String name) throws SQLException {
@@ -380,10 +411,12 @@ public final class DatabaseTerminalService implements AutoCloseable {
                         + DatabaseObjectSql.qualified("dm", workspace.schema, name) + " AS\n" + resultSet.getString(1); }
             }
         }
-        String sourceType = "PROCEDURE".equals(kind) ? "PROCEDURE" : "FUNCTION".equals(kind) ? "FUNCTION" : "TRIGGER";
+        String sourceType = "TRIGGER".equals(kind) ? "TRIG" : "PROC";
+        String compatibleType = "PROCEDURE".equals(kind) ? "PROCEDURE" : "FUNCTION".equals(kind) ? "FUNCTION" : "TRIGGER";
         try (PreparedStatement statement = workspace.connection.prepareStatement(
-                "SELECT TEXT FROM ALL_SOURCE WHERE OWNER=? AND NAME=? AND TYPE=? ORDER BY LINE")) {
-            statement.setString(1, workspace.schema.toUpperCase()); statement.setString(2, name.toUpperCase()); statement.setString(3, sourceType);
+                "SELECT TEXT FROM ALL_SOURCE WHERE OWNER=? AND NAME=? AND TYPE IN (?,?) ORDER BY LINE")) {
+            statement.setString(1, workspace.schema.toUpperCase()); statement.setString(2, name.toUpperCase());
+            statement.setString(3, sourceType); statement.setString(4, compatibleType);
             StringBuilder source = new StringBuilder(); try (ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) source.append(resultSet.getString(1));
             }
@@ -394,7 +427,7 @@ public final class DatabaseTerminalService implements AutoCloseable {
 
     private DatabaseTerminalView view(Workspace workspace) {
         ToolkitConfig.Database database = config.getInitialization().getDatabase(); boolean alive = workspace != null;
-        if (alive) try { alive = !workspace.connection.isClosed(); } catch (SQLException ignored) { alive = false; }
+        if (alive && !workspace.executing) try { alive = !workspace.connection.isClosed(); } catch (SQLException ignored) { alive = false; }
         DatabaseTerminalView.ConnectionInfo info = new DatabaseTerminalView.ConnectionInfo(alive,
                 workspace != null && workspace.configured, workspace == null || workspace.autoCommit,
                 workspace != null && workspace.transactionDirty, workspace != null && workspace.executing,
@@ -406,7 +439,7 @@ public final class DatabaseTerminalService implements AutoCloseable {
     private Workspace require(String sessionId, String windowId) {
         Workspace workspace = workspaces.get(key(sessionId, windowId));
         if (workspace == null) throw new IllegalArgumentException("请先连接数据库");
-        try { if (workspace.connection.isClosed()) throw new IllegalArgumentException("数据库连接已断开"); }
+        try { if (!workspace.executing && workspace.connection.isClosed()) throw new IllegalArgumentException("数据库连接已断开"); }
         catch (SQLException exception) { throw new IllegalArgumentException("数据库连接状态读取失败", exception); }
         return workspace;
     }
@@ -441,9 +474,14 @@ public final class DatabaseTerminalService implements AutoCloseable {
     }
 
     private static final class QueryCursor {
+        private static final int MAX_PREVIEW_CHARACTERS = 4096;
+        private static final long MAX_CACHED_CHARACTERS = 4L * 1024L * 1024L;
+        private static final int MAX_CACHED_CELLS = 100000;
         private final String id; private final Statement statement; private final ResultSet resultSet;
         private final int columnCount, pageSize; private final List<PageData> pages = new ArrayList<PageData>();
         private List<Object> pending; private boolean exhausted, closed;
+        private long cachedCharacters;
+        private int cachedCells;
         private QueryCursor(String id, Statement statement, ResultSet resultSet, int columnCount, int pageSize) {
             this.id = id; this.statement = statement; this.resultSet = resultSet;
             this.columnCount = columnCount; this.pageSize = pageSize;
@@ -463,7 +501,23 @@ public final class DatabaseTerminalService implements AutoCloseable {
         }
         private List<Object> readRow() throws SQLException {
             List<Object> row = new ArrayList<Object>();
-            for (int column = 1; column <= columnCount; column++) row.add(displayValue(resultSet.getObject(column)));
+            for (int column = 1; column <= columnCount; column++) {
+                Object value = resultSet.getObject(column);
+                Object display = value instanceof java.sql.Clob
+                        ? JdbcTextReader.read((java.sql.Clob) value, MAX_PREVIEW_CHARACTERS) : displayValue(value);
+                if (display instanceof String) {
+                    String text = (String) display;
+                    if (text.length() > MAX_PREVIEW_CHARACTERS) {
+                        int end = MAX_PREVIEW_CHARACTERS;
+                        if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
+                        display = text.substring(0, end) + "… [预览截断]";
+                    }
+                    cachedCharacters += ((String) display).length();
+                }
+                if (++cachedCells > MAX_CACHED_CELLS || cachedCharacters > MAX_CACHED_CHARACTERS)
+                    throw new SQLException("结果预览缓存已达上限，请缩小查询范围或导出完整结果");
+                row.add(display);
+            }
             return row;
         }
         private synchronized void close() {

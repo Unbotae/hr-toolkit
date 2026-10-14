@@ -43,6 +43,11 @@ public final class CapabilityService {
         }
 
         ToolkitConfig.Initialization initialization = config.getInitialization();
+        if (initialization.isRevalidationPending() && key != CapabilityKey.SETTINGS_WRITE
+                && key != CapabilityKey.HOST_READ && key != CapabilityKey.METRICS_READ
+                && key != CapabilityKey.LOGS_READ) {
+            return unavailable(key, "CONFIGURATION_CONFIRMATION_REQUIRED", "配置重新绑定后尚未确认，请在设置中完成验证", "application.config");
+        }
         if (!initialization.getModules().isEmpty()) {
             for (String module : requiredModules(key)) {
                 ToolkitConfig.ModuleState state = initialization.getModules().get(module);

@@ -69,11 +69,11 @@ public final class DatabaseBackupView {
     }
 
     public static final class Job {
-        private final String id, kind, status, message, startedAt, finishedAt;
+        private final String id, kind, status, message, startedAt, finishedAt, log;
         private final List<Stage> stages;
-        public Job(String id, String kind, String status, String message, String startedAt, String finishedAt, List<Stage> stages) {
+        public Job(String id, String kind, String status, String message, String startedAt, String finishedAt, List<Stage> stages, String log) {
             this.id = id; this.kind = kind; this.status = status; this.message = message;
-            this.startedAt = startedAt; this.finishedAt = finishedAt; this.stages = stages;
+            this.startedAt = startedAt; this.finishedAt = finishedAt; this.stages = stages; this.log = log;
         }
         public String getId() { return id; }
         public String getKind() { return kind; }
@@ -82,6 +82,7 @@ public final class DatabaseBackupView {
         public String getStartedAt() { return startedAt; }
         public String getFinishedAt() { return finishedAt; }
         public List<Stage> getStages() { return stages; }
+        public String getLog() { return log; }
     }
 
     public static final class Stage {
@@ -99,11 +100,13 @@ public final class DatabaseBackupView {
     public static final class Record {
         private final String id, kind, status, fileName, filePath, logPath, startedAt, finishedAt, message, command;
         private final long sizeBytes;
+        private final boolean fileAvailable;
         public Record(String id, String kind, String status, String fileName, String filePath, String logPath,
-                      long sizeBytes, String startedAt, String finishedAt, String message, String command) {
+                      long sizeBytes, String startedAt, String finishedAt, String message, String command, boolean fileAvailable) {
             this.id = id; this.kind = kind; this.status = status; this.fileName = fileName; this.filePath = filePath;
             this.logPath = logPath; this.sizeBytes = sizeBytes; this.startedAt = startedAt; this.finishedAt = finishedAt;
             this.message = message; this.command = command;
+            this.fileAvailable = fileAvailable;
         }
         public String getId() { return id; }
         public String getKind() { return kind; }
@@ -112,6 +115,7 @@ public final class DatabaseBackupView {
         public String getFilePath() { return filePath; }
         public String getLogPath() { return logPath; }
         public long getSizeBytes() { return sizeBytes; }
+        public boolean isFileAvailable() { return fileAvailable; }
         public String getStartedAt() { return startedAt; }
         public String getFinishedAt() { return finishedAt; }
         public String getMessage() { return message; }

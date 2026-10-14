@@ -34,6 +34,7 @@ export type InitializationProject = {
 export type InitializationPaths = {
   applicationLogDirectory?: string | null;
   tomcatHome?: string | null;
+  tomcatStartupTimeoutSeconds?: number | null;
   frontendDirectory?: string | null;
   uploadDirectory: string;
   backupDirectory: string;
@@ -319,6 +320,7 @@ export type LogChunk = {
   truncated: boolean;
   reset: boolean;
   resetReason: string | null;
+  fileKey?: string | null;
 };
 
 export type HistoryLogFile = {
@@ -510,9 +512,9 @@ export type DatabaseBackupView = {
     cycle: string; weekday: number; hour: number; retentionCopies: number; retentionDays: number;
     fileVersion: string; nextRunAt: string | null; lastRunAt: string | null };
   activeJob: null | { id: string; kind: string; status: string; message: string; startedAt: string;
-    finishedAt: string | null; stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
+    finishedAt: string | null; log?: string; stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
   records: Array<{ id: string; kind: string; status: string; fileName: string; filePath: string;
-    logPath: string; sizeBytes: number; startedAt: string; finishedAt: string | null; message: string; command: string }>;
+    logPath: string; sizeBytes: number; fileAvailable?: boolean; startedAt: string; finishedAt: string | null; message: string; command: string }>;
 };
 
 export type DatabaseBackupVerification = {
@@ -536,12 +538,12 @@ export type PackageUpgradeView = {
     packagePath: string | null; logPath: string; sizeBytes: number; startedAt: string; finishedAt: string | null;
     message: string }>;
   interfaceSettings: { enabled: boolean; verified: boolean; jarPath: string; configPath: string;
-    startCommand: string; port: number | null; healthUrl: string };
+    startCommand: string; port: number | null; healthUrl: string; startupTimeoutSeconds?: number };
   polledAt: string;
 };
 export type PackageUpload = { id: string; state: string; message: string; uploadedBytes: number; totalBytes: number };
 export type InterfacePackageSettings = { enabled: boolean; jarPath: string; configPath: string; startCommand: string;
-  port: number | null; healthUrl: string };
+  port: number | null; healthUrl: string; startupTimeoutSeconds?: number };
 
 export type PlatformSettingsView = {
   thresholds: { cpuReminder: number; cpuWarning: number; memoryReminder: number; memoryWarning: number;
@@ -558,7 +560,12 @@ export type ConfigurationDriftView = {
     message: string; savedSummary: string; currentSummary: string }>;
 };
 
-type ApiErrorBody = { error?: { message?: string } };
+type ApiErrorBody = { error?: { code?: string; message?: string } };
+export const SESSION_EXPIRED_EVENT = "hr-toolkit:session-expired";
+
+function notifyExpiredSession(status: number, body: ApiErrorBody) {
+  if (status === 401 && body.error?.code === "AUTH_REQUIRED") window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+}
 
 function apiUrl(path: string) {
   const base = new URL(document.baseURI);
@@ -587,6 +594,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let message = "请求失败";
     try {
       const body = await response.json() as ApiErrorBody;
+      notifyExpiredSession(response.status, body);
       message = body.error?.message || message;
     } catch {
       // Keep a stable message when the server response is not JSON.
@@ -604,6 +612,7 @@ async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
     let message = "下载失败";
     try {
       const body = await response.json() as ApiErrorBody;
+      notifyExpiredSession(response.status, body);
       message = body.error?.message || message;
     } catch {
       // Preserve the stable download message for non-JSON server responses.
@@ -817,8 +826,9 @@ export const api = {
     }),
   notifications: () => request<NotificationView>("api/notifications"),
   logSources: () => request<LogSourcesView>("api/logs/sources"),
-  logChunk: (sourceId: string, offset: number) =>
-    request<LogChunk>(`api/logs/chunk?sourceId=${encodeURIComponent(sourceId)}&offset=${offset}`),
+  logChunk: (sourceId: string, offset: number, fileKey?: string) =>
+    request<LogChunk>(`api/logs/chunk?sourceId=${encodeURIComponent(sourceId)}&offset=${offset}`
+      + (fileKey ? `&fileKey=${encodeURIComponent(fileKey)}` : "")),
   validateCustomLog: (path: string, csrfToken: string) => request<LogSource>("api/logs/custom/validate", {
     method: "POST",
     headers: { "X-CSRF-Token": csrfToken },

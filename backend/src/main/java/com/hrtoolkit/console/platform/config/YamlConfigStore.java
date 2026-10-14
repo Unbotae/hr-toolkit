@@ -23,7 +23,12 @@ public final class YamlConfigStore {
     public synchronized ToolkitConfig load() throws IOException {
         try {
             ToolkitConfig config = mapper.readValue(configPath.toFile(), ToolkitConfig.class);
-            return config == null ? ToolkitConfig.defaults() : config;
+            if (config == null) config = new ToolkitConfig();
+            if (config.getInstanceId() == null || config.getInstanceId().trim().isEmpty()) {
+                config.setInstanceId(java.util.UUID.nameUUIDFromBytes(configPath.toString()
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString());
+            }
+            return config;
         } catch (IOException exception) {
             throw new IOException("无法读取配置文件 " + configPath + "。请修复该文件，或从 "
                     + backupPath() + " 恢复最后一个有效版本。原始错误：" + exception.getMessage(), exception);

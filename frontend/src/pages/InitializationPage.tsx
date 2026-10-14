@@ -91,6 +91,15 @@ export function InitializationPage({
   const [error, setError] = useState<string | null>(null);
   const [host, setHost] = useState<{ hostname?: string; currentUser?: string } | null>(null);
   const bindingGeneration = useRef(0);
+  const editGeneration = useRef(0);
+  const moduleEdits = useRef(new Map<InitializationModuleKey, number>());
+
+  const withPendingEdits = (next: InitializationView): InitializationView => ({
+    ...next,
+    modules: normalizeModules(next).map((module) => moduleEdits.current.has(module.key)
+      ? { ...module, status: "UNVERIFIED", message: "已修改，待重新验证", detail: null, verifiedAt: null }
+      : module),
+  });
 
   const modules = normalizeModules(view);
   const current = currentIndex >= 0 ? modules[currentIndex] : null;
@@ -104,8 +113,8 @@ export function InitializationPage({
 
   useEffect(() => {
     if (initialView) {
-      setView(initialView);
-      setForm(createForm(null, initialView));
+      setView(withPendingEdits(initialView));
+      if (!moduleEdits.current.size) setForm(createForm(null, initialView));
       setApplicationName(initialView.project?.applicationName || "HR应用");
       setPath(initialView.bindingVerified || settingsMode ? (initialView.applicationConfig.path || "") : "");
       setBindMiddleware(initialView.project?.middlewareType ?? "OTHER");
@@ -139,7 +148,7 @@ export function InitializationPage({
   }, [current?.key, host]);
 
   const updateView = (next: InitializationView) => {
-    setView({ ...next, modules: normalizeModules(next) });
+    setView(withPendingEdits(next));
   };
 
   const bind = async () => {
@@ -149,6 +158,7 @@ export function InitializationPage({
     try {
       const result = await api.initializationBind({ path: path.trim(), applicationName: applicationName.trim() || "HR应用", middlewareType: bindMiddleware, databaseType: bindDatabase, interfaceEnabled: bindInterfaceEnabled, ...(candidateId ? { candidateId } : {}) }, csrfToken, settingsMode, windowId, unlockToken);
       if (generation !== bindingGeneration.current) return;
+      moduleEdits.current.clear();
       updateView(result.view); setDetection(result.detection); setForm(createForm(result.detection, result.view)); setBindMiddleware(result.view.project?.middlewareType ?? bindMiddleware); setBindDatabase(result.view.project?.databaseType ?? bindDatabase);
       if (result.view.bindingVerified) { setCurrentIndex(0); setVisited(new Set([0])); }
     } catch (reason) { setError(errorMessage(reason, "应用绑定失败")); }
@@ -168,7 +178,9 @@ export function InitializationPage({
   };
 
   const markDirty = () => {
-    setView((previous) => previous ? { ...previous, modules: normalizeModules(previous).map((item, index) => index === currentIndex ? { ...item, status: "UNVERIFIED", message: "已修改，待重新验证", verifiedAt: null } : item) } : previous);
+    if (!current) return;
+    moduleEdits.current.set(current.key, ++editGeneration.current);
+    setView((previous) => previous ? withPendingEdits(previous) : previous);
   };
 
   const updatePaths = (patch: Partial<InitializationPaths>) => { setForm((previous) => ({ ...previous, paths: { ...previous.paths, ...patch } })); markDirty(); };
@@ -177,6 +189,7 @@ export function InitializationPage({
 
   const verify = async () => {
     if (!current) return;
+    const key = current.key, generation = moduleEdits.current.get(key), binding = bindingGeneration.current;
     setLoading(true); setError(null);
     const paths = ["WORKSPACE", "LOGS", "MIDDLEWARE", "FRONTEND", "INJECTION", "FILES", "WAR"].includes(current.key) ? form.paths : undefined;
     const payload = {
@@ -185,15 +198,32 @@ export function InitializationPage({
       ...(current.key === "INTERFACE" ? { interfacePackage: form.interfacePackage } : {}),
       ...(current.key === "BACKUP" ? { backup: form.backup } : {}),
     };
-    try { updateView(await api.initializationVerify(current.key, payload, csrfToken, settingsMode, windowId, unlockToken)); }
+    try {
+      const nextView = await api.initializationVerify(key, payload, csrfToken, settingsMode, windowId, unlockToken);
+      if (binding !== bindingGeneration.current) return;
+      // A response only resolves the exact edit submitted for this module.
+      if (moduleEdits.current.get(key) === generation) moduleEdits.current.delete(key);
+      updateView(nextView);
+    }
     catch (reason) { setError(errorMessage(reason, "模块验证请求失败")); }
     finally { setLoading(false); }
   };
 
   const skip = async () => {
     if (!current) return;
+    const key = current.key, generation = moduleEdits.current.get(key), binding = bindingGeneration.current;
     setLoading(true); setError(null);
-    try { updateView(await api.initializationSkip(current.key, csrfToken, settingsMode, windowId, unlockToken)); goNext(); }
+    try {
+      const nextView = await api.initializationSkip(key, csrfToken, settingsMode, windowId, unlockToken);
+      if (binding !== bindingGeneration.current) return;
+      const unchanged = moduleEdits.current.get(key) === generation;
+      if (unchanged) moduleEdits.current.delete(key);
+      updateView(nextView);
+      if (unchanged) {
+        setVisited((previous) => new Set(previous).add(currentIndex + 1));
+        setCurrentIndex((index) => index === currentIndex ? index + 1 : index);
+      }
+    }
     catch (reason) { setError(errorMessage(reason, "跳过模块失败")); }
     finally { setLoading(false); }
   };
@@ -213,16 +243,18 @@ export function InitializationPage({
   };
 
   const openModule = (index: number) => {
-    if (visited.has(index)) { setCurrentIndex(index); setError(null); }
+    if (loading && isSummary) return;
+    if (settingsMode || visited.has(index)) { setCurrentIndex(index); setError(null); }
   };
 
   const changeBinding = () => {
     bindingGeneration.current += 1;
+    moduleEdits.current.clear();
     setCurrentIndex(-1); setDetection(null); setCandidateId(""); setView(emptyView(false)); setError(null);
   };
 
   const complete = async () => {
-    if (!allResolved) { setError("仍有模块未验证，请完成验证或跳过"); return; }
+    if (moduleEdits.current.size || !allResolved) { setError("仍有模块未验证，请完成验证或跳过"); return; }
     if (!securityReady) { setError("请填写有效的二级密码和安全问题答案"); return; }
     if (unavailable.length && !completion.acceptUnavailable) { setError("请确认失败或跳过的功能当前不可用"); return; }
     setLoading(true); setError(null);
@@ -238,19 +270,20 @@ export function InitializationPage({
   };
 
   const displayDatabase = detection?.databases.find((item) => item.id === candidateId) ?? detection?.databases[0];
+  const Container = settingsMode ? "section" : "main";
 
-  return <main className="setup-page initialization-page">
-    <aside className="setup-rail">
+  return <Container className={`setup-page initialization-page${settingsMode ? " initialization-page--embedded" : ""}`}>
+    {!settingsMode && <aside className="setup-rail">
       <div className="product-sign product-sign-light"><span>HR</span><strong>{settingsMode ? "设置验证" : "工作台初始化"}</strong></div>
-    </aside>
+    </aside>}
     <section className="setup-content">
-      <header className="setup-header"><div><span>{settingsMode ? "设置中心" : "首次配置"}</span><strong>{isBinding ? "绑定应用" : isSummary ? "验证摘要" : current?.label}</strong></div>{view?.bindingVerified && <button className="secondary-action header-change" type="button" onClick={changeBinding}>更改绑定</button>}</header>
+      <header className="setup-header"><div><span>{settingsMode ? "设置中心" : "首次配置"}</span><strong>{isBinding ? "绑定应用" : isSummary ? "验证摘要" : current?.label}</strong></div>{view?.bindingVerified && <button className="secondary-action header-change" type="button" onClick={changeBinding} disabled={loading}>更改绑定</button>}</header>
       <div className="setup-main initialization-main">
         {isBinding && <BindingPanel path={path} applicationName={applicationName} middleware={bindMiddleware} database={bindDatabase} interfaceEnabled={bindInterfaceEnabled} setPath={(value) => { bindingGeneration.current += 1; setPath(value); setDetection(null); setCandidateId(""); setView((previous) => previous ? { ...previous, bindingVerified: false } : previous); }} setApplicationName={setApplicationName} setMiddleware={setBindMiddleware} setDatabase={setBindDatabase} setInterfaceEnabled={setBindInterfaceEnabled} detection={detection} candidateId={candidateId} setCandidateId={setCandidateId} needsCandidate={needsCandidate} onBind={() => void bind()} onSelect={() => void selectCandidate()} loading={loading} />}
         {!isBinding && <>
           {detection && <DetectionSummary detection={detection} candidateId={candidateId} setCandidateId={setCandidateId} needsCandidate={false} onSelect={() => undefined} loading={loading} />}
-          <ModuleBar modules={modules} currentIndex={currentIndex} visited={visited} onOpen={openModule} />
-          {isSummary ? <SummaryPanel modules={modules} unavailable={unavailable} settingsMode={settingsMode} completion={completion} setCompletion={setCompletion} acceptUnavailable={completion.acceptUnavailable ?? false} setAcceptUnavailable={(value) => setCompletion((previous) => ({ ...previous, acceptUnavailable: value }))} onRetry={(index) => { setCurrentIndex(index); setError(null); }} /> : current && <>
+          <ModuleBar modules={modules} currentIndex={currentIndex} visited={settingsMode ? new Set(modules.map((_, index) => index)) : visited} onOpen={openModule} />
+          {isSummary ? <SummaryPanel modules={modules} unavailable={unavailable} settingsMode={settingsMode} completion={completion} setCompletion={setCompletion} acceptUnavailable={completion.acceptUnavailable ?? false} setAcceptUnavailable={(value) => setCompletion((previous) => ({ ...previous, acceptUnavailable: value }))} onRetry={(index) => { if (!loading) { setCurrentIndex(index); setError(null); } }} /> : current && <>
             <div className="setup-title module-title"><div><div className="eyebrow">模块 {currentIndex + 1} / {modules.length}</div><h1>{current.label}</h1><p>{current.message || "验证结果会保留在当前模块，成功后不会自动跳转。"}</p></div><StatusPill status={current.status} /></div>
             <section className="module-panel">
               <ModuleForm module={current} form={form} detection={detection} config={view?.applicationConfig} displayDatabase={displayDatabase} host={host} onPaths={updatePaths} onInterface={updateInterface} onBackup={updateBackup} onMiddleware={(value) => { setForm((previous) => ({ ...previous, middlewareType: value })); markDirty(); }} />
@@ -267,7 +300,7 @@ export function InitializationPage({
         {!isBinding && isSummary && <div className="footer-actions"><button className="secondary-action" type="button" onClick={() => setCurrentIndex(modules.length - 1)} disabled={loading}>返回最后模块</button><button className="primary-action" type="button" onClick={() => void complete()} disabled={loading || !allResolved}>{loading ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}{settingsMode ? "保存验证结果" : "完成初始化"}</button></div>}
       </footer>
     </section>
-  </main>;
+  </Container>;
 }
 
 function BindingPanel({ path, applicationName, middleware, database, interfaceEnabled, setPath, setApplicationName, setMiddleware, setDatabase, setInterfaceEnabled, detection, candidateId, setCandidateId, needsCandidate, onBind, onSelect, loading }: { path: string; applicationName: string; middleware: "TOMCAT" | "TONGWEB" | "BES" | "OTHER"; database: "DM" | "MYSQL"; interfaceEnabled: boolean; setPath: (value: string) => void; setApplicationName: (value: string) => void; setMiddleware: (value: "TOMCAT" | "TONGWEB" | "BES" | "OTHER") => void; setDatabase: (value: "DM" | "MYSQL") => void; setInterfaceEnabled: (value: boolean) => void; detection: ApplicationDetection | null; candidateId: string; setCandidateId: (value: string) => void; needsCandidate: boolean; onBind: () => void; onSelect: () => void; loading: boolean }) {
@@ -291,7 +324,7 @@ function ModuleForm({ module, form, detection, config, displayDatabase, host, on
   if (module.key === "DATABASE") return <ReadOnlyModule icon={<Database size={18} />} title="当前数据库配置" rows={displayDatabase ? [["类型", displayDatabase.type], ["地址", `${displayDatabase.host}:${displayDatabase.port}`], ["数据库", displayDatabase.database], ["用户", displayDatabase.username]] : config?.databaseHost ? [["类型", config.databaseType || "未知"], ["地址", `${config.databaseHost}:${config.databasePort ?? ""}`], ["数据库", config.databaseName || ""], ["用户", config.databaseUsername || ""]] : [["状态", "绑定后由后端读取"]]} />;
   if (module.key === "REDIS") return <ReadOnlyModule icon={<Waypoints size={18} />} title="Redis 连接" rows={detection?.redis ? [["地址", `${detection.redis.host}:${detection.redis.port}`], ["逻辑库", String(detection.redis.database)], ["密码", detection.redis.passwordConfigured ? "已配置" : "未配置"]] : config?.redisHost ? [["地址", `${config.redisHost}:${config.redisPort ?? ""}`], ["逻辑库", String(config.redisDatabase ?? "")], ["密码", config.redisPasswordConfigured ? "已配置" : "未配置"]] : [["状态", "未配置"]]} />;
   if (module.key === "TERMINAL") return <ReadOnlyModule icon={<Server size={18} />} title="终端环境" rows={[["主机", host?.hostname || "当前主机"], ["当前用户", host?.currentUser || "工作台启动用户"], ["验证方式", "后端终端验证"]]} />;
-  if (module.key === "MIDDLEWARE") return <div className="form-grid"><ChoiceField label="中间件类型" value={form.middlewareType} choices={[["TOMCAT", "Tomcat"], ["TONGWEB", "TongWeb"], ["BES", "BES"], ["OTHER", "其他"]]} onChange={onMiddleware} />{form.middlewareType === "TOMCAT" && input("Tomcat 安装目录", form.paths.tomcatHome, (value) => onPaths({ tomcatHome: value }))}</div>;
+if (module.key === "MIDDLEWARE") return <div className="form-grid"><ChoiceField label="中间件类型" value={form.middlewareType} choices={[["TOMCAT", "Tomcat"], ["TONGWEB", "TongWeb"], ["BES", "BES"], ["OTHER", "其他"]]} onChange={onMiddleware} />{form.middlewareType === "TOMCAT" && <>{input("Tomcat 安装目录", form.paths.tomcatHome, (value) => onPaths({ tomcatHome: value }))}<label className="field"><span>应用启动等待（秒）</span><input type="number" min={60} max={3600} value={form.paths.tomcatStartupTimeoutSeconds === undefined ? 900 : form.paths.tomcatStartupTimeoutSeconds ?? ""} onChange={(event) => onPaths({ tomcatStartupTimeoutSeconds: event.target.value === "" ? null : Number(event.target.value) })} /></label></>}</div>;
   if (module.key === "FRONTEND") return <div className="form-grid">{input("前端部署目录", form.paths.frontendDirectory, (value) => onPaths({ frontendDirectory: value }))}</div>;
   if (module.key === "WAR") return <ReadOnlyModule icon={<Folder size={18} />} title="WAR 升级前置条件" rows={[["中间件", form.middlewareType], ["Tomcat 目录", form.paths.tomcatHome || "先通过中间件模块验证"], ["状态", form.middlewareType === "TOMCAT" ? "等待中间件验证" : "当前类型不提供 Tomcat 升级"]]} />;
   if (module.key === "INTERFACE") return <div className="form-grid"><label className="toggle-field wide"><input type="checkbox" checked={form.interfacePackage.enabled} onChange={(event) => onInterface({ enabled: event.target.checked })} /><span>启用接口包</span></label>{input("接口 JAR 路径", form.interfacePackage.jarPath, (value) => onInterface({ jarPath: value, startCommand: form.interfacePackage.startCommand || `java -jar ${value}` }))}{input("接口 application.yml", form.interfacePackage.configPath, (value) => onInterface({ configPath: value }))}{input("启动命令", form.interfacePackage.startCommand, (value) => onInterface({ startCommand: value }), "wide")}{input("端口", form.interfacePackage.port ?? "", (value) => onInterface({ port: value ? Number(value) : null }))}{input("健康检查地址", form.interfacePackage.healthUrl, (value) => onInterface({ healthUrl: value }))}</div>;

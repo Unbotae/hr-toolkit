@@ -13,7 +13,7 @@ public final class LinuxSystemParser {
     private static final Set<String> VIRTUAL_FILE_SYSTEMS = new HashSet<String>(Arrays.asList(
             "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2",
             "securityfs", "pstore", "debugfs", "tracefs", "configfs", "fusectl", "mqueue",
-            "hugetlbfs", "autofs", "bpf", "binfmt_misc", "rpc_pipefs"
+            "hugetlbfs", "autofs", "bpf", "binfmt_misc", "rpc_pipefs", "ramfs", "nsfs"
     ));
     private LinuxSystemParser() {
     }

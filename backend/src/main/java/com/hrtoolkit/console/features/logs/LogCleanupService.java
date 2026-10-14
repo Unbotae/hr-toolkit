@@ -31,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -48,6 +49,7 @@ public final class LogCleanupService implements AutoCloseable {
     private final Supplier<Instant> clock;
     private final NotificationService notifications;
     private final ExecutionRecordService records;
+    private final Predicate<String> scheduledAllowed;
     private final List<LogCleanupRun> recentRuns = new ArrayList<LogCleanupRun>();
     private ScheduledExecutorService scheduler;
 
@@ -59,6 +61,12 @@ public final class LogCleanupService implements AutoCloseable {
     public LogCleanupService(ToolkitConfig config, YamlConfigStore configStore, Path workDir,
                              Supplier<Instant> clock, NotificationService notifications,
                              ExecutionRecordService records) {
+        this(config, configStore, workDir, clock, notifications, records, scope -> true);
+    }
+
+    public LogCleanupService(ToolkitConfig config, YamlConfigStore configStore, Path workDir,
+                             Supplier<Instant> clock, NotificationService notifications,
+                             ExecutionRecordService records, Predicate<String> scheduledAllowed) {
         this.config = config;
         this.configStore = configStore;
         this.stateFile = workDir.toAbsolutePath().normalize().resolve("log-cleanup").resolve("runs.json");
@@ -66,6 +74,7 @@ public final class LogCleanupService implements AutoCloseable {
         this.clock = clock;
         this.notifications = notifications;
         this.records = records;
+        this.scheduledAllowed = java.util.Objects.requireNonNull(scheduledAllowed, "scheduledAllowed");
         loadRuns();
         recoverInterruptedRun();
     }
@@ -118,6 +127,7 @@ public final class LogCleanupService implements AutoCloseable {
     }
 
     public synchronized LogCleanupRun runNow(String scope, int retentionDays, String trigger, String executor) {
+        if ("SCHEDULED".equals(trigger) && !scheduledRunAllowed(scope)) return null;
         Instant started = clock.get();
         LogCleanupPreview preview;
         try {
@@ -126,6 +136,7 @@ public final class LogCleanupService implements AutoCloseable {
             auditFailure(scope, retentionDays, trigger, executor, started, exception);
             throw exception;
         }
+        if ("SCHEDULED".equals(trigger) && !scheduledRunAllowed(scope)) return null;
         String runId = UUID.randomUUID().toString();
         writeActiveMarker(runId, scope, retentionDays, trigger, executor, started);
         int deleted = 0;
@@ -274,7 +285,7 @@ public final class LogCleanupService implements AutoCloseable {
     }
 
     private void runDue(String scope, ToolkitConfig.CleanupRule rule) {
-        if (!rule.isEnabled()) return;
+        if (!rule.isEnabled() || !scheduledRunAllowed(scope)) return;
         LocalDateTime now = LocalDateTime.ofInstant(clock.get(), ZoneId.systemDefault());
         if (now.toLocalTime().isBefore(parseTime(rule.getDailyTime()))) return;
         for (LogCleanupRun run : recentRuns) {
@@ -298,6 +309,23 @@ public final class LogCleanupService implements AutoCloseable {
                         ("app".equals(scope) ? "应用日志" : "Tomcat 日志") + "清理失败");
             }
         }
+    }
+
+    private boolean scheduledRunAllowed(String scope) {
+        ToolkitConfig.Initialization binding = config.getInitialization();
+        if (!configRule(scope).isEnabled() || !"READY".equals(config.getInitializationState())
+                || binding.isRevalidationPending()) return false;
+        String module;
+        if ("app".equals(scope)) module = "LOGS";
+        else if ("tomcat".equals(scope) && "TOMCAT".equalsIgnoreCase(binding.getMiddlewareType())) {
+            module = "MIDDLEWARE";
+        } else return false;
+        if (!binding.getModules().isEmpty()) {
+            ToolkitConfig.ModuleState state = binding.getModules().get(module);
+            if (state == null || !"PASSED".equals(state.getStatus())) return false;
+        }
+        try { return scheduledAllowed.test(scope); }
+        catch (RuntimeException exception) { return false; }
     }
 
     private ToolkitConfig.CleanupRule configRule(String scope) {
@@ -339,7 +367,8 @@ public final class LogCleanupService implements AutoCloseable {
     }
 
     private boolean isActive(String scope, String fileName) {
-        if ("app".equals(scope)) return APPLICATION_CURRENT.matcher(fileName).matches();
+        if ("app".equals(scope)) return APPLICATION_CURRENT.matcher(fileName).matches()
+                || fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".log") && !DATE_IN_NAME.matcher(fileName).find();
         String lower = fileName.toLowerCase(java.util.Locale.ROOT);
         return "catalina.out".equals(lower) || "catalina.log".equals(lower)
                 || "localhost.log".equals(lower) || "manager.log".equals(lower)

@@ -16,7 +16,9 @@ import com.hrtoolkit.console.features.host.HostEnvironmentService;
 import com.hrtoolkit.console.features.host.HostEnvironmentSnapshot;
 import com.hrtoolkit.console.features.host.HostSnapshot;
 import com.hrtoolkit.console.features.initialization.ApplicationConfigDetector;
+import com.hrtoolkit.console.features.initialization.ConfigurationDriftService;
 import com.hrtoolkit.console.features.initialization.InitializationDependencyVerifier;
+import com.hrtoolkit.console.features.initialization.InitializationModuleKey;
 import com.hrtoolkit.console.features.initialization.InitializationService;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.features.files.FileTransferService;
@@ -55,8 +57,12 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URLEncoder;
 import java.net.URL;
+import java.net.Socket;
+import java.net.ServerSocket;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.Statement;
+import java.sql.SQLException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -66,8 +72,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 class ToolkitHttpServerTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -77,12 +91,70 @@ class ToolkitHttpServerTest {
     private ToolkitConfig config;
     private NotificationService notifications;
     private String origin;
+    private DmBackupRuntime.VerificationRequest backupVerificationRequest;
+    private final SqlFixture sqlFixture = new SqlFixture();
+    private String clonedInstanceId;
+    private int requestedPort;
+    private boolean includeConfigurationDrift;
     @TempDir
     Path temporaryDirectory;
+
+    @Test
+    void usesDistinctCookiesForIndependentConsoleInstallations() throws Exception {
+        Response first = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String firstName = first.cookie().split("=", 2)[0];
+        server.close();
+        startServer();
+        Response second = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        assertThat(second.cookie().split("=", 2)[0]).isNotEqualTo(firstName);
+    }
+
+    @Test
+    void forwardsTheDmInstallationDirectoryForNativeToolDiscovery() throws Exception {
+        config.setInitializationState("READY");
+        config.getInitialization().setDatabaseType("DM");
+        config.getInitialization().setDatabaseVerified(true);
+        Response login = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String csrf = (String) login.json().get("csrfToken");
+        Response grant = request("POST", "/api/security/unlock",
+                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", login.cookie(), csrf);
+        Map<String, Object> input = new java.util.LinkedHashMap<String, Object>();
+        input.put("host", "10.0.0.8"); input.put("sshPort", 22); input.put("username", "dmdba");
+        input.put("password", "fixture-only"); input.put("installationDirectory", "/dm");
+        input.put("remoteDirectory", "/remote"); input.put("localDirectory", temporaryDirectory.resolve("backups").toString());
+        Response result = requestWithUnlockToken("POST", "/api/database/backup/verify", JSON.writeValueAsString(input),
+                login.cookie(), csrf, (String) grant.json().get("unlockToken"));
+        assertThat(result.status).isEqualTo(200);
+        assertThat(backupVerificationRequest.getInstallationDirectory()).isEqualTo("/dm");
+        assertThat(result.body).contains("/dm/bin/dexp");
+        assertThat(config.getDatabaseBackup().getDimpPath()).isEqualTo("/dm/bin/dimp");
+    }
+
+    @Test
+    void initializedInstallationCannotUseFirstRunEndpointsToBypassSecondaryUnlock() throws Exception {
+        config.setInitializationState("READY");
+        Response login = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String cookie = login.cookie();
+        String csrf = (String) login.json().get("csrfToken");
+        for (String route : new String[]{"/api/init/bind", "/api/init/modules/DATABASE/verify",
+                "/api/init/modules/DATABASE/skip", "/api/init/modules/complete", "/api/init/application/detect",
+                "/api/init/application/select", "/api/init/complete"}) {
+            assertThat(request("POST", route, "{}", cookie, csrf).status).as(route).isEqualTo(403);
+        }
+        for (String route : new String[]{"/api/init/project", "/api/init/paths"}) {
+            assertThat(request("PUT", route, "{}", cookie, csrf).status).as(route).isEqualTo(403);
+        }
+        assertThat(config.getInitializationState()).isEqualTo("READY");
+    }
 
     @BeforeEach
     void startServer() throws Exception {
         config = ToolkitConfig.defaults();
+        if (clonedInstanceId != null) config.setInstanceId(clonedInstanceId);
         SecretHasher hasher = new SecretHasher();
         SecretHasher.HashedSecret secondaryPassword = hasher.hash("secondary-secret");
         config.getInitialization().getSecurity().setSecondaryPasswordSalt(secondaryPassword.getSalt());
@@ -180,6 +252,15 @@ class ToolkitHttpServerTest {
         notifications = new NotificationService(
                 new JsonNotificationRepository(workDirectory.resolve("notifications/events.json")),
                 ResourceAlertThresholds.defaults(), () -> Instant.parse("2026-09-26T10:00:00Z"));
+        ConfigurationDriftService configurationDrift = includeConfigurationDrift
+                ? new ConfigurationDriftService(config, configStore, new ApplicationConfigDetector(),
+                    new InitializationDependencyVerifier() {
+                        @Override public void verifyDatabase(ToolkitConfig.Database database) { }
+                        @Override public void verifyRedis(ToolkitConfig.Redis redis) { }
+                    }, notifications, Instant::now) : null;
+        if (configurationDrift != null) {
+            capabilities = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"), configurationDrift);
+        }
         LogCenterService logs = new LogCenterService(config);
         ExecutionRecordService records = new ExecutionRecordService(
                 new JsonExecutionRecordRepository(workDirectory.resolve("records")));
@@ -203,7 +284,7 @@ class ToolkitHttpServerTest {
         LogCleanupService logCleanup = new LogCleanupService(
                 config, configStore, workDirectory, () -> Instant.parse("2026-09-26T10:00:00Z"), notifications,
                 records);
-        FileTransferService files = new FileTransferService(records, Instant::now);
+        FileTransferService files = new FileTransferService(records, Instant::now, workDirectory);
         TerminalService terminal = new TerminalService((columns, rows) -> new TerminalProcess() {
             private final ByteArrayOutputStream input = new ByteArrayOutputStream();
             private boolean alive = true;
@@ -226,21 +307,17 @@ class ToolkitHttpServerTest {
                         return new RunResult(0, null);
                     }
                 }, records, new Executor() { @Override public void execute(Runnable command) { command.run(); } }, Instant::now);
-        DatabaseTerminalService databaseTerminal = new DatabaseTerminalService(config, (database, username, password) ->
-                (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] { Connection.class },
-                        (proxy, method, args) -> {
-                            if ("isClosed".equals(method.getName())) return false;
-                            if ("getAutoCommit".equals(method.getName())) return true;
-                            if (method.getReturnType() == boolean.class) return false;
-                            if (method.getReturnType() == int.class) return 0;
-                            return null;
-                        }), records, Instant::now, workDirectory.resolve("database-terminal"));
+        DatabaseTerminalService databaseTerminal = new DatabaseTerminalService(config,
+                (database, username, password) -> sqlFixture.connection(), records, Instant::now,
+                workDirectory.resolve("database-terminal"));
         DatabaseBackupService databaseBackup = new DatabaseBackupService(config, configStore, workDirectory,
                 new DmBackupRuntime() {
                     @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
+                        backupVerificationRequest = request;
                         Files.createDirectories(request.getPrivateKeyPath().getParent());
                         Files.write(request.getPrivateKeyPath(), "key".getBytes(StandardCharsets.UTF_8));
-                        return new Verification("Linux", "DM8");
+                        return new Verification("Linux", "DM8", request.getInstallationDirectory() == null ? request.getDexpPath() : request.getInstallationDirectory() + "/bin/dexp",
+                                request.getInstallationDirectory() == null ? request.getDimpPath() : request.getInstallationDirectory() + "/bin/dimp");
                     }
                     @Override public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
                         Files.createDirectories(localTarget.getParent()); Files.write(localTarget, "dmp".getBytes(StandardCharsets.UTF_8));
@@ -260,10 +337,10 @@ class ToolkitHttpServerTest {
                     @Override public void start(ToolkitConfig.InterfacePackage ignored, Path directory, LineListener listener) { }
                 }, records, Runnable::run, Instant::now);
         server = new ToolkitHttpServer(
-                "127.0.0.1", 0, "/hr-toolkit", config, sessions, unlocks, recovery, hostProbe, initialization,
+                "127.0.0.1", requestedPort, "/hr-toolkit", config, sessions, unlocks, recovery, hostProbe, initialization,
                 capabilities, metrics, hostEnvironment, components, notifications, logs, logCleanup, records,
                 middleware, files, terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade,
-                platformSettings, null);
+                platformSettings, configurationDrift, 1, 1);
         int port = server.start();
         origin = "http://127.0.0.1:" + port + "/hr-toolkit";
     }
@@ -272,6 +349,285 @@ class ToolkitHttpServerTest {
     void stopServer() {
         if (server != null) {
             server.close();
+        }
+    }
+
+    @Test
+    void clonedIdentityUsesActualPortAndFixedPortRestartKeepsCookieName() throws Exception {
+        Response first = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String firstName = first.cookie().split("=", 2)[0];
+        int firstPort = new URL(origin).getPort();
+        clonedInstanceId = config.getInstanceId();
+        int otherPort;
+        try (ServerSocket reservation = new ServerSocket(0)) { otherPort = reservation.getLocalPort(); }
+        server.close(); requestedPort = otherPort; startServer();
+        Response clone = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String cloneName = clone.cookie().split("=", 2)[0];
+        assertThat(otherPort).isNotEqualTo(firstPort);
+        assertThat(cloneName).isNotEqualTo(firstName).endsWith("_" + otherPort);
+        server.close(); startServer();
+        Response restarted = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        assertThat(restarted.cookie().split("=", 2)[0]).isEqualTo(cloneName);
+    }
+
+    @Test
+    void singleEventLoopServesStatusAndCancelWhileSqlIsBlocked() throws Exception {
+        String[] auth = terminalAuth();
+        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=1");
+        ExecutorService requests = Executors.newSingleThreadExecutor();
+        try {
+            Future<Response> execution = requests.submit(() -> terminalRequest(auth, "/execute",
+                    "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=1\",\"pageSize\":50}"));
+            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
+            Response status = requestWithUnlockToken("GET", "/api/database/terminal", null, auth[0], auth[1], auth[2]);
+            assertThat(status.status).isEqualTo(200);
+            assertThat(status.body).contains("\"executing\":true");
+            assertThat(request("GET", "/api/health", null, null, null).status).isEqualTo(200);
+            assertThat(terminalRequest(auth, "/cancel", "{}").status).isEqualTo(200);
+            Response result = execution.get(3, TimeUnit.SECONDS);
+            assertThat(result.status).isEqualTo(200);
+            assertThat(result.body).contains("\"status\":\"FAILED\"", "\"canceled\":true");
+            assertThat(block.thread).doesNotContain("nioEventLoop");
+        } finally { block.release.countDown(); requests.shutdownNow(); }
+    }
+
+    @Test
+    void boundedSqlPoolRejectsWithoutRunningOnEventLoopAndMapsWorkerExceptions() throws Exception {
+        String[] first = terminalAuth(), second = terminalAuth();
+        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=2");
+        ExecutorService requests = Executors.newSingleThreadExecutor();
+        try {
+            Future<Response> execution = requests.submit(() -> terminalRequest(first, "/execute",
+                    "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=2\",\"pageSize\":50}"));
+            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
+            Response busy = terminalRequest(second, "/execute", "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=3\",\"pageSize\":50}");
+            assertThat(busy.status).isEqualTo(503);
+            assertThat(sqlFixture.executions.get()).isEqualTo(1);
+            assertThat(terminalRequest(first, "/disconnect", "{}").status).isEqualTo(400);
+            assertThat(terminalRequest(first, "/cancel", "{}").status).isEqualTo(200);
+            assertThat(execution.get(3, TimeUnit.SECONDS).status).isEqualTo(200);
+        } finally { block.release.countDown(); requests.shutdownNow(); }
+        // A fresh connection also proves that the rejected task was not queued for later execution.
+        String[] next = terminalAuth();
+        Response badInput = terminalRequest(next, "/execute", "{\"sql\":\"\",\"pageSize\":50}");
+        assertThat(badInput.status).isEqualTo(400);
+        Response failure = terminalRequest(next, "/execute", "{\"sql\":\"FAIL_RUNTIME\",\"pageSize\":50}");
+        assertThat(failure.status).isEqualTo(200);
+        assertThat(failure.body).contains("\"status\":\"FAILED\"", "fixture-runtime-secret");
+        assertThat(sqlFixture.executions.get()).isEqualTo(2);
+    }
+
+    @Test
+    void sqlAuditWriteFailureMapsToInternalErrorWithoutFalsifyingDriverResult() throws Exception {
+        String[] auth = terminalAuth();
+        Path failure = Files.createDirectories(temporaryDirectory.resolve("work/records/records.json.tmp"));
+        try {
+            Response result = terminalRequest(auth, "/execute", "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=7\",\"pageSize\":50}");
+            assertThat(result.status).isEqualTo(500);
+            assertThat(result.body).contains("INTERNAL_ERROR").doesNotContain(temporaryDirectory.toString());
+            try (java.util.stream.Stream<Path> markers = Files.list(temporaryDirectory.resolve("work/database-terminal/active-sql"))) {
+                assertThat(markers.count()).isEqualTo(1L);
+            }
+        } finally { Files.delete(failure); }
+    }
+
+    @Test
+    void pipelinedResponseWaitsForExecuteAndChannelDisconnectDoesNotCancelSql() throws Exception {
+        String[] auth = terminalAuth();
+        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=4");
+        try (Socket socket = new Socket("127.0.0.1", new URL(origin).getPort())) {
+            socket.setSoTimeout(3000);
+            String body = "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=4\",\"pageSize\":50}";
+            String pipeline = "POST /hr-toolkit/api/database/terminal/execute HTTP/1.1\r\nHost: localhost\r\n"
+                    + "Cookie: " + auth[0] + "\r\nX-CSRF-Token: " + auth[1] + "\r\nX-Unlock-Token: " + auth[2]
+                    + "\r\nX-Browser-Window-Id: window-a\r\nContent-Type: application/json\r\nContent-Length: "
+                    + body.getBytes(StandardCharsets.UTF_8).length + "\r\n\r\n" + body
+                    + "GET /hr-toolkit/api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            socket.getOutputStream().write(pipeline.getBytes(StandardCharsets.UTF_8));
+            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(terminalRequest(auth, "/cancel", "{}").status).isEqualTo(200);
+            String responses = readAll(socket.getInputStream());
+            assertThat(responses.indexOf("\"canceled\":true")).isGreaterThan(0);
+            assertThat(responses.indexOf("\"status\":\"UP\""))
+                    .isGreaterThan(responses.indexOf("\"canceled\":true"));
+        } finally { block.release.countDown(); }
+        SqlBlock disconnected = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=5");
+        try (Socket socket = new Socket("127.0.0.1", new URL(origin).getPort())) {
+            String body = "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=5\",\"pageSize\":50}";
+            String request = "POST /hr-toolkit/api/database/terminal/execute HTTP/1.1\r\nHost: localhost\r\nCookie: "
+                    + auth[0] + "\r\nX-CSRF-Token: " + auth[1] + "\r\nX-Unlock-Token: " + auth[2]
+                    + "\r\nX-Browser-Window-Id: window-a\r\nContent-Type: application/json\r\nContent-Length: "
+                    + body.getBytes(StandardCharsets.UTF_8).length + "\r\n\r\n" + body;
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.UTF_8));
+            assertThat(disconnected.started.await(3, TimeUnit.SECONDS)).isTrue();
+            socket.close();
+            assertThat(disconnected.canceled).isFalse();
+            assertThat(terminalRequest(auth, "/cancel", "{}").status).isEqualTo(200);
+        } finally { disconnected.release.countDown(); }
+    }
+
+    @Test
+    void shutdownCancelsInFlightSqlBeforeClosingItsConnection() throws Exception {
+        String[] auth = terminalAuth();
+        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=6");
+        ExecutorService requests = Executors.newSingleThreadExecutor();
+        try {
+            Future<Response> execution = requests.submit(() -> terminalRequest(auth, "/execute",
+                    "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=6\",\"pageSize\":50}"));
+            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
+            server.close();
+            assertThat(block.finished.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(block.canceled).isTrue();
+            assertThat(sqlFixture.closedWhileExecuting.get()).isZero();
+            try {
+                assertThat(execution.get(3, TimeUnit.SECONDS).status).isEqualTo(200);
+            } catch (java.util.concurrent.ExecutionException exception) {
+                assertThat(exception.getCause()).isInstanceOf(java.io.IOException.class);
+            }
+            try (java.util.stream.Stream<Path> markers = Files.list(temporaryDirectory.resolve("work/database-terminal/active-sql"))) {
+                assertThat(markers.count()).isZero();
+            }
+        } finally { block.release.countDown(); requests.shutdownNow(); }
+    }
+
+    @Test
+    void continuesClosingEveryResourceWhenUploadInterruptionAuditFails() throws Exception {
+        FileTransferService files = field(server, "files", FileTransferService.class);
+        TerminalService terminal = field(server, "terminal", TerminalService.class);
+        ResourceMetricsService metrics = field(server, "metrics", ResourceMetricsService.class);
+        DatabaseBackupService backups = field(server, "databaseBackup", DatabaseBackupService.class);
+        io.netty.channel.EventLoopGroup workers = field(server, "workerGroup", io.netty.channel.EventLoopGroup.class);
+        io.netty.channel.EventLoopGroup boss = field(server, "bossGroup", io.netty.channel.EventLoopGroup.class);
+        metrics.start();
+        ExecutorService metricScheduler = field(metrics, "scheduler", ExecutorService.class);
+        ExecutorService terminalScheduler = field(terminal, "scheduler", ExecutorService.class);
+        ExecutorService backupScheduler = field(backups, "scheduler", ExecutorService.class);
+        ExecutorService searchExecutor = field(field(server, "logs", LogCenterService.class), "searchExecutor", ExecutorService.class);
+        Path destination = Files.createDirectory(temporaryDirectory.resolve("interrupted-upload"));
+        files.beginUpload(destination.toString(), "unfinished.bin", 10, false, "admin");
+        Path failure = Files.createDirectories(temporaryDirectory.resolve("work/records/records.json.tmp"));
+        Path blocker = Files.write(failure.resolve("keep-directory-nonempty"), new byte[]{1});
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(ToolkitHttpServer.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> warnings =
+                new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        warnings.start(); logger.addAppender(warnings);
+        try {
+            assertThatCode(server::close).doesNotThrowAnyException();
+            assertThatCode(server::close).doesNotThrowAnyException();
+            assertThat(terminalScheduler.isShutdown()).isTrue();
+            assertThat(backupScheduler.isShutdown()).isTrue();
+            assertThat(metricScheduler.isShutdown()).isTrue();
+            assertThat(searchExecutor.isShutdown()).isTrue();
+            assertThat(workers.isTerminated()).isTrue();
+            assertThat(boss.isTerminated()).isTrue();
+            assertThat(warnings.list).anyMatch(event -> event.getFormattedMessage().contains("file transfers")
+                    && event.getThrowableProxy() != null);
+            try (java.util.stream.Stream<Path> fragments = Files.list(destination)) {
+                assertThat(fragments.count()).isZero();
+            }
+            try (java.util.stream.Stream<Path> markers = Files.list(temporaryDirectory.resolve("work/file-transfers/active-uploads"))) {
+                assertThat(markers.filter(path -> path.toString().endsWith(".json")).count()).isEqualTo(1);
+            }
+            try (ServerSocket rebound = new ServerSocket()) {
+                rebound.setReuseAddress(true);
+                rebound.bind(new java.net.InetSocketAddress("127.0.0.1", new URL(origin).getPort()));
+                assertThat(rebound.isBound()).isTrue();
+            }
+        } finally {
+            logger.detachAppender(warnings); warnings.stop();
+            Files.deleteIfExists(blocker); Files.deleteIfExists(failure);
+            // Also clean up the deliberately failing implementation during the RED run.
+            for (String name : new String[]{"terminal", "logs", "databaseUpgrade", "databaseBackup", "packageUpgrade", "metrics", "platformSettings"}) {
+                try { field(server, name, AutoCloseable.class).close(); }
+                catch (Exception ignored) { }
+            }
+            workers.shutdownGracefully(0L, 3L, TimeUnit.SECONDS).syncUninterruptibly();
+            boss.shutdownGracefully(0L, 3L, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
+    private static <T> T field(Object owner, String name, Class<T> type) throws Exception {
+        java.lang.reflect.Field field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return type.cast(field.get(owner));
+    }
+
+    private String[] terminalAuth() throws Exception {
+        config.setInitializationState("READY"); config.getInitialization().setDatabaseVerified(true);
+        Response login = request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String cookie = login.cookie(), csrf = (String) login.json().get("csrfToken");
+        Response grant = request("POST", "/api/security/unlock", "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
+        String[] auth = { cookie, csrf, (String) grant.json().get("unlockToken") };
+        assertThat(terminalRequest(auth, "/connect", "{}").status).isEqualTo(200);
+        return auth;
+    }
+
+    private Response terminalRequest(String[] auth, String suffix, String body) throws Exception {
+        HttpURLConnection connection = open("POST", "/api/database/terminal" + suffix,
+                body, auth[0], auth[1], auth[2], null);
+        if ("/execute".equals(suffix)) connection.setReadTimeout(10000);
+        return read(connection);
+    }
+
+    private static final class SqlBlock {
+        final CountDownLatch started = new CountDownLatch(1), release = new CountDownLatch(1), finished = new CountDownLatch(1);
+        volatile boolean canceled;
+        volatile String thread;
+    }
+
+    private static final class SqlFixture {
+        final Map<String, SqlBlock> blocks = new ConcurrentHashMap<String, SqlBlock>();
+        final AtomicInteger executions = new AtomicInteger(), closedWhileExecuting = new AtomicInteger();
+        SqlBlock block(String sql) { SqlBlock value = new SqlBlock(); blocks.put(sql, value); return value; }
+        Connection connection() {
+            final boolean[] closed = { false };
+            final SqlBlock[] current = { null };
+            Statement statement = (Statement) Proxy.newProxyInstance(Statement.class.getClassLoader(), new Class<?>[] { Statement.class },
+                    (proxy, method, args) -> {
+                        if ("execute".equals(method.getName())) {
+                            executions.incrementAndGet();
+                            if ("FAIL_RUNTIME".equals(args[0])) throw new IllegalStateException("fixture-runtime-secret");
+                            SqlBlock block = blocks.get(args[0]); current[0] = block;
+                            if (block != null) {
+                                block.thread = Thread.currentThread().getName(); block.started.countDown();
+                                try {
+                                    if (!block.release.await(15, TimeUnit.SECONDS)) throw new SQLException("Fixture wait expired");
+                                    if (block.canceled) throw new SQLException("Canceled by fixture", "70100", 1317);
+                                } catch (InterruptedException exception) {
+                                    // JDBC need not honor thread interruption; shutdown must call Statement.cancel().
+                                    if (!block.release.await(15, TimeUnit.SECONDS)) throw new SQLException("Fixture interrupted wait expired");
+                                    if (block.canceled) throw new SQLException("Canceled by fixture", "70100", 1317);
+                                } finally { block.finished.countDown(); }
+                            }
+                            return false;
+                        }
+                        if ("cancel".equals(method.getName()) && current[0] != null) {
+                            current[0].canceled = true; current[0].release.countDown();
+                        }
+                        if ("getUpdateCount".equals(method.getName())) return 1;
+                        return primitiveDefault(method.getReturnType());
+                    });
+            return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] { Connection.class },
+                    (proxy, method, args) -> {
+                        if ("isClosed".equals(method.getName())) return closed[0];
+                        if ("getAutoCommit".equals(method.getName())) return true;
+                        if ("createStatement".equals(method.getName())) return statement;
+                        if ("close".equals(method.getName())) {
+                            if (current[0] != null && current[0].finished.getCount() != 0) closedWhileExecuting.incrementAndGet();
+                            closed[0] = true;
+                        }
+                        return primitiveDefault(method.getReturnType());
+                    });
+        }
+        private static Object primitiveDefault(Class<?> type) {
+            if (type == boolean.class) return false;
+            if (type == int.class) return 0;
+            if (type == long.class) return 0L;
+            return null;
         }
     }
 
@@ -679,7 +1035,7 @@ class ToolkitHttpServerTest {
         assertThat(login.status).isEqualTo(200);
         String cookie = login.cookie();
         String csrf = (String) login.json().get("csrfToken");
-        assertThat(cookie).startsWith("HR_TOOLKIT_SESSION=");
+        assertThat(cookie).startsWith("HR_TOOLKIT_SESSION_");
         assertThat(csrf).isNotBlank();
 
         Response snapshot = request("GET", "/api/init/host", null, cookie, null);
@@ -777,6 +1133,154 @@ class ToolkitHttpServerTest {
 
         Response bootstrap = request("GET", "/api/bootstrap", null, cookie, null);
         assertThat(bootstrap.json().get("initializationState")).isEqualTo("READY");
+    }
+
+    @Test
+    void freshModularCompletionImmediatelyRefreshesDriftCapabilitiesAndLogUsage() throws Exception {
+        String[] auth = prepareModularInitialization(true);
+        assertCompletionCachesUnchecked(auth);
+
+        Response completed = request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], auth[1]);
+
+        assertThat(completed.status).isEqualTo(200);
+        assertThat(completed.json().get("state")).isEqualTo("READY");
+        assertCompletionCachesRefreshed(auth);
+    }
+
+    @Test
+    void settingsModularCompletionImmediatelyRefreshesDriftCapabilitiesAndLogUsage() throws Exception {
+        String[] auth = prepareModularInitialization(true);
+        config.setInitializationState("READY");
+        config.getInitialization().setRevalidationPending(true);
+        String token = modularSettingsUnlock(auth);
+        assertCompletionCachesUnchecked(auth);
+
+        Response completed = requestWithUnlockToken("POST", "/api/settings/initialization/modules/complete",
+                "{\"acceptUnavailable\":true}", auth[0], auth[1], token);
+
+        assertThat(completed.status).isEqualTo(200);
+        assertThat(completed.json().get("state")).isEqualTo("READY");
+        assertThat(config.getInitialization().isRevalidationPending()).isFalse();
+        assertCompletionCachesRefreshed(auth);
+    }
+
+    @Test
+    void rejectedModularCompletionDoesNotRefreshCachesOrBecomeReady() throws Exception {
+        String[] auth = prepareModularInitialization(false);
+
+        assertThat(request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], null).status).isEqualTo(403);
+        assertThat(request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], auth[1]).status).isEqualTo(400);
+
+        assertThat(config.getInitializationState()).isEqualTo("DRAFT");
+        assertCompletionCachesUnchecked(auth);
+    }
+
+    @Test
+    void failedModularCompletionSaveDoesNotRefreshEvenIfReadyWasSetBeforeTheFailure() throws Exception {
+        String[] auth = prepareModularInitialization(true);
+        blockConfigurationSave();
+
+        Response failed = request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], auth[1]);
+
+        assertThat(failed.status).isEqualTo(500);
+        // The service currently changes memory before saving; HTTP must not refresh based on that flag alone.
+        assertThat(config.getInitializationState()).isEqualTo("READY");
+        assertCompletionCachesUnchecked(auth);
+    }
+
+    @Test
+    void failedSettingsModularCompletionSaveKeepsPendingAndDoesNotRefreshCaches() throws Exception {
+        String[] auth = prepareModularInitialization(true);
+        config.setInitializationState("READY");
+        config.getInitialization().setRevalidationPending(true);
+        String token = modularSettingsUnlock(auth);
+        blockConfigurationSave();
+
+        Response failed = requestWithUnlockToken("POST", "/api/settings/initialization/modules/complete",
+                "{\"acceptUnavailable\":true}", auth[0], auth[1], token);
+
+        assertThat(failed.status).isEqualTo(500);
+        assertThat(config.getInitialization().isRevalidationPending()).isTrue();
+        assertCompletionCachesUnchecked(auth);
+    }
+
+    private String[] prepareModularInitialization(boolean resolveModules) throws Exception {
+        server.close();
+        includeConfigurationDrift = true;
+        startServer();
+        Response login = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        assertThat(login.status).isEqualTo(200);
+        assertThat(login.json().get("initializationState")).isEqualTo("UNINITIALIZED");
+        String[] auth = {login.cookie(), (String) login.json().get("csrfToken")};
+        Path logs = Files.createDirectories(temporaryDirectory.resolve("modular-logs"));
+        Files.write(logs.resolve("fixture.log"), "fixture logs\n".getBytes(StandardCharsets.UTF_8));
+        Path application = temporaryDirectory.resolve("modular-application.yml");
+        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR3\n"
+                + "spring.datasource.username: HR3\nspring.datasource.password: fixture-db\n"
+                + "spring.redis.host: 127.0.0.1\nspring.redis.port: 6379\n"
+                + "logging.file.path: '" + logs.toString().replace("\\", "/") + "'\n")
+                .getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> binding = new java.util.LinkedHashMap<String, Object>();
+        binding.put("path", application.toString()); binding.put("applicationName", "HR3");
+        binding.put("middlewareType", "OTHER"); binding.put("databaseType", "DM");
+        binding.put("interfaceEnabled", false);
+        assertThat(request("POST", "/api/init/bind", JSON.writeValueAsString(binding), auth[0], auth[1]).status).isEqualTo(200);
+        if (resolveModules) {
+            for (InitializationModuleKey key : InitializationModuleKey.values()) {
+                String action = key == InitializationModuleKey.DATABASE || key == InitializationModuleKey.REDIS
+                        || key == InitializationModuleKey.LOGS ? "verify" : "skip";
+                Response result = request("POST", "/api/init/modules/" + key.name() + "/" + action,
+                        "{}", auth[0], auth[1]);
+                assertThat(result.status).as(key.name()).isEqualTo(200);
+                String expected = "verify".equals(action) ? "PASSED" : "SKIPPED";
+                assertThat(config.getInitialization().getModules().get(key.name()).getStatus()).isEqualTo(expected);
+            }
+        }
+        return auth;
+    }
+
+    private static String modularCompletion() {
+        return "{\"secondaryPassword\":\"secondary-secret\",\"secondaryPasswordConfirmation\":\"secondary-secret\","
+                + "\"securityQuestion\":\"project\",\"securityAnswer\":\"HR3\",\"acceptUnavailable\":true}";
+    }
+
+    private String modularSettingsUnlock(String[] auth) throws Exception {
+        Response unlocked = request("POST", "/api/security/unlock",
+                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", auth[0], auth[1]);
+        assertThat(unlocked.status).isEqualTo(200);
+        return (String) unlocked.json().get("unlockToken");
+    }
+
+    private void blockConfigurationSave() throws Exception {
+        Path temporary = Files.createDirectories(temporaryDirectory.resolve("hr-toolkit.yml.tmp"));
+        Files.write(temporary.resolve("block-replace"), new byte[]{1});
+    }
+
+    private void assertCompletionCachesUnchecked(String[] auth) throws Exception {
+        Response drift = request("GET", "/api/settings/configuration", null, auth[0], null);
+        assertThat(drift.status).isEqualTo(200);
+        assertThat(drift.json().get("status")).isEqualTo("UNCHECKED");
+        Response metrics = request("GET", "/api/metrics", null, auth[0], null);
+        assertThat(metrics.status).isEqualTo(200);
+        assertThat(JSON.readTree(metrics.body).path("logUsage").path("bytes").isNull()).isTrue();
+        assertThat(JSON.readTree(metrics.body).path("logUsage").path("sampledAt").isNull()).isTrue();
+    }
+
+    private void assertCompletionCachesRefreshed(String[] auth) throws Exception {
+        Response capabilities = request("GET", "/api/capabilities", null, auth[0], null);
+        assertThat(capabilities.status).isEqualTo(200);
+        for (String key : new String[]{"db.update", "db.terminal", "logs.read", "redis.flushdb"}) {
+            assertThat(JSON.readTree(capabilities.body).path(key).path("available").asBoolean()).as(key).isTrue();
+        }
+        Response drift = request("GET", "/api/settings/configuration", null, auth[0], null);
+        assertThat(drift.status).isEqualTo(200);
+        assertThat(drift.json().get("status")).isEqualTo("MATCHED");
+        Response metrics = request("GET", "/api/metrics", null, auth[0], null);
+        assertThat(metrics.status).isEqualTo(200);
+        assertThat(JSON.readTree(metrics.body).path("logUsage").path("bytes").asLong())
+                .isEqualTo("fixture logs\n".getBytes(StandardCharsets.UTF_8).length);
+        assertThat(JSON.readTree(metrics.body).path("logUsage").path("error").isNull()).isTrue();
     }
 
     @Test

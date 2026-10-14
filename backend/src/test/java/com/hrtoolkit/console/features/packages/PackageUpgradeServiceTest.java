@@ -29,6 +29,76 @@ class PackageUpgradeServiceTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void leavesInterfaceDisabledWhenItsNewConfigurationFailsValidation() throws Exception {
+        PackageUpgradeService service=service(temporaryDirectory.resolve("invalid-interface-webapp"));
+        assertThatThrownBy(() -> service.saveInterfaceSettings(true,
+                temporaryDirectory.resolve("missing/api.jar").toString(),
+                temporaryDirectory.resolve("missing/application.yml").toString(),"java -jar api.jar",19095,""))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(service.view().getInterfaceSettings().isEnabled()).isFalse();
+    }
+
+    @Test
+    void showsStartupChecksAfterDeploymentWithoutReusingTheStopStage() throws Exception {
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat-stage-order"));
+        Files.createDirectories(tomcat.resolve("webapps"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        PackageUpgradeService service = new PackageUpgradeService(config, temporaryDirectory.resolve("stage-work"),
+                new FakeMiddleware(), new FakeInterface(), new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("stage-records"))), Runnable::run, Instant::now);
+        Path war = zip("WEB-INF/web.xml", "<web-app/>");
+        PackageUpgradeView.Upload upload = service.beginUpload("WAR", "longshine.war", Files.size(war));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(war));
+        service.completeUpload(upload.getId());
+
+        PackageUpgradeView result = service.start("WAR", false, "admin");
+
+        assertThat(result.getActiveJob().getStages()).extracting(PackageUpgradeView.Stage::getKey)
+                .containsExactly("UPLOAD", "BACKUP", "STOP", "DEPLOY", "START", "RUNTIME_TOMCAT");
+        assertThat(result.getActiveJob().getStages()).filteredOn(stage -> "RUNTIME_TOMCAT".equals(stage.getKey()))
+                .singleElement().satisfies(stage -> assertThat(stage.getLabel()).isEqualTo("Tomcat 启动"));
+    }
+
+    @Test
+    void marksUnreachedStartupChecksSkippedAfterNativeApplicationFailure() throws Exception {
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat-start-failure"));
+        Files.createDirectories(tomcat.resolve("webapps"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        MiddlewareRuntime runtime = new FakeMiddleware() {
+            @Override public void operateTomcat(ToolkitConfig ignored, String action, OperationListener listener) {
+                if (!"START".equals(action)) return;
+                listener.onStage("TOMCAT", "SUCCEEDED", "listening");
+                listener.onStage("APPLICATION", "FAILED", "unavailable");
+                listener.onStage("FRONTEND", "WAITING", "not reached");
+                throw new IllegalStateException("application failed");
+            }
+        };
+        PackageUpgradeService service = new PackageUpgradeService(config, temporaryDirectory.resolve("startup-work"),
+                runtime, new FakeInterface(), new ExecutionRecordService(new JsonExecutionRecordRepository(
+                temporaryDirectory.resolve("startup-records"))), Runnable::run, Instant::now);
+        Path war = zip("WEB-INF/web.xml", "<web-app/>");
+        PackageUpgradeView.Upload upload = service.beginUpload("WAR", "longshine.war", Files.size(war));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(war));
+        service.completeUpload(upload.getId());
+        PackageUpgradeView.Job job = service.start("WAR", false, "admin").getActiveJob();
+        assertThat(job.getStatus()).isEqualTo("FAILED");
+        assertThat(job.getStages()).noneMatch(stage -> "WAITING".equals(stage.getStatus())
+                || "RUNNING".equals(stage.getStatus()));
+        assertThat(job.getStages()).filteredOn(stage -> "RUNTIME_FRONTEND".equals(stage.getKey()))
+                .singleElement().satisfies(stage -> assertThat(stage.getStatus()).isEqualTo("SKIPPED"));
+    }
+
+    @Test
     void uploadsChecksAndDeploysAFrontEndPackageWithAVisibleBaseline() throws Exception {
         Path frontend = temporaryDirectory.resolve("webapp"); Files.createDirectories(frontend);
         Files.write(frontend.resolve("index.html"), "old".getBytes(StandardCharsets.UTF_8));
@@ -67,6 +137,26 @@ class PackageUpgradeServiceTest {
         assertThat(rolledBack.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
         assertThat(new String(Files.readAllBytes(frontend.resolve("index.html")), StandardCharsets.UTF_8))
                 .isEqualTo("old");
+        assertThat(rolledBack.getRecords()).filteredOn(record -> record.getPackagePath() != null)
+                .allSatisfy(record -> assertThat(record.getPackagePath()).endsWith(".zip.bak"));
+    }
+
+    @Test
+    void rejectsAnExpiredRollbackVersionWithoutANullPathFailure() throws Exception {
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("expired-frontend"));
+        Files.write(frontend.resolve("index.html"), "baseline".getBytes(StandardCharsets.UTF_8));
+        PackageUpgradeService service = service(frontend);
+        for (String version : new String[]{"first", "second", "third"}) {
+            Path zip = zip("index.html", version);
+            PackageUpgradeView.Upload upload = service.beginUpload("FRONTEND", "webapp.zip", Files.size(zip));
+            service.appendUpload(upload.getId(), 0L, Files.readAllBytes(zip));
+            service.completeUpload(upload.getId());
+            service.start("FRONTEND", false, "admin");
+        }
+        PackageUpgradeView.Record expired = service.view().getRecords().stream()
+                .filter(record -> "SUCCEEDED".equals(record.getStatus()) && record.getPackagePath() == null).findFirst().get();
+        assertThatThrownBy(() -> service.rollback(expired.getId(), "admin"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("历史版本不可回滚");
     }
 
     @Test
@@ -170,6 +260,7 @@ class PackageUpgradeServiceTest {
         ToolkitConfig config = ToolkitConfig.defaults(); config.setInitializationState("READY");
         config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
         config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        config.getInitialization().getModules().put("INTERFACE",new ToolkitConfig.ModuleState("SKIPPED","已跳过此模块","","before"));
         Path configPath = temporaryDirectory.resolve("hr-toolkit.yml");
         YamlConfigStore store = new YamlConfigStore(configPath); store.save(config);
         ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records-settings")));
@@ -178,11 +269,17 @@ class PackageUpgradeServiceTest {
 
         PackageUpgradeView view = service.saveInterfaceSettings(true, jar.toString(), application.toString(),
                 "nohup java -jar interface.jar > nohup.out 2>&1 &", 19090,
-                "http://127.0.0.1:19090/health");
+                "http://127.0.0.1:19090/health", 450);
 
         assertThat(view.getPackages().get("INTERFACE").isAvailable()).isTrue();
         assertThat(store.load().getInitialization().getInterfacePackage().isVerified()).isTrue();
         assertThat(store.load().getInitialization().getInterfacePackage().getConfigPath()).isEqualTo(application.toString());
+        assertThat(store.load().getInitialization().getModules().get("INTERFACE").getStatus()).isEqualTo("PASSED");
+        assertThat(view.getInterfaceSettings().getStartupTimeoutSeconds()).isEqualTo(450);
+        assertThat(store.load().getInitialization().getInterfacePackage().getStartupTimeoutSeconds()).isEqualTo(450);
+        assertThatThrownBy(() -> service.saveInterfaceSettings(true, jar.toString(), application.toString(),
+                "java -jar interface.jar", 19090, "", 1)).hasMessageContaining("30 至 1800");
+        assertThat(store.load().getInitialization().getInterfacePackage().getStartupTimeoutSeconds()).isEqualTo(450);
     }
 
     @Test
@@ -216,6 +313,7 @@ class PackageUpgradeServiceTest {
         }
         assertThat(result.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
         assertThat(result.getActiveJob().getLog()).contains("配置文件 SHA-256", "输出 WAR SHA-256");
+        assertThat(result.getRecords()).allSatisfy(record -> assertThat(record.getPackagePath()).isNull());
     }
 
     @Test

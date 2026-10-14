@@ -97,6 +97,7 @@ public final class InitializationView {
         }
 
         public String getTomcatHome() { return values.getTomcatHome(); }
+        public Integer getTomcatStartupTimeoutSeconds() { return values.getTomcatStartupTimeoutSeconds(); }
         public String getFrontendDirectory() { return values.getFrontendDirectory(); }
         public String getUploadDirectory() { return values.getUploadDirectory(); }
         public String getBackupDirectory() { return values.getBackupDirectory(); }

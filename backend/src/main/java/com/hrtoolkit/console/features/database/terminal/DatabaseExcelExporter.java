@@ -69,7 +69,15 @@ public final class DatabaseExcelExporter {
         writer.write("</row>");
         while (resultSet.next()) {
             row++; writer.write("<row r=\""); writer.write(String.valueOf(row)); writer.write("\">");
-            for (int column = 1; column <= columns; column++) cell(writer, column, row, display(resultSet.getObject(column)), false);
+            for (int column = 1; column <= columns; column++) {
+                Object value = resultSet.getObject(column);
+                String text = value instanceof java.sql.Clob
+                        ? JdbcTextReader.read((java.sql.Clob) value, 32767) : display(value);
+                if (text.length() > 32767)
+                    throw new SQLException("第 " + (row - 1) + " 行、字段 " + metadata.getColumnLabel(column)
+                            + " 超过 Excel 单元格 32767 字符上限，未导出文件；内容未被截断");
+                cell(writer, column, row, text, false);
+            }
             writer.write("</row>");
         }
         writer.write("</sheetData></worksheet>"); writer.flush(); archive.closeEntry();

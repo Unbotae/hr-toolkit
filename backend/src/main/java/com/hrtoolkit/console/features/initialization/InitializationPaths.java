@@ -7,6 +7,7 @@ import java.nio.file.Path;
 public final class InitializationPaths {
     private String applicationLogDirectory;
     private String tomcatHome;
+    private Integer tomcatStartupTimeoutSeconds;
     private String frontendDirectory;
     private String uploadDirectory;
     private String backupDirectory;
@@ -28,6 +29,8 @@ public final class InitializationPaths {
     public void setApplicationLogDirectory(String applicationLogDirectory) { this.applicationLogDirectory = applicationLogDirectory; }
     public String getTomcatHome() { return tomcatHome; }
     public void setTomcatHome(String tomcatHome) { this.tomcatHome = tomcatHome; }
+    public Integer getTomcatStartupTimeoutSeconds() { return tomcatStartupTimeoutSeconds; }
+    public void setTomcatStartupTimeoutSeconds(Integer value) { this.tomcatStartupTimeoutSeconds = value; }
     public String getFrontendDirectory() { return frontendDirectory; }
     public void setFrontendDirectory(String frontendDirectory) { this.frontendDirectory = frontendDirectory; }
     public String getUploadDirectory() { return uploadDirectory; }

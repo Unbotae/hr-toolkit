@@ -13,7 +13,9 @@ public final class PackageUpgradeView {
     public Map<String,PackageState> getPackages(){return packages;} public Job getActiveJob(){return activeJob;} public List<Record> getRecords(){return records;} public InterfaceSettings getInterfaceSettings(){return interfaceSettings;} public String getPolledAt(){return polledAt;}
     public static final class InterfaceSettings{
         private final boolean enabled,verified;private final String jarPath,configPath,startCommand,healthUrl;private final Integer port;
-        public InterfaceSettings(boolean enabled,boolean verified,String jarPath,String configPath,String startCommand,Integer port,String healthUrl){this.enabled=enabled;this.verified=verified;this.jarPath=jarPath;this.configPath=configPath;this.startCommand=startCommand;this.port=port;this.healthUrl=healthUrl;}
+        private final int startupTimeoutSeconds;
+        public InterfaceSettings(boolean enabled,boolean verified,String jarPath,String configPath,String startCommand,Integer port,String healthUrl,int startupTimeoutSeconds){this.enabled=enabled;this.verified=verified;this.jarPath=jarPath;this.configPath=configPath;this.startCommand=startCommand;this.port=port;this.healthUrl=healthUrl;this.startupTimeoutSeconds=startupTimeoutSeconds;}
+        public int getStartupTimeoutSeconds(){return startupTimeoutSeconds;}
         public boolean isEnabled(){return enabled;}public boolean isVerified(){return verified;}public String getJarPath(){return jarPath;}public String getConfigPath(){return configPath;}public String getStartCommand(){return startCommand;}public Integer getPort(){return port;}public String getHealthUrl(){return healthUrl;}
     }
     public static final class PackageState{

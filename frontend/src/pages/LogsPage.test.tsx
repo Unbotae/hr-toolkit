@@ -22,6 +22,17 @@ describe("LogsPage", () => {
     vi.useRealTimers();
   });
 
+  it("sends the file identity on polling so larger rotated logs can be detected", async () => {
+    vi.spyOn(api, "logSources").mockResolvedValue({ sources: [errorSource], polledAt: "2026-09-26T10:00:00Z" });
+    const initial = { ...chunk("before rotation\n"), fileKey: "generation-one" };
+    const after = { ...chunk("after rotation\n"), fileKey: "generation-two", reset: true, resetReason: "日志已轮转" };
+    const reads = vi.spyOn(api, "logChunk").mockResolvedValueOnce(initial).mockResolvedValue(after);
+    render(<LogsPage csrfToken="csrf" />);
+    expect(await screen.findByText("before rotation")).toBeInTheDocument();
+    await waitFor(() => expect(reads).toHaveBeenCalledWith(errorSource.id, initial.endOffset, "generation-one"), { timeout: 4000 });
+    expect(await screen.findByText("after rotation")).toBeInTheDocument();
+  });
+
   it("loads configured sources and renders a bounded current log", async () => {
     vi.spyOn(api, "logSources").mockResolvedValue({ sources: [errorSource], polledAt: "2026-09-26T10:00:00Z" });
     vi.spyOn(api, "logChunk").mockResolvedValue(chunk("2026-09-26 ERROR connection failed\n2026-09-26 INFO retrying\n"));

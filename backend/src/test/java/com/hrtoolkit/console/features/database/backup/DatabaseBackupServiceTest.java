@@ -192,6 +192,15 @@ class DatabaseBackupServiceTest {
             while (runtime.attempts == 0 && System.currentTimeMillis() < deadline) Thread.sleep(10L);
 
             assertThat(runtime.attempts).isEqualTo(1);
+            while (!service.view().getActiveJob().getMessage().contains("等待第 2 次尝试")
+                    && System.currentTimeMillis() < deadline) Thread.sleep(10L);
+            assertThat(service.view().getActiveJob().getMessage()).contains("等待第 2 次尝试");
+            assertThat(service.view().getActiveJob().getStages()).noneSatisfy(stage ->
+                    assertThat(stage.getStatus()).isEqualTo("RUNNING"));
+            assertThat(service.view().getActiveJob().getStages()).anySatisfy(stage -> {
+                assertThat(stage.getKey()).isEqualTo("EXPORT");
+                assertThat(stage.getStatus()).isEqualTo("FAILED");
+            });
             assertThat(Files.isRegularFile(temporaryDirectory.resolve("work/database-backup/automatic-running.json"))).isTrue();
             assertThat(service.view().isRunning()).isTrue();
             assertThatThrownBy(() -> service.startSchemaBackup(
@@ -341,6 +350,28 @@ class DatabaseBackupServiceTest {
         }
     }
 
+    @Test
+    void doesNotScheduleAgainstABindingAwaitingFinalConfirmation() throws Exception {
+        ToolkitConfig config = configured();
+        config.getDatabaseBackup().setVerified(true);
+        config.getInitialization().setRevalidationPending(true);
+        ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+        schedule.setEnabled(true); schedule.setCycle("DAILY"); schedule.setHour(0);
+        schedule.setNextRunAt(Instant.now().plusSeconds(3600).toString());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("pending-binding.yml"));
+        store.save(config);
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseBackupService service = service(config, store, runtime, Runnable::run);
+        try {
+            String due = Instant.now().minusSeconds(1).toString();
+            schedule.setNextRunAt(due);
+            service.runScheduledCheck();
+            Thread.sleep(100L);
+            assertThat(runtime.attempts).isZero();
+            assertThat(schedule.getNextRunAt()).isEqualTo(due);
+        } finally { service.close(); }
+    }
+
     private DatabaseBackupService service(ToolkitConfig config, YamlConfigStore store, FakeRuntime runtime, Executor executor) {
         ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records")));
         NotificationService notifications = new NotificationService(new JsonNotificationRepository(temporaryDirectory.resolve("notifications.json")),
@@ -348,11 +379,78 @@ class DatabaseBackupServiceTest {
         return service(config, store, runtime, executor, Instant::now, records, notifications);
     }
 
+    @Test
+    void successfulRetryPublishesAReminderAndResolvesThePreviousFailureWarning() throws Exception {
+        ToolkitConfig config = configured();
+        config.getDatabaseBackup().setVerified(true);
+        config.getDatabaseBackup().setLocalDirectory(temporaryDirectory.resolve("retry-output").toString());
+        config.getDatabaseBackup().setRemoteDirectory("/remote");
+        config.getDatabaseBackup().setDexpPath("/dm/bin/dexp");
+        ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+        schedule.setEnabled(true); schedule.setCycle("DAILY"); schedule.setHour(0);
+        schedule.setRetentionCopies(3); schedule.setRetentionDays(7);
+        schedule.setNextRunAt(Instant.now().plusSeconds(3600).toString());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("retry-recovery.yml"));
+        store.save(config);
+        NotificationService notifications = new NotificationService(
+                new JsonNotificationRepository(temporaryDirectory.resolve("retry-notifications.json")),
+                ResourceAlertThresholds.defaults(), Instant::now);
+        notifications.publishWarning("DB_BACKUP", "数据库自动备份", "上次备份失败");
+        FakeRuntime runtime = new FakeRuntime(); runtime.failFirstAttempt = true;
+        DatabaseBackupService service = new DatabaseBackupService(config, store, temporaryDirectory.resolve("retry-work"),
+                runtime, new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("retry-records"))),
+                notifications, Runnable::run, Instant::now, null, 10L);
+        try {
+            schedule.setNextRunAt(Instant.now().minusSeconds(1).toString());
+            service.runScheduledCheck();
+            long deadline = System.currentTimeMillis() + 3000L;
+            while (service.view().isRunning() && System.currentTimeMillis() < deadline) Thread.sleep(10L);
+            assertThat(runtime.attempts).isEqualTo(2);
+            assertThat(service.view().getRecords()).extracting(record -> record.getStatus()).contains("SUCCEEDED", "FAILED");
+            assertThat(notifications.view().getEvents()).anySatisfy(event -> {
+                assertThat(event.getResourceKey()).isEqualTo("DB_BACKUP_RECOVERED");
+                assertThat(event.getSeverity()).isEqualTo("REMINDER");
+            });
+            assertThat(notifications.view().getEvents()).filteredOn(event -> "DB_BACKUP".equals(event.getResourceKey()))
+                    .allSatisfy(event -> assertThat(event.isActive()).isFalse());
+        } finally { service.close(); }
+    }
+
     private DatabaseBackupService service(ToolkitConfig config, YamlConfigStore store, FakeRuntime runtime, Executor executor,
                                           Supplier<Instant> clock, ExecutionRecordService records,
                                           NotificationService notifications) {
         return new DatabaseBackupService(config, store, temporaryDirectory.resolve("work"), runtime, records,
                 notifications, executor, clock);
+    }
+
+    @Test
+    void cancelsPendingRetryWhenApplicationBindingChanges() throws Exception {
+        ToolkitConfig config = configured();
+        config.getDatabaseBackup().setVerified(true);
+        config.getDatabaseBackup().setLocalDirectory(temporaryDirectory.resolve("cancel-retry-output").toString());
+        config.getDatabaseBackup().setRemoteDirectory("/remote");
+        config.getDatabaseBackup().setDexpPath("/dm/bin/dexp");
+        ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+        schedule.setEnabled(true); schedule.setCycle("DAILY"); schedule.setHour(0);
+        schedule.setRetentionCopies(3); schedule.setRetentionDays(7);
+        schedule.setNextRunAt(Instant.now().plusSeconds(3600).toString());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("cancel-retry.yml")); store.save(config);
+        FakeRuntime runtime = new FakeRuntime(); runtime.failFirstAttempt = true;
+        NotificationService notifications = new NotificationService(new JsonNotificationRepository(temporaryDirectory.resolve("cancel-retry-notifications")),
+                ResourceAlertThresholds.defaults(), Instant::now);
+        DatabaseBackupService service = new DatabaseBackupService(config, store, temporaryDirectory.resolve("cancel-retry-work"), runtime,
+                new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("cancel-retry-records"))),
+                notifications, Runnable::run, Instant::now, null, 300L);
+        try {
+            schedule.setNextRunAt(Instant.now().minusSeconds(1).toString()); service.runScheduledCheck();
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (runtime.attempts == 0 && System.currentTimeMillis() < deadline) Thread.sleep(5L);
+            config.getInitialization().setRevalidationPending(true);
+            while (service.view().isRunning() && System.currentTimeMillis() < deadline) Thread.sleep(10L);
+            assertThat(runtime.attempts).isEqualTo(1);
+            assertThat(service.view().isRunning()).isFalse();
+            assertThat(notifications.view().getEvents()).anySatisfy(event -> assertThat(event.getResourceKey()).isEqualTo("DB_BACKUP_BINDING_CHANGED"));
+        } finally { service.close(); }
     }
 
     private static ToolkitConfig configured() {
@@ -369,6 +467,7 @@ class DatabaseBackupServiceTest {
         Path lastLocalTarget;
         VerificationRequest lastVerificationRequest;
         volatile boolean failBackup;
+        volatile boolean failFirstAttempt;
         volatile int attempts;
         @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
             lastVerificationRequest = request;
@@ -383,7 +482,7 @@ class DatabaseBackupServiceTest {
         }
         @Override public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
             attempts++;
-            if (failBackup) throw new IOException("simulated export failure");
+            if (failBackup || failFirstAttempt && attempts == 1) throw new IOException("simulated export failure");
             lastCommand = command; lastLocalTarget = localTarget; listener.onLine("成功终止导出过程");
             Files.createDirectories(localTarget.getParent());
             Files.write(localTarget, "dmp-content".getBytes(StandardCharsets.UTF_8));

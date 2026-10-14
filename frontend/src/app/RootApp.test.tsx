@@ -64,4 +64,17 @@ describe("RootApp", () => {
 
     expect(await screen.findByRole("heading", { name: "资源使用" })).toBeInTheDocument();
   });
+
+  it("returns to login when a protected request reports that the session expired", async () => {
+    window.sessionStorage.setItem("hr-unlock-token", "expired-window-grant");
+    vi.spyOn(window, "fetch").mockImplementation((input) => {
+      if (String(input).includes("api/bootstrap")) return jsonResponse({ authenticated: true,
+        initializationState: "READY", username: "admin", csrfToken: "csrf" });
+      return jsonResponse({ error: { code: "AUTH_REQUIRED", message: "请先登录" } }, 401);
+    });
+    render(<MemoryRouter initialEntries={["/"]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><RootApp /></MemoryRouter>);
+    expect(await screen.findByRole("heading", { name: "登录工作台" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "资源使用" })).not.toBeInTheDocument();
+    expect(window.sessionStorage.getItem("hr-unlock-token")).toBeNull();
+  });
 });

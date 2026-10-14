@@ -16,6 +16,33 @@ class YamlConfigStoreTest {
     Path tempDir;
 
     @Test
+    void givesLegacyConfigurationAStableIdentityWithoutRequiringAStartupWrite() throws Exception {
+        Path file = tempDir.resolve("legacy.yml");
+        java.nio.file.Files.write(file, ("login:\n  username: operator\n  password: existing\n"
+                + "initializationState: READY\n").getBytes("UTF-8"));
+        YamlConfigStore store = new YamlConfigStore(file);
+        byte[] original = java.nio.file.Files.readAllBytes(file);
+        ToolkitConfig first = store.load();
+        String identity = first.getInstanceId();
+        assertThat(identity).isNotBlank();
+        assertThat(java.util.UUID.fromString(identity).toString()).isEqualTo(identity);
+        assertThat(store.load().getInstanceId()).isEqualTo(identity);
+        assertThat(first.getLogin().getPassword()).isEqualTo("existing");
+        assertThat(first.getInitializationState()).isEqualTo("READY");
+        assertThat(java.nio.file.Files.readAllBytes(file)).isEqualTo(original);
+        store.save(first);
+        assertThat(new String(java.nio.file.Files.readAllBytes(file), "UTF-8")).contains(identity);
+    }
+
+    @Test
+    void givesAnEmptyYamlDocumentTheSameIdentityAcrossLoads() throws Exception {
+        Path file = tempDir.resolve("empty.yml");
+        java.nio.file.Files.write(file, "---\nnull\n".getBytes("UTF-8"));
+        YamlConfigStore store = new YamlConfigStore(file);
+        assertThat(store.load().getInstanceId()).isEqualTo(store.load().getInstanceId());
+    }
+
+    @Test
     void savesAndLoadsToolkitConfiguration() throws Exception {
         Path file = tempDir.resolve("hr-toolkit.yml");
         YamlConfigStore store = new YamlConfigStore(file);

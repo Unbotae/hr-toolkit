@@ -19,6 +19,265 @@ class InitializationServiceTest {
     Path temporaryDirectory;
 
     @Test
+    void filesVerificationChecksAndPersistsTheSubmittedUploadPathOnlyAfterPassing() throws Exception {
+        for (String state : new String[]{"DRAFT", "READY"}) {
+            Path root = Files.createDirectories(temporaryDirectory.resolve("files-" + state));
+            Path original = Files.createDirectories(root.resolve("original-uploads"));
+            Path submitted = root.resolve("unused/../new-uploads");
+            Path expected = submitted.toAbsolutePath().normalize();
+            ToolkitConfig config = ToolkitConfig.defaults();
+            config.setInitializationState(state);
+            config.getInitialization().setBindingVerified(true);
+            config.getInitialization().getPaths().setUploadDirectory(original.toString());
+            config.getInitialization().getPaths().setBackupDirectory("existing-backups");
+            config.getInitialization().getPaths().setTomcatStartupTimeoutSeconds(1800);
+            config.getInitialization().setLogSourcePath("logging.file.path");
+            YamlConfigStore store = new YamlConfigStore(root.resolve("toolkit.yml"));
+            store.save(config);
+            InitializationService service = new InitializationService(config, store, root.resolve("work"),
+                    new ApplicationConfigDetector());
+            InitializationPaths paths = new InitializationPaths();
+            paths.setUploadDirectory(submitted.toString());
+            paths.setBackupDirectory("must-not-replace-backups");
+            paths.setTomcatStartupTimeoutSeconds(900);
+            InitializationModuleRequest request = new InitializationModuleRequest(); request.setPaths(paths);
+
+            InitializationView result = service.verifyModule("FILES", request);
+
+            assertThat(result.getModules()).anyMatch(module -> "FILES".equals(module.getKey())
+                    && "PASSED".equals(module.getStatus()));
+            assertThat(expected).isEmptyDirectory();
+            assertThat(result.getPaths().getUploadDirectory()).isEqualTo(expected.toString());
+            assertThat(config.getInitialization().getPaths().getUploadDirectory()).isEqualTo(expected.toString());
+            ToolkitConfig saved = store.load();
+            assertThat(saved.getInitialization().getPaths().getUploadDirectory()).isEqualTo(expected.toString());
+            assertThat(saved.getInitialization().getModules().get("FILES").getStatus()).isEqualTo("PASSED");
+            assertThat(saved.getInitialization().isRevalidationPending()).isEqualTo("READY".equals(state));
+            assertThat(saved.getInitialization().getPaths().getBackupDirectory()).isEqualTo("existing-backups");
+            assertThat(saved.getInitialization().getPaths().getTomcatStartupTimeoutSeconds()).isEqualTo(1800);
+            assertThat(saved.getInitialization().getLogSourcePath()).isEqualTo("logging.file.path");
+        }
+    }
+
+    @Test
+    void rejectedFilesPathsFailTheModuleWithoutReplacingTheLastSavedUploadPath() throws Exception {
+        Path original = Files.createDirectories(temporaryDirectory.resolve("original-uploads"));
+        Path blockedParent = temporaryDirectory.resolve("not-a-directory");
+        Files.write(blockedParent, new byte[]{1});
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setBindingVerified(true);
+        config.getInitialization().getPaths().setUploadDirectory(original.toString());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("files-rejected.yml"));
+        store.save(config);
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"),
+                new ApplicationConfigDetector());
+        for (String rejected : new String[]{blockedParent.resolve("uploads").toString(), "", "   "}) {
+            config.getInitialization().setRevalidationPending(false);
+            config.getInitialization().getModules().put("FILES", new ToolkitConfig.ModuleState("PASSED", "old", null, null));
+            InitializationPaths paths = new InitializationPaths(); paths.setUploadDirectory(rejected);
+            InitializationModuleRequest request = new InitializationModuleRequest(); request.setPaths(paths);
+
+            InitializationView result = service.verifyModule("FILES", request);
+
+            assertThat(result.getModules()).anyMatch(module -> "FILES".equals(module.getKey())
+                    && "FAILED".equals(module.getStatus()));
+            assertThat(result.getPaths().getUploadDirectory()).isEqualTo(original.toString());
+            assertThat(config.getInitialization().getPaths().getUploadDirectory()).isEqualTo(original.toString());
+            ToolkitConfig saved = store.load();
+            assertThat(saved.getInitialization().getPaths().getUploadDirectory()).isEqualTo(original.toString());
+            assertThat(saved.getInitialization().getModules().get("FILES").getStatus()).isEqualTo("FAILED");
+            assertThat(saved.getInitialization().isRevalidationPending()).isTrue();
+        }
+    }
+
+    @Test
+    void filesVerificationWithoutAnUploadEditRetainsTheSavedPathAndExistingPendingGate() throws Exception {
+        Path original = Files.createDirectories(temporaryDirectory.resolve("saved-uploads"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setBindingVerified(true);
+        config.getInitialization().getPaths().setUploadDirectory(original.toString());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("files-unchanged.yml"));
+        store.save(config);
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"),
+                new ApplicationConfigDetector());
+        InitializationModuleRequest withoutPaths = new InitializationModuleRequest();
+        InitializationModuleRequest withoutUpload = new InitializationModuleRequest();
+        withoutUpload.setPaths(new InitializationPaths());
+        InitializationModuleRequest sameUpload = new InitializationModuleRequest();
+        InitializationPaths paths = new InitializationPaths(); paths.setUploadDirectory(original.toString());
+        sameUpload.setPaths(paths);
+        for (boolean pending : new boolean[]{false, true}) {
+            config.getInitialization().setRevalidationPending(pending);
+            for (InitializationModuleRequest request : new InitializationModuleRequest[]{null, withoutPaths, withoutUpload, sameUpload}) {
+                InitializationView result = service.verifyModule("FILES", request);
+                assertThat(result.getModules()).anyMatch(module -> "FILES".equals(module.getKey())
+                        && "PASSED".equals(module.getStatus()));
+                ToolkitConfig saved = store.load();
+                assertThat(saved.getInitialization().getPaths().getUploadDirectory()).isEqualTo(original.toString());
+                assertThat(saved.getInitialization().isRevalidationPending()).isEqualTo(pending);
+            }
+        }
+        assertThat(original).isEmptyDirectory();
+    }
+
+    @Test
+    void distinguishesVerifiedManualLogOverridesFromTheApplicationYamlSource() throws Exception {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("manual-log.yml"));
+        store.save(config);
+        Path original = Files.createDirectories(temporaryDirectory.resolve("configured-logs"));
+        Path manual = Files.createDirectories(temporaryDirectory.resolve("manual-logs"));
+        Path application = temporaryDirectory.resolve("log-source-application.yml");
+        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\nlogging.file.path: '"
+                + original.toString().replace("\\", "/") + "'\n").getBytes(StandardCharsets.UTF_8));
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"),
+                new ApplicationConfigDetector());
+        service.bindApplication("HR", "OTHER", "DM", false, application);
+        InitializationPaths paths = new InitializationPaths();
+        InitializationModuleRequest request = new InitializationModuleRequest();
+        request.setPaths(paths);
+        paths.setApplicationLogDirectory(manual.toString());
+        service.verifyModule("LOGS", request);
+        assertThat(store.load().getInitialization().getLogSourcePath()).isNull();
+        paths.setApplicationLogDirectory(original.toString());
+        service.verifyModule("LOGS", request);
+        assertThat(store.load().getInitialization().getLogSourcePath()).isEqualTo("logging.file.path");
+        InitializationPaths legacy = InitializationPaths.defaults(temporaryDirectory.resolve("work"));
+        legacy.setApplicationLogDirectory(manual.toString());
+        service.saveAndValidatePaths(legacy);
+        assertThat(store.load().getInitialization().getLogSourcePath()).isNull();
+    }
+
+    @Test
+    void validatesAndPersistsTomcatStartupTimeoutWithoutReplacingItWithWorkspaceDefaults() throws Exception {
+        Path file = temporaryDirectory.resolve("timeout-toolkit.yml");
+        ToolkitConfig config = ToolkitConfig.defaults();
+        YamlConfigStore store = new YamlConfigStore(file);
+        store.save(config);
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"),
+                new ApplicationConfigDetector());
+        Path application = temporaryDirectory.resolve("timeout-application.yml");
+        Files.write(application, "spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n".getBytes(StandardCharsets.UTF_8));
+        service.bindApplication("HR", "TOMCAT", "DM", false, application);
+        Path home = Files.createDirectories(temporaryDirectory.resolve("tomcat-timeout/bin")).getParent();
+        Files.write(home.resolve("bin/startup.sh"), new byte[]{1});
+        Files.write(home.resolve("bin/shutdown.sh"), new byte[]{1});
+        InitializationPaths paths = new InitializationPaths();
+        paths.setTomcatHome(home.toString());
+        paths.setTomcatStartupTimeoutSeconds(1800);
+        InitializationModuleRequest request = new InitializationModuleRequest();
+        request.setPaths(paths);
+        InitializationView view = service.verifyModule("MIDDLEWARE", request);
+        assertThat(view.getPaths().getTomcatStartupTimeoutSeconds()).isEqualTo(1800);
+        assertThat(store.load().getInitialization().getPaths().getTomcatStartupTimeoutSeconds()).isEqualTo(1800);
+        paths.setTomcatStartupTimeoutSeconds(3601);
+        assertThat(service.verifyModule("MIDDLEWARE", request).getModules()).anyMatch(module ->
+                "MIDDLEWARE".equals(module.getKey()) && "FAILED".equals(module.getStatus()));
+        assertThat(config.getInitialization().getPaths().getTomcatStartupTimeoutSeconds()).isEqualTo(1800);
+        InitializationPaths legacy = InitializationPaths.defaults(temporaryDirectory.resolve("work"));
+        legacy.setApplicationLogDirectory(Files.createDirectories(temporaryDirectory.resolve("timeout-logs")).toString());
+        legacy.setTomcatHome(home.toString());
+        legacy.setTomcatStartupTimeoutSeconds(3601);
+        assertThatThrownBy(() -> service.saveAndValidatePaths(legacy)).hasMessageContaining("60 至 3600");
+        assertThat(config.getInitialization().getPaths().getTomcatStartupTimeoutSeconds()).isEqualTo(1800);
+    }
+
+    @Test
+    void settingsRebindingKeepsInitializedShellAndSecurityWhileResettingModuleGates() throws Exception {
+        Path configPath = temporaryDirectory.resolve("hr-toolkit.yml");
+        YamlConfigStore store = new YamlConfigStore(configPath);
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().getSecurity().setSecondaryPasswordHash("existing-password-hash");
+        store.save(config);
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"),
+                new ApplicationConfigDetector(), new InitializationDependencyVerifier() {
+                    @Override public void verifyDatabase(ToolkitConfig.Database database) { }
+                    @Override public void verifyRedis(ToolkitConfig.Redis redis) { }
+                }, new SecretHasher());
+        Path application = temporaryDirectory.resolve("application.yml");
+        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n"
+                + "spring.datasource.username: HR\n").getBytes(StandardCharsets.UTF_8));
+
+        InitializationBindingResult bound = service.bindApplication("HR", "BES", "DM", false, application);
+
+        assertThat(bound.getView().getState()).isEqualTo("READY");
+        assertThat(bound.getView().getModules()).allMatch(module -> "UNVERIFIED".equals(module.getStatus()));
+        assertThat(config.getInitialization().isDatabaseVerified()).isFalse();
+        assertThat(new com.hrtoolkit.console.platform.capability.CapabilityService(config, configPath)
+                .decision(com.hrtoolkit.console.platform.capability.CapabilityKey.SETTINGS_WRITE).isAvailable()).isTrue();
+        assertThat(new com.hrtoolkit.console.platform.capability.CapabilityService(config, configPath)
+                .decision(com.hrtoolkit.console.platform.capability.CapabilityKey.DB_TERMINAL).isAvailable()).isFalse();
+        assertThat(store.load().getInitialization().getSecurity().getSecondaryPasswordHash()).isEqualTo("existing-password-hash");
+        service.verifyModule("DATABASE", new InitializationModuleRequest());
+        assertThat(new com.hrtoolkit.console.platform.capability.CapabilityService(config, configPath)
+                .decision(com.hrtoolkit.console.platform.capability.CapabilityKey.DB_TERMINAL).isAvailable()).isFalse();
+        for (InitializationModuleKey key : InitializationModuleKey.values()) {
+            if (key != InitializationModuleKey.DATABASE) service.skipModule(key.name());
+        }
+        service.confirmModules(true);
+        assertThat(new com.hrtoolkit.console.platform.capability.CapabilityService(config, configPath)
+                .decision(com.hrtoolkit.console.platform.capability.CapabilityKey.DB_TERMINAL).isAvailable()).isTrue();
+        Path replacementLogs = Files.createDirectories(temporaryDirectory.resolve("new-logs"));
+        InitializationModuleRequest edited = new InitializationModuleRequest();
+        InitializationPaths editedPaths = new InitializationPaths();
+        editedPaths.setApplicationLogDirectory(replacementLogs.toString());
+        edited.setPaths(editedPaths);
+        service.verifyModule("LOGS", edited);
+        assertThat(config.getInitialization().isRevalidationPending()).isTrue();
+        service.confirmModules(true);
+        config.getInitialization().setRevalidationPending(true);
+        Path storeTemporary = configPath.resolveSibling(configPath.getFileName() + ".tmp");
+        Files.createDirectories(storeTemporary);
+        Files.write(storeTemporary.resolve("prevent-store-replace"), new byte[]{1});
+        assertThatThrownBy(() -> service.confirmModules(true)).isInstanceOf(java.io.IOException.class);
+        assertThat(config.getInitialization().isRevalidationPending()).isTrue();
+    }
+
+    @Test
+    void rejectedBindingDoesNotMutatePreviouslyWorkingProject() throws Exception {
+        Path configPath = temporaryDirectory.resolve("hr-toolkit.yml");
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setApplicationName("existing-project");
+        config.getInitialization().setDatabaseVerified(true);
+        YamlConfigStore store = new YamlConfigStore(configPath);
+        store.save(config);
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"),
+                new ApplicationConfigDetector());
+        assertThatThrownBy(() -> service.bindApplication("replacement", "TOMCAT", "DM", false,
+                temporaryDirectory.resolve("missing.yml"))).isInstanceOf(Exception.class);
+        assertThat(config.getInitializationState()).isEqualTo("READY");
+        assertThat(config.getInitialization().getApplicationName()).isEqualTo("existing-project");
+        assertThat(config.getInitialization().isDatabaseVerified()).isTrue();
+        assertThat(store.load().getInitialization().getApplicationName()).isEqualTo("existing-project");
+    }
+
+    @Test
+    void workspaceFilesystemFailureIsPersistedAsAFailedModule() throws Exception {
+        Path configPath = temporaryDirectory.resolve("hr-toolkit.yml");
+        ToolkitConfig config = ToolkitConfig.defaults();
+        YamlConfigStore store = new YamlConfigStore(configPath); store.save(config);
+        Path work = temporaryDirectory.resolve("work");
+        InitializationService service = new InitializationService(config, store, work, new ApplicationConfigDetector());
+        Path application = temporaryDirectory.resolve("application.yml");
+        Files.write(application, "spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\nspring.datasource.username: HR\n".getBytes(StandardCharsets.UTF_8));
+        service.bindApplication("HR", "OTHER", "DM", false, application);
+        Path blockedParent = temporaryDirectory.resolve("not-a-directory");
+        Files.write(blockedParent, new byte[]{1});
+        InitializationPaths paths = InitializationPaths.defaults(work);
+        paths.setUploadDirectory(blockedParent.resolve("uploads").toString());
+        InitializationModuleRequest request = new InitializationModuleRequest(); request.setPaths(paths);
+
+        InitializationView view = service.verifyModule("WORKSPACE", request);
+
+        assertThat(view.getModules()).anyMatch(module -> "WORKSPACE".equals(module.getKey()) && "FAILED".equals(module.getStatus()));
+        assertThat(store.load().getInitialization().getModules().get("WORKSPACE").getStatus()).isEqualTo("FAILED");
+    }
+
+    @Test
     void persistsProjectDetectionSelectionAndValidatedDirectories() throws Exception {
         Path toolkitConfigPath = temporaryDirectory.resolve("hr-toolkit.yml");
         YamlConfigStore store = new YamlConfigStore(toolkitConfigPath);

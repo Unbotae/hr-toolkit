@@ -51,7 +51,8 @@ public final class RuntimeLayout {
         }
         if (!Files.exists(configPath)) {
             Path temporary = configPath.resolveSibling(configPath.getFileName().toString() + ".tmp");
-            Files.write(temporary, DEFAULT_CONFIG.getBytes(StandardCharsets.UTF_8));
+            Files.write(temporary, (DEFAULT_CONFIG + "instanceId: "
+                    + java.util.UUID.randomUUID().toString() + "\n").getBytes(StandardCharsets.UTF_8));
             try {
                 Files.setPosixFilePermissions(temporary, EnumSet.of(
                         PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));

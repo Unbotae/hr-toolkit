@@ -16,9 +16,19 @@ import java.sql.ResultSetMetaData;
 import java.util.zip.ZipFile;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DatabaseExcelExporterTest {
     @TempDir Path temporaryDirectory;
+
+    @Test
+    void exportsClobTextInsteadOfTheDriverIdentity() throws Exception {
+        Path file = new DatabaseExcelExporter(temporaryDirectory).export(connection(true), "select clob_text from test", "clob-result");
+        try (ZipFile workbook = new ZipFile(file.toFile())) {
+            String sheet = read(workbook.getInputStream(workbook.getEntry("xl/worksheets/sheet1.xml")));
+            assertThat(sheet).contains("张三", "李四").doesNotContain("SerialClob");
+        }
+    }
 
     @Test
     void writesACompleteExcelWorkbookWithoutRetainingDatabasePasswords() throws Exception {
@@ -33,6 +43,15 @@ class DatabaseExcelExporterTest {
         }
     }
 
+    @Test
+    void rejectsAnUnrepresentableExcelCellInsteadOfSilentlyTruncatingOrLeavingAPartialWorkbook() throws Exception {
+        char[] large = new char[32768]; java.util.Arrays.fill(large, 'x');
+        assertThatThrownBy(() -> new DatabaseExcelExporter(temporaryDirectory)
+                .export(connection(true, new String(large)), "select clob_text from test", "large-clob"))
+                .hasMessageContaining("32767");
+        assertThat(temporaryDirectory).isEmptyDirectory();
+    }
+
     private static String read(InputStream input) throws Exception {
         ByteArrayOutputStream output = new ByteArrayOutputStream(); byte[] buffer = new byte[4096]; int read;
         while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
@@ -40,18 +59,28 @@ class DatabaseExcelExporterTest {
     }
 
     private static Connection connection() {
+        return connection(false);
+    }
+
+    private static Connection connection(boolean clob) {
+        return connection(clob, null);
+    }
+
+    private static Connection connection(boolean clob, String text) {
         ResultSetMetaData metadata = (ResultSetMetaData) Proxy.newProxyInstance(ResultSetMetaData.class.getClassLoader(),
                 new Class<?>[] { ResultSetMetaData.class }, (proxy, method, args) -> {
                     if ("getColumnCount".equals(method.getName())) return 1;
                     if ("getColumnLabel".equals(method.getName())) return "NAME";
                     return primitive(method.getReturnType());
                 });
-        final int[] row = { -1 }; String[] values = { "张三", "李四" };
+        final int[] row = { -1 }; String[] values = text == null ? new String[] { "张三", "李四" } : new String[] { text };
         ResultSet resultSet = (ResultSet) Proxy.newProxyInstance(ResultSet.class.getClassLoader(),
                 new Class<?>[] { ResultSet.class }, (proxy, method, args) -> {
                     if ("next".equals(method.getName())) { row[0]++; return row[0] < values.length; }
                     if ("getMetaData".equals(method.getName())) return metadata;
-                    if ("getObject".equals(method.getName())) return values[row[0]];
+                    if ("getObject".equals(method.getName())) return clob
+                            ? new javax.sql.rowset.serial.SerialClob(values[row[0]].toCharArray()) : values[row[0]];
+                    if ("getString".equals(method.getName())) return values[row[0]];
                     return primitive(method.getReturnType());
                 });
         PreparedStatement statement = (PreparedStatement) Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(),

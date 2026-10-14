@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, type BootstrapState } from "../api/client";
+import { api, SESSION_EXPIRED_EVENT, type BootstrapState } from "../api/client";
+import { clearUnlockToken } from "./unlockSession";
 import { LoginPage } from "../pages/LoginPage";
 import { InitializationPage } from "../pages/InitializationPage";
 import { App } from "./App";
@@ -21,7 +22,17 @@ export function RootApp() {
     }
   };
 
-  useEffect(() => { void loadBootstrap(); }, []);
+  useEffect(() => {
+    const expired = () => {
+      clearUnlockToken();
+      setState((current) => current.kind === "ready" && current.bootstrap.authenticated
+        ? { kind: "ready", bootstrap: { authenticated: false, initializationState: current.bootstrap.initializationState } }
+        : current);
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, expired);
+    void loadBootstrap();
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, expired);
+  }, []);
 
   if (state.kind === "loading") {
     return <div className="boot-screen" role="status"><span className="boot-spinner" />正在连接工作台</div>;

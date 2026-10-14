@@ -90,10 +90,19 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     public LogChunk read(String sourceId, long requestedOffset) {
+        return read(sourceId,requestedOffset,null);
+    }
+
+    public LogChunk read(String sourceId, long requestedOffset, String expectedFileKey) {
         Path file = resolveSource(sourceId);
-        try {
-            long size = Files.size(file);
-            boolean reset = requestedOffset > size;
+        IOException lastFailure = null;
+        for (int attempt = 0; attempt < 3; attempt++) try {
+            java.nio.file.attribute.BasicFileAttributes attributes = Files.readAttributes(file,
+                    java.nio.file.attribute.BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+            String key = fileKey(attributes);
+            long size = attributes.size();
+            boolean rotated = expectedFileKey != null && key != null && !expectedFileKey.equals(key);
+            boolean reset = rotated || requestedOffset > size;
             long start = requestedOffset < 0 || reset ? Math.max(0L, size - MAX_CHUNK_BYTES) : requestedOffset;
             int amount = (int) Math.min((long) MAX_CHUNK_BYTES, Math.max(0L, size - start));
             byte[] bytes = new byte[amount];
@@ -101,18 +110,41 @@ public final class LogCenterService implements AutoCloseable {
                 input.seek(start);
                 input.readFully(bytes);
             }
+            String afterKey = fileKey(Files.readAttributes(file,java.nio.file.attribute.BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS));
+            if (key != null && !key.equals(afterKey)) continue;
+            int contentEnd = completeUtf8Prefix(bytes);
             int contentStart = 0;
             if (start > 0 && (requestedOffset < 0 || reset)) {
-                while (contentStart < bytes.length && bytes[contentStart] != '\n') contentStart++;
-                if (contentStart < bytes.length) contentStart++;
+                int newline = 0;
+                while (newline < contentEnd && bytes[newline] != '\n') newline++;
+                if (newline < contentEnd) contentStart = newline + 1;
+                else while (contentStart < contentEnd && (bytes[contentStart] & 0xc0) == 0x80) contentStart++;
             }
-            String content = new String(bytes, contentStart, bytes.length - contentStart, StandardCharsets.UTF_8);
+            String content = new String(bytes, contentStart, contentEnd - contentStart, StandardCharsets.UTF_8);
             return new LogChunk(sourceId, file.getFileName().toString(), content, start + contentStart,
-                    start + bytes.length, size, start > 0, reset,
-                    reset ? "文件已截断，已从新文件末尾继续" : null);
+                    start + contentEnd, size, start > 0, reset,
+                    rotated ? "日志已轮转，已从新文件末尾继续" : reset ? "文件已截断，已从新文件末尾继续" : null,key);
         } catch (IOException exception) {
-            throw new IllegalArgumentException("日志读取失败：" + safeMessage(exception));
+            lastFailure = exception;
         }
+        throw new IllegalArgumentException("日志读取失败："+(lastFailure == null ? "文件持续变化，请重试" : safeMessage(lastFailure)));
+    }
+
+    private static String fileKey(java.nio.file.attribute.BasicFileAttributes attributes) {
+        return attributes.fileKey() == null ? null : Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(attributes.fileKey().toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static int completeUtf8Prefix(byte[] bytes) {
+        if (bytes.length == 0) return 0;
+        int first = bytes.length - 1;
+        while (first >= 0 && (bytes[first] & 0xc0) == 0x80) first--;
+        if (first < 0) return bytes.length;
+        int lead = bytes[first] & 0xff;
+        int length = lead >= 0xc2 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3
+                : lead >= 0xf0 && lead <= 0xf4 ? 4 : 1;
+        return bytes.length - first < length ? first : bytes.length;
     }
 
     public byte[] recentLines(String sourceId, int lineCount) {

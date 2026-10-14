@@ -36,6 +36,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
   const [customBusy, setCustomBusy] = useState(false);
   const [markerId, setMarkerId] = useState<number | null>(null);
   const offsetRef = useRef(-1);
+  const fileKeyRef = useRef<string | null>(null);
   const readingRef = useRef(false);
   const selectedIdRef = useRef<string | null>(null);
   const nextLineId = useRef(1);
@@ -67,6 +68,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
       return combined.slice(Math.max(0, combined.length - MAX_DISPLAY_LINES));
     });
     offsetRef.current = chunk.endOffset;
+    fileKeyRef.current = chunk.fileKey ?? null;
     setStatus(chunk.reset ? chunk.resetReason ?? "已切换日志文件" : "实时跟踪中");
     setError(null);
   }, []);
@@ -76,7 +78,8 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
     readingRef.current = true;
     setReading(true);
     try {
-      const chunk = await api.logChunk(sourceId, offset);
+      const key = fileKeyRef.current;
+      const chunk = key && offset >= 0 ? await api.logChunk(sourceId, offset, key) : await api.logChunk(sourceId, offset);
       if (selectedIdRef.current === sourceId) appendChunk(chunk, replace);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "日志读取失败");
@@ -112,6 +115,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
   useEffect(() => {
     if (!selectedId) return;
     offsetRef.current = -1;
+    fileKeyRef.current = null;
     nextLineId.current = 1;
     setLines([]);
     setMarkerId(null);

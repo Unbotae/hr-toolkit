@@ -4,6 +4,8 @@ import com.hrtoolkit.console.features.records.ExecutionArtifact;
 import com.hrtoolkit.console.features.records.ExecutionRecordInput;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
 import com.hrtoolkit.console.features.records.ExecutionStep;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -39,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 public final class FileTransferService implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(FileTransferService.class);
     public static final long MAX_UPLOAD_BYTES = 1610612736L;
     public static final long MAX_PREVIEW_BYTES = 20L * 1024L * 1024L;
     private static final long STALE_SECONDS = 30L * 60L;
@@ -47,20 +50,44 @@ public final class FileTransferService implements AutoCloseable {
             "txt", "log", "yml", "yaml", "properties", "conf", "cfg", "ini", "sh", "sql", "xml", "json", "csv", "md"));
     private final ExecutionRecordService records;
     private final Supplier<Instant> clock;
+    private final ActiveUploadRegistry registry;
     private final Map<String, UploadSession> uploads = new ConcurrentHashMap<String, UploadSession>();
     private final ScheduledExecutorService cleanup;
+    private boolean closed;
 
     public FileTransferService(ExecutionRecordService records, Supplier<Instant> clock) {
-        this(records, clock, true);
+        this(records, clock, null, true);
+    }
+
+    public FileTransferService(ExecutionRecordService records, Supplier<Instant> clock, Path workDir) {
+        this(records, clock, java.util.Objects.requireNonNull(workDir, "workDir"), true);
     }
 
     FileTransferService(ExecutionRecordService records, Supplier<Instant> clock, boolean scheduleCleanup) {
+        this(records, clock, null, scheduleCleanup);
+    }
+
+    FileTransferService(ExecutionRecordService records, Supplier<Instant> clock, Path workDir, boolean scheduleCleanup) {
         this.records = records; this.clock = clock;
+        try {
+            registry = new ActiveUploadRegistry(workDir);
+            registry.recover((entry, marker, failure) -> {
+                String summary = "工作台进程退出，上传中断；" + (failure == null
+                        ? "残片已清理或已不存在" : "残片清理未完成，登记保留：" + failure);
+                Path target = entry == null ? marker : Paths.get(entry.target);
+                record("上传文件", target.toString(), entry == null ? "system" : entry.executor,
+                        "INTERRUPTED", summary, entry == null ? clock.get() : Instant.parse(entry.startedAt),
+                        clock.get(), entry == null ? Collections.<String, String>emptyMap()
+                                : Collections.singletonMap("uploadId", entry.id), target, summary + "\n");
+            });
+        } catch (IOException exception) {
+            throw new IllegalStateException("上传登记恢复失败：" + message(exception), exception);
+        }
         if (scheduleCleanup) {
             cleanup = Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "hr-toolkit-upload-cleanup"); thread.setDaemon(true); return thread;
             });
-            cleanup.scheduleWithFixedDelay(this::purgeStaleUploads, 1L, 1L, TimeUnit.MINUTES);
+            cleanup.scheduleWithFixedDelay(this::purgeStaleUploadsSafely, 1L, 1L, TimeUnit.MINUTES);
         } else cleanup = null;
     }
 
@@ -143,18 +170,25 @@ public final class FileTransferService implements AutoCloseable {
 
     public synchronized FileTransferView.Upload beginUpload(String rawDirectory, String rawName, long size,
                                                             boolean overwrite, String executor) {
+        if (closed) throw new IllegalStateException("文件传输服务已关闭");
         purgeStaleUploads();
         if (size < 0L || size > MAX_UPLOAD_BYTES) throw new IllegalArgumentException("单个文件不能超过 1.5 GB");
         Path directory = directory(rawDirectory);
         if (!Files.isWritable(directory)) throw new IllegalArgumentException("当前目录不可写");
         String name = fileName(rawName);
         Path target = directory.resolve(name).normalize();
-        if (Files.exists(target) && !overwrite) throw new IllegalArgumentException("同名文件已存在，需要确认覆盖");
+        if (Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !overwrite) {
+            throw new IllegalArgumentException("同名文件已存在，需要确认覆盖");
+        }
         String id = UUID.randomUUID().toString();
-        Path temporary = directory.resolve(".hr-upload-" + id + ".part");
-        try { Files.createFile(temporary); }
-        catch (IOException exception) { throw new IllegalArgumentException("无法创建上传临时文件：" + message(exception), exception); }
-        UploadSession session = new UploadSession(id, name, target, temporary, size, overwrite, executor, clock.get());
+        Instant started = clock.get();
+        ActiveUploadRegistry.Entry registration;
+        try { registration = registry.create(id, target, executor, started); }
+        catch (IOException | RuntimeException exception) {
+            throw new IllegalArgumentException("无法登记或创建上传临时文件：" + message(exception), exception);
+        }
+        Path temporary = Paths.get(registration.temporary);
+        UploadSession session = new UploadSession(id, name, target, temporary, size, overwrite, executor, started, registration);
         uploads.put(id, session);
         return session.view("UPLOADING", "等待上传");
     }
@@ -166,13 +200,17 @@ public final class FileTransferService implements AutoCloseable {
         if (session.uploaded + bytes.length > session.total || session.uploaded + bytes.length > MAX_UPLOAD_BYTES) {
             throw new IllegalArgumentException("上传内容超过声明大小");
         }
-        try (FileChannel channel = FileChannel.open(session.temporary, StandardOpenOption.WRITE)) {
-            channel.position(offset);
-            ByteBuffer buffer = ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) channel.write(buffer);
+        try {
+            registry.verify(session.registration);
+            try (FileChannel channel = FileChannel.open(session.temporary, StandardOpenOption.WRITE,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                channel.position(offset);
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                while (buffer.hasRemaining()) channel.write(buffer);
+            }
             session.uploaded += bytes.length; session.touchedAt = clock.get();
             return session.view("UPLOADING", "上传中");
-        } catch (IOException exception) {
+        } catch (IOException | RuntimeException exception) {
             failUpload(session, "写入失败：" + message(exception));
             throw new IllegalArgumentException("上传写入失败：" + message(exception), exception);
         }
@@ -182,26 +220,25 @@ public final class FileTransferService implements AutoCloseable {
         UploadSession session = upload(id);
         if (session.uploaded != session.total) throw new IllegalArgumentException("文件尚未完整上传");
         try {
+            registry.verify(session.registration);
             movePublished(session.temporary, session.target, session.overwrite);
-            uploads.remove(id);
-            record("上传文件", session.target.toString(), session.executor, "SUCCEEDED", "上传完成",
-                    session.startedAt, clock.get(), Collections.singletonMap("sizeBytes", String.valueOf(session.total)),
-                    session.target, "uploadedBytes=" + session.total + "\n");
-            return session.view("COMPLETED", "上传完成");
-        } catch (IOException exception) {
+        } catch (IOException | RuntimeException exception) {
             failUpload(session, "发布失败：" + message(exception));
             throw new IllegalArgumentException("上传完成处理失败：" + message(exception), exception);
         }
+        uploads.remove(id);
+        record("上传文件", session.target.toString(), session.executor, "SUCCEEDED", "上传完成",
+                session.startedAt, clock.get(), Collections.singletonMap("sizeBytes", String.valueOf(session.total)),
+                session.target, "uploadedBytes=" + session.total + "\n");
+        forget(session);
+        return session.view("COMPLETED", "上传完成");
     }
 
     public synchronized FileTransferView.Upload cancelUpload(String id) {
         UploadSession session = upload(id);
-        uploads.remove(id);
-        deleteQuietly(session.temporary);
-        record("上传文件", session.target.toString(), session.executor, "CANCELED", "用户取消上传",
-                session.startedAt, clock.get(), Collections.singletonMap("uploadedBytes", String.valueOf(session.uploaded)),
-                session.target, "upload canceled\n");
-        return session.view("CANCELED", "上传已取消");
+        String failure = endUpload(session, "CANCELED", "用户取消上传");
+        return session.view(failure == null ? "CANCELED" : "FAILED",
+                failure == null ? "上传已取消，残片已清理" : "上传已取消，残片清理未完成：" + failure);
     }
 
     public Path download(String rawPath, String executor) {
@@ -212,23 +249,42 @@ public final class FileTransferService implements AutoCloseable {
         return file;
     }
 
+    void purgeStaleUploadsSafely() {
+        try { purgeStaleUploads(); }
+        catch (RuntimeException exception) {
+            LOG.warn("Scheduled upload cleanup or audit failed; unfinished markers retained for recovery", exception);
+        }
+    }
+
     synchronized void purgeStaleUploads() {
         Instant threshold = clock.get().minusSeconds(STALE_SECONDS);
         for (UploadSession session : new ArrayList<UploadSession>(uploads.values())) {
             if (session.touchedAt.isAfter(threshold)) continue;
-            uploads.remove(session.id);
-            deleteQuietly(session.temporary);
-            record("上传文件", session.target.toString(), session.executor, "FAILED", "上传会话超时，残片已清理",
-                    session.startedAt, clock.get(), Collections.singletonMap("uploadedBytes", String.valueOf(session.uploaded)),
-                    session.target, "stale upload cleaned\n");
+            try { endUpload(session, "FAILED", "上传会话超时"); }
+            catch (RuntimeException exception) {
+                throw new IllegalStateException("上传超时处理失败，uploadId=" + session.id + "，未完成登记保留", exception);
+            }
         }
     }
 
     private void failUpload(UploadSession session, String reason) {
-        uploads.remove(session.id); deleteQuietly(session.temporary);
-        record("上传文件", session.target.toString(), session.executor, "FAILED", reason,
+        endUpload(session, "FAILED", reason);
+    }
+
+    private String endUpload(UploadSession session, String result, String reason) {
+        uploads.remove(session.id);
+        String failure = registry.clean(session.registration);
+        String summary = reason + (failure == null ? "，残片已清理" : "，残片清理未完成，登记保留：" + failure);
+        record("上传文件", session.target.toString(), session.executor, failure == null ? result : "FAILED", summary,
                 session.startedAt, clock.get(), Collections.singletonMap("uploadedBytes", String.valueOf(session.uploaded)),
-                session.target, reason + "\n");
+                session.target, summary + "\n");
+        if (failure == null) forget(session);
+        return failure;
+    }
+
+    private void forget(UploadSession session) {
+        try { registry.forget(session.registration); }
+        catch (IOException exception) { throw new IllegalStateException("上传登记注销失败，登记保留", exception); }
     }
 
     private void record(String operation, String target, String executor, String result, String summary,
@@ -239,7 +295,7 @@ public final class FileTransferService implements AutoCloseable {
         artifacts.add(new ExecutionArtifact(artifact.getFileName().toString(), "FILE", artifact.toString(), size,
                 Files.exists(artifact)));
         records.record(new ExecutionRecordInput("FILES", "文件传输", operation, target, executor, result, summary,
-                "FAILED".equals(result) ? "FILESYSTEM" : null, parameters,
+                "FAILED".equals(result) ? "FILESYSTEM" : "INTERRUPTED".equals(result) ? "INTERRUPTED" : null, parameters,
                 Collections.<String, String>emptyMap(), Collections.singletonList(new ExecutionStep(operation,
                 result, finished.toString(), summary)), log, Collections.<String>emptyList(), artifacts, started, finished));
     }
@@ -331,13 +387,11 @@ public final class FileTransferService implements AutoCloseable {
         return decoder.decode(ByteBuffer.wrap(bytes)).toString();
     }
     private static void movePublished(Path source, Path target, boolean overwrite) throws IOException {
-        StandardCopyOption[] options = overwrite
-                ? new StandardCopyOption[]{StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING}
-                : new StandardCopyOption[]{StandardCopyOption.ATOMIC_MOVE};
-        try { Files.move(source, target, options); }
+        // ATOMIC_MOVE may replace an existing target even without REPLACE_EXISTING.
+        if (!overwrite) { Files.move(source, target); return; }
+        try { Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
         catch (AtomicMoveNotSupportedException exception) {
-            if (overwrite) Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-            else Files.move(source, target);
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
     private UploadSession upload(String id) {
@@ -345,7 +399,6 @@ public final class FileTransferService implements AutoCloseable {
         if (session == null) throw new IllegalArgumentException("上传会话不存在或已结束");
         return session;
     }
-    private static void deleteQuietly(Path path) { try { Files.deleteIfExists(path); } catch (IOException ignored) { } }
     private static String required(String value, String message) {
         if (blank(value)) throw new IllegalArgumentException(message); return value.trim();
     }
@@ -354,10 +407,18 @@ public final class FileTransferService implements AutoCloseable {
         Throwable current = throwable; while (current.getCause() != null) current = current.getCause();
         return current.getMessage() == null ? current.getClass().getSimpleName() : current.getMessage();
     }
-    @Override public void close() {
+    @Override public synchronized void close() {
+        if (closed) return;
+        closed = true;
         if (cleanup != null) cleanup.shutdownNow();
-        for (UploadSession session : uploads.values()) deleteQuietly(session.temporary);
-        uploads.clear();
+        RuntimeException failure = null;
+        for (UploadSession session : new ArrayList<UploadSession>(uploads.values())) {
+            try { endUpload(session, "INTERRUPTED", "文件传输服务关闭，上传中断"); }
+            catch (RuntimeException exception) {
+                if (failure == null) failure = exception; else failure.addSuppressed(exception);
+            }
+        }
+        if (failure != null) throw failure;
     }
 
     private static final class UploadSession {
@@ -366,12 +427,14 @@ public final class FileTransferService implements AutoCloseable {
         private final long total;
         private final boolean overwrite;
         private final Instant startedAt;
+        private final ActiveUploadRegistry.Entry registration;
         private volatile Instant touchedAt;
         private long uploaded;
         private UploadSession(String id, String name, Path target, Path temporary, long total,
-                              boolean overwrite, String executor, Instant startedAt) {
+                              boolean overwrite, String executor, Instant startedAt, ActiveUploadRegistry.Entry registration) {
             this.id = id; this.name = name; this.target = target; this.temporary = temporary; this.total = total;
             this.overwrite = overwrite; this.executor = executor; this.startedAt = startedAt; this.touchedAt = startedAt;
+            this.registration = registration;
         }
         private FileTransferView.Upload view(String state, String message) {
             return new FileTransferView.Upload(id, name, target.toString(), total, uploaded, state, message);

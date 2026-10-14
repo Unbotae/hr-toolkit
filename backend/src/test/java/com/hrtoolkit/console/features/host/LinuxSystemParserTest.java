@@ -56,4 +56,17 @@ class LinuxSystemParserTest {
         assertThat(result.get(1).getMountPoint()).isEqualTo("/data files");
         assertThat(result.get(1).getFileSystemType()).isEqualTo("xfs");
     }
+
+    @Test
+    void excludesCredentialRamfsAndNamespaceHandlesButKeepsNetworkStorage() {
+        String mounts = "none /run/credentials/systemd-sysusers.service ramfs ro 0 0\n"
+                + "nsfs /run/snapd/ns/lxd.mnt nsfs rw 0 0\n"
+                + "server:/data /data nfs4 rw 0 0\n";
+
+        assertThat(LinuxSystemParser.parseMounts(mounts)).hasSize(1)
+                .singleElement().satisfies(mount -> {
+                    assertThat(mount.getMountPoint()).isEqualTo("/data");
+                    assertThat(mount.getFileSystemType()).isEqualTo("nfs4");
+                });
+    }
 }

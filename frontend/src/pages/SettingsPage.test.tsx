@@ -67,3 +67,16 @@ test("keeps the server password transient in database backup settings", async ()
   expect(await screen.findByLabelText("SSH 密码")).toHaveValue("");
   expect(screen.getByText("密码仅用于本次验证，不保存")).toBeInTheDocument();
 });
+
+test("offers a bounded startup timeout for slow interface packages", async () => {
+  render(<SettingsPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" />);
+  await screen.findByText("/app/hr3/config/application.yml");
+  fireEvent.click(screen.getByRole("button", { name: "接口包" }));
+  const timeout = await screen.findByLabelText("启动等待时间（秒）");
+  expect(timeout).toHaveValue(600);
+  expect(timeout).toBeDisabled();
+  fireEvent.click(screen.getByLabelText("启用接口包升级"));
+  expect(timeout).toBeEnabled();
+  expect(timeout).toHaveAttribute("min", "30");
+  expect(timeout).toHaveAttribute("max", "1800");
+});

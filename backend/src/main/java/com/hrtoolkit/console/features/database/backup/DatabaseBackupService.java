@@ -52,6 +52,7 @@ public final class DatabaseBackupService implements AutoCloseable {
     private final Supplier<Instant> clock;
     private final DatabaseTerminalRuntime databaseRuntime;
     private final ScheduledExecutorService scheduler;
+    private final long retryDelayMillis;
     private final DmBackupCommandBuilder commands = new DmBackupCommandBuilder();
     private final List<StoredRecord> history = new ArrayList<StoredRecord>();
     private volatile MutableJob active;
@@ -69,10 +70,19 @@ public final class DatabaseBackupService implements AutoCloseable {
                                  DmBackupRuntime runtime, ExecutionRecordService executionRecords,
                                  NotificationService notifications, Executor executor, Supplier<Instant> clock,
                                  DatabaseTerminalRuntime databaseRuntime) {
+        this(config, configStore, workDirectory, runtime, executionRecords, notifications, executor, clock,
+                databaseRuntime, TimeUnit.MINUTES.toMillis(5L));
+    }
+
+    DatabaseBackupService(ToolkitConfig config, YamlConfigStore configStore, Path workDirectory,
+                          DmBackupRuntime runtime, ExecutionRecordService executionRecords,
+                          NotificationService notifications, Executor executor, Supplier<Instant> clock,
+                          DatabaseTerminalRuntime databaseRuntime, long retryDelayMillis) {
         this.config = config; this.configStore = configStore; this.runtime = runtime;
         this.executionRecords = executionRecords; this.notifications = notifications;
         this.executor = executor; this.clock = clock;
         this.databaseRuntime = databaseRuntime;
+        this.retryDelayMillis = retryDelayMillis;
         this.root = workDirectory.resolve("database-backup");
         this.recordsFile = root.resolve("records.json");
         this.keyFile = root.resolve("secrets").resolve("database-backup.key");
@@ -529,13 +539,15 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
     private void tick() {
         ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
-        if (closed || !schedule.isEnabled() || !config.getDatabaseBackup().isVerified()) return;
+        if (closed || !schedule.isEnabled() || !config.getDatabaseBackup().isVerified()
+                || !automaticBindingAvailable()) return;
         Instant now = clock.get(); Instant due;
         try { due = blank(schedule.getNextRunAt()) ? now : Instant.parse(schedule.getNextRunAt()); }
         catch (RuntimeException exception) { due = now; }
         synchronized (this) {
             if (now.isBefore(due) || active != null && active.running() || automaticRetryPending) return;
             MutableJob job = new MutableJob("SCHEMA_AUTO", text(config.getInitialization().getDatabase().getUsername()), "system", now);
+            job.bindingFingerprint = automaticBindingFingerprint();
             long generation = scheduleGeneration;
             try {
                 writeAutomaticMarker(job, due);
@@ -561,6 +573,15 @@ public final class DatabaseBackupService implements AutoCloseable {
             return;
         }
         if (generation != scheduleGeneration) return;
+        if (!automaticBindingAvailable() || !java.util.Objects.equals(job.bindingFingerprint, automaticBindingFingerprint())) {
+            String summary = "绑定配置已变化，已停止本次自动备份重试，请重新验证配置";
+            job.line(summary); job.finish("FAILED", summary, clock.get());
+            automaticRetryPending = false;
+            clearAutomaticMarker(generation);
+            notifications.publishWarning("DB_BACKUP_BINDING_CHANGED", "数据库自动备份", summary);
+            recordSettings("停止自动备份重试", "FAILED", summary, "system");
+            return;
+        }
         if (!config.getDatabaseBackup().getSchedule().isEnabled()) {
             automaticRetryPending = false;
             clearAutomaticMarker(generation);
@@ -572,11 +593,18 @@ public final class DatabaseBackupService implements AutoCloseable {
             try { applyRetention(schedule); configStore.save(config); } catch (Exception exception) {
                 notifications.publishWarning("DB_BACKUP_RETENTION", "数据库自动备份", "备份成功，但历史文件清理失败：" + message(exception));
             }
+            notifications.resolve("DB_BACKUP", "数据库自动备份已恢复成功");
+            if (attempt > 1) {
+                notifications.resolve("DB_BACKUP_RECOVERED", "上次重试提示已归档");
+                notifications.publishReminder("DB_BACKUP_RECOVERED", "数据库自动备份",
+                        "数据库自动备份第 " + attempt + " 次尝试成功，前次失败原因可查看执行记录");
+            }
             clearAutomaticMarker(generation);
             automaticRetryPending = false;
             return;
         }
         if (attempt < 3) {
+            job.message = "自动备份失败，等待第 " + (attempt + 1) + " 次尝试（共 3 次）";
             scheduler.schedule(() -> {
                 if (closed) {
                     automaticRetryPending = false;
@@ -588,14 +616,33 @@ public final class DatabaseBackupService implements AutoCloseable {
                     clearAutomaticMarker(generation);
                     return;
                 }
-                MutableJob retry = new MutableJob("SCHEMA_AUTO", job.target, "system", clock.get()); active = retry;
+                MutableJob retry = new MutableJob("SCHEMA_AUTO", job.target, "system", clock.get());
+                retry.bindingFingerprint = job.bindingFingerprint; active = retry;
                 runAutomaticAttempt(retry, attempt + 1, generation);
-            }, 5L, TimeUnit.MINUTES);
+            }, retryDelayMillis, TimeUnit.MILLISECONDS);
         } else {
             automaticRetryPending = false;
             clearAutomaticMarker(generation);
             notifications.publishWarning("DB_BACKUP", "数据库自动备份", "数据库自动备份连续三次失败，请查看执行记录");
         }
+    }
+
+    private boolean automaticBindingAvailable() {
+        ToolkitConfig.Initialization binding = config.getInitialization();
+        if (!"READY".equals(config.getInitializationState()) || binding.isRevalidationPending()
+                || !binding.isDatabaseVerified()) return false;
+        if (binding.getModules().isEmpty()) return true;
+        for (String key : new String[]{"DATABASE", "BACKUP"}) {
+            ToolkitConfig.ModuleState state = binding.getModules().get(key);
+            if (state == null || !"PASSED".equals(state.getStatus())) return false;
+        }
+        return true;
+    }
+
+    private String automaticBindingFingerprint() {
+        ToolkitConfig.Initialization binding = config.getInitialization();
+        return text(binding.getApplicationConfigFingerprint()) + "\n" + text(binding.getDatabase().getUrl())
+                + "\n" + text(binding.getDatabase().getUsername());
     }
 
     private void recoverInterruptedAutomaticBackup() {
@@ -732,20 +779,35 @@ public final class DatabaseBackupService implements AutoCloseable {
         public long sizeBytes; public boolean fileAvailable;
         public StoredRecord() { }
         DatabaseBackupView.Record view() { return new DatabaseBackupView.Record(id, kind, status, fileName, filePath, logPath,
-                sizeBytes, startedAt, finishedAt, message, command); }
+                sizeBytes, startedAt, finishedAt, message, command, fileAvailable && size(Paths.get(filePath)) > 0); }
     }
     private static final class MutableJob {
         final String id = UUID.randomUUID().toString(), kind, target, executor; final Instant startedAt;
         final StringBuilder log = new StringBuilder(); final List<DatabaseBackupView.Stage> stages = new ArrayList<DatabaseBackupView.Stage>();
-        volatile String status="RUNNING", message="任务进行中", command=""; volatile Instant finishedAt;
+        volatile String status="RUNNING", message="任务进行中", command="", bindingFingerprint; volatile Instant finishedAt;
         MutableJob(String kind,String target,String executor,Instant startedAt){this.kind=kind;this.target=target;this.executor=executor;this.startedAt=startedAt;
             stage("PRECHECK","WAITING","等待运行条件检查",startedAt);stage("EXPORT","WAITING","等待远端导出",startedAt);
             stage("TRANSFER","WAITING","等待文件传回",startedAt);stage("VERIFY","WAITING","等待文件校验",startedAt);}
         synchronized void stage(String key,String state,String message,Instant at){for(int i=0;i<stages.size();i++)if(stages.get(i).getKey().equals(key)){stages.set(i,new DatabaseBackupView.Stage(key,labelKey(key),state,message,at.toString()));return;}
             stages.add(new DatabaseBackupView.Stage(key,labelKey(key),state,message,at.toString()));}
         synchronized void line(String value){log.append(value).append(System.lineSeparator());}
-        synchronized void finish(String state,String message,Instant at){this.status=state;this.message=message;this.finishedAt=at;}
-        boolean running(){return "RUNNING".equals(status);} DatabaseBackupView.Job view(){return new DatabaseBackupView.Job(id,kind,status,message,startedAt.toString(),finishedAt==null?null:finishedAt.toString(),new ArrayList<DatabaseBackupView.Stage>(stages));}
+        synchronized void finish(String state,String message,Instant at){
+            for(int i=0;i<stages.size();i++){
+                DatabaseBackupView.Stage stage=stages.get(i);
+                if("RUNNING".equals(stage.getStatus()) && !"SUCCEEDED".equals(state))
+                    stages.set(i,new DatabaseBackupView.Stage(stage.getKey(),stage.getLabel(),"FAILED",message,at.toString()));
+                else if("WAITING".equals(stage.getStatus()))
+                    stages.set(i,new DatabaseBackupView.Stage(stage.getKey(),stage.getLabel(),"SKIPPED","未执行",at.toString()));
+            }
+            this.status=state;this.message=message;this.finishedAt=at;
+        }
+        boolean running(){return "RUNNING".equals(status);}
+        synchronized DatabaseBackupView.Job view(){
+            int start=Math.max(0,log.length()-65536);
+            if(start>0 && start<log.length() && Character.isLowSurrogate(log.charAt(start))) start++;
+            return new DatabaseBackupView.Job(id,kind,status,message,startedAt.toString(),finishedAt==null?null:finishedAt.toString(),
+                    new ArrayList<DatabaseBackupView.Stage>(stages),log.substring(start));
+        }
         static String labelKey(String key){return "PRECHECK".equals(key)?"运行条件":"EXPORT".equals(key)?"远端导出":"TRANSFER".equals(key)?"文件传回":"VERIFY".equals(key)?"结果校验":"RESTORE".equals(key)?"覆盖还原":key;}
     }
 }

@@ -10,12 +10,19 @@ import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -23,6 +30,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class LogCleanupServiceTest {
     @TempDir
     Path temporaryDirectory;
+
+    @Test
+    void protectsCurrentUndatedDruidLogsEvenWhenTheyHaveNotChangedForMonths() throws Exception {
+        Path root=Files.createDirectories(temporaryDirectory.resolve("druid-logs"));
+        Path druid=Files.createDirectories(root.resolve("druid"));
+        Path current=write(druid.resolve("slow-sql.log"),"current");
+        Files.setLastModifiedTime(current,FileTime.from(Instant.parse("2026-01-01T00:00:00Z")));
+        assertThat(service(root,null,Instant.parse("2026-09-26T10:00:00Z")).preview("app",60).getCandidates()).isEmpty();
+    }
 
     @Test
     void previewsOnlyExpiredApplicationArchivesWithoutFollowingLinksOrCurrentLogs() throws Exception {
@@ -150,6 +166,244 @@ class LogCleanupServiceTest {
                 "INTERRUPTED", null, null, 1, 20)).getRecords()).singleElement().satisfies(record ->
                 assertThat(record.getErrorCategory()).isEqualTo("INTERRUPTED"));
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"UNINITIALIZED", "REVALIDATION_REQUIRED", "PENDING"})
+    void doesNotScheduleUntilInitializationIsReady(String state) throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path archive = write(root.resolve("error.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, null);
+        enableSchedule(config.getLogCleanup().getApplication());
+        config.setInitializationState(state);
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, () -> scheduledAt(), null)) {
+            service.runDueTasks();
+
+            assertScheduledSkipped(service, records, archive);
+            config.setInitializationState("READY");
+            service.runDueTasks();
+            assertThat(archive).doesNotExist();
+            assertThat(service.view().getRecentRuns()).hasSize(1);
+        }
+    }
+
+    @Test
+    void pendingRevalidationPreservesNewTargetAndDoesNotConsumeItsDailySchedule() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("new-logs"));
+        Path archive = write(root.resolve("error.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, null);
+        enableSchedule(config.getLogCleanup().getApplication());
+        config.getInitialization().setRevalidationPending(true);
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, () -> scheduledAt(), null)) {
+            service.runDueTasks();
+
+            assertScheduledSkipped(service, records, archive);
+            assertThat(config.getLogCleanup().getApplication().isEnabled()).isTrue();
+            assertThat(config.getLogCleanup().getApplication().getDailyTime()).isEqualTo("00:00");
+            config.getInitialization().setRevalidationPending(false);
+            service.runDueTasks();
+            assertThat(archive).doesNotExist();
+            assertThat(service.view().getRecentRuns()).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"app,UNVERIFIED", "app,FAILED", "app,SKIPPED", "app,MISSING", "app,NULL",
+            "tomcat,UNVERIFIED", "tomcat,FAILED", "tomcat,SKIPPED", "tomcat,MISSING", "tomcat,NULL"})
+    void requiresPassedModuleForEachScopeWhenModuleStatesExist(String scope, String status) throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
+        Path tomcatLogs = Files.createDirectories(tomcat.resolve("logs"));
+        Path archive = write(("app".equals(scope) ? root : tomcatLogs).resolve("archive.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, tomcat);
+        enableSchedule("app".equals(scope) ? config.getLogCleanup().getApplication() : config.getLogCleanup().getTomcat());
+        setModule(config, "WORKSPACE", "PASSED");
+        if (!"MISSING".equals(status)) setModule(config, "app".equals(scope) ? "LOGS" : "MIDDLEWARE",
+                "NULL".equals(status) ? null : status);
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, () -> scheduledAt(), null)) {
+            service.runDueTasks();
+
+            assertScheduledSkipped(service, records, archive);
+            setModule(config, "app".equals(scope) ? "LOGS" : "MIDDLEWARE", "PASSED");
+            service.runDueTasks();
+            assertThat(archive).doesNotExist();
+            assertThat(service.view().getRecentRuns()).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"app,tomcat", "tomcat,app"})
+    void unavailableModuleDoesNotBlockTheOtherScope(String allowed, String denied) throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
+        Path tomcatLogs = Files.createDirectories(tomcat.resolve("logs"));
+        Path appArchive = write(root.resolve("archive.2026-06-01.log"), "original");
+        Path tomcatArchive = write(tomcatLogs.resolve("archive.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, tomcat);
+        enableSchedule(config.getLogCleanup().getApplication());
+        enableSchedule(config.getLogCleanup().getTomcat());
+        setModule(config, "LOGS", "app".equals(allowed) ? "PASSED" : "FAILED");
+        setModule(config, "MIDDLEWARE", "tomcat".equals(allowed) ? "PASSED" : "FAILED");
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, () -> scheduledAt(), null)) {
+            service.runDueTasks();
+
+            assertThat("app".equals(allowed) ? appArchive : tomcatArchive).doesNotExist();
+            assertThat("app".equals(denied) ? appArchive : tomcatArchive).exists();
+            assertThat(service.view().getRecentRuns()).extracting(LogCleanupRun::getScope).containsExactly(allowed);
+            assertThat(records.query(null).getRecords()).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BES", "TONGWEB", ""})
+    void neverSchedulesTomcatCleanupForOtherMiddleware(String middleware) throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
+        Path archive = write(Files.createDirectories(tomcat.resolve("logs")).resolve("archive.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, tomcat);
+        config.getInitialization().setMiddlewareType(middleware);
+        setModule(config, "MIDDLEWARE", "PASSED");
+        enableSchedule(config.getLogCleanup().getTomcat());
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, () -> scheduledAt(), null)) {
+            service.runDueTasks();
+
+            assertScheduledSkipped(service, records, archive);
+        }
+    }
+
+    @Test
+    void externalDenialThenApprovalRunsOnTheSameDayWithoutChangingTheRule() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path archive = write(root.resolve("archive.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, null);
+        enableSchedule(config.getLogCleanup().getApplication());
+        setModule(config, "LOGS", "PASSED");
+        AtomicBoolean allowed = new AtomicBoolean(false);
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, () -> scheduledAt(), scope -> allowed.get())) {
+            service.runDueTasks();
+
+            assertScheduledSkipped(service, records, archive);
+            assertThat(config.getLogCleanup().getApplication().isEnabled()).isTrue();
+            allowed.set(true);
+            service.runDueTasks();
+            assertThat(archive).doesNotExist();
+            assertThat(service.view().getRecentRuns()).hasSize(1);
+            assertThat(records.query(null).getRecords()).hasSize(1);
+            Path next = write(root.resolve("archive.2026-05-01.log"), "next");
+            service.runDueTasks();
+            assertThat(next).exists();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"state", "pending", "module", "predicate", "enabled"})
+    void rechecksGateAfterScanningBeforeWritingAnyTaskState(String changed) throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path archive = write(root.resolve("archive.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, null);
+        enableSchedule(config.getLogCleanup().getApplication());
+        setModule(config, "LOGS", "PASSED");
+        AtomicBoolean allowed = new AtomicBoolean(true);
+        AtomicInteger clockReads = new AtomicInteger();
+        Supplier<Instant> clock = () -> {
+            if (clockReads.incrementAndGet() == 3) {
+                if ("state".equals(changed)) config.setInitializationState("UNINITIALIZED");
+                if ("pending".equals(changed)) config.getInitialization().setRevalidationPending(true);
+                if ("module".equals(changed)) setModule(config, "LOGS", "FAILED");
+                if ("predicate".equals(changed)) allowed.set(false);
+                if ("enabled".equals(changed)) config.getLogCleanup().getApplication().setEnabled(false);
+            }
+            return scheduledAt();
+        };
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, clock, scope -> allowed.get())) {
+            service.runDueTasks();
+
+            assertScheduledSkipped(service, records, archive);
+            config.setInitializationState("READY");
+            config.getInitialization().setRevalidationPending(false);
+            setModule(config, "LOGS", "PASSED");
+            allowed.set(true);
+            config.getLogCleanup().getApplication().setEnabled(true);
+            service.runDueTasks();
+            assertThat(archive).doesNotExist();
+            assertThat(service.view().getRecentRuns()).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"denied", "exception"})
+    void externalScopeDenialDoesNotBlockAnAvailableScope(String mode) throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
+        Path appArchive = write(root.resolve("archive.2026-06-01.log"), "original");
+        Path tomcatArchive = write(Files.createDirectories(tomcat.resolve("logs")).resolve("archive.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, tomcat);
+        enableSchedule(config.getLogCleanup().getApplication());
+        enableSchedule(config.getLogCleanup().getTomcat());
+        Predicate<String> allowed = scope -> {
+            if ("tomcat".equals(scope)) return true;
+            if ("exception".equals(mode)) throw new IllegalStateException("capability check unavailable");
+            return false;
+        };
+        ExecutionRecordService records = scheduledRecords();
+        try (LogCleanupService service = scheduledService(config, records, () -> scheduledAt(), allowed)) {
+            service.runDueTasks();
+
+            assertThat(appArchive).exists();
+            assertThat(tomcatArchive).doesNotExist();
+            assertThat(service.view().getRecentRuns()).extracting(LogCleanupRun::getScope).containsExactly("tomcat");
+            assertThat(records.query(null).getRecords()).hasSize(1);
+        }
+    }
+
+    @Test
+    void scheduledGateDoesNotChangeManualCleanupBehavior() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Path archive = write(root.resolve("archive.2026-06-01.log"), "original");
+        ToolkitConfig config = readyConfig(root, null);
+        config.getInitialization().setRevalidationPending(true);
+        try (LogCleanupService service = scheduledService(config, scheduledRecords(), () -> scheduledAt(), scope -> false)) {
+            assertThat(service.runNow("app", 60, "MANUAL").getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(archive).doesNotExist();
+        }
+    }
+
+    private void assertScheduledSkipped(LogCleanupService service, ExecutionRecordService records, Path archive) throws Exception {
+        assertThat(archive).exists();
+        assertThat(Files.readAllBytes(archive)).isEqualTo("original".getBytes(StandardCharsets.UTF_8));
+        assertThat(service.view().getRecentRuns()).isEmpty();
+        assertThat(records.query(null).getRecords()).isEmpty();
+        assertThat(temporaryDirectory.resolve("scheduled-work/log-cleanup/active-run.json")).doesNotExist();
+        assertThat(temporaryDirectory.resolve("scheduled-work/log-cleanup/runs.json")).doesNotExist();
+    }
+
+    private ExecutionRecordService scheduledRecords() {
+        return new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("scheduled-records")));
+    }
+
+    private LogCleanupService scheduledService(ToolkitConfig config, ExecutionRecordService records,
+                                               Supplier<Instant> clock, Predicate<String> allowed) throws Exception {
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("scheduled.yml"));
+        Path work = temporaryDirectory.resolve("scheduled-work");
+        if (allowed == null) return new LogCleanupService(config, store, work, clock, null, records);
+        return new LogCleanupService(config, store, work, clock, null, records, allowed);
+    }
+
+    private static void enableSchedule(ToolkitConfig.CleanupRule rule) {
+        rule.setEnabled(true); rule.setRetentionDays(60); rule.setDailyTime("00:00");
+    }
+
+    private static void setModule(ToolkitConfig config, String module, String status) {
+        config.getInitialization().getModules().put(module, new ToolkitConfig.ModuleState(status, null, null, null));
+    }
+
+    private static Instant scheduledAt() { return Instant.parse("2026-09-26T10:00:00Z"); }
 
     private LogCleanupService service(Path logs, Path tomcat, Instant now) throws Exception {
         ToolkitConfig config = readyConfig(logs, tomcat);

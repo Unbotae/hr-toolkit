@@ -32,6 +32,12 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
 
     public LinuxMiddlewareRuntime(Path workDirectory) { this.componentProbe = new RuntimeComponentProbe(workDirectory); }
 
+    static long applicationTimeoutMillis(ToolkitConfig config) {
+        int seconds = config.getInitialization().getPaths().getTomcatStartupTimeoutSeconds();
+        if (seconds < 60 || seconds > 3600) throw new IllegalArgumentException("应用启动等待时间应为 60 至 3600 秒");
+        return TimeUnit.SECONDS.toMillis(seconds);
+    }
+
     @Override
     public TomcatStatus tomcatStatus(ToolkitConfig config) {
         TomcatObservation value = componentProbe.tomcat(config.getInitialization().getPaths().getTomcatHome());
@@ -50,6 +56,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
 
     @Override
     public void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception {
+        long applicationTimeout = "STOP".equals(action) ? APPLICATION_TIMEOUT_MILLIS : applicationTimeoutMillis(config);
         Path home = Paths.get(config.getInitialization().getPaths().getTomcatHome()).toAbsolutePath().normalize();
         Path catalina = home.resolve("logs").resolve("catalina.out");
         long logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
@@ -68,7 +75,8 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         runScript(home.resolve("bin").resolve("startup.sh"), home, config, listener);
         awaitTomcat(config, true, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
         listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 进程和端口已就绪");
-        awaitApplication(config, APPLICATION_TIMEOUT_MILLIS, home, catalina, logOffset, startupStartedAt, listener);
+        listener.onStage("APPLICATION", "RUNNING", "正在等待 HR 应用响应");
+        awaitApplication(config, applicationTimeout, home, catalina, logOffset, startupStartedAt, listener);
         listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
         verifyFrontend(config, listener);
     }
@@ -157,6 +165,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
             listener.onStage("FRONTEND", "SKIPPED", "未配置前端目录");
             return;
         }
+        listener.onStage("FRONTEND", "RUNNING", "正在校验前端入口文件");
         Path root = Paths.get(directory).toAbsolutePath().normalize();
         boolean entryFound = false;
         try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(root)) {
@@ -197,6 +206,8 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
             if (connection.getResponseCode() != 200) return false;
             String body = readLimited(connection.getInputStream(), 512).trim();
             if (body.isEmpty()) return false;
+            // GetCustTag returns a customer tag or registration URL, never an error envelope/document.
+            if (body.startsWith("{") || body.startsWith("[") || body.startsWith("<")) return false;
             String contentType = connection.getHeaderField("Content-Type");
             return contentType == null || !contentType.toLowerCase(java.util.Locale.ROOT).contains("text/html");
         } catch (Exception ignored) {
