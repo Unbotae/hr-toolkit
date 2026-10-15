@@ -85,6 +85,70 @@ class ApplicationConfigDetectorTest {
     }
 
     @Test
+    void ignoresInactiveDatabaseProfilesInsteadOfOverwritingTheActiveDmConnection() throws Exception {
+        Path config = temporaryDirectory.resolve("profiled.yml");
+        Files.write(config, ("spring:\n  profiles:\n    active: dm\n  redis:\n    host: 127.0.0.1\n    port: 6383\n" +
+                "---\nspring:\n  profiles: dm\n  datasource:\n    url: jdbc:dm://127.0.0.1:5236/SC\n    username: SC\n    password: active-secret\n" +
+                "---\nspring:\n  profiles: mysql\n  datasource:\n    url: jdbc:mysql://other:3306/demo\n    username: root\n" +
+                "---\nspring:\n  profiles: vastbase\n  datasource:\n    url: jdbc:vastbase://other:5432/demo\n    username: h5core\n" +
+                "---\nLsLog:\n  LOG_PATH: /app/hr5_sc/log_path\n").getBytes(StandardCharsets.UTF_8));
+
+        ApplicationConfigDetection detection = new ApplicationConfigDetector().detect(config);
+
+        assertThat(detection.getDatabases()).hasSize(1);
+        assertThat(detection.getDatabases().get(0).getUsername()).isEqualTo("SC");
+        assertThat(detection.getDatabases().get(0).password()).isEqualTo("active-secret");
+        assertThat(detection.getRedis().getPort()).isEqualTo(6383);
+        assertThat(detection.getLogDirectory()).isEqualTo("/app/hr5_sc/log_path");
+    }
+
+    @Test
+    void appliesModernProfileSelectorsAndPreservesMultipleActiveDataSources() throws Exception {
+        Path config = temporaryDirectory.resolve("modern.yml");
+        Files.write(config, ("spring:\n  profiles:\n    active: [dm, production]\n" +
+                "---\nspring:\n  config:\n    activate:\n      on-profile: dm\n  datasource:\n    primary:\n      url: jdbc:dm://127.0.0.1:5236/SC\n      username: SC\n" +
+                "---\nspring:\n  config:\n    activate:\n      on-profile: production\n  datasource:\n    report:\n      url: jdbc:mysql://127.0.0.1:3306/report\n      username: report\n" +
+                "---\nspring:\n  config:\n    activate:\n      on-profile: '!production'\n  datasource:\n    primary:\n      url: jdbc:dm://wrong:5236/WRONG\n      username: WRONG\n").getBytes(StandardCharsets.UTF_8));
+
+        ApplicationConfigDetection detection = new ApplicationConfigDetector().detect(config);
+
+        assertThat(detection.getDatabases()).hasSize(2);
+        assertThat(detection.getDatabases().get(0).getUsername()).isEqualTo("SC");
+        assertThat(detection.getDatabases().get(1).getUsername()).isEqualTo("report");
+    }
+
+    @Test
+    void doesNotActivateNamedProfilesWhenNoActiveProfileIsConfigured() throws Exception {
+        Path config = temporaryDirectory.resolve("default.yml");
+        Files.write(config, ("spring:\n  datasource:\n    url: jdbc:dm://127.0.0.1:5236/BASE\n    username: BASE\n" +
+                "---\nspring:\n  profiles: test\n  datasource:\n    url: jdbc:dm://wrong:5236/TEST\n    username: TEST\n").getBytes(StandardCharsets.UTF_8));
+
+        assertThat(new ApplicationConfigDetector().detect(config).getDatabases().get(0).getUsername())
+                .isEqualTo("BASE");
+    }
+
+    @Test
+    void honorsDefaultAndIncludedProfilesButExcludesMatchingLegacyNegation() throws Exception {
+        Path config = temporaryDirectory.resolve("included.yml");
+        Files.write(config, ("spring:\n  profiles:\n    default: dm\n    include: production\n" +
+                "---\nspring:\n  profiles: production\n  datasource:\n    url: jdbc:dm://127.0.0.1:5236/SC\n    username: SC\n" +
+                "---\nspring:\n  profiles: 'production,!production'\n  datasource:\n    url: jdbc:dm://wrong:5236/WRONG\n    username: WRONG\n").getBytes(StandardCharsets.UTF_8));
+
+        assertThat(new ApplicationConfigDetector().detect(config).getDatabases().get(0).getUsername())
+                .isEqualTo("SC");
+    }
+
+    @Test
+    void rejectsUnsupportedProfileExpressionsRatherThanGuessingTheConnection() throws Exception {
+        Path config = temporaryDirectory.resolve("expression.yml");
+        Files.write(config, ("spring:\n  profiles:\n    active: dm\n---\nspring:\n  profiles: 'dm & production'\n")
+                .getBytes(StandardCharsets.UTF_8));
+
+        assertThatThrownBy(() -> new ApplicationConfigDetector().detect(config))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("profile");
+    }
+
+    @Test
     void rejectsRelativeAndMalformedConfigurationPaths() throws Exception {
         assertThatThrownBy(() -> new ApplicationConfigDetector().detect(Paths.get("application.yml")))
                 .isInstanceOf(IllegalArgumentException.class)

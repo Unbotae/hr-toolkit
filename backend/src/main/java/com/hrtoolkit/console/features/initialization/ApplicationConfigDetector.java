@@ -15,6 +15,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.LinkedHashSet;
+import java.util.Collections;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,7 +37,7 @@ public final class ApplicationConfigDetector {
         try {
             byte[] bytes = Files.readAllBytes(normalized);
             Map<String, String> values = new LinkedHashMap<String, String>();
-            boolean documentFound = false;
+            List<JsonNode> roots = new ArrayList<JsonNode>();
             try (MappingIterator<JsonNode> documents = mapper.readerFor(JsonNode.class).readValues(bytes)) {
                 while (documents.hasNextValue()) {
                     JsonNode root = documents.nextValue();
@@ -44,12 +47,15 @@ public final class ApplicationConfigDetector {
                     if (!root.isObject()) {
                         throw new IllegalArgumentException("application.yml YAML 内容无效");
                     }
-                    flatten(root, "", values);
-                    documentFound = true;
+                    roots.add(root);
                 }
             }
-            if (!documentFound) {
+            if (roots.isEmpty()) {
                 throw new IllegalArgumentException("application.yml YAML 内容无效");
+            }
+            Set<String> active = activeProfiles(roots);
+            for (JsonNode root : roots) {
+                if (profileApplies(root, active)) flatten(root, "", values);
             }
             return new ApplicationConfigDetection(
                     databases(values), redis(values), logDirectory(values), logSource(values), sha256(bytes));
@@ -58,6 +64,62 @@ public final class ApplicationConfigDetector {
         } catch (Exception exception) {
             throw new IllegalArgumentException("application.yml YAML 解析失败", exception);
         }
+    }
+
+    private static Set<String> activeProfiles(List<JsonNode> roots) {
+        Set<String> active = new LinkedHashSet<String>();
+        Set<String> included = new LinkedHashSet<String>();
+        Set<String> defaults = new LinkedHashSet<String>(Collections.singleton("default"));
+        for (JsonNode root : roots) {
+            if (!selector(root).isMissingNode()) continue;
+            JsonNode profiles = root.path("spring").path("profiles");
+            if (profiles.has("active")) active = profileNames(profiles.path("active"));
+            if (profiles.has("default")) defaults = profileNames(profiles.path("default"));
+            included.addAll(profileNames(profiles.path("include")));
+        }
+        active.addAll(included);
+        return active.isEmpty() ? defaults : active;
+    }
+
+    private static JsonNode selector(JsonNode root) {
+        JsonNode modern = root.path("spring").path("config").path("activate").path("on-profile");
+        if (!modern.isMissingNode()) return modern;
+        JsonNode legacy = root.path("spring").path("profiles");
+        return legacy.isTextual() || legacy.isArray() ? legacy : modern;
+    }
+
+    private static Set<String> profileNames(JsonNode node) {
+        Set<String> names = new LinkedHashSet<String>();
+        if (node.isMissingNode() || node.isNull()) return names;
+        if (node.isArray()) {
+            for (JsonNode item : node) names.addAll(profileNames(item));
+            return names;
+        }
+        for (String part : resolve(node.asText()).split(",")) {
+            String name = part.trim();
+            if (name.isEmpty()) continue;
+            if (!name.matches("!?[a-zA-Z0-9_.-]+")) {
+                throw new IllegalArgumentException("application.yml 含暂不支持的 profile 表达式，请明确指定生效环境");
+            }
+            names.add(name);
+        }
+        return names;
+    }
+
+    private static boolean profileApplies(JsonNode root, Set<String> active) {
+        JsonNode selector = selector(root);
+        if (selector.isMissingNode()) return true;
+        boolean modern = root.path("spring").path("config").path("activate").has("on-profile");
+        boolean positive = false;
+        boolean matched = false;
+        for (String name : profileNames(selector)) {
+            boolean negative = name.startsWith("!");
+            boolean present = active.contains(negative ? name.substring(1) : name);
+            if (modern) matched |= negative ? !present : present;
+            else if (negative && present) return false;
+            else if (!negative) { positive = true; matched |= present; }
+        }
+        return modern ? matched : !positive || matched;
     }
 
     private static List<ApplicationConfigDetection.DatabaseCandidate> databases(Map<String, String> values) {
