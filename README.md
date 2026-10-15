@@ -61,6 +61,8 @@ sh deploy/stop.sh
 
 脚本默认监听 `127.0.0.1:18080`，基础路径为 `/hr-toolkit`。可通过 `HR_TOOLKIT_HOST`、`HR_TOOLKIT_PORT`、`HR_TOOLKIT_BASE_PATH`、`JAVA_BIN`、`HR_TOOLKIT_CONFIG` 和 `HR_TOOLKIT_WORK_DIR` 覆盖。`deploy/nginx-location.conf` 是 Nginx 子路径示例；`deploy/hr-toolkit.service.example` 是可选 systemd 示例，不要求必须使用 root 或 systemd。该示例使用 `KillMode=process`，避免只重启工作台时连带停止由工作台启动的 Tomcat。
 
+启动验证默认等待120秒，`HR_TOOLKIT_START_TIMEOUT_SECONDS` 可设为1至3600秒。脚本核对自身启动日志和真实Java/JAR进程；有curl时再验证HTTP，无curl仍可启动但明确标注HTTP未验证。停止前核对进程身份，不凭陈旧pidfile终止其他进程。
+
 直接启动也可：
 
 ```bash
@@ -81,10 +83,10 @@ java -Dfile.encoding=UTF-8 \
 
 首次启动会生成 `hr-toolkit.yml`、`work/` 和 `logs/`。默认登录账号和密码均为 `admin`，应先在 `hr-toolkit.yml` 修改登录密码，再完成浏览器初始化：
 
-1. 选择数据库、Redis 和中间件类型。
-2. 指定唯一生效的应用 `application.yml`。
-3. 验证数据库、Redis、日志目录、工作目录及 Tomcat（如启用）。
-4. 设置二级密码和安全问题。
+1. 指定唯一生效的应用 `application.yml`，绑定当前 HR 应用，并选择数据库及中间件类型。
+2. 逐模块验证工作目录、数据库、Redis、日志、文件、终端和应用维护等能力。不可用模块可以跳过，不影响已通过的模块。
+3. 需要 DM 备份时，填写数据库服务器 SSH 信息和 DM 安装目录，实际发现原生工具并验证目录。服务器密码只用于本次验证。
+4. 确认模块汇总，设置二级密码和安全问题。后续可以在设置中修改绑定和重新验证，不必重装。
 
 数据库与 Redis 密码允许保存到工具箱配置；Linux/SSH 密码只用于当次验证，不保存。工作台权限不会超过启动它的 Linux 用户。
 
@@ -98,7 +100,9 @@ java -Dfile.encoding=UTF-8 \
 
 ## 当前验证边界
 
-本地 Java 8、Windows 构建与浏览器流程已持续回归；Linux x86_64 的基础探针和 PTY 已有实测。aarch64、跨服务器 SSH、大体积备份、长期自动计划、真实 MySQL 与 HR3 全链路仍需在相应环境复测，不能由本地测试替代。
+本地两个隔离 Ubuntu x86_64 虚拟机已完成 Java 8/appuser、DM/MySQL 终端、跨节点 SSH 原生备份及回传、定时备份故障、PTY、日志、文件传输，以及标准 HR 前端/WAR/接口包升级和各自回滚的实测。详细证据及限制见 [Linux 实测记录](docs/technical-validation/2026-10-15-native-lab-acceptance.md)。
+
+aarch64、WSL2 运行、其他发行版、物理异机和长期浸泡仍未实测；虚拟机测试不替代这些环境。HR 许可响应按测试约定作为应用启动层证据，不声称完成正式许可下的全部业务验收。
 
 ## 交付说明
 

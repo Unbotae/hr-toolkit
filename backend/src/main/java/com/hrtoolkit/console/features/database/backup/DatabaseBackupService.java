@@ -136,6 +136,7 @@ public final class DatabaseBackupService implements AutoCloseable {
             ToolkitConfig.DatabaseBackup target = config.getDatabaseBackup();
             target.setHost(input.getHost().trim()); target.setSshPort(input.getSshPort());
             target.setUsername(input.getUsername().trim());
+            target.setInstallationDirectory(blank(input.getInstallationDirectory()) ? null : input.getInstallationDirectory().trim());
             target.setDexpPath(dexpPath.trim()); target.setDimpPath(dimpPath.trim());
             target.setRemoteDirectory(input.getRemoteDirectory().trim());
             target.setLocalDirectory(local.toString()); target.setPrivateKeyPath(keyFile.toString());

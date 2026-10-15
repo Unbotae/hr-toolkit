@@ -278,6 +278,10 @@ class PackageUpgradeServiceTest {
         assertThat(view.getInterfaceSettings().getStartupTimeoutSeconds()).isEqualTo(450);
         assertThat(store.load().getInitialization().getInterfacePackage().getStartupTimeoutSeconds()).isEqualTo(450);
         assertThatThrownBy(() -> service.saveInterfaceSettings(true, jar.toString(), application.toString(),
+                "nohup java -jar interface.jar > nohup.out 2>&1 &", null, "", 450))
+                .hasMessageContaining("端口");
+        assertThat(store.load().getInitialization().getInterfacePackage().getPort()).isEqualTo(19090);
+        assertThatThrownBy(() -> service.saveInterfaceSettings(true, jar.toString(), application.toString(),
                 "java -jar interface.jar", 19090, "", 1)).hasMessageContaining("30 至 1800");
         assertThat(store.load().getInitialization().getInterfacePackage().getStartupTimeoutSeconds()).isEqualTo(450);
     }

@@ -3,6 +3,16 @@ import { describe, expect, it } from "vitest";
 import { TrendChart } from "./TrendChart";
 
 describe("TrendChart", () => {
+  it("keeps fractional capacity ticks distinct without changing percentage labels", () => {
+    const { container, rerender } = render(<TrendChart points={[]} startAt={0} endAt={60_000}
+      gapThresholdMillis={15_000} range="days" color="#2563eb" maxValue={2} unit=" GB" />);
+    const ticks = () => Array.from(container.querySelectorAll("svg > g > text"), (node) => node.textContent);
+    expect(ticks()).toEqual(["0 GB", "0.5 GB", "1 GB", "1.5 GB", "2 GB"]);
+    rerender(<TrendChart points={[]} startAt={0} endAt={60_000}
+      gapThresholdMillis={15_000} range="60s" color="#2563eb" />);
+    expect(ticks()).toEqual(["0%", "25%", "50%", "75%", "100%"]);
+  });
+
   it("uses the complete time range and splits missing intervals", () => {
     const { container } = render(
       <TrendChart

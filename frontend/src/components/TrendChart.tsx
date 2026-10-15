@@ -63,7 +63,7 @@ export function TrendChart({ points, color, fill = "transparent", unit = "%", st
     <svg className="trend-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`趋势图${coords.length ? `，当前 ${coords[coords.length - 1].value}${unit}` : "，暂无数据"}`} onMouseMove={onMove} onMouseLeave={() => setActiveIndex(null)}>
       {[0, .25, .5, .75, 1].map((ratio) => {
         const y = plot.top + (1 - ratio) * (height - plot.top - plot.bottom);
-        return <g key={ratio}><line x1={plot.left} x2={width - plot.right} y1={y} y2={y} className="chart-grid" /><text x={0} y={y + 4} className="chart-axis">{Math.round(safeMax * ratio)}{unit}</text></g>;
+        return <g key={ratio}><line x1={plot.left} x2={width - plot.right} y1={y} y2={y} className="chart-grid" /><text x={0} y={y + 4} className="chart-axis">{Number((safeMax * ratio).toFixed(2))}{unit}</text></g>;
       })}
       {segments.map((segment, index) => {
         const line = segment.map((point) => `${point.x},${point.y}`).join(" ");

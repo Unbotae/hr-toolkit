@@ -208,6 +208,105 @@ class DatabaseTerminalServiceTest {
     }
 
     @Test
+    void repaginatesAnExhaustedCursorWithoutRepeatingAnyBatchStatementOrTransaction() {
+        AtomicInteger reads = new AtomicInteger(), executions = new AtomicInteger();
+        DatabaseTerminalService service = service((db, user, password) -> queryConnection(124, null, reads, executions));
+        service.connectDefault("session", "window");
+        service.setAutoCommit("session", "window", false);
+        DatabaseTerminalView first = service.execute("session", "window", "UPDATE A01 SET ID=1; SELECT ID FROM A01", 50, "admin");
+        String id = first.getResult().getId();
+        service.page("session", "window", id, 2);
+        DatabaseTerminalView third = service.page("session", "window", id, 3);
+        assertThat(third.getResult().getRows()).hasSize(24);
+        int exhaustedReads = reads.get();
+
+        DatabaseTerminalView hundred = service.page("session", "window", id, 1, 100);
+        assertThat(hundred.getResult().getPage()).isEqualTo(1);
+        assertThat(hundred.getResult().getPageSize()).isEqualTo(100);
+        assertThat(hundred.getResult().getRows()).hasSize(100);
+        assertThat(hundred.getResult().getRows().get(99)).containsExactly("100");
+        assertThat(hundred.getResult().isHasMore()).isTrue();
+        DatabaseTerminalView remainder = service.page("session", "window", id, 2);
+        assertThat(remainder.getResult().getPageSize()).isEqualTo(100);
+        assertThat(remainder.getResult().getRows()).hasSize(24);
+        assertThat(remainder.getResult().getRows().get(0)).containsExactly("101");
+        assertThat(remainder.getResult().isHasMore()).isFalse();
+        DatabaseTerminalView all = service.page("session", "window", id, 1, 200);
+        assertThat(all.getResult().getRows()).hasSize(124);
+        assertThat(all.getResult().isHasMore()).isFalse();
+        service.page("session", "window", id, 1, 50);
+        DatabaseTerminalView restored = service.page("session", "window", id, 3);
+        assertThat(restored.getResult().getRows()).hasSize(24);
+        assertThat(restored.getResult().getRows().get(0)).containsExactly("101");
+        assertThat(restored.getResult().getId()).isEqualTo(id);
+        assertThat(restored.getResult().getStatementCount()).isEqualTo(2);
+        assertThat(restored.getConnection().isTransactionDirty()).isTrue();
+        assertThat(executions).hasValue(2);
+        assertThat(reads).hasValue(exhaustedReads);
+    }
+
+    @Test
+    void repaginationOnlyReadsTheRequestedPrefixAndRejectsInvalidSizesAndOverflowBeforeReading() {
+        AtomicInteger reads = new AtomicInteger(), executions = new AtomicInteger();
+        DatabaseTerminalService service = service((db, user, password) -> queryConnection(10000, null, reads, executions));
+        service.connectDefault("session", "window");
+        String id = service.execute("session", "window", "SELECT ID FROM A01", 50, "admin").getResult().getId();
+        assertThat(reads).hasValue(51);
+        service.page("session", "window", id, 1, 100);
+        assertThat(reads).hasValue(101);
+        service.page("session", "window", id, 1, 200);
+        assertThat(reads).hasValue(201);
+        service.page("session", "window", id, 1, 50);
+        for (int size : new int[]{0, -1, 51, 201})
+            assertThatThrownBy(() -> service.page("session", "window", id, 1, size)).hasMessageContaining("每页");
+        assertThatThrownBy(() -> service.page("session", "window", id, Integer.MAX_VALUE, 200))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(reads).hasValue(201);
+        assertThat(executions).hasValue(1);
+        assertThat(service.status("session", "window").getResult().getPageSize()).isEqualTo(50);
+    }
+
+    @Test
+    void switchingSizesDoesNotDoubleCountCachedCellsAndStillEnforcesThePreviewBudget() throws Exception {
+        char[] value = new char[4096]; java.util.Arrays.fill(value, 'x');
+        DatabaseTerminalService service = service((db, user, password) -> queryConnection(2000, new String(value)));
+        service.connectDefault("session", "window");
+        String id = service.execute("session", "window", "SELECT TEXT FROM A01", 50, "admin").getResult().getId();
+        for (int i = 0; i < 15; i++) {
+            service.page("session", "window", id, 1, 200);
+            service.page("session", "window", id, 1, 50);
+        }
+        assertThatThrownBy(() -> service.page("session", "window", id, 6, 200)).hasMessageContaining("预览缓存");
+        assertThat(service.status("session", "window").getResult().getPageSize()).isEqualTo(50);
+    }
+
+    @Test
+    void repaginationStillStopsAtTheCellLimitForWideResults() {
+        DatabaseTerminalService service = service((db, user, password) -> queryConnection(1000, null,
+                new AtomicInteger(), new AtomicInteger(), 200));
+        service.connectDefault("session", "window");
+        String id = service.execute("session", "window", "SELECT * FROM WIDE_TABLE", 50, "admin").getResult().getId();
+        service.page("session", "window", id, 1, 200);
+        service.page("session", "window", id, 2);
+        assertThatThrownBy(() -> service.page("session", "window", id, 3, 200)).hasMessageContaining("预览缓存");
+        assertThat(service.status("session", "window").getResult().getPage()).isEqualTo(2);
+    }
+
+    @Test
+    void repaginatesEmptyAndExactBoundaryResultsWithoutInventingAnExtraPage() {
+        for (int count : new int[]{0, 100, 200}) {
+            DatabaseTerminalService service = service((db, user, password) -> queryConnection(count));
+            service.connectDefault("session", "window");
+            String id = service.execute("session", "window", "SELECT ID FROM A01", 50, "admin").getResult().getId();
+            DatabaseTerminalView resized = service.page("session", "window", id, 1, 200);
+            assertThat(resized.getResult().getRows()).hasSize(count);
+            assertThat(resized.getResult().isHasMore()).isFalse();
+            assertThatThrownBy(() -> service.page("session", "window", id, 2)).hasMessageContaining("超出范围");
+            assertThat(service.page("session", "window", id, 1).getResult().getPageSize()).isEqualTo(200);
+        }
+    }
+
+    @Test
     void recordsSqlThatWasInterruptedByAProcessRestart() throws Exception {
         Path work = temporaryDirectory.resolve("database-terminal");
         Path markers = work.resolve("active-sql");
@@ -308,19 +407,28 @@ class DatabaseTerminalServiceTest {
     }
 
     private static Connection queryConnection(int rowCount, Object override) {
+        return queryConnection(rowCount, override, new AtomicInteger(), new AtomicInteger());
+    }
+
+    private static Connection queryConnection(int rowCount, Object override, AtomicInteger reads, AtomicInteger executions) {
+        return queryConnection(rowCount, override, reads, executions, 1);
+    }
+
+    private static Connection queryConnection(int rowCount, Object override, AtomicInteger reads, AtomicInteger executions,
+                                              int columnCount) {
         List<Integer> values = new ArrayList<Integer>();
         for (int value = 1; value <= rowCount; value++) values.add(value);
         final int[] index = { -1 };
         ResultSetMetaData metadata = (ResultSetMetaData) Proxy.newProxyInstance(ResultSetMetaData.class.getClassLoader(),
                 new Class<?>[] { ResultSetMetaData.class }, (proxy, method, args) -> {
-                    if ("getColumnCount".equals(method.getName())) return 1;
+                    if ("getColumnCount".equals(method.getName())) return columnCount;
                     if ("getColumnLabel".equals(method.getName())) return "ID";
                     if ("getColumnTypeName".equals(method.getName())) return "INTEGER";
                     return defaultValue(method.getReturnType());
                 });
         ResultSet resultSet = (ResultSet) Proxy.newProxyInstance(ResultSet.class.getClassLoader(),
                 new Class<?>[] { ResultSet.class }, (proxy, method, args) -> {
-                    if ("next".equals(method.getName())) { index[0]++; return index[0] < values.size(); }
+                    if ("next".equals(method.getName())) { reads.incrementAndGet(); index[0]++; return index[0] < values.size(); }
                     if ("getMetaData".equals(method.getName())) return metadata;
                     if ("getObject".equals(method.getName())) return override instanceof java.sql.Clob
                             ? new javax.sql.rowset.serial.SerialClob(((java.sql.Clob) override).getSubString(1, (int)((java.sql.Clob)override).length()).toCharArray())
@@ -331,7 +439,11 @@ class DatabaseTerminalServiceTest {
                 });
         Statement statement = (Statement) Proxy.newProxyInstance(Statement.class.getClassLoader(),
                 new Class<?>[] { Statement.class }, (proxy, method, args) -> {
-                    if ("execute".equals(method.getName())) return true;
+                    if ("execute".equals(method.getName())) {
+                        executions.incrementAndGet();
+                        return !((String) args[0]).trim().toUpperCase(java.util.Locale.ROOT).startsWith("UPDATE");
+                    }
+                    if ("getUpdateCount".equals(method.getName())) return 1;
                     if ("getResultSet".equals(method.getName())) return resultSet;
                     return defaultValue(method.getReturnType());
                 });

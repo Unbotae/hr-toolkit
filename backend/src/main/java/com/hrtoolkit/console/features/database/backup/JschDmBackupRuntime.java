@@ -20,6 +20,7 @@ import java.util.Properties;
 
 public final class JschDmBackupRuntime implements DmBackupRuntime {
     private static final int CONNECT_TIMEOUT = 15_000;
+    private static final int CHANNEL_CONNECT_TIMEOUT = 60_000;
 
     @Override
     public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
@@ -29,34 +30,45 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
 
         JSch passwordClient = new JSch();
         Session passwordSession = session(passwordClient, request.getHost(), request.getPort(), request.getUsername());
-        passwordSession.setPassword(request.getPassword());
-        passwordSession.connect(CONNECT_TIMEOUT);
         String dexpPath = request.getDexpPath();
         String dimpPath = request.getDimpPath();
-        if (blank(dexpPath) || blank(dimpPath)) {
-            String[] discovered = discoverNativeTools(passwordSession, request.getInstallationDirectory());
-            if (blank(dexpPath)) dexpPath = discovered[0];
-            if (blank(dimpPath)) dimpPath = discovered[1];
-        }
-        String checks = verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory());
-        ExecResult checked = exec(passwordSession, checks, null);
-        if (checked.exitCode != 0) throw new IllegalArgumentException("远端工具或目录校验失败：" + checked.output.trim());
-
-        KeyPair keyPair = KeyPair.genKeyPair(passwordClient, KeyPair.RSA, 3072);
         Path temporary = request.getPrivateKeyPath().resolveSibling(request.getPrivateKeyPath().getFileName() + ".tmp");
-        keyPair.writePrivateKey(temporary.toString());
-        String publicKey = "ssh-rsa "
-                + java.util.Base64.getEncoder().encodeToString(keyPair.getPublicKeyBlob()) + " hr-toolkit-database-backup";
-        keyPair.dispose();
-        setPrivatePermissions(temporary);
-        String install = "set -e; mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; "
-                + "grep -qxF " + shell(publicKey) + " ~/.ssh/authorized_keys || printf '%s\\n' " + shell(publicKey)
-                + " >> ~/.ssh/authorized_keys";
-        ExecResult installed = exec(passwordSession, install, null);
-        passwordSession.disconnect();
-        if (installed.exitCode != 0) { Files.deleteIfExists(temporary); throw new IllegalArgumentException("专用 SSH 密钥安装失败：" + installed.output.trim()); }
-        Files.move(temporary, request.getPrivateKeyPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        setPrivatePermissions(request.getPrivateKeyPath());
+        boolean ownsTemporary = false;
+        try {
+            passwordSession.setPassword(request.getPassword());
+            passwordSession.connect(CONNECT_TIMEOUT);
+            if (blank(dexpPath) || blank(dimpPath)) {
+                String[] discovered = discoverNativeTools(passwordSession, request.getInstallationDirectory());
+                if (blank(dexpPath)) dexpPath = discovered[0];
+                if (blank(dimpPath)) dimpPath = discovered[1];
+            }
+            String checks = verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory());
+            ExecResult checked = exec(passwordSession, checks, null);
+            if (checked.exitCode != 0) throw new IllegalArgumentException("远端工具或目录校验失败：" + checked.output.trim());
+
+            KeyPair keyPair = KeyPair.genKeyPair(passwordClient, KeyPair.RSA, 3072);
+            String publicKey;
+            try {
+                Files.createFile(temporary);
+                ownsTemporary = true;
+                setPrivatePermissions(temporary);
+                keyPair.writePrivateKey(temporary.toString());
+                publicKey = "ssh-rsa " + java.util.Base64.getEncoder().encodeToString(keyPair.getPublicKeyBlob())
+                        + " hr-toolkit-database-backup";
+            } finally { keyPair.dispose(); }
+            String install = "set -e; mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; "
+                    + "grep -qxF " + shell(publicKey) + " ~/.ssh/authorized_keys || printf '%s\\n' " + shell(publicKey)
+                    + " >> ~/.ssh/authorized_keys";
+            ExecResult installed = exec(passwordSession, install, null);
+            if (installed.exitCode != 0) throw new IllegalArgumentException("专用 SSH 密钥安装失败：" + installed.output.trim());
+            Files.move(temporary, request.getPrivateKeyPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            setPrivatePermissions(request.getPrivateKeyPath());
+        } catch (Exception failure) {
+            if (ownsTemporary) {
+                try { Files.deleteIfExists(temporary); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            }
+            throw failure;
+        } finally { passwordSession.disconnect(); }
 
         JSch keyClient = new JSch(); keyClient.addIdentity(request.getPrivateKeyPath().toString());
         Session keySession = session(keyClient, request.getHost(), request.getPort(), request.getUsername());
@@ -84,7 +96,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             if (completed && remoteSize > 0L) {
                 Files.createDirectories(localTarget.getParent());
                 ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
-                try { sftp.connect(CONNECT_TIMEOUT); sftp.get(command.getRemoteDmp(), localTarget.toString()); }
+                try { sftp.connect(CHANNEL_CONNECT_TIMEOUT); sftp.get(command.getRemoteDmp(), localTarget.toString()); }
                 finally { sftp.disconnect(); }
             }
             removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
@@ -98,7 +110,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         try {
             exec(session, "mkdir -p " + shell(parent(command.getRemoteDmp())), null);
             ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
-            try { sftp.connect(CONNECT_TIMEOUT); sftp.put(command.getLocalSource().toString(), command.getRemoteDmp()); }
+            try { sftp.connect(CHANNEL_CONNECT_TIMEOUT); sftp.put(command.getLocalSource().toString(), command.getRemoteDmp()); }
             finally { sftp.disconnect(); }
             ExecResult result = exec(session, "cd " + shell(parent(command.getRemoteDmp())) + "; "
                     + withToolEnvironment(command.getConnection().getDimpPath(), command.getCommand()) + " 2>&1", listener);
@@ -127,7 +139,8 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         ChannelExec channel = (ChannelExec) session.openChannel("exec");
         ByteArrayOutputStream errors = new ByteArrayOutputStream();
         channel.setCommand(command); channel.setInputStream(null); channel.setErrStream(errors);
-        InputStream output = channel.getInputStream(); channel.connect(CONNECT_TIMEOUT);
+        try {
+        InputStream output = channel.getInputStream(); channel.connect(CHANNEL_CONNECT_TIMEOUT);
         StringBuilder text = new StringBuilder(); ByteArrayOutputStream line = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
         while (!channel.isClosed() || output.available() > 0) {
@@ -141,7 +154,8 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         if (line.size() > 0) emit(line, text, listener);
         String error = new String(errors.toByteArray(), StandardCharsets.UTF_8);
         if (!error.trim().isEmpty()) { text.append(error); if (listener != null) for (String value : error.split("\\R")) listener.onLine(value); }
-        int exit = channel.getExitStatus(); channel.disconnect(); return new ExecResult(exit, text.toString());
+        int exit = channel.getExitStatus(); return new ExecResult(exit, text.toString());
+        } finally { channel.disconnect(); }
     }
 
     private static void emit(ByteArrayOutputStream line, StringBuilder text, LineListener listener) throws IOException {
@@ -150,7 +164,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
     private static long remoteSize(Session session, String path) throws Exception {
         ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
-        try { sftp.connect(CONNECT_TIMEOUT); SftpATTRS attrs = sftp.lstat(path); return attrs.getSize(); }
+        try { sftp.connect(CHANNEL_CONNECT_TIMEOUT); SftpATTRS attrs = sftp.lstat(path); return attrs.getSize(); }
         catch (Exception exception) { return 0L; } finally { sftp.disconnect(); }
     }
     private static void removeRemote(Session session, String... paths) {
@@ -184,7 +198,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         String bin = root.endsWith("/bin") ? root : root + "/bin";
         ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
         try {
-            sftp.connect(CONNECT_TIMEOUT);
+            sftp.connect(CHANNEL_CONNECT_TIMEOUT);
             String dexp = null, dimp = null;
             @SuppressWarnings("unchecked")
             java.util.Vector<LsEntry> entries = sftp.ls(bin);

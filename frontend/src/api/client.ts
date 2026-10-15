@@ -78,6 +78,15 @@ export type InitializationView = {
     logDirectory?: string | null;
   };
   paths: InitializationPaths;
+  interfacePackage?: {
+    jarPath?: string | null; configPath?: string | null; startCommand?: string | null;
+    port?: number | null; healthUrl?: string | null; startupTimeoutSeconds?: number | null;
+  } | null;
+  backup?: {
+    host?: string | null; sshPort?: number | null; username?: string | null;
+    installationDirectory?: string | null; dexpPath?: string | null; dimpPath?: string | null;
+    remoteDirectory?: string | null; localDirectory?: string | null;
+  } | null;
 };
 
 export type DatabaseCandidate = {
@@ -725,8 +734,8 @@ export const api = {
   executeDatabaseSql: (sql: string, pageSize: number, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal/execute", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ sql, pageSize }) }),
-  databaseResultPage: (resultId: string, page: number, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<DatabaseTerminalView>(`api/database/terminal/results/${encodeURIComponent(resultId)}?page=${page}`,
+  databaseResultPage: (resultId: string, page: number, csrfToken: string, windowId: string, unlockToken: string, pageSize?: number) =>
+    request<DatabaseTerminalView>(`api/database/terminal/results/${encodeURIComponent(resultId)}?page=${page}${pageSize === undefined ? "" : `&pageSize=${pageSize}`}`,
       { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   exportDatabaseQuery: (sql: string, name: string, csrfToken: string, windowId: string, unlockToken: string) =>
     requestBlob("api/database/terminal/export", { method: "POST",

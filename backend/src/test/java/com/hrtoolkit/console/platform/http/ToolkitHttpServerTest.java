@@ -112,6 +112,37 @@ class ToolkitHttpServerTest {
     }
 
     @Test
+    void firstRunBackupModuleUsesNativeVerificationAndRetainsFailuresWithoutRequiringSecondaryUnlock() throws Exception {
+        config.setInitializationState("DRAFT");
+        config.getInitialization().setBindingVerified(true);
+        config.getInitialization().setDatabaseType("DM");
+        config.getInitialization().setDatabaseVerified(true);
+        Response login = request("POST", "/api/auth/login",
+                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String csrf = (String) login.json().get("csrfToken");
+        Map<String, Object> input = new java.util.LinkedHashMap<String, Object>();
+        input.put("host", "10.0.0.8"); input.put("sshPort", 2222); input.put("username", "dmdba");
+        input.put("password", "fixture-rejected"); input.put("installationDirectory", "/dm");
+        input.put("remoteDirectory", "/remote"); input.put("localDirectory", temporaryDirectory.resolve("first-backups").toString());
+        Response failed = request("POST", "/api/init/modules/BACKUP/verify",
+                JSON.writeValueAsString(java.util.Collections.singletonMap("backup", input)), login.cookie(), csrf);
+        assertThat(failed.status).isEqualTo(200);
+        assertThat(config.getInitialization().getModules().get("BACKUP").getStatus()).isEqualTo("FAILED");
+        assertThat(backupVerificationRequest).isNotNull();
+        input.put("password", "fixture-only");
+        Response passed = request("POST", "/api/init/modules/BACKUP/verify",
+                JSON.writeValueAsString(java.util.Collections.singletonMap("backup", input)), login.cookie(), csrf);
+        assertThat(passed.status).isEqualTo(200);
+        assertThat(config.getInitialization().getModules().get("BACKUP").getStatus()).isEqualTo("PASSED");
+        assertThat(config.getDatabaseBackup().isVerified()).isTrue();
+        assertThat(config.getDatabaseBackup().getDexpPath()).isEqualTo("/dm/bin/dexp");
+        assertThat(config.getDatabaseBackup().getDimpPath()).isEqualTo("/dm/bin/dimp");
+        assertThat(backupVerificationRequest.getPort()).isEqualTo(2222);
+        assertThat(config.getInitializationState()).isEqualTo("DRAFT");
+        assertThat(passed.body).doesNotContain("fixture-only", "fixture-rejected");
+    }
+
+    @Test
     void forwardsTheDmInstallationDirectoryForNativeToolDiscovery() throws Exception {
         config.setInitializationState("READY");
         config.getInitialization().setDatabaseType("DM");
@@ -140,7 +171,7 @@ class ToolkitHttpServerTest {
                 "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
         String cookie = login.cookie();
         String csrf = (String) login.json().get("csrfToken");
-        for (String route : new String[]{"/api/init/bind", "/api/init/modules/DATABASE/verify",
+        for (String route : new String[]{"/api/init/bind", "/api/init/modules/DATABASE/verify", "/api/init/modules/BACKUP/verify",
                 "/api/init/modules/DATABASE/skip", "/api/init/modules/complete", "/api/init/application/detect",
                 "/api/init/application/select", "/api/init/complete"}) {
             assertThat(request("POST", route, "{}", cookie, csrf).status).as(route).isEqualTo(403);
@@ -314,6 +345,7 @@ class ToolkitHttpServerTest {
                 new DmBackupRuntime() {
                     @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
                         backupVerificationRequest = request;
+                        if ("fixture-rejected".equals(request.getPassword())) throw new IllegalArgumentException("SSH authentication failed");
                         Files.createDirectories(request.getPrivateKeyPath().getParent());
                         Files.write(request.getPrivateKeyPath(), "key".getBytes(StandardCharsets.UTF_8));
                         return new Verification("Linux", "DM8", request.getInstallationDirectory() == null ? request.getDexpPath() : request.getInstallationDirectory() + "/bin/dexp",
@@ -392,6 +424,36 @@ class ToolkitHttpServerTest {
             assertThat(result.body).contains("\"status\":\"FAILED\"", "\"canceled\":true");
             assertThat(block.thread).doesNotContain("nioEventLoop");
         } finally { block.release.countDown(); requests.shutdownNow(); }
+    }
+
+    @Test
+    void resultPageAcceptsAnOptionalSizeWithoutExecutingSqlAgainAndKeepsLegacyCalls() throws Exception {
+        sqlFixture.queryRows = 124;
+        String[] auth = terminalAuth();
+        Response executed = terminalRequest(auth, "/execute", "{\"sql\":\"SELECT ID FROM HR_TOOLKIT_TEST\",\"pageSize\":50}");
+        assertThat(executed.status).isEqualTo(200);
+        String id = JSON.readTree(executed.body).path("result").path("id").asText();
+        String path = "/api/database/terminal/results/" + id;
+        assertThat(requestWithUnlockToken("GET", path + "?page=2", null, auth[0], auth[1], auth[2]).status).isEqualTo(200);
+        Response third = requestWithUnlockToken("GET", path + "?page=3", null, auth[0], auth[1], auth[2]);
+        assertThat(JSON.readTree(third.body).path("result").path("rows").size()).isEqualTo(24);
+
+        Response resized = requestWithUnlockToken("GET", path + "?page=1&pageSize=100", null, auth[0], auth[1], auth[2]);
+        assertThat(resized.status).isEqualTo(200);
+        com.fasterxml.jackson.databind.JsonNode result = JSON.readTree(resized.body).path("result");
+        assertThat(result.path("pageSize").asInt()).isEqualTo(100);
+        assertThat(result.path("rows").size()).isEqualTo(100);
+        assertThat(result.path("id").asText()).isEqualTo(id);
+        for (String size : new String[]{"0", "51", "", "null", "abc", "2147483648"}) {
+            Response invalid = requestWithUnlockToken("GET", path + "?page=1&pageSize=" + size,
+                    null, auth[0], auth[1], auth[2]);
+            assertThat(invalid.status).as(size).isEqualTo(400);
+        }
+        Response legacy = requestWithUnlockToken("GET", path + "?page=2", null, auth[0], auth[1], auth[2]);
+        assertThat(legacy.status).isEqualTo(200);
+        assertThat(JSON.readTree(legacy.body).path("result").path("pageSize").asInt()).isEqualTo(100);
+        assertThat(JSON.readTree(legacy.body).path("result").path("rows").size()).isEqualTo(24);
+        assertThat(sqlFixture.executions).hasValue(1);
     }
 
     @Test
@@ -580,12 +642,29 @@ class ToolkitHttpServerTest {
     }
 
     private static final class SqlFixture {
+        int queryRows;
         final Map<String, SqlBlock> blocks = new ConcurrentHashMap<String, SqlBlock>();
         final AtomicInteger executions = new AtomicInteger(), closedWhileExecuting = new AtomicInteger();
         SqlBlock block(String sql) { SqlBlock value = new SqlBlock(); blocks.put(sql, value); return value; }
         Connection connection() {
             final boolean[] closed = { false };
             final SqlBlock[] current = { null };
+            final AtomicInteger rowIndex = new AtomicInteger();
+            java.sql.ResultSetMetaData metadata = (java.sql.ResultSetMetaData) Proxy.newProxyInstance(
+                    java.sql.ResultSetMetaData.class.getClassLoader(), new Class<?>[]{java.sql.ResultSetMetaData.class},
+                    (proxy, method, args) -> {
+                        if ("getColumnCount".equals(method.getName())) return 1;
+                        if ("getColumnLabel".equals(method.getName())) return "ID";
+                        if ("getColumnTypeName".equals(method.getName())) return "INTEGER";
+                        return primitiveDefault(method.getReturnType());
+                    });
+            java.sql.ResultSet rows = (java.sql.ResultSet) Proxy.newProxyInstance(java.sql.ResultSet.class.getClassLoader(),
+                    new Class<?>[]{java.sql.ResultSet.class}, (proxy, method, args) -> {
+                        if ("getMetaData".equals(method.getName())) return metadata;
+                        if ("next".equals(method.getName())) return rowIndex.incrementAndGet() <= queryRows;
+                        if ("getObject".equals(method.getName())) return rowIndex.get();
+                        return primitiveDefault(method.getReturnType());
+                    });
             Statement statement = (Statement) Proxy.newProxyInstance(Statement.class.getClassLoader(), new Class<?>[] { Statement.class },
                     (proxy, method, args) -> {
                         if ("execute".equals(method.getName())) {
@@ -603,12 +682,14 @@ class ToolkitHttpServerTest {
                                     if (block.canceled) throw new SQLException("Canceled by fixture", "70100", 1317);
                                 } finally { block.finished.countDown(); }
                             }
-                            return false;
+                            rowIndex.set(0);
+                            return queryRows > 0 && ((String) args[0]).startsWith("SELECT");
                         }
                         if ("cancel".equals(method.getName()) && current[0] != null) {
                             current[0].canceled = true; current[0].release.countDown();
                         }
                         if ("getUpdateCount".equals(method.getName())) return 1;
+                        if ("getResultSet".equals(method.getName())) return rows;
                         return primitiveDefault(method.getReturnType());
                     });
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] { Connection.class },

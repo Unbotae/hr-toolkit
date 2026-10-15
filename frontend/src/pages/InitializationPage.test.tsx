@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InitializationPage } from "./InitializationPage";
@@ -48,8 +48,99 @@ function passedView() {
   return view({ statuses: Object.fromEntries(moduleKeys.map((key) => [key, "PASSED"])) });
 }
 
+function savedConfigurationView() {
+  const base = passedView();
+  return { ...base, project: { ...base.project, interfaceEnabled: true },
+    interfacePackage: { jarPath: "/app/integration/custom.jar", configPath: "/app/integration/application.yml",
+      startCommand: "java -Xmx512m -jar /app/integration/custom.jar", port: 19095,
+      healthUrl: "http://127.0.0.1:19095/health", startupTimeoutSeconds: 600 },
+    backup: { host: "db-backup.internal", sshPort: 2240, username: "hrtoolkitbackup",
+      installationDirectory: "/opt/dmdbms", dexpPath: "/opt/dmdbms/bin/dexp", dimpPath: "/opt/dmdbms/bin/dimp",
+      remoteDirectory: "/srv/dm-backups", localDirectory: "/srv/app-backups" },
+  };
+}
+
 describe("InitializationPage", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it.each(["initialization", "settings"] as const)("restores saved interface and SSH settings on reopening %s without rebuilding defaults", async (mode) => {
+    const saved = savedConfigurationView();
+    vi.spyOn(api, "initializationDraft").mockResolvedValue(saved);
+    vi.spyOn(api, "hostSnapshot").mockRejectedValue(new Error("unused fixture probe"));
+    const verify = vi.spyOn(api, "initializationVerify").mockResolvedValue(saved);
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode={mode}
+      {...(mode === "settings" ? { initialView: { ...saved, state: "READY" } } : {})} />);
+    await screen.findByLabelText("文件上传目录");
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    else for (let index = 0; index < 7; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.getByLabelText("启用接口包")).toBeChecked();
+    for (const [label, value] of [["接口 JAR 路径", saved.interfacePackage.jarPath],
+      ["接口 application.yml", saved.interfacePackage.configPath], ["启动命令", saved.interfacePackage.startCommand],
+      ["端口", String(saved.interfacePackage.port)], ["健康检查地址", saved.interfacePackage.healthUrl]])
+      expect(screen.getByLabelText(label)).toHaveValue(value);
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(verify).toHaveBeenLastCalledWith("INTERFACE", { interfacePackage: { ...saved.interfacePackage, enabled: true } },
+      "csrf", mode === "settings", "", "");
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    else for (let index = 0; index < 4; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
+    for (const [label, value] of [["数据库服务器", saved.backup.host], ["SSH 端口", String(saved.backup.sshPort)],
+      ["SSH 用户名", saved.backup.username], ["DM 安装目录", saved.backup.installationDirectory],
+      ["远程备份目录", saved.backup.remoteDirectory], ["本地备份目录", saved.backup.localDirectory]])
+      expect(screen.getByLabelText(label)).toHaveValue(value);
+    expect(screen.getByLabelText("SSH 密码")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(verify).toHaveBeenLastCalledWith("BACKUP", { backup: { ...saved.backup, password: "" } },
+      "csrf", mode === "settings", "", "");
+  });
+
+  it("keeps the project interface switch authoritative and retains legacy explicit backup tools", async () => {
+    const base = savedConfigurationView();
+    const saved = { ...base, project: { ...base.project, interfaceEnabled: false },
+      backup: { ...base.backup, installationDirectory: undefined } };
+    const verify = vi.spyOn(api, "initializationVerify").mockResolvedValue(saved);
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings" initialView={saved} />);
+    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    expect(screen.getByLabelText("启用接口包")).not.toBeChecked();
+    expect(screen.queryByLabelText("接口 JAR 路径")).not.toBeInTheDocument();
+    await user.click(screen.getByLabelText("启用接口包"));
+    expect(screen.getByLabelText("接口 JAR 路径")).toHaveValue(base.interfacePackage.jarPath);
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    expect(screen.getByLabelText("DM 安装目录")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    expect(verify).toHaveBeenCalledWith("BACKUP", { backup: { ...saved.backup, installationDirectory: "", password: "" } },
+      "csrf", true, "", "");
+  });
+
+  it("never overwrites newer interface and backup edits with saved snapshots in verification or parent refresh responses", async () => {
+    const saved = savedConfigurationView();
+    let resolve!: (value: typeof saved) => void;
+    vi.spyOn(api, "initializationVerify").mockReturnValueOnce(new Promise((done) => { resolve = done; }))
+      .mockResolvedValue(saved);
+    const user = userEvent.setup();
+    const { rerender } = render(<InitializationPage csrfToken="csrf" mode="settings" initialView={saved} />);
+    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    fireEvent.change(screen.getByLabelText("接口 JAR 路径"), { target: { value: "/submitted.jar" } });
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    fireEvent.change(screen.getByLabelText("接口 JAR 路径"), { target: { value: "/newer.jar" } });
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    fireEvent.change(screen.getByLabelText("SSH 用户名"), { target: { value: "edited-user" } });
+    fireEvent.change(screen.getByLabelText("SSH 密码"), { target: { value: "typed-only-secret" } });
+    await act(async () => { resolve(saved); });
+    expect(screen.getByLabelText("SSH 用户名")).toHaveValue("edited-user");
+    expect(screen.getByLabelText("SSH 密码")).toHaveValue("typed-only-secret");
+    expect(screen.getByRole("button", { name: /^8 接口升级 未验证/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^12 数据库备份 未验证/ })).toBeEnabled();
+    rerender(<InitializationPage csrfToken="csrf" mode="settings" initialView={{ ...saved }} />);
+    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    expect(screen.getByLabelText("接口 JAR 路径")).toHaveValue("/newer.jar");
+    await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
+    await user.click(screen.getByRole("button", { name: "开始验证" }));
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    expect(screen.getByLabelText("SSH 用户名")).toHaveValue("edited-user");
+    expect(screen.getByLabelText("SSH 密码")).toHaveValue("typed-only-secret");
+  });
 
   it("requires only application.yml path before binding and shows the bound summary", async () => {
     const bound = view();
@@ -93,8 +184,7 @@ describe("InitializationPage", () => {
     const failed = view({ statuses: { WORKSPACE: "FAILED" } });
     const fetchMock = vi.spyOn(window, "fetch")
       .mockReturnValueOnce(jsonResponse({ view: view(), detection }))
-      .mockReturnValueOnce(jsonResponse(failed))
-      .mockReturnValueOnce(jsonResponse(view({ statuses: { WORKSPACE: "SKIPPED" } })));
+      .mockReturnValueOnce(jsonResponse(failed));
     const user = userEvent.setup();
 
     render(<InitializationPage csrfToken="csrf-token" initialView={view({ bindingVerified: false })} />);
@@ -106,7 +196,8 @@ describe("InitializationPage", () => {
     expect(screen.getByRole("button", { name: "跳过该模块，下一步" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "工作目录" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "跳过该模块，下一步" }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /^1 工作目录 验证失败/ })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "数据库" })).toBeInTheDocument();
   });
 
@@ -137,6 +228,140 @@ describe("InitializationPage", () => {
     expect(middleware).toBeEnabled();
     await user.click(middleware);
     expect(screen.getByLabelText("Tomcat 安装目录")).toHaveValue("/app/tomcat");
+  });
+
+  it.each(["initialization", "settings"] as const)("only shows enabled interface fields and retains them across toggles in %s mode", async (mode) => {
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode={mode} initialView={passedView()} />);
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    else for (let index = 0; index < 7; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
+
+    const fields = [
+      ["接口 JAR 路径", "/app/interface.jar"],
+      ["接口 application.yml", "/app/interface.yml"],
+      ["启动命令", "java -jar /app/interface.jar"],
+      ["端口", "19100"],
+      ["健康检查地址", "http://127.0.0.1:19100/health"],
+    ];
+    const toggle = screen.getByRole("checkbox", { name: "启用接口包" });
+    expect(toggle).not.toBeChecked();
+    for (const [label] of fields) expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "跳过该模块" })).toBeEnabled();
+
+    await user.click(toggle);
+    for (const [label, value] of fields) fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+    for (const [label] of fields) expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+    await user.click(toggle);
+    for (const [label, value] of fields) expect(screen.getByLabelText(label)).toHaveValue(value);
+  });
+
+  it("shows interface fields immediately when the bound project enables the interface package", async () => {
+    const draft = passedView();
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings"
+      initialView={{ ...draft, project: { ...draft.project, interfaceEnabled: true } }} />);
+    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    expect(screen.getByRole("checkbox", { name: "启用接口包" })).toBeChecked();
+    for (const label of ["接口 JAR 路径", "接口 application.yml", "启动命令", "端口", "健康检查地址"])
+      expect(screen.getByLabelText(label)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["initialization", "UNVERIFIED"], ["settings", "UNVERIFIED"], ["settings", "FAILED"],
+  ] as const)("hides DM backup inputs and prevents verification for MySQL in %s mode (%s)", async (mode, status) => {
+    const base = passedView();
+    const draft = { ...base, project: { ...base.project, databaseType: "MYSQL" as const },
+      applicationConfig: { ...base.applicationConfig, databaseType: "MYSQL", databaseUsername: "mysql-user" },
+      modules: base.modules.map((module) => module.key === "BACKUP" ? { ...module, status } : module) };
+    vi.spyOn(api, "hostSnapshot").mockRejectedValue(new Error("unused fixture probe"));
+    const verify = vi.spyOn(api, "initializationVerify");
+    const skip = vi.spyOn(api, "initializationSkip").mockResolvedValue({ ...draft,
+      modules: draft.modules.map((module) => module.key === "BACKUP" ? { ...module, status: "SKIPPED" as const } : module) });
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode={mode} initialView={draft} windowId="window-a" unlockToken="unlock" />);
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    else for (let index = 0; index < 11; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
+
+    for (const label of ["数据库服务器", "SSH 端口", "SSH 用户名", "SSH 密码", "DM 安装目录", "远程备份目录", "本地备份目录"])
+      expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+    expect(screen.getByText("当前数据库类型不支持达梦备份")).toBeInTheDocument();
+    const verifyButton = screen.getByRole("button", { name: status === "FAILED" ? "重新验证" : "开始验证" });
+    expect(verifyButton).toBeDisabled();
+    await user.click(verifyButton);
+    expect(verify).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /^跳过该模块/ }));
+    expect(skip).toHaveBeenCalledWith("BACKUP", "csrf", mode === "settings", "window-a", "unlock");
+    expect(await screen.findByRole("heading", { name: "验证摘要" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: mode === "settings" ? "保存验证结果" : "完成初始化" })).toBeEnabled();
+  });
+
+  it.each(["initialization", "settings"] as const)("keeps the DM backup form and verification unchanged in %s mode", async (mode) => {
+    const draft = passedView();
+    vi.spyOn(api, "hostSnapshot").mockRejectedValue(new Error("unused fixture probe"));
+    const verify = vi.spyOn(api, "initializationVerify").mockResolvedValue(draft);
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode={mode} initialView={draft} windowId="window-a" unlockToken="unlock" />);
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    else for (let index = 0; index < 11; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
+
+    expect(screen.queryByText("当前数据库类型不支持达梦备份")).not.toBeInTheDocument();
+    for (const label of ["数据库服务器", "SSH 端口", "SSH 用户名", "SSH 密码", "DM 安装目录", "远程备份目录", "本地备份目录"])
+      expect(screen.getByLabelText(label)).toBeInTheDocument();
+    expect(screen.getByLabelText("SSH 密码")).toHaveAttribute("type", "password");
+    fireEvent.change(screen.getByLabelText("DM 安装目录"), { target: { value: "/opt/dm" } });
+    const button = screen.getByRole("button", { name: "开始验证" });
+    expect(button).toBeEnabled();
+    await user.click(button);
+    expect(verify).toHaveBeenCalledWith("BACKUP", expect.objectContaining({
+      backup: expect.objectContaining({ installationDirectory: "/opt/dm", username: "dmdba" }),
+    }), "csrf", mode === "settings", "window-a", "unlock");
+  });
+
+  it("defaults backup storage to the validated workspace and never uses the database login as the SSH login", async () => {
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    expect(screen.getByLabelText("本地备份目录")).toHaveValue("/actual/backups");
+    expect(screen.getByLabelText("SSH 用户名")).toHaveValue("dmdba");
+    expect(screen.getByLabelText("远程备份目录")).toHaveValue("/tmp/hr-toolkit-backups");
+  });
+
+  it.each(["initialization", "settings"] as const)("retains a terminal failure and its reason in the summary when moving past it in %s mode", async (mode) => {
+    const base = passedView(), reason = "PTY 无法执行：挂载点 noexec";
+    const draft = { ...base, modules: base.modules.map((module) => module.key === "TERMINAL"
+      ? { ...module, status: "FAILED" as const, message: reason, detail: reason } : module) };
+    vi.spyOn(api, "hostSnapshot").mockRejectedValue(new Error("unused fixture probe"));
+    const skip = vi.spyOn(api, "initializationSkip");
+    const verify = vi.spyOn(api, "initializationVerify").mockResolvedValue(base);
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode={mode} initialView={draft} windowId="window-a" unlockToken="unlock" />);
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^11 终端/ }));
+    else for (let index = 0; index < 10; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
+    await user.click(screen.getByRole("button", { name: "跳过该模块，下一步" }));
+    expect(skip).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: "数据库备份" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    const row = screen.getByText(reason).closest(".summary-status-row") as HTMLElement;
+    expect(within(row).getByText("验证失败")).toHaveClass("status-failed");
+    await user.click(within(row).getByRole("button", { name: "重试" }));
+    expect(screen.getByRole("heading", { name: "终端" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重新验证" }));
+    expect(verify).toHaveBeenCalledWith("TERMINAL", {}, "csrf", mode === "settings", "window-a", "unlock");
+  });
+
+  it("still calls skip for newly edited values in a previously failed module", async () => {
+    const base = passedView();
+    const draft = { ...base, modules: base.modules.map((module) => module.key === "MIDDLEWARE"
+      ? { ...module, status: "FAILED" as const } : module) };
+    const skip = vi.spyOn(api, "initializationSkip").mockResolvedValue(base);
+    const user = userEvent.setup();
+    render(<InitializationPage csrfToken="csrf" mode="settings" initialView={draft} />);
+    await user.click(screen.getByRole("button", { name: /^5 中间件/ }));
+    fireEvent.change(screen.getByLabelText("Tomcat 安装目录"), { target: { value: "/new/tomcat" } });
+    await user.click(screen.getByRole("button", { name: "跳过该模块" }));
+    expect(skip).toHaveBeenCalledWith("MIDDLEWARE", "csrf", true, "", "");
   });
 
   it("keeps dirty settings across other module responses until each edit is verified", async () => {

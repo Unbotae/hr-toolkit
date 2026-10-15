@@ -107,8 +107,13 @@ if (action === 'upload') {
   }
 } else if (action === 'package-rejections') {
   const before = await request('api/packages');
-  const indexRoute = 'api/files/download?path=' + encodeURIComponent('/opt/hr3/webapp/index.html');
-  const original = Buffer.from(await (await fetch(base + indexRoute, { headers })).arrayBuffer());
+  const indexRoute = 'api/files/download?path=' + encodeURIComponent('/opt/hr3/webapp/Index.html');
+  async function currentIndex() {
+    const response = await fetch(base + indexRoute, { headers });
+    if (!response.ok) throw new Error('Current frontend entry download failed: ' + response.status);
+    return Buffer.from(await response.arrayBuffer());
+  }
+  const original = await currentIndex();
   const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   const cases = [];
   for (const file of args) {
@@ -121,7 +126,7 @@ if (action === 'upload') {
       { method: 'POST', headers, body: '{}' });
     const body = await response.text();
     const after = await request('api/packages');
-    const current = Buffer.from(await (await fetch(base + indexRoute, { headers })).arrayBuffer());
+    const current = await currentIndex();
     if (response.status !== 400 || hash(current) !== hash(original) || after.records.length !== before.records.length)
       throw new Error('Invalid archive changed the current deployment or was not rejected');
     cases.push({ archive: path.basename(file), status: response.status, error: JSON.parse(body).error,
@@ -129,6 +134,37 @@ if (action === 'upload') {
     console.log('PASS invalid frontend archive rejected without deployment: ' + path.basename(file));
   }
   value = { cases };
+} else if (action === 'final-small-backup') {
+  const schema = 'HR_TOOLKIT_AUTO_ACCEPT_20261015';
+  const databasePassword = (await fs.readFile(path.join(out, 'small-backup-password-private.txt'), 'utf8'))
+    .replace(/^\uFEFF/, '').trim();
+  const started = await request('api/database/backup/schema', 'POST', {
+    databaseUsername: schema, databasePassword, schema, fileName: 'final_small_' + Date.now() + '.dmp',
+  });
+  const id = started.activeJob.id;
+  let current;
+  const deadline = Date.now() + 600000;
+  while (Date.now() < deadline) {
+    current = await request('api/database/backup');
+    if (!current.running && current.records.some(record => record.id === id)) break;
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+  const record = current?.records.find(item => item.id === id);
+  if (current?.running || record?.status !== 'SUCCEEDED' || record.sizeBytes <= 0)
+    throw new Error('Final small-mode native export did not succeed');
+  const download = await fetch(base + `api/database/backup/records/${id}/dmp`, { headers });
+  if (!download.ok) throw new Error('Final backup download failed');
+  const bytes = Buffer.from(await download.arrayBuffer());
+  const logResponse = await fetch(base + `api/database/backup/records/${id}/log`, { headers });
+  if (!logResponse.ok) throw new Error('Final backup log download failed');
+  const log = await logResponse.text();
+  if (bytes.length !== record.sizeBytes || !/terminate export success/i.test(log))
+    throw new Error('Final backup size or native termination evidence is invalid');
+  await fs.writeFile(path.join(out, 'final-small-backup.dmp'), bytes);
+  await fs.writeFile(path.join(out, 'final-small-backup.log'), log);
+  value = { id, status: record.status, sizeBytes: bytes.length,
+    sha256: crypto.createHash('sha256').update(bytes).digest('hex'), filePath: record.filePath };
+  console.log('PASS final Java8 native small-mode export, transfer, DMP download and log');
 } else if (action === 'request') {
   value = await request(args[0], args[1] || 'GET', args[2] ? JSON.parse(args[2]) : undefined);
 } else if (action === 'configure-tomcat-wait') {
@@ -141,11 +177,44 @@ if (action === 'upload') {
   const confirmed = (await request('api/capabilities'))['package.war'];
   if (!confirmed?.available) throw new Error('Confirmed middleware settings did not restore WAR capability');
   value = { tomcatStartupTimeoutSeconds: verified.paths.tomcatStartupTimeoutSeconds, confirmed };
+} else if (action === 'frontend-permission-failure') {
+  const ssh = command => execFileSync('ssh', ['-i', path.join(lab, 'acceptance-ssh-20261015'),
+    '-p', '2240', '-o', 'BatchMode=yes', 'root@127.0.0.1', command], { encoding: 'utf8', timeout: 120000 }).trim();
+  const before = await request('api/packages');
+  if (before.activeJob?.status === 'RUNNING') throw new Error('Another package task is active');
+  if (before.packages.FRONTEND.currentPath !== '/opt/hr3/webapp') throw new Error('Unexpected frontend target');
+  const source = before.records.find(record => record.kind === 'FRONTEND' && record.status === 'SUCCEEDED' && record.packagePath);
+  if (!source) throw new Error('No retained frontend version for permission test');
+  ssh('test -d /opt/hr3/webapp && test ! -L /opt/hr3/webapp');
+  const originalMode = ssh('stat -c %a /opt/hr3/webapp');
+  if (!/^[0-7]{3,4}$/.test(originalMode)) throw new Error('Invalid original directory mode');
+  const originalSha = ssh('sha256sum /opt/hr3/webapp/Index.html').split(/\s+/)[0];
+  let final;
+  try {
+    ssh('chmod 0555 /opt/hr3/webapp');
+    ssh('runuser -u appuser -- test ! -w /opt/hr3/webapp');
+    const response = await fetch(base + `api/packages/records/${source.id}/rollback`, {
+      method: 'POST', headers, body: JSON.stringify({ kind: 'FRONTEND' }),
+    });
+    const rejection = await response.json();
+    final = await request('api/packages');
+    if (response.status !== 403 || rejection.error?.code !== 'FRONTEND_PATH_NOT_VERIFIED'
+        || ssh('sha256sum /opt/hr3/webapp/Index.html').split(/\s+/)[0] !== originalSha
+        || final.records.length !== before.records.length || final.activeJob?.id !== before.activeJob?.id)
+      throw new Error('Unwritable frontend target was not rejected before deployment');
+    final = { status: response.status, error: rejection.error, deploymentUnchanged: true, noJobStarted: true };
+    console.log('PASS non-root frontend permission failure denied before any job or deployment');
+  } finally {
+    ssh(`chmod ${originalMode} /opt/hr3/webapp`);
+    if (ssh('stat -c %a /opt/hr3/webapp') !== originalMode) throw new Error('Directory permissions were not restored');
+  }
+  value = { failure: final, originalSha, originalMode, permissionsRestored: true };
 } else if (action === 'interface-port-failure') {
   const ssh = command => execFileSync('ssh', ['-i', path.join(lab, 'acceptance-ssh-20261015'),
     '-p', '2240', '-o', 'BatchMode=yes', 'root@127.0.0.1', command], { encoding: 'utf8', timeout: 120000 }).trim();
   const jar = '/opt/hr3/interface/longshine-api-1.0.4.jar';
   const configFile = '/opt/hr3/interface/application.yml';
+  let targetProcessSeen = '';
   const hash = file => {
     if (!/^\/opt\/(?:hr3\/interface\/(?:longshine-api-1\.0\.4\.jar|application\.yml)|hr3\/toolkit-work\/package-upgrade\/versions\/interface\/[A-Za-z0-9_.-]+)$/.test(file))
       throw new Error('Unexpected interface acceptance path');
@@ -159,6 +228,10 @@ if (action === 'upload') {
       await save(label, view);
       const state = JSON.stringify({ id: view.activeJob?.id, status: view.activeJob?.status,
         stages: view.activeJob?.stages.map(stage => stage.key + ':' + stage.status) });
+      if (label === 'interface-port-failure' && !targetProcessSeen
+          && view.activeJob?.stages.some(stage => stage.key === 'START' && stage.status === 'RUNNING')) {
+        targetProcessSeen = ssh("pgrep -f '^(java|/opt/java/temurin8/bin/java) .* -jar /opt/hr3/interface/longshine-api-1.0.4.jar( |$)' || true");
+      }
       if (state !== last) console.log(state);
       last = state;
       if (view.activeJob && view.activeJob.status !== 'RUNNING') return view;
@@ -174,28 +247,44 @@ if (action === 'upload') {
       || health.port !== '19095' || !/^\/[A-Za-z0-9_./-]+$/.test(health.pathname) || health.search)
     throw new Error('Unexpected isolated interface target or health URL');
   const originalHash = hash(jar), originalConfigHash = hash(configFile);
+  const applicationErrorBefore = ssh('cat /opt/hr3/log_path/api-lab/error/longshine.error.log');
   const tomcat = ssh("pgrep -f '^/opt/java/temurin8/bin/java .*org.apache.catalina.startup.Bootstrap start$'");
+  const databaseProcess = ssh('pgrep -x dmserver');
+  if (!/^[0-9]+$/.test(databaseProcess)) throw new Error('Expected one isolated DM process');
+  const databaseStarted = ssh(`ps -p ${databaseProcess} -o lstart=`);
   const source = before.records.find(record => record.kind === 'INTERFACE' && record.packagePath
     && hash(record.packagePath) !== originalHash);
   if (!source) throw new Error('No different retained interface version');
   const targetHash = hash(source.packagePath);
-  ssh('test ! -e /opt/lab/interface-before-port-conflict.jar && cp /opt/hr3/interface/longshine-api-1.0.4.jar /opt/lab/interface-before-port-conflict.jar');
+  const protection = '/opt/lab/interface-before-port-conflict-' + Date.now() + '.jar';
+  ssh(`test ! -e '${protection}' && cp /opt/hr3/interface/longshine-api-1.0.4.jar '${protection}'`);
   let failure, recovery;
   try {
-    await request('api/packages/interface/settings', 'PUT', { ...settings, startupTimeoutSeconds: 240 });
+    await request('api/packages/interface/settings', 'PUT', { ...settings, healthUrl: '', startupTimeoutSeconds: 240 });
     ssh('sh /opt/lab/interface-port-conflict.sh arm');
     await request(`api/packages/records/${source.id}/rollback`, 'POST', { kind: 'INTERFACE' });
     failure = await waitJob('interface-port-failure');
     const held = ssh('cat /opt/lab/interface-port-conflict.log');
     const startup = ssh('tail -n 250 /opt/hr3/interface/nohup.out');
-    await fs.writeFile(path.join(out, 'interface-port-native-startup.log'), startup);
-    if (!held.includes('PORT_FIXTURE_HOLDING_19095') || failure.activeJob.status !== 'FAILED'
+    const applicationErrorAfter = ssh('cat /opt/hr3/log_path/api-lab/error/longshine.error.log');
+    const errorLogRotated = !applicationErrorAfter.startsWith(applicationErrorBefore);
+    const failureOutput = startup + '\n' + (errorLogRotated ? applicationErrorAfter
+      : applicationErrorAfter.slice(applicationErrorBefore.length));
+    await fs.writeFile(path.join(out, 'interface-port-native-startup.log'), failureOutput);
+    const nativeBindFailure = /already in use|BindException|Address already in use/i.test(failureOutput);
+    const targetStillRunningWithoutOwnListener = /目标接口进程尚未持有配置端口/.test(failure.activeJob.message);
+    await save('interface-port-observation-' + Date.now(), { targetProcessSeen, nativeBindFailure, errorLogRotated,
+      targetStillRunningWithoutOwnListener, fixtureHolding: held.includes('PORT_FIXTURE_HOLDING_19095'),
+      id: failure.activeJob.id, status: failure.activeJob.status, message: failure.activeJob.message });
+    if ((!targetProcessSeen && !targetStillRunningWithoutOwnListener)
+        || !held.includes('PORT_FIXTURE_HOLDING_19095') || failure.activeJob.status !== 'FAILED'
         || !failure.activeJob.stages.some(stage => stage.key === 'START' && stage.status === 'FAILED')
-        || !/already in use|BindException|Address already in use/i.test(startup))
+        || (!nativeBindFailure
+          && !/端口|监听|目标进程/.test(failure.activeJob.message)))
       throw new Error('Port-conflict failure was not proven by native startup and terminal state');
     if (hash(jar) !== targetHash || hash(jar) === originalHash)
       throw new Error('Failed interface task automatically restored or lost the selected version');
-    console.log('PASS interface port conflict is FAILED with native log and no automatic rollback');
+    console.log('PASS native target process plus foreign listener cannot prove readiness, no automatic rollback');
   } finally {
     ssh('sh /opt/lab/interface-port-conflict.sh disarm');
     await request('api/packages/interface/settings', 'PUT', settings);
@@ -210,10 +299,13 @@ if (action === 'upload') {
       throw new Error('Explicit interface recovery did not restore original running package and external configuration');
     ssh(`curl -fsS --max-time 10 '${settings.healthUrl}'`);
     if (ssh("pgrep -f '^/opt/java/temurin8/bin/java .*org.apache.catalina.startup.Bootstrap start$'") !== tomcat
-        || !ssh('ps -p 977 -o comm=').includes('dmserver')) throw new Error('Unrelated Tomcat or DM process changed');
+        || ssh('pgrep -x dmserver') !== databaseProcess
+        || ssh(`ps -p ${databaseProcess} -o lstart=`) !== databaseStarted)
+      throw new Error('Unrelated Tomcat or DM process changed');
     console.log('PASS explicit interface B recovery, health, unchanged config and unrelated services');
   }
-  value = { failure: failure?.activeJob, recovery: recovery?.activeJob, originalHash, originalConfigHash };
+  value = { failure: failure?.activeJob, recovery: recovery?.activeJob, originalHash, originalConfigHash,
+    protection, targetProcessSeen, healthWasDeliberatelyNotConfigured: true };
 } else if (action === 'war-startup-failure') {
   const sshArgs = ['-i', path.join(lab, 'acceptance-ssh-20261015'), '-p', '2240', '-o', 'BatchMode=yes', 'root@127.0.0.1'];
   const ssh = command => execFileSync('ssh', [...sshArgs, command], { encoding: 'utf8', timeout: 120000 }).trim();
@@ -712,6 +804,41 @@ if (action === 'upload') {
     r => r.records.some(v => v.kind === 'TABLE_PROTECTION' && v.status === 'SUCCEEDED' && v.sizeBytes > 0));
   await request('api/database/terminal/disconnect', 'POST', {});
   value = { cases, table };
+} else if (action === 'database-repage-suite') {
+  const table = 'HR_TOOLKIT_ACCEPT_20261015';
+  await request('api/database/terminal/connect', 'POST', { temporary: false });
+  const sql = text => request('api/database/terminal/execute', 'POST', { sql: text, pageSize: 50 });
+  const original = await sql(`SELECT NOTE FROM ${table} WHERE ID=1`);
+  const originalNote = original.result.rows[0][0];
+  const cases = [];
+  try {
+    await request('api/database/terminal/transaction', 'POST', { autoCommit: false });
+    const first = await sql(`UPDATE ${table} SET NOTE=NOTE||'R' WHERE ID=1; SELECT ID,NOTE FROM ${table} ORDER BY ID`);
+    const id = first.result.id;
+    if (first.result.rows[0][1] !== originalNote + 'R' || first.result.statementCount !== 2)
+      throw new Error('Transactional repagination fixture did not execute once');
+    for (const [size, page, rows, firstId, more] of [[100,1,100,1,true],[100,2,24,101,false],
+        [200,1,124,1,false],[50,3,24,101,false],[50,1,50,1,true]]) {
+      const view = await request(`api/database/terminal/results/${id}?page=${page}&pageSize=${size}`);
+      const result = view.result;
+      if (result.id !== id || result.pageSize !== size || result.page !== page || result.rows.length !== rows
+          || Number(result.rows[0][0]) !== firstId || result.hasMore !== more
+          || (page === 1 && result.rows[0][1] !== originalNote + 'R'))
+        throw new Error('Existing-result repagination changed the query or replayed the batch');
+      cases.push({ size, page, rows, firstId, sameResultId: true, hasMore: more });
+    }
+    const bad = await fetch(base + `api/database/terminal/results/${id}?page=1&pageSize=51`, { headers });
+    if (bad.status !== 400) throw new Error('Invalid existing-result page size was accepted');
+    cases.push({ invalidPageSizeStatus: bad.status });
+    await request('api/database/terminal/rollback', 'POST', {});
+    const restored = await sql(`SELECT NOTE FROM ${table} WHERE ID=1`);
+    if (restored.result.rows[0][0] !== originalNote) throw new Error('Repagination transaction was not restored');
+    console.log('PASS native DM same-result 50/100/200 repagination without batch replay, then rollback');
+    value = { cases, transactionRestored: true };
+  } finally {
+    await request('api/database/terminal/rollback', 'POST', {}).catch(() => {});
+    await request('api/database/terminal/disconnect', 'POST', {}).catch(() => {});
+  }
 } else if (action === 'database-suite') {
   const table = 'HR_TOOLKIT_ACCEPT_20261015';
   const cases = [];

@@ -212,20 +212,22 @@ public final class DatabaseTerminalService implements AutoCloseable {
         return view(workspace);
     }
 
-    public DatabaseTerminalView page(String sessionId, String windowId, String resultId, int page) {
+    public DatabaseTerminalView page(String sessionId, String windowId, String resultId, int page, Integer pageSize) {
         Workspace workspace = require(sessionId, windowId);
         synchronized (workspace.executionLock) {
             if (workspace.executing) throw new IllegalArgumentException("当前连接正在执行 SQL");
             if (page < 1) throw new IllegalArgumentException("结果页码无效");
             QueryCursor cursor = workspace.cursor;
             if (cursor == null || !cursor.id.equals(resultId)) throw new IllegalArgumentException("查询结果已失效，请重新执行 SQL");
+            int size = pageSize == null ? workspace.result.getPageSize() : pageSize;
+            if (size != 50 && size != 100 && size != 200) throw new IllegalArgumentException("每页条数无效");
             try {
-                PageData data = cursor.page(page);
+                PageData data = cursor.page(page, size);
                 if (data == null) throw new IllegalArgumentException("结果页码超出范围");
                 DatabaseTerminalView.QueryResult base = workspace.result;
                 workspace.result = new DatabaseTerminalView.QueryResult(base.getId(), base.getStatus(), base.getMessage(),
                         base.getSql(), base.getStatementIndex(), base.getStatementCount(), base.getErrorState(),
-                        base.getErrorCode(), base.getUpdateCount(), page, base.getPageSize(), data.hasMore,
+                        base.getErrorCode(), base.getUpdateCount(), page, size, data.hasMore,
                         base.isCanceled(), base.getDurationMillis(), base.getStartedAt(), base.getFinishedAt(),
                         base.getColumns(), data.rows);
                 return view(workspace);
@@ -234,6 +236,10 @@ public final class DatabaseTerminalService implements AutoCloseable {
                 throw new IllegalArgumentException("结果分页失败：" + message(exception), exception);
             }
         }
+    }
+
+    public DatabaseTerminalView page(String sessionId, String windowId, String resultId, int page) {
+        return page(sessionId, windowId, resultId, page, null);
     }
 
     public Path export(String sessionId, String windowId, String sql, String name) {
@@ -261,8 +267,8 @@ public final class DatabaseTerminalService implements AutoCloseable {
                 ResultSet resultSet = statement.getResultSet(); ResultSetMetaData metadata = resultSet.getMetaData();
                 for (int column = 1; column <= metadata.getColumnCount(); column++)
                     columns.add(new DatabaseTerminalView.Column(column, metadata.getColumnLabel(column), metadata.getColumnTypeName(column)));
-                QueryCursor cursor = new QueryCursor(resultId, statement, resultSet, metadata.getColumnCount(), pageSize);
-                PageData first = cursor.page(1); rows = first.rows; hasMore = first.hasMore;
+                QueryCursor cursor = new QueryCursor(resultId, statement, resultSet, metadata.getColumnCount());
+                PageData first = cursor.page(1, pageSize); rows = first.rows; hasMore = first.hasMore;
                 if (keepCursor) workspace.cursor = cursor; else cursor.close();
             } else {
                 updateCount = statement.getUpdateCount();
@@ -478,26 +484,27 @@ public final class DatabaseTerminalService implements AutoCloseable {
         private static final long MAX_CACHED_CHARACTERS = 4L * 1024L * 1024L;
         private static final int MAX_CACHED_CELLS = 100000;
         private final String id; private final Statement statement; private final ResultSet resultSet;
-        private final int columnCount, pageSize; private final List<PageData> pages = new ArrayList<PageData>();
-        private List<Object> pending; private boolean exhausted, closed;
+        private final int columnCount;
+        private final List<List<Object>> cachedRows = new ArrayList<List<Object>>();
+        private boolean exhausted, closed;
         private long cachedCharacters;
         private int cachedCells;
-        private QueryCursor(String id, Statement statement, ResultSet resultSet, int columnCount, int pageSize) {
+        private QueryCursor(String id, Statement statement, ResultSet resultSet, int columnCount) {
             this.id = id; this.statement = statement; this.resultSet = resultSet;
-            this.columnCount = columnCount; this.pageSize = pageSize;
+            this.columnCount = columnCount;
         }
-        private synchronized PageData page(int number) throws SQLException {
-            while (pages.size() < number && !exhausted) pages.add(readPage());
-            return number <= pages.size() ? pages.get(number - 1) : null;
-        }
-        private PageData readPage() throws SQLException {
-            List<List<Object>> rows = new ArrayList<List<Object>>();
-            if (pending != null) { rows.add(pending); pending = null; }
-            while (rows.size() < pageSize && resultSet.next()) rows.add(readRow());
-            if (rows.size() == pageSize && resultSet.next()) pending = readRow(); else exhausted = true;
-            boolean hasMore = pending != null;
-            if (!hasMore) close();
-            return new PageData(rows, hasMore);
+        private synchronized PageData page(int number, int pageSize) throws SQLException {
+            long start = (long) (number - 1) * pageSize, end = (long) number * pageSize;
+            if (start >= MAX_CACHED_CELLS / Math.max(1, columnCount))
+                throw new IllegalArgumentException("结果页码超出预览缓存上限");
+            // Keep one lookahead row; regrouping cached rows never reads or executes SQL again.
+            while (cachedRows.size() <= end && !exhausted) {
+                if (resultSet.next()) cachedRows.add(readRow());
+                else { exhausted = true; close(); }
+            }
+            if (number > 1 && start >= cachedRows.size()) return null;
+            return new PageData(new ArrayList<List<Object>>(cachedRows.subList((int) start,
+                    (int) Math.min(end, cachedRows.size()))), cachedRows.size() > end);
         }
         private List<Object> readRow() throws SQLException {
             List<Object> row = new ArrayList<Object>();

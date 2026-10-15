@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronRight, CircleStop, Database, Download, LoaderCircle, PanelLeftClose,
   PanelLeftOpen, Play, Plus, RefreshCw, RotateCcw, Save, Search, Unplug, X,
   ArrowLeft, ArrowRight } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, type DatabaseObjectTree, type DatabaseTerminalView } from "../api/client";
 import "./database-terminal.css";
 import "./database-terminal-menu.css";
@@ -31,8 +31,40 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
   const [exporting, setExporting] = useState(false);
   const [columnWidths, setColumnWidths] = useState<Record<number, number>>({});
   const [objectMenu, setObjectMenu] = useState<{ item: ObjectItem; x: number; y: number } | null>(null);
+  const objectMenuRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const currentView = useRef(view);
+  currentView.current = view;
   const active = tabs.find((tab) => tab.id === activeId) ?? tabs[0];
+
+  useLayoutEffect(() => {
+    if (!objectMenu) return;
+    const positionMenu = () => {
+      const menu = objectMenuRef.current; if (!menu) return;
+      const rect = menu.getBoundingClientRect();
+      menu.style.left = `${Math.max(8, Math.min(objectMenu.x, window.innerWidth - rect.width - 8))}px`;
+      menu.style.top = `${Math.max(8, Math.min(objectMenu.y, window.innerHeight - rect.height - 8))}px`;
+    };
+    positionMenu();
+    window.addEventListener("resize", positionMenu);
+    return () => window.removeEventListener("resize", positionMenu);
+  }, [objectMenu]);
+
+  useEffect(() => {
+    if (!objectMenu) return;
+    const closeOutside = (event: Event) => {
+      if (event.target instanceof Node && !objectMenuRef.current?.contains(event.target)) setObjectMenu(null);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setObjectMenu(null); };
+    document.addEventListener("pointerdown", closeOutside, true);
+    document.addEventListener("click", closeOutside, true);
+    document.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside, true);
+      document.removeEventListener("click", closeOutside, true);
+      document.removeEventListener("keydown", closeOnEscape, true);
+    };
+  }, [objectMenu]);
 
   const loadObjects = useCallback(async (search: string) => {
     setTreeLoading(true);
@@ -47,7 +79,9 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
     void api.databaseTerminalStatus(csrfToken, windowId, unlockToken).then(async (status) => {
       let current = status;
       if (!status.connection.connected) current = await api.connectDatabaseTerminal(false, "", "", csrfToken, windowId, unlockToken);
-      if (!activeEffect) return; setView(current); await loadObjects("");
+      if (!activeEffect) return; setView(current);
+      if (current.result) setPageSize(current.result.pageSize);
+      await loadObjects("");
     }).catch((reason) => { if (activeEffect) setError(reason instanceof Error ? reason.message : "数据库终端连接失败"); })
       .finally(() => { if (activeEffect) setLoading(false); });
     return () => { activeEffect = false; };
@@ -74,12 +108,28 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
     catch (reason) { setError(reason instanceof Error ? reason.message : "SQL 执行失败"); }
     finally { setRunning(false); }
   };
-  const movePage = async (page: number) => {
+  const movePage = async (page: number, nextPageSize?: number) => {
     if (!view?.result || page < 1) return;
+    const resultId = view.result.id;
     setPageLoading(true); setError(null);
-    try { setView(await api.databaseResultPage(view.result.id, page, csrfToken, windowId, unlockToken)); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "查询结果分页失败"); }
+    try {
+      const next = nextPageSize === undefined
+        ? await api.databaseResultPage(resultId, page, csrfToken, windowId, unlockToken)
+        : await api.databaseResultPage(resultId, page, csrfToken, windowId, unlockToken, nextPageSize);
+      if (currentView.current?.result?.id !== resultId) return;
+      setView(next);
+      if (next.result) setPageSize(next.result.pageSize);
+    }
+    catch (reason) {
+      if (currentView.current?.result?.id === resultId)
+        setError(reason instanceof Error ? reason.message : "查询结果分页失败");
+    }
     finally { setPageLoading(false); }
+  };
+  const changePageSize = (size: number) => {
+    if (size === pageSize) return;
+    if (view?.result?.columns.length) void movePage(1, size);
+    else setPageSize(size);
   };
   const downloadExcel = async (sql: string, name: string) => {
     setExporting(true); setError(null);
@@ -105,9 +155,9 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
     finally { setConnecting(false); }
   };
   const openObject = async (item: DatabaseObjectTree["groups"][number]["items"][number]) => {
-    if (item.previewSql) { addTab(item.previewSql, item.name); return; }
+    if (item.previewSql) { addTab(item.previewSql, item.name); setObjectMenu(null); return; }
     try { const result = await api.databaseObjectDefinition(item.kind, item.name, csrfToken, windowId, unlockToken);
-      addTab(result.definition, item.name); }
+      addTab(result.definition, item.name); setObjectMenu(null); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "对象定义读取失败"); }
   };
   const transaction = async (operation: "mode" | "commit" | "rollback") => {
@@ -188,7 +238,7 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
       {treeOpen && <div className="db-tree-resizer" onPointerDown={beginTreeResize} />}
       <main className="db-query-pane">
         <div className="db-query-toolbar">
-          <button type="button" className="is-primary" aria-label="执行 SQL" onClick={() => void execute()} disabled={running || !view?.connection.connected}><Play size={14} />执行</button>
+          <button type="button" className="is-primary" aria-label="执行 SQL" onClick={() => void execute()} disabled={running || pageLoading || !view?.connection.connected}><Play size={14} />执行</button>
           <button type="button" aria-label="停止 SQL" onClick={() => void cancel()} disabled={!running && !view?.connection.executing}><CircleStop size={14} />停止</button>
           <span className="db-toolbar-divider" />
           <button type="button" onClick={() => void transaction("mode")} disabled={Boolean(view?.connection.transactionDirty)}>{view?.connection.autoCommit ? "自动提交" : "手动提交"}</button>
@@ -209,21 +259,21 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
             <header><div><button type="button" className={resultTab === "result" ? "is-active" : ""} onClick={() => setResultTab("result")}>结果</button>
               <button type="button" className={resultTab === "message" ? "is-active" : ""} onClick={() => setResultTab("message")}>消息</button></div>
               {resultTab === "result" && <><label><Search size={12} /><input value={filter} placeholder="筛选当前页" onChange={(e) => setFilter(e.target.value)} /></label>
-                <select aria-label="每页条数" value={pageSize} onChange={(e) => setPageSize(Number(e.target.value))}><option value={50}>50 行</option><option value={100}>100 行</option><option value={200}>200 行</option></select>
+                <select aria-label="每页条数" value={pageSize} disabled={loading || running || pageLoading || view?.connection.executing} onChange={(e) => changePageSize(Number(e.target.value))}><option value={50}>50 行</option><option value={100}>100 行</option><option value={200}>200 行</option></select>
                 <button type="button" aria-label="导出 Excel" disabled={exporting || !view?.result?.columns.length} onClick={() => void downloadExcel(view?.result?.sql ?? "", "query-result")}><Download size={13} />{exporting ? "正在导出" : "导出 Excel"}</button></>}</header>
             {resultTab === "message" ? <pre className={`db-result-message is-${view?.result?.status.toLowerCase()}`}>{view?.result ? `${view.result.message}\n语句 ${view.result.statementIndex}/${view.result.statementCount}\n耗时 ${view.result.durationMillis} ms${view.result.errorState ? `\nSQLState ${view.result.errorState} · 错误码 ${view.result.errorCode}` : ""}` : "暂无执行消息"}</pre>
               : <div className="db-result-table-wrap">{view?.result?.columns.length ? <table className="db-result-table" style={{ width: view.result.columns.reduce((sum, _column, index) => sum + (columnWidths[index] ?? 150), 0) }}><thead><tr>{view.result.columns.map((column, index) => <th key={`${column.name}-${index}`} style={{ width: columnWidths[index] ?? 150 }} onClick={() => { if (sortColumn === index) setSortAsc((value) => !value); else { setSortColumn(index); setSortAsc(true); } }}>
                 <b>{column.name}</b><small>{column.type}</small><i role="separator" aria-label={`调整 ${column.name} 列宽`} onPointerDown={(event) => beginColumnResize(event, index)} /></th>)}</tr></thead><tbody>{visibleRows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={cellIndex} style={{ width: columnWidths[cellIndex] ?? 150 }} title={cell === null ? "NULL" : String(cell)}>{cell === null ? <em>NULL</em> : String(cell)}</td>)}</tr>)}</tbody></table>
                 : <div className="db-result-empty">{running ? <><LoaderCircle size={17} className="is-spinning" />正在执行</> : "执行查询后在此显示结果"}</div>}</div>}
             <footer><span>{view?.result ? `${view.result.rows.length} 行 · ${view.result.durationMillis} ms` : ""}</span>
-              <div className="db-result-pagination"><button type="button" aria-label="上一页" disabled={pageLoading || !view?.result || view.result.page <= 1} onClick={() => void movePage((view?.result?.page ?? 1) - 1)}><ArrowLeft size={12} /></button>
-                <span>第 {view?.result?.page ?? 1} 页</span><button type="button" aria-label="下一页" disabled={pageLoading || !view?.result?.hasMore} onClick={() => void movePage((view?.result?.page ?? 1) + 1)}><ArrowRight size={12} /></button></div></footer>
+              <div className="db-result-pagination"><button type="button" aria-label="上一页" disabled={running || pageLoading || view?.connection.executing || !view?.result || view.result.page <= 1} onClick={() => void movePage((view?.result?.page ?? 1) - 1)}><ArrowLeft size={12} /></button>
+                <span>第 {view?.result?.page ?? 1} 页</span><button type="button" aria-label="下一页" disabled={running || pageLoading || view?.connection.executing || !view?.result?.hasMore} onClick={() => void movePage((view?.result?.page ?? 1) + 1)}><ArrowRight size={12} /></button></div></footer>
           </section>
         </div>
       </main>
     </div>
-    {objectMenu && <div className="db-object-menu" style={{ left: objectMenu.x, top: objectMenu.y }} onMouseLeave={() => setObjectMenu(null)}>
-      <strong>{objectMenu.item.name}</strong>
+    {objectMenu && <div ref={objectMenuRef} className="db-object-menu" style={{ left: objectMenu.x, top: objectMenu.y }} onMouseLeave={() => setObjectMenu(null)}>
+      <strong title={objectMenu.item.name}>{objectMenu.item.name}</strong>
       <button type="button" onClick={() => void openObject(objectMenu.item)}>{objectMenu.item.previewSql ? "打开查询" : "查看定义"}</button>
       <button type="button" onClick={() => void exportObject(objectMenu.item)}>{objectMenu.item.exportSql ? "导出完整 Excel" : "导出 SQL"}</button>
     </div>}

@@ -68,6 +68,8 @@ class DatabaseBackupServiceTest {
         assertThat(runtime.lastVerificationRequest.getDimpPath()).isBlank();
         assertThat(config.getDatabaseBackup().getDexpPath()).isEqualTo("/opt/dmdbms/bin/dexp");
         assertThat(config.getDatabaseBackup().getDimpPath()).isEqualTo("/opt/dmdbms/bin/dimp");
+        assertThat(new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(store.load().getDatabaseBackup())
+                .path("installationDirectory").asText()).isEqualTo("/opt/dmdbms");
         assertThat(new String(Files.readAllBytes(configFile), StandardCharsets.UTF_8))
                 .doesNotContain("server-secret");
     }

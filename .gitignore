@@ -29,6 +29,7 @@
 
 # Generated validation outputs
 /spikes/platform-smoke/build/
+/tools/lab/evidence/
 **/__pycache__/
 *.pyc
 *.class

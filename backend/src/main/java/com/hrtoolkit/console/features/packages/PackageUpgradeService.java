@@ -104,7 +104,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         if(!Files.isRegularFile(application)||!Files.isReadable(application))
             throw new IllegalArgumentException("接口配置文件不存在或当前不可读");
         if(startCommand==null||startCommand.trim().isEmpty())throw new IllegalArgumentException("接口启动命令不能为空");
-        if(port!=null&&(port<1||port>65535))throw new IllegalArgumentException("接口端口无效");
+        if(port==null||port<1||port>65535)throw new IllegalArgumentException("请填写有效的接口监听端口");
         int timeout=timeoutSeconds==null?value.getStartupTimeoutSeconds():timeoutSeconds;
         if(timeout<30||timeout>1800)throw new IllegalArgumentException("接口启动等待时间应为 30 至 1800 秒");
         if(Files.isRegularFile(jar)){try{validate("INTERFACE",jar);}catch(Exception exception){throw new IllegalArgumentException("现有接口包校验失败："+message(exception),exception);}}

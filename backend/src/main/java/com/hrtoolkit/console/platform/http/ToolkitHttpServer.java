@@ -980,8 +980,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/database/terminal/results/")) {
                 String resultId = path.substring("/api/database/terminal/results/".length());
                 if (resultId.isEmpty() || resultId.indexOf('/') >= 0) throw new IllegalArgumentException("查询结果编号无效");
+                String pageSize = firstQueryParameter(decoder.parameters(), "pageSize");
                 writeJson(context, HttpResponseStatus.OK, databaseTerminal.page(sessionId, windowId, resultId,
-                        Integer.parseInt(requiredQueryParameter(decoder.parameters(), "page", "结果页码不能为空"))),
+                        Integer.parseInt(requiredQueryParameter(decoder.parameters(), "page", "结果页码不能为空")),
+                        pageSize == null ? null : Integer.valueOf(pageSize)),
                         keepAlive, null); return;
             }
             Map<String, Object> body = request.content().isReadable()
@@ -1297,7 +1299,24 @@ public final class ToolkitHttpServer implements AutoCloseable {
             String key = initPath.substring("/api/init/modules/".length(), initPath.length() - "/verify".length());
             InitializationModuleRequest moduleRequest = JSON.readValue(
                     request.content().toString(StandardCharsets.UTF_8), InitializationModuleRequest.class);
-            writeJson(context, HttpResponseStatus.OK, initialization.verifyModule(key, moduleRequest), keepAlive, null);
+            Runnable backupVerification = null;
+            if ("BACKUP".equalsIgnoreCase(key)) {
+                backupVerification = () -> {
+                    InitializationModuleRequest.BackupInput input = moduleRequest.getBackup();
+                    if (input == null) throw new IllegalArgumentException("请填写数据库服务器 SSH 和备份目录");
+                    DatabaseBackupService.VerificationInput verification = input.getInstallationDirectory() != null
+                            && !input.getInstallationDirectory().trim().isEmpty()
+                            ? new DatabaseBackupService.VerificationInput(input.getHost(), input.getSshPort(),
+                            input.getUsername(), input.getPassword(), input.getInstallationDirectory(),
+                            input.getRemoteDirectory(), input.getLocalDirectory())
+                            : new DatabaseBackupService.VerificationInput(input.getHost(), input.getSshPort(),
+                            input.getUsername(), input.getPassword(), input.getDexpPath(), input.getDimpPath(),
+                            input.getRemoteDirectory(), input.getLocalDirectory());
+                    databaseBackup.verify(verification, mutation.get().getUsername());
+                };
+            }
+            writeJson(context, HttpResponseStatus.OK,
+                    initialization.verifyModule(key, moduleRequest, backupVerification), keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && initPath.startsWith("/api/init/modules/")

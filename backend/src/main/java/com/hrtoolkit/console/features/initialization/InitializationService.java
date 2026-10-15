@@ -87,6 +87,11 @@ public final class InitializationService {
     }
 
     public synchronized InitializationView verifyModule(String rawKey, InitializationModuleRequest request) throws IOException {
+        return verifyModule(rawKey, request, null);
+    }
+
+    public synchronized InitializationView verifyModule(String rawKey, InitializationModuleRequest request,
+                                                         Runnable backupVerification) throws IOException {
         InitializationModuleKey key = moduleKey(rawKey);
         ToolkitConfig.Initialization draft = config.getInitialization();
         if (!draft.isBindingVerified()) throw new IllegalArgumentException("请先绑定 application.yml");
@@ -160,7 +165,13 @@ public final class InitializationService {
                     passModule(key, "命令行终端运行环境已验证");
                     break;
                 case BACKUP:
-                    throw new IllegalArgumentException("数据库备份需要单独配置数据库服务器 SSH，当前可跳过");
+                    if (!"DM".equalsIgnoreCase(draft.getDatabaseType()))
+                        throw new IllegalArgumentException("当前数据库类型不支持达梦备份");
+                    if (!draft.isDatabaseVerified()) throw new IllegalArgumentException("请先通过数据库连接验证");
+                    if (backupVerification == null) throw new IllegalArgumentException("请填写数据库服务器 SSH 和备份目录");
+                    backupVerification.run();
+                    passModule(key, "数据库服务器 SSH、原生导出工具及备份目录已验证");
+                    break;
                 default:
                     throw new IllegalArgumentException("未知初始化模块");
             }
@@ -464,6 +475,8 @@ public final class InitializationService {
             throw new IllegalArgumentException("接口包不可读取");
         if (!Files.isRegularFile(Paths.get(value.getConfigPath())) || !Files.isReadable(Paths.get(value.getConfigPath())))
             throw new IllegalArgumentException("接口配置文件不可读取");
+        if (value.getPort() == null || value.getPort() < 1 || value.getPort() > 65535)
+            throw new IllegalArgumentException("请填写有效的接口监听端口");
         config.getInitialization().setInterfacePackage(value);
         value.setVerified(true);
         passModule(InitializationModuleKey.INTERFACE, "接口包配置已验证");
@@ -739,7 +752,8 @@ public final class InitializationService {
         }
         return new InitializationView(config.getInitializationState(), project, application,
                 new InitializationView.PathsView(paths, savedPaths.isWorkDirectoriesVerified(), savedPaths.isTomcatVerified()),
-                draft.isBindingVerified(), moduleViews);
+                draft.isBindingVerified(), moduleViews, new InitializationView.InterfacePackageView(draft.getInterfacePackage()),
+                new InitializationView.BackupView(config.getDatabaseBackup()));
     }
 
     private static String[] moduleFeatures(InitializationModuleKey key) {

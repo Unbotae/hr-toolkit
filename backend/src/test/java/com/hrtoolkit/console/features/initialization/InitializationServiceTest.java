@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.features.initialization;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
 import org.junit.jupiter.api.Test;
@@ -17,6 +19,87 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class InitializationServiceTest {
     @TempDir
     Path temporaryDirectory;
+
+    @Test
+    void restoresSafeSavedInterfaceAndBackupSnapshotsInDraftAndSettingsWithoutExposingSshSecrets() throws Exception {
+        ObjectMapper json = new ObjectMapper();
+        for (String state : new String[]{"DRAFT", "READY"}) {
+            ToolkitConfig config = ToolkitConfig.defaults();
+            config.setInitializationState(state);
+            config.getInitialization().setInterfaceEnabled(true);
+            ToolkitConfig.InterfacePackage interfacePackage = config.getInitialization().getInterfacePackage();
+            interfacePackage.setJarPath("/app/integration/custom.jar");
+            interfacePackage.setConfigPath("/app/integration/application.yml");
+            interfacePackage.setStartCommand("java -Xmx512m -jar /app/integration/custom.jar");
+            interfacePackage.setPort(19095);
+            interfacePackage.setHealthUrl("http://127.0.0.1:19095/health");
+            interfacePackage.setStartupTimeoutSeconds(600);
+            ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup();
+            backup.setHost("db-backup.internal"); backup.setSshPort(2240); backup.setUsername("hrtoolkitbackup");
+            backup.setDexpPath("/custom/dm/bin/dexp"); backup.setDimpPath("/custom/dm/bin/dimp");
+            backup.setRemoteDirectory("/srv/dm-backups"); backup.setLocalDirectory("/srv/app-backups");
+            backup.setPrivateKeyPath("/private/key-location");
+            config.getInitialization().getDatabase().setPassword("database-secret");
+            config.getInitialization().getRedis().setPassword("redis-secret");
+            YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve(state + ".yml"));
+            store.save(config);
+            ToolkitConfig saved = store.load();
+            InitializationView snapshot = new InitializationService(saved, store, temporaryDirectory.resolve("work"),
+                    new ApplicationConfigDetector()).view();
+            // A returned view is a snapshot, not the mutable configuration object.
+            saved.getInitialization().getInterfacePackage().setJarPath("/changed.jar");
+            saved.getDatabaseBackup().setUsername("changed-user");
+            JsonNode result = json.valueToTree(snapshot);
+            JsonNode actualInterface = result.path("interfacePackage");
+            assertThat(actualInterface.path("jarPath").asText()).isEqualTo("/app/integration/custom.jar");
+            assertThat(actualInterface.path("configPath").asText()).isEqualTo("/app/integration/application.yml");
+            assertThat(actualInterface.path("startCommand").asText()).isEqualTo("java -Xmx512m -jar /app/integration/custom.jar");
+            assertThat(actualInterface.path("port").asInt()).isEqualTo(19095);
+            assertThat(actualInterface.path("healthUrl").asText()).isEqualTo("http://127.0.0.1:19095/health");
+            assertThat(actualInterface.path("startupTimeoutSeconds").asInt()).isEqualTo(600);
+            assertThat(actualInterface.size()).isEqualTo(6);
+            JsonNode actualBackup = result.path("backup");
+            assertThat(actualBackup.path("host").asText()).isEqualTo("db-backup.internal");
+            assertThat(actualBackup.path("sshPort").asInt()).isEqualTo(2240);
+            assertThat(actualBackup.path("username").asText()).isEqualTo("hrtoolkitbackup");
+            assertThat(actualBackup.path("dexpPath").asText()).isEqualTo("/custom/dm/bin/dexp");
+            assertThat(actualBackup.path("dimpPath").asText()).isEqualTo("/custom/dm/bin/dimp");
+            assertThat(actualBackup.path("installationDirectory").isNull()).isTrue();
+            assertThat(actualBackup.path("remoteDirectory").asText()).isEqualTo("/srv/dm-backups");
+            assertThat(actualBackup.path("localDirectory").asText()).isEqualTo("/srv/app-backups");
+            assertThat(actualBackup.size()).isEqualTo(8);
+            assertThat(result.toString()).doesNotContain("database-secret", "redis-secret", "/private/key-location",
+                    "privateKey", "\"password\"");
+        }
+    }
+
+    @Test
+    void interfaceVerificationRequiresAnActualPortBeforeMarkingTheModuleUsable() throws Exception {
+        Path jar = temporaryDirectory.resolve("interface.jar");
+        Path application = temporaryDirectory.resolve("interface-application.yml");
+        Files.write(jar, new byte[]{1});
+        Files.write(application, "server:\n  port: 19095\n".getBytes(StandardCharsets.UTF_8));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("DRAFT");
+        config.getInitialization().setBindingVerified(true);
+        InitializationService service = new InitializationService(config,
+                new YamlConfigStore(temporaryDirectory.resolve("interface-validation.yml")),
+                temporaryDirectory.resolve("work"), new ApplicationConfigDetector());
+        InitializationModuleRequest.InterfaceInput value = new InitializationModuleRequest.InterfaceInput();
+        value.setEnabled(true);
+        value.setJarPath(jar.toString()); value.setConfigPath(application.toString());
+        value.setStartCommand("nohup java -jar interface.jar > nohup.out 2>&1 &");
+        InitializationModuleRequest request = new InitializationModuleRequest(); request.setInterfacePackage(value);
+        for (Integer port : new Integer[]{null, 0, 65536}) {
+            value.setPort(port);
+            assertThat(service.verifyModule("INTERFACE", request).getModules()).anyMatch(module ->
+                    "INTERFACE".equals(module.getKey()) && "FAILED".equals(module.getStatus())
+                            && module.getMessage().contains("端口"));
+        }
+        value.setPort(19095);
+        assertThat(service.verifyModule("INTERFACE", request).getModules()).anyMatch(module ->
+                "INTERFACE".equals(module.getKey()) && "PASSED".equals(module.getStatus()));
+    }
 
     @Test
     void filesVerificationChecksAndPersistsTheSubmittedUploadPathOnlyAfterPassing() throws Exception {

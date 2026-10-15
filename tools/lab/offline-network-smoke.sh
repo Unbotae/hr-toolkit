@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 test "$(hostname)" = hr-toolkit-auxiliary
-home=/home/appuser/hr-toolkit-offline-20261015-final
+home=/home/appuser/hr-toolkit-offline-20261015-c6187352
 java=/opt/java/jdk1.8.0_291/bin/java
 if [ "${1:-}" = inside ]; then
     ip link set lo up

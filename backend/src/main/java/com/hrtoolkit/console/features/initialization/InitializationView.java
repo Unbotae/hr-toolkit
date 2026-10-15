@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.features.initialization;
 
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+
 public final class InitializationView {
     private final String state;
     private final InitializationProject project;
@@ -7,6 +9,8 @@ public final class InitializationView {
     private final PathsView paths;
     private final boolean bindingVerified;
     private final java.util.List<InitializationModuleView> modules;
+    private final InterfacePackageView interfacePackage;
+    private final BackupView backup;
 
     public InitializationView(String state, InitializationProject project,
                               ApplicationConfigView applicationConfig, PathsView paths) {
@@ -16,6 +20,13 @@ public final class InitializationView {
     public InitializationView(String state, InitializationProject project,
                               ApplicationConfigView applicationConfig, PathsView paths,
                               boolean bindingVerified, java.util.List<InitializationModuleView> modules) {
+        this(state, project, applicationConfig, paths, bindingVerified, modules, null, null);
+    }
+
+    public InitializationView(String state, InitializationProject project,
+                              ApplicationConfigView applicationConfig, PathsView paths,
+                              boolean bindingVerified, java.util.List<InitializationModuleView> modules,
+                              InterfacePackageView interfacePackage, BackupView backup) {
         this.state = state;
         this.project = project;
         this.applicationConfig = applicationConfig;
@@ -23,6 +34,8 @@ public final class InitializationView {
         this.bindingVerified = bindingVerified;
         this.modules = modules == null ? java.util.Collections.<InitializationModuleView>emptyList()
                 : java.util.Collections.unmodifiableList(modules);
+        this.interfacePackage = interfacePackage;
+        this.backup = backup;
     }
 
     public String getState() { return state; }
@@ -31,6 +44,55 @@ public final class InitializationView {
     public PathsView getPaths() { return paths; }
     public boolean isBindingVerified() { return bindingVerified; }
     public java.util.List<InitializationModuleView> getModules() { return modules; }
+    public InterfacePackageView getInterfacePackage() { return interfacePackage; }
+    public BackupView getBackup() { return backup; }
+
+    public static final class InterfacePackageView {
+        private final String jarPath, configPath, startCommand, healthUrl;
+        private final Integer port;
+        private final int startupTimeoutSeconds;
+
+        public InterfacePackageView(ToolkitConfig.InterfacePackage value) {
+            this.jarPath = value.getJarPath();
+            this.configPath = value.getConfigPath();
+            this.startCommand = value.getStartCommand();
+            this.port = value.getPort();
+            this.healthUrl = value.getHealthUrl();
+            this.startupTimeoutSeconds = value.getStartupTimeoutSeconds();
+        }
+
+        public String getJarPath() { return jarPath; }
+        public String getConfigPath() { return configPath; }
+        public String getStartCommand() { return startCommand; }
+        public Integer getPort() { return port; }
+        public String getHealthUrl() { return healthUrl; }
+        public int getStartupTimeoutSeconds() { return startupTimeoutSeconds; }
+    }
+
+    public static final class BackupView {
+        private final String host, username, installationDirectory, dexpPath, dimpPath, remoteDirectory, localDirectory;
+        private final int sshPort;
+
+        public BackupView(ToolkitConfig.DatabaseBackup value) {
+            this.host = value.getHost();
+            this.sshPort = value.getSshPort();
+            this.username = value.getUsername();
+            this.installationDirectory = value.getInstallationDirectory();
+            this.dexpPath = value.getDexpPath();
+            this.dimpPath = value.getDimpPath();
+            this.remoteDirectory = value.getRemoteDirectory();
+            this.localDirectory = value.getLocalDirectory();
+        }
+
+        public String getHost() { return host; }
+        public int getSshPort() { return sshPort; }
+        public String getUsername() { return username; }
+        public String getInstallationDirectory() { return installationDirectory; }
+        public String getDexpPath() { return dexpPath; }
+        public String getDimpPath() { return dimpPath; }
+        public String getRemoteDirectory() { return remoteDirectory; }
+        public String getLocalDirectory() { return localDirectory; }
+    }
 
     public static final class ApplicationConfigView {
         private final String path;

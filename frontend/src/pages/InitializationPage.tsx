@@ -48,13 +48,21 @@ function createForm(detection: ApplicationDetection | null, draft: Initializatio
   const db = detection?.databases?.[0];
   const logDirectory = detection?.logDirectory ?? draft?.applicationConfig.logDirectory ?? "";
   const savedPaths: Partial<InitializationPaths> = draft?.paths ?? {};
+  const savedInterface = draft?.interfacePackage;
+  const savedBackup = draft?.backup;
   return {
     paths: { ...emptyPaths, ...savedPaths, applicationLogDirectory: logDirectory, uploadDirectory: savedPaths.uploadDirectory ?? emptyPaths.uploadDirectory, backupDirectory: savedPaths.backupDirectory ?? emptyPaths.backupDirectory, packageDirectory: savedPaths.packageDirectory ?? emptyPaths.packageDirectory, injectionDirectory: savedPaths.injectionDirectory ?? emptyPaths.injectionDirectory },
     middlewareType: draft?.project?.middlewareType ?? "OTHER",
-    interfacePackage: { enabled: draft?.project?.interfaceEnabled ?? false, jarPath: "", configPath: "", startCommand: "java -jar interface.jar", port: null, healthUrl: "" },
+    interfacePackage: { enabled: draft?.project?.interfaceEnabled ?? false,
+      jarPath: savedInterface?.jarPath ?? "", configPath: savedInterface?.configPath ?? "",
+      startCommand: savedInterface?.startCommand ?? "java -jar interface.jar", port: savedInterface?.port ?? null,
+      healthUrl: savedInterface?.healthUrl ?? "", startupTimeoutSeconds: savedInterface?.startupTimeoutSeconds ?? 600 },
     backup: {
-      host: db?.host ?? draft?.applicationConfig.databaseHost ?? "", sshPort: 22, username: db?.username ?? draft?.applicationConfig.databaseUsername ?? "", password: "", installationDirectory: "",
-      dexpPath: "", dimpPath: "", remoteDirectory: "/home/hr/backups", localDirectory: emptyPaths.backupDirectory,
+      host: savedBackup?.host ?? db?.host ?? draft?.applicationConfig.databaseHost ?? "",
+      sshPort: savedBackup?.sshPort ?? 22, username: savedBackup?.username ?? "dmdba", password: "",
+      installationDirectory: savedBackup?.installationDirectory ?? "", dexpPath: savedBackup?.dexpPath ?? "",
+      dimpPath: savedBackup?.dimpPath ?? "", remoteDirectory: savedBackup?.remoteDirectory ?? "/tmp/hr-toolkit-backups",
+      localDirectory: savedBackup?.localDirectory ?? savedPaths.backupDirectory ?? emptyPaths.backupDirectory,
     },
   };
 }
@@ -105,6 +113,7 @@ export function InitializationPage({
   const current = currentIndex >= 0 ? modules[currentIndex] : null;
   const isBinding = !view || !view.bindingVerified || currentIndex < 0;
   const isSummary = currentIndex >= modules.length;
+  const backupUnsupported = current?.key === "BACKUP" && view?.project.databaseType !== "DM";
   const candidates = detection?.databases ?? [];
   const needsCandidate = Boolean(detection && candidates.length > 1 && !view?.bindingVerified);
   const unavailable = modules.filter((item) => item.status === "FAILED" || item.status === "SKIPPED");
@@ -188,7 +197,7 @@ export function InitializationPage({
   const updateBackup = (patch: Partial<DatabaseBackupVerification>) => { setForm((previous) => ({ ...previous, backup: { ...previous.backup, ...patch } })); markDirty(); };
 
   const verify = async () => {
-    if (!current) return;
+    if (!current || backupUnsupported) return;
     const key = current.key, generation = moduleEdits.current.get(key), binding = bindingGeneration.current;
     setLoading(true); setError(null);
     const paths = ["WORKSPACE", "LOGS", "MIDDLEWARE", "FRONTEND", "INJECTION", "FILES", "WAR"].includes(current.key) ? form.paths : undefined;
@@ -211,6 +220,12 @@ export function InitializationPage({
 
   const skip = async () => {
     if (!current) return;
+    if (current.status === "FAILED" && !moduleEdits.current.has(current.key) && !backupUnsupported) {
+      setVisited((previous) => new Set(previous).add(currentIndex + 1));
+      setCurrentIndex((index) => index + 1);
+      setError(null);
+      return;
+    }
     const key = current.key, generation = moduleEdits.current.get(key), binding = bindingGeneration.current;
     setLoading(true); setError(null);
     try {
@@ -286,7 +301,7 @@ export function InitializationPage({
           {isSummary ? <SummaryPanel modules={modules} unavailable={unavailable} settingsMode={settingsMode} completion={completion} setCompletion={setCompletion} acceptUnavailable={completion.acceptUnavailable ?? false} setAcceptUnavailable={(value) => setCompletion((previous) => ({ ...previous, acceptUnavailable: value }))} onRetry={(index) => { if (!loading) { setCurrentIndex(index); setError(null); } }} /> : current && <>
             <div className="setup-title module-title"><div><div className="eyebrow">模块 {currentIndex + 1} / {modules.length}</div><h1>{current.label}</h1><p>{current.message || "验证结果会保留在当前模块，成功后不会自动跳转。"}</p></div><StatusPill status={current.status} /></div>
             <section className="module-panel">
-              <ModuleForm module={current} form={form} detection={detection} config={view?.applicationConfig} displayDatabase={displayDatabase} host={host} onPaths={updatePaths} onInterface={updateInterface} onBackup={updateBackup} onMiddleware={(value) => { setForm((previous) => ({ ...previous, middlewareType: value })); markDirty(); }} />
+              {backupUnsupported ? <div className="field-note">当前数据库类型不支持达梦备份</div> : <ModuleForm module={current} form={form} detection={detection} config={view?.applicationConfig} displayDatabase={displayDatabase} host={host} onPaths={updatePaths} onInterface={updateInterface} onBackup={updateBackup} onMiddleware={(value) => { setForm((previous) => ({ ...previous, middlewareType: value })); markDirty(); }} />}
               {current.status === "FAILED" && <div className="module-result failed" role="alert"><AlertCircle size={17} /><div><strong>验证失败</strong><span>{current.detail || current.message || "后端未通过此项检查"}</span></div></div>}
               {current.status === "PASSED" && <div className="module-result passed" role="status"><Check size={17} /><div><strong>验证成功</strong><span>{current.detail || current.message || "当前模块可用"}</span></div></div>}
             </section>
@@ -296,7 +311,7 @@ export function InitializationPage({
       </div>
       <footer className="setup-footer initialization-footer">
         {isBinding ? <span>application.yml 是唯一必填项</span> : <button className="secondary-action" type="button" onClick={() => setCurrentIndex((value) => Math.max(0, value - 1))} disabled={currentIndex <= 0 || loading}> <ChevronLeft size={16} />上一步</button>}
-        {!isBinding && !isSummary && <div className="footer-actions">{current?.status === "FAILED" ? <><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}重新验证</button><button className="primary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块，下一步</button></> : <><button className="secondary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块</button><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}开始验证</button><button className="primary-action" type="button" onClick={next} disabled={loading}>下一步<ChevronRight size={16} /></button></>}</div>}
+        {!isBinding && !isSummary && <div className="footer-actions">{current?.status === "FAILED" ? <><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading || backupUnsupported}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}重新验证</button><button className="primary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块，下一步</button></> : <><button className="secondary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块</button><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading || backupUnsupported}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}开始验证</button><button className="primary-action" type="button" onClick={next} disabled={loading}>下一步<ChevronRight size={16} /></button></>}</div>}
         {!isBinding && isSummary && <div className="footer-actions"><button className="secondary-action" type="button" onClick={() => setCurrentIndex(modules.length - 1)} disabled={loading}>返回最后模块</button><button className="primary-action" type="button" onClick={() => void complete()} disabled={loading || !allResolved}>{loading ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}{settingsMode ? "保存验证结果" : "完成初始化"}</button></div>}
       </footer>
     </section>
@@ -320,14 +335,14 @@ function StatusPill({ status }: { status: InitializationModuleStatus }) {
 }
 
 function ModuleForm({ module, form, detection, config, displayDatabase, host, onPaths, onInterface, onBackup, onMiddleware }: { module: InitializationModule; form: FormState; detection: ApplicationDetection | null; config?: InitializationView["applicationConfig"]; displayDatabase?: ApplicationDetection["databases"][number]; host: { hostname?: string; currentUser?: string } | null; onPaths: (patch: Partial<InitializationPaths>) => void; onInterface: (patch: Partial<InterfacePackageSettings>) => void; onBackup: (patch: Partial<DatabaseBackupVerification>) => void; onMiddleware: (value: FormState["middlewareType"]) => void }) {
-  const input = (label: string, value: string | number | null | undefined, onChange: (value: string) => void, extra = "") => <label className="field"><span>{label}</span><input className={extra} value={value ?? ""} onChange={(event) => onChange(event.target.value)} /></label>;
+  const input = (label: string, value: string | number | null | undefined, onChange: (value: string) => void, extra = "") => <label className="field"><span>{label}</span><input type={label.includes("密码") ? "password" : "text"} className={extra} value={value ?? ""} onChange={(event) => onChange(event.target.value)} /></label>;
   if (module.key === "DATABASE") return <ReadOnlyModule icon={<Database size={18} />} title="当前数据库配置" rows={displayDatabase ? [["类型", displayDatabase.type], ["地址", `${displayDatabase.host}:${displayDatabase.port}`], ["数据库", displayDatabase.database], ["用户", displayDatabase.username]] : config?.databaseHost ? [["类型", config.databaseType || "未知"], ["地址", `${config.databaseHost}:${config.databasePort ?? ""}`], ["数据库", config.databaseName || ""], ["用户", config.databaseUsername || ""]] : [["状态", "绑定后由后端读取"]]} />;
   if (module.key === "REDIS") return <ReadOnlyModule icon={<Waypoints size={18} />} title="Redis 连接" rows={detection?.redis ? [["地址", `${detection.redis.host}:${detection.redis.port}`], ["逻辑库", String(detection.redis.database)], ["密码", detection.redis.passwordConfigured ? "已配置" : "未配置"]] : config?.redisHost ? [["地址", `${config.redisHost}:${config.redisPort ?? ""}`], ["逻辑库", String(config.redisDatabase ?? "")], ["密码", config.redisPasswordConfigured ? "已配置" : "未配置"]] : [["状态", "未配置"]]} />;
   if (module.key === "TERMINAL") return <ReadOnlyModule icon={<Server size={18} />} title="终端环境" rows={[["主机", host?.hostname || "当前主机"], ["当前用户", host?.currentUser || "工作台启动用户"], ["验证方式", "后端终端验证"]]} />;
 if (module.key === "MIDDLEWARE") return <div className="form-grid"><ChoiceField label="中间件类型" value={form.middlewareType} choices={[["TOMCAT", "Tomcat"], ["TONGWEB", "TongWeb"], ["BES", "BES"], ["OTHER", "其他"]]} onChange={onMiddleware} />{form.middlewareType === "TOMCAT" && <>{input("Tomcat 安装目录", form.paths.tomcatHome, (value) => onPaths({ tomcatHome: value }))}<label className="field"><span>应用启动等待（秒）</span><input type="number" min={60} max={3600} value={form.paths.tomcatStartupTimeoutSeconds === undefined ? 900 : form.paths.tomcatStartupTimeoutSeconds ?? ""} onChange={(event) => onPaths({ tomcatStartupTimeoutSeconds: event.target.value === "" ? null : Number(event.target.value) })} /></label></>}</div>;
   if (module.key === "FRONTEND") return <div className="form-grid">{input("前端部署目录", form.paths.frontendDirectory, (value) => onPaths({ frontendDirectory: value }))}</div>;
   if (module.key === "WAR") return <ReadOnlyModule icon={<Folder size={18} />} title="WAR 升级前置条件" rows={[["中间件", form.middlewareType], ["Tomcat 目录", form.paths.tomcatHome || "先通过中间件模块验证"], ["状态", form.middlewareType === "TOMCAT" ? "等待中间件验证" : "当前类型不提供 Tomcat 升级"]]} />;
-  if (module.key === "INTERFACE") return <div className="form-grid"><label className="toggle-field wide"><input type="checkbox" checked={form.interfacePackage.enabled} onChange={(event) => onInterface({ enabled: event.target.checked })} /><span>启用接口包</span></label>{input("接口 JAR 路径", form.interfacePackage.jarPath, (value) => onInterface({ jarPath: value, startCommand: form.interfacePackage.startCommand || `java -jar ${value}` }))}{input("接口 application.yml", form.interfacePackage.configPath, (value) => onInterface({ configPath: value }))}{input("启动命令", form.interfacePackage.startCommand, (value) => onInterface({ startCommand: value }), "wide")}{input("端口", form.interfacePackage.port ?? "", (value) => onInterface({ port: value ? Number(value) : null }))}{input("健康检查地址", form.interfacePackage.healthUrl, (value) => onInterface({ healthUrl: value }))}</div>;
+  if (module.key === "INTERFACE") return <div className="form-grid"><label className="toggle-field wide"><input type="checkbox" checked={form.interfacePackage.enabled} onChange={(event) => onInterface({ enabled: event.target.checked })} /><span>启用接口包</span></label>{form.interfacePackage.enabled && <>{input("接口 JAR 路径", form.interfacePackage.jarPath, (value) => onInterface({ jarPath: value, startCommand: form.interfacePackage.startCommand || `java -jar ${value}` }))}{input("接口 application.yml", form.interfacePackage.configPath, (value) => onInterface({ configPath: value }))}{input("启动命令", form.interfacePackage.startCommand, (value) => onInterface({ startCommand: value }), "wide")}{input("端口", form.interfacePackage.port ?? "", (value) => onInterface({ port: value ? Number(value) : null }))}{input("健康检查地址", form.interfacePackage.healthUrl, (value) => onInterface({ healthUrl: value }))}</>}</div>;
   if (module.key === "BACKUP") return <div className="form-grid">{input("数据库服务器", form.backup.host, (value) => onBackup({ host: value }))}{input("SSH 端口", form.backup.sshPort, (value) => onBackup({ sshPort: Number(value) || 22 }))}{input("SSH 用户名", form.backup.username, (value) => onBackup({ username: value }))}{input("SSH 密码", form.backup.password, (value) => onBackup({ password: value }))}{input("DM 安装目录", form.backup.installationDirectory, (value) => onBackup({ installationDirectory: value }), "wide")}{input("远程备份目录", form.backup.remoteDirectory, (value) => onBackup({ remoteDirectory: value }))}{input("本地备份目录", form.backup.localDirectory, (value) => onBackup({ localDirectory: value }))}<div className="field-note wide">dexp / dimp 路径留空时由服务器自动解析。</div></div>;
   if (module.key === "LOGS") return <div className="form-grid">{input("应用日志目录", form.paths.applicationLogDirectory, (value) => onPaths({ applicationLogDirectory: value }))}</div>;
   if (module.key === "FILES") return <div className="form-grid">{input("文件上传目录", form.paths.uploadDirectory, (value) => onPaths({ uploadDirectory: value }))}</div>;
