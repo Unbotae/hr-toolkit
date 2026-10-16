@@ -399,10 +399,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
         private void handleRequest(ChannelHandlerContext context, FullHttpRequest request) {
             boolean keepAlive = HttpUtil.isKeepAlive(request);
-            String usagePath = new QueryStringDecoder(request.uri()).path();
-            String actor = currentSession(request).map(Session::getUsername).orElse("");
-            try (UsageRequestTracker.Binding ignored = UsageRequestTracker.begin(usageJournal,
-                    request.method().name(), belongsToBasePath(usagePath) ? stripBasePath(usagePath) : "", actor)) {
+            try (UsageRequestTracker.Binding ignored = trackUsage(request)) {
             try {
                 route(context, request, keepAlive);
             } catch (SecondaryUnlockService.UnlockDeniedException exception) {
@@ -425,6 +422,18 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 writeJson(context, HttpResponseStatus.INTERNAL_SERVER_ERROR,
                         error("INTERNAL_ERROR", "工作台处理请求失败"), keepAlive, null);
             }
+            }
+        }
+
+        private UsageRequestTracker.Binding trackUsage(FullHttpRequest request) {
+            try {
+                String path = new QueryStringDecoder(request.uri()).path();
+                String actor = currentSession(request).map(Session::getUsername).orElse("");
+                return UsageRequestTracker.begin(usageJournal, request.method().name(),
+                        belongsToBasePath(path) ? stripBasePath(path) : "", actor);
+            } catch (IllegalArgumentException ignored) {
+                // Routing retains ownership of malformed URI and cookie responses.
+                return UsageRequestTracker.activate(null);
             }
         }
 

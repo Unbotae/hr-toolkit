@@ -89,6 +89,30 @@ class UsageJournalTest {
         assertThat(lines()).hasSize(50).allSatisfy(line->assertThatCode(()->JSON.readTree(line)).doesNotThrowAnyException());
     }
 
+    @Test void rollsPastAnInterruptedLastLineWithoutDamagingTheNextCompletedEvent() throws Exception {
+        Path dir=Files.createDirectories(root.resolve("usage"));
+        Path partial=dir.resolve("usage-2026-10-16.00000.jsonl");
+        byte[] content="{\"schema\":1}\n{\"schema\":1,\"unfinished\":".getBytes(StandardCharsets.UTF_8);
+        Files.write(partial,content);
+        UsageJournal journal=new UsageJournal(dir,config,()->Instant.parse("2026-10-16T12:00:00Z"),1024,4096,30);
+        journal.accept(event("FILES","上传文件","SUCCEEDED"));
+        assertThat(Files.readAllBytes(partial)).containsExactly(content);
+        Path complete=dir.resolve("usage-2026-10-16.00001.jsonl");
+        assertThat(Files.exists(complete)).isTrue();
+        List<String> values=Files.readAllLines(complete,StandardCharsets.UTF_8);
+        assertThat(values).hasSize(1);
+        assertThat(JSON.readTree(values.get(0)).path("result").asText()).isEqualTo("SUCCEEDED");
+    }
+
+    @Test void canAppendToAnEmptyExistingSegmentWithoutNeedlessRotation() throws Exception {
+        Path dir=Files.createDirectories(root.resolve("usage"));
+        Path empty=Files.createFile(dir.resolve("usage-2026-10-16.00000.jsonl"));
+        new UsageJournal(dir,config,()->Instant.parse("2026-10-16T12:00:00Z"),1024,4096,30)
+                .accept(event("FILES","上传文件","SUCCEEDED"));
+        assertThat(Files.readAllLines(empty,StandardCharsets.UTF_8)).hasSize(1);
+        assertThat(Files.exists(dir.resolve("usage-2026-10-16.00001.jsonl"))).isFalse();
+    }
+
     @Test void brokenUsageDestinationCannotChangeBusinessResult() throws Exception {
         Files.write(root.resolve("usage"),new byte[]{1});
         UsageJournal journal=new UsageJournal(root.resolve("usage"),config);

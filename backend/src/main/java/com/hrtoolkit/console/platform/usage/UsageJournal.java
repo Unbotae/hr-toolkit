@@ -119,7 +119,9 @@ public final class UsageJournal implements Consumer<ExecutionRecord> {
         for (Path path : files) if (path.getFileName().toString().startsWith("usage-" + day + ".")) {
             active = path; index = Integer.parseInt(path.getFileName().toString().substring(17, 22));
         }
-        if (active != null && Files.size(active) + line.length > fileLimit) { active = null; index++; }
+        if (active != null && (Files.size(active) + line.length > fileLimit || hasIncompleteLastLine(active))) {
+            active = null; index++;
+        }
         if (index > 99999) throw new IOException("Usage segment index exhausted");
         if (active == null) {
             active = directory.resolve(String.format(Locale.ROOT, "usage-%s.%05d.jsonl", day, index));
@@ -130,6 +132,15 @@ public final class UsageJournal implements Consumer<ExecutionRecord> {
         try (SeekableByteChannel channel = Files.newByteChannel(active, StandardOpenOption.WRITE,
                 StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)) {
             ByteBuffer buffer = ByteBuffer.wrap(line); while (buffer.hasRemaining()) channel.write(buffer);
+        }
+    }
+
+    private boolean hasIncompleteLastLine(Path file) throws IOException {
+        try (SeekableByteChannel channel = Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            if (channel.size() == 0) return false;
+            channel.position(channel.size() - 1);
+            ByteBuffer last = ByteBuffer.allocate(1);
+            return channel.read(last) != 1 || last.get(0) != (byte) '\n';
         }
     }
 

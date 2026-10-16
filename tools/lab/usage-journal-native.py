@@ -109,7 +109,7 @@ def main():
     def events():
         values=[]
         for file in sorted((run/'logs/usage').glob('*.jsonl')):
-            values.extend(json.loads(line) for line in file.read_text(encoding='utf-8').splitlines())
+            values.extend(json.loads(line) for line in file.read_bytes().splitlines(keepends=True) if line.endswith(b'\n'))
         return values
 
     def await_events(count):
@@ -130,6 +130,9 @@ def main():
             request('GET','/api/logs/sources')
         assert not events()
         checks.append('navigation/polling/auth do not generate usage events')
+        request('GET','/api/files/%GG',expected=400)
+        assert not events()
+        checks.append('malformed URI still returns a normal 400 response without usage side effects')
         payload=('本机真实上传\n'+private_value).encode('utf-8')
         upload=request('POST','/api/files/upload/init', {'directory':str(uploads),'name':'acceptance.txt','size':len(payload),'overwrite':False},risk=True)
         for offset in range(0,len(payload),9):
@@ -178,13 +181,23 @@ def main():
         checks.append('actual client disconnect interrupts large download instead of recording success')
         before=events()
         process.terminate();process.wait(timeout=20)
+        partial=sorted((run/'logs/usage').glob('*.jsonl'))[-1]
+        interrupted_content=partial.read_bytes()+b'{"schema":1,"unfinished":'
+        partial.write_bytes(interrupted_content)
         launch();login()
         assert events()==before
         checks.append('actual JAR restart preserves events without replaying old execution records')
+        request('POST','/api/files/rename',{'path':str(uploads/'acceptance.txt'),'newName':'after-restart.txt'},risk=True)
+        resumed=await_events(7)
+        assert len(resumed)==7 and resumed[-1]['result']=='SUCCEEDED'
+        assert partial.read_bytes()==interrupted_content
+        assert len(list((run/'logs/usage').glob('*.jsonl')))==2
+        before=resumed
+        checks.append('restart after an interrupted last line keeps old bytes and writes a valid new segment')
         usage_dir=run/'logs/usage'
         saved=run/'logs/usage.saved'
         usage_dir.rename(saved);usage_dir.write_text('blocked journal path',encoding='ascii')
-        request('POST','/api/files/rename',{'path':str(uploads/'acceptance.txt'),'newName':'renamed.txt'},risk=True)
+        request('POST','/api/files/rename',{'path':str(uploads/'after-restart.txt'),'newName':'renamed.txt'},risk=True)
         assert (uploads/'renamed.txt').read_bytes()==payload
         for _ in range(100):
             if 'Usage journal write failed' in output.read_text(encoding='utf-8',errors='replace'):break

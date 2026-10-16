@@ -69,8 +69,9 @@ public final class UsageRequestTracker {
                         : businessResult != null ? businessResult : descriptor.successResult;
                 String error = !done.isSuccess() ? "TRANSFER_INTERRUPTED" : status >= 400 ? "HTTP_" + status
                         : "FAILED".equals(result) ? "VALIDATION" : null;
+                String target = file != null ? file : descriptor.moduleKey != null ? descriptor.moduleKey : descriptor.feature;
                 journal.outcome(actor, descriptor.feature, descriptor.action,
-                        file == null ? descriptor.feature : file, result, error,
+                        target, result, error,
                         (System.nanoTime() - started) / 1_000_000L, relatedRecordId,
                         descriptor.download && status < 400 && done.isSuccess()
                                 ? Collections.singletonMap("sizeBytes", Math.max(0L, size)) : Collections.emptyMap());
@@ -108,6 +109,7 @@ public final class UsageRequestTracker {
             String name = path.substring("/api/database/terminal/".length());
             if ("export".equals(name)) return download("数据库终端", "导出完整Excel");
             if ("execute".equals(name)) return action("数据库终端", "执行 SQL", false);
+            if ("cancel".equals(name)) return action("数据库终端", "请求停止 SQL", true);
             if ("commit".equals(name)) return action("数据库终端", "提交事务", true);
             if ("rollback".equals(name)) return action("数据库终端", "回滚事务", true);
             if ("transaction".equals(name)) return action("数据库终端", "切换事务模式", true);

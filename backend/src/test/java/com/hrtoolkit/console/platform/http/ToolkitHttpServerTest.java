@@ -101,6 +101,17 @@ class ToolkitHttpServerTest {
     Path temporaryDirectory;
 
     @Test
+    void usageTrackingKeepsMalformedUriValidationInsideExistingErrorHandling() throws Exception {
+        try(Socket socket=new Socket("127.0.0.1",new URL(origin).getPort())){
+            socket.setSoTimeout(3000);
+            socket.getOutputStream().write(("GET /hr-toolkit/api/files/%GG HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            assertThat(readAll(socket.getInputStream())).startsWith("HTTP/1.1 400").contains("VALIDATION_ERROR");
+        }
+        assertThat(usageEvents()).isEmpty();
+    }
+
+    @Test
     void usageDoesNotConfuseSuccessfulHttpResponseWithFailedModuleVerification() throws Exception {
         config.setInitializationState("DRAFT");config.getInitialization().setBindingVerified(true);
         Response login=request("POST","/api/auth/login","{\"username\":\"admin\",\"password\":\"secret\"}",null,null);
@@ -596,6 +607,14 @@ class ToolkitHttpServerTest {
             assertThat(disconnected.canceled).isFalse();
             assertThat(terminalRequest(auth, "/cancel", "{}").status).isEqualTo(200);
         } finally { disconnected.release.countDown(); }
+        List<Map<String,Object>> cancellations=Collections.emptyList();
+        for(int i=0;i<100;i++){
+            cancellations=usageEvents().stream().filter(e->"请求停止 SQL".equals(e.get("action")))
+                    .collect(java.util.stream.Collectors.toList());
+            if(cancellations.size()>=2)break;
+            Thread.sleep(10);
+        }
+        assertThat(cancellations).hasSize(2).allSatisfy(e->assertThat(e.get("result")).isEqualTo("SUCCEEDED"));
     }
 
     @Test

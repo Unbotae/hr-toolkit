@@ -86,7 +86,19 @@ class UsageRequestTrackerTest {
         assertThat(json.readTree(values.get(0)).path("result").asText()).isEqualTo("SUCCEEDED");
         assertThat(json.readTree(values.get(1)).path("result").asText()).isEqualTo("FAILED");
         assertThat(json.readTree(values.get(2)).path("result").asText()).isEqualTo("SKIPPED");
+        assertThat(json.readTree(values.get(2)).path("target").asText()).isEqualTo("WAR");
         assertThat(values.get(2)).doesNotContain("VALIDATION","操作失败");
+    }
+
+    @Test void recordsSqlCancellationRequestAndItsRejectionWithoutCallingTheSqlCanceled() throws Exception {
+        try(UsageRequestTracker.Binding ignored=UsageRequestTracker.begin(journal(),"POST","/api/database/terminal/cancel","admin")){completed(200);}
+        try(UsageRequestTracker.Binding ignored=UsageRequestTracker.begin(journal(),"POST","/api/database/terminal/cancel","admin")){completed(403);}
+        List<String> values=lines();
+        assertThat(values).hasSize(2);
+        ObjectMapper json=new ObjectMapper();
+        assertThat(json.readTree(values.get(0)).path("action").asText()).isEqualTo("请求停止 SQL");
+        assertThat(json.readTree(values.get(0)).path("result").asText()).isEqualTo("SUCCEEDED");
+        assertThat(json.readTree(values.get(1)).path("result").asText()).isEqualTo("REJECTED");
     }
 
     private void completed(int status){
