@@ -19,10 +19,17 @@ import java.util.UUID;
 
 public final class ExecutionRecordService {
     private final JsonExecutionRecordRepository repository;
+    private final java.util.function.Consumer<ExecutionRecord> outcomeObserver;
     private final List<ExecutionRecord> records = new ArrayList<ExecutionRecord>();
 
     public ExecutionRecordService(JsonExecutionRecordRepository repository) {
+        this(repository, record -> { });
+    }
+
+    public ExecutionRecordService(JsonExecutionRecordRepository repository,
+                                  java.util.function.Consumer<ExecutionRecord> outcomeObserver) {
         this.repository = repository;
+        this.outcomeObserver = outcomeObserver;
         try { records.addAll(repository.load()); }
         catch (IOException exception) { throw new IllegalStateException("执行记录读取失败", exception); }
         sortRecords();
@@ -51,6 +58,11 @@ public final class ExecutionRecordService {
         try { repository.append(record, log); }
         catch (IOException exception) { throw new IllegalStateException("执行记录保存失败", exception); }
         records.add(record); sortRecords();
+        try { outcomeObserver.accept(record); }
+        catch (RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(ExecutionRecordService.class)
+                    .warn("Usage observer failed; execution record and result retained ({})", failure.getClass().getSimpleName());
+        }
         return record;
     }
 

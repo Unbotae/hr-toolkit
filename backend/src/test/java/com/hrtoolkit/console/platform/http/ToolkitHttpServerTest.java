@@ -37,6 +37,7 @@ import com.hrtoolkit.console.platform.settings.PlatformSettingsService;
 import com.hrtoolkit.console.features.packages.InterfacePackageRuntime;
 import com.hrtoolkit.console.features.packages.PackageUpgradeService;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
+import com.hrtoolkit.console.platform.usage.UsageJournal;
 import com.hrtoolkit.console.features.records.JsonExecutionRecordRepository;
 import com.hrtoolkit.console.features.terminal.TerminalProcess;
 import com.hrtoolkit.console.features.terminal.TerminalService;
@@ -98,6 +99,70 @@ class ToolkitHttpServerTest {
     private boolean includeConfigurationDrift;
     @TempDir
     Path temporaryDirectory;
+
+    @Test
+    void usageDoesNotConfuseSuccessfulHttpResponseWithFailedModuleVerification() throws Exception {
+        config.setInitializationState("DRAFT");config.getInitialization().setBindingVerified(true);
+        Response login=request("POST","/api/auth/login","{\"username\":\"admin\",\"password\":\"secret\"}",null,null);
+        String csrf=(String)login.json().get("csrfToken");
+        Response verified=request("POST","/api/init/modules/MIDDLEWARE/verify",
+                "{\"paths\":{\"tomcatHome\":\"/missing-usage-fixture\"}}",login.cookie(),csrf);
+        assertThat(verified.status).isEqualTo(200);
+        assertThat(config.getInitialization().getModules().get("MIDDLEWARE").getStatus()).isEqualTo("FAILED");
+        for(int i=0;i<100&&usageEvents().isEmpty();i++)Thread.sleep(10);
+        assertThat(usageEvents()).hasSize(1);
+        assertThat(usageEvents().get(0).get("result")).isEqualTo("FAILED");
+    }
+
+    @Test
+    void journalsActualSqlOutcomesOnceAcrossAsyncWorkersWithoutSqlOrResultContents() throws Exception {
+        String[] auth = terminalAuth();
+        assertThat(terminalRequest(auth, "/execute", "{\"sql\":\"SELECT 'private-profile-value' FROM HR_TOOLKIT_TEST\",\"pageSize\":50}").status).isEqualTo(200);
+        assertThat(terminalRequest(auth, "/execute", "{\"sql\":\"FAIL_RUNTIME\",\"pageSize\":50}").status).isEqualTo(200);
+        for (int i=0;i<3;i++) requestWithUnlockToken("GET", "/api/database/terminal", null, auth[0],auth[1],auth[2]);
+        String text = usageText();
+        assertThat(text).doesNotContain("SELECT", "private-profile-value", "fixture-runtime-secret", "db-secret-value", "secondary-secret");
+        List<Map<String,Object>> events = usageEvents();
+        List<Map<String,Object>> sql = events.stream().filter(e -> "执行 SQL".equals(e.get("action")))
+                .collect(java.util.stream.Collectors.toList());
+        assertThat(sql).hasSize(2);
+        assertThat(sql).extracting(e -> e.get("result")).containsExactly("SUCCEEDED", "FAILED");
+        assertThat(sql).allSatisfy(e -> assertThat(e.get("recordId")).isNotNull());
+    }
+
+    @Test
+    void journalsCompletedLogSearchButNotPollingOrPrivateSearchTerms() throws Exception {
+        Response login=request("POST","/api/auth/login","{\"username\":\"admin\",\"password\":\"secret\"}",null,null);
+        String csrf=(String)login.json().get("csrfToken");
+        Path log=temporaryDirectory.resolve("application-logs/error/longshine.error.2026-10-15.0.log");
+        Files.write(log,"private-search-name\n".getBytes(StandardCharsets.UTF_8));
+        Response started=request("POST","/api/logs/search","{\"type\":\"error\",\"dateFrom\":\"2026-10-15\",\"dateTo\":\"2026-10-16\",\"keyword\":\"private-search-name\"}",login.cookie(),csrf);
+        assertThat(started.status).isEqualTo(200);
+        String id=JSON.readTree(started.body).path("id").asText();
+        for(int i=0;i<80;i++){
+            request("GET","/api/logs/search/"+id,null,login.cookie(),null);
+            if(usageText().contains("检索日志"))break;
+            Thread.sleep(20);
+        }
+        for(int i=0;i<3;i++)request("GET","/api/logs/search/"+id,null,login.cookie(),null);
+        assertThat(usageEvents()).hasSize(1);
+        assertThat(usageText()).contains("SUCCEEDED","matchedCount").doesNotContain("private-search-name");
+    }
+
+    private String usageText() throws Exception {
+        Path dir=temporaryDirectory.resolve("usage");if(!Files.isDirectory(dir))return "";
+        StringBuilder text=new StringBuilder();
+        try(java.util.stream.Stream<Path> files=Files.list(dir)){
+            for(Path file:files.sorted().collect(java.util.stream.Collectors.toList()))
+                if(file.toString().endsWith(".jsonl"))text.append(new String(Files.readAllBytes(file),StandardCharsets.UTF_8));
+        }
+        return text.toString();
+    }
+    private List<Map<String,Object>> usageEvents() throws Exception {
+        List<Map<String,Object>> events=new java.util.ArrayList<Map<String,Object>>();
+        for(String line:usageText().split("\n"))if(!line.isEmpty())events.add(JSON.readValue(line,new TypeReference<Map<String,Object>>(){}));
+        return events;
+    }
 
     @Test
     void usesDistinctCookiesForIndependentConsoleInstallations() throws Exception {
@@ -292,9 +357,10 @@ class ToolkitHttpServerTest {
         if (configurationDrift != null) {
             capabilities = new CapabilityService(config, temporaryDirectory.resolve("hr-toolkit.yml"), configurationDrift);
         }
-        LogCenterService logs = new LogCenterService(config);
+        UsageJournal usage = new UsageJournal(temporaryDirectory.resolve("usage"), config);
+        LogCenterService logs = new LogCenterService(config, usage);
         ExecutionRecordService records = new ExecutionRecordService(
-                new JsonExecutionRecordRepository(workDirectory.resolve("records")));
+                new JsonExecutionRecordRepository(workDirectory.resolve("records")), usage);
         PlatformSettingsService platformSettings = new PlatformSettingsService(config, configStore, notifications,
                 records, () -> Instant.parse("2026-09-26T10:00:00Z"));
         MiddlewareControlService middleware = new MiddlewareControlService(config, new MiddlewareRuntime() {
@@ -373,6 +439,7 @@ class ToolkitHttpServerTest {
                 capabilities, metrics, hostEnvironment, components, notifications, logs, logCleanup, records,
                 middleware, files, terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade,
                 platformSettings, configurationDrift, 1, 1);
+        server.setUsageJournal(usage);
         int port = server.start();
         origin = "http://127.0.0.1:" + port + "/hr-toolkit";
     }

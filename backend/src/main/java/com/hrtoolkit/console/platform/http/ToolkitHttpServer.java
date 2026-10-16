@@ -28,6 +28,8 @@ import com.hrtoolkit.console.features.packages.PackageUpgradeService;
 import com.hrtoolkit.console.features.records.ExecutionRecordFilter;
 import com.hrtoolkit.console.features.records.ExecutionRecordInput;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
+import com.hrtoolkit.console.platform.usage.UsageJournal;
+import com.hrtoolkit.console.platform.usage.UsageRequestTracker;
 import com.hrtoolkit.console.features.records.ExecutionStep;
 import com.hrtoolkit.console.platform.auth.Session;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
@@ -117,6 +119,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final String host;
     private final int port;
     private final String basePath;
+    private UsageJournal usageJournal = UsageJournal.disabled();
     private final ToolkitConfig config;
     private final SessionService sessions;
     private final SecondaryUnlockService unlocks;
@@ -348,6 +351,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (cleanup.isAlive()) LOG.warn("Database terminal cleanup is still waiting for an in-flight JDBC operation");
     }
 
+    public void setUsageJournal(UsageJournal journal) { this.usageJournal = journal == null ? UsageJournal.disabled() : journal; }
+
     private final class RequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
         private final Queue<FullHttpRequest> pending = new ArrayDeque<FullHttpRequest>();
         private boolean sqlInFlight;
@@ -394,6 +399,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
         private void handleRequest(ChannelHandlerContext context, FullHttpRequest request) {
             boolean keepAlive = HttpUtil.isKeepAlive(request);
+            String usagePath = new QueryStringDecoder(request.uri()).path();
+            String actor = currentSession(request).map(Session::getUsername).orElse("");
+            try (UsageRequestTracker.Binding ignored = UsageRequestTracker.begin(usageJournal,
+                    request.method().name(), belongsToBasePath(usagePath) ? stripBasePath(usagePath) : "", actor)) {
             try {
                 route(context, request, keepAlive);
             } catch (SecondaryUnlockService.UnlockDeniedException exception) {
@@ -415,6 +424,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             } catch (Exception exception) {
                 writeJson(context, HttpResponseStatus.INTERNAL_SERVER_ERROR,
                         error("INTERNAL_ERROR", "工作台处理请求失败"), keepAlive, null);
+            }
             }
         }
 
@@ -462,6 +472,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     private final class SqlExecution implements Runnable {
+        private final UsageRequestTracker.Scope usageScope;
         private final RequestHandler handler;
         private final ChannelHandlerContext context;
         private final String key, sessionId, windowId, unlockToken, sql;
@@ -473,10 +484,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
             this.handler = handler; this.context = context; this.sessionId = sessionId; this.windowId = windowId;
             this.key = sessionId + ':' + windowId; this.unlockToken = unlockToken; this.sql = sql;
             this.pageSize = pageSize; this.keepAlive = keepAlive;
+            this.usageScope = UsageRequestTracker.current();
         }
 
         @Override public void run() {
             Object result = null; Throwable failure = null;
+            try (UsageRequestTracker.Binding ignored = UsageRequestTracker.activate(usageScope)) {
             try {
                 if (closing.get()) throw new RejectedExecutionException("Server closing");
                 Session session = sessions.find(sessionId).orElse(null);
@@ -484,8 +497,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 result = databaseTerminal.execute(sessionId, windowId, sql, pageSize, session.getUsername());
             } catch (Throwable exception) { failure = exception; }
             finally { sqlExecutions.remove(key, this); }
+            }
             final Object response = result; final Throwable error = failure;
-            try { context.executor().execute(() -> handler.completeSql(context, keepAlive, response, error)); }
+            try { context.executor().execute(() -> {
+                try (UsageRequestTracker.Binding ignored = UsageRequestTracker.activate(usageScope)) {
+                    handler.completeSql(context, keepAlive, response, error);
+                }
+            }); }
             catch (RejectedExecutionException ignored) { /* No response ByteBuf exists when the channel executor is gone. */ }
         }
     }
@@ -1133,10 +1151,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/logs/search".equals(path)) {
-            if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
+            Optional<Session> searchSession = requireMutationSession(context, request, keepAlive);
+            if (!searchSession.isPresent()) return;
             LogSearchRequest body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     LogSearchRequest.class);
-            writeJson(context, HttpResponseStatus.OK, logs.startSearch(body), keepAlive, null);
+            writeJson(context, HttpResponseStatus.OK, logs.startSearch(body, searchSession.get().getUsername()), keepAlive, null);
             return;
         }
         if (path.startsWith("/api/logs/search/")) {
@@ -1779,6 +1798,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
     private static void writeJson(ChannelHandlerContext context, HttpResponseStatus status, Object body,
                                   boolean keepAlive, String setCookie) {
+        UsageRequestTracker.responseBody(body);
         try {
             byte[] bytes = JSON.writeValueAsBytes(body);
             ByteBuf content = Unpooled.wrappedBuffer(bytes);
@@ -1834,7 +1854,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             addSecurityHeaders(response);
             if (keepAlive) response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
             context.write(response);
-            context.write(new io.netty.channel.DefaultFileRegion(input.getChannel(), 0, length));
+            ChannelFuture transferred = context.write(new io.netty.channel.DefaultFileRegion(input.getChannel(), 0, length));
+            UsageRequestTracker.fileResponse(transferred, 200, file.getFileName().toString(), length);
             ChannelFuture completion = context.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
             completion.addListener(future -> {
                 input.close();
@@ -1861,12 +1882,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (setCookie != null) {
             response.headers().set(HttpHeaderNames.SET_COOKIE, setCookie);
         }
-        if (keepAlive) {
-            response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
-            context.writeAndFlush(response);
-        } else {
-            context.writeAndFlush(response).addListener(io.netty.channel.ChannelFutureListener.CLOSE);
-        }
+        if (keepAlive) response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
+        int bytes = response.content().readableBytes();
+        ChannelFuture sent = context.writeAndFlush(response);
+        UsageRequestTracker.response(sent, response.status().code(), bytes);
+        if (!keepAlive) sent.addListener(io.netty.channel.ChannelFutureListener.CLOSE);
     }
 
     private static void addSecurityHeaders(HttpResponse response) {

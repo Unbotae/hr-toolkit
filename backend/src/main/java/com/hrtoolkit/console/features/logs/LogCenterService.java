@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.features.logs;
 
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.usage.UsageJournal;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -41,6 +42,7 @@ public final class LogCenterService implements AutoCloseable {
             "^(\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:[.,]\\d{3})?)");
     private static final int MAX_SEARCH_RESULTS = 500;
     private final ToolkitConfig config;
+    private final UsageJournal usage;
     private final Map<String, LogSearchJob> searchJobs = new ConcurrentHashMap<String, LogSearchJob>();
     private final ExecutorService searchExecutor = Executors.newFixedThreadPool(2, new ThreadFactory() {
         private int sequence;
@@ -52,7 +54,12 @@ public final class LogCenterService implements AutoCloseable {
     });
 
     public LogCenterService(ToolkitConfig config) {
+        this(config, UsageJournal.disabled());
+    }
+
+    public LogCenterService(ToolkitConfig config, UsageJournal usage) {
         this.config = config;
+        this.usage = usage;
     }
 
     public List<LogSource> sources() {
@@ -294,10 +301,14 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     public LogSearchView startSearch(LogSearchRequest request) {
+        return startSearch(request, "");
+    }
+
+    public LogSearchView startSearch(LogSearchRequest request, String actor) {
         validateSearchRequest(request);
         List<HistoryLogFile> candidates = searchCandidates(request);
         String id = UUID.randomUUID().toString();
-        LogSearchJob job = new LogSearchJob(id, candidates.size());
+        LogSearchJob job = new LogSearchJob(id, candidates.size(), actor, request.getType());
         searchJobs.put(id, job);
         trimSearchJobs();
         searchExecutor.submit(() -> runSearch(job, request, candidates));
@@ -331,7 +342,21 @@ public final class LogCenterService implements AutoCloseable {
             job.finish(job.cancelled ? "STOPPED" : "COMPLETED", null);
         } catch (Exception exception) {
             job.finish("FAILED", safeMessage(exception));
+        } finally {
+            finishUsage(job);
         }
+    }
+
+    private void finishUsage(LogSearchJob job) {
+        if (!job.usageWritten.compareAndSet(false, true)) return;
+        Map<String, Long> counts = new java.util.LinkedHashMap<String, Long>();
+        counts.put("matchedCount", (long) job.view().getMatches().size());
+        counts.put("scannedFiles", (long) job.scannedFiles);
+        String result = job.interrupted ? "INTERRUPTED" : "COMPLETED".equals(job.state) ? "SUCCEEDED" :
+                "STOPPED".equals(job.state) ? "CANCELED" : "FAILED";
+        usage.outcome(job.actor, "日志中心", "检索日志", job.type, result,
+                "FAILED".equals(result) ? "LOG_SEARCH" : null,
+                System.currentTimeMillis() - job.startedAt, null, counts);
     }
 
     private void scanSearchFile(LogSearchJob job, LogSearchRequest request, HistoryLogFile candidate)
@@ -592,12 +617,20 @@ public final class LogCenterService implements AutoCloseable {
 
     @Override
     public void close() {
-        for (LogSearchJob job : searchJobs.values()) job.stop();
+        for (LogSearchJob job : searchJobs.values()) if (job.finishedAt == null) {
+            job.interrupted = true; job.stop();
+        }
         searchExecutor.shutdownNow();
+        for (LogSearchJob job : searchJobs.values()) if (job.finishedAt == null) {
+            job.finish("STOPPED", null); finishUsage(job);
+        }
     }
 
     private static final class LogSearchJob {
         private final String id;
+        private final String actor, type;
+        private final java.util.concurrent.atomic.AtomicBoolean usageWritten = new java.util.concurrent.atomic.AtomicBoolean();
+        private volatile boolean interrupted;
         private final int totalFiles;
         private final long startedAt = System.currentTimeMillis();
         private final List<LogSearchHit> matches = new ArrayList<LogSearchHit>();
@@ -608,9 +641,10 @@ public final class LogCenterService implements AutoCloseable {
         private volatile String error;
         private volatile Long finishedAt;
 
-        private LogSearchJob(String id, int totalFiles) {
+        private LogSearchJob(String id, int totalFiles, String actor, String type) {
             this.id = id;
             this.totalFiles = totalFiles;
+            this.actor = actor; this.type = type;
         }
 
         private synchronized void add(LogSearchHit hit) {

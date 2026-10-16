@@ -301,6 +301,10 @@ public final class DatabaseTerminalService implements AutoCloseable {
     private void record(Workspace workspace, DatabaseTerminalView.QueryResult result, String source, String executor, Instant startedAt) {
         Map<String, String> parameters = new LinkedHashMap<String, String>(); parameters.put("sql", source);
         parameters.put("autoCommit", String.valueOf(workspace.autoCommit));
+        parameters.put("previewRows", String.valueOf(result.getRows().size()));
+        parameters.put("updateCount", String.valueOf(result.getUpdateCount()));
+        parameters.put("statementCount", String.valueOf(result.getStatementCount()));
+        parameters.put("errorCode", String.valueOf(result.getErrorCode()));
         Map<String, String> target = new LinkedHashMap<String, String>(); target.put("mode", workspace.schema);
         ToolkitConfig.Database database = config.getInitialization().getDatabase(); target.put("host", text(database.getHost()));
         target.put("port", String.valueOf(database.getPort())); target.put("database", text(database.getDatabase()));

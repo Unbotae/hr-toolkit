@@ -43,6 +43,7 @@ import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
 import com.hrtoolkit.console.platform.settings.PlatformSettingsService;
 import com.hrtoolkit.console.platform.http.ToolkitHttpServer;
+import com.hrtoolkit.console.platform.usage.UsageJournal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -86,8 +87,10 @@ public final class HrToolkitApplication {
         NotificationService notifications = new NotificationService(
                 new JsonNotificationRepository(options.getWorkDir().resolve("notifications").resolve("events.json")),
                 ResourceAlertThresholds.defaults(), java.time.Instant::now);
+        UsageJournal usageJournal = new UsageJournal(Paths.get(System.getProperty("HR_TOOLKIT_LOG_DIR",
+                options.getConfigPath().toAbsolutePath().getParent().resolve("logs").toString())).resolve("usage"), config);
         ExecutionRecordService records = new ExecutionRecordService(
-                new JsonExecutionRecordRepository(options.getWorkDir().resolve("records")));
+                new JsonExecutionRecordRepository(options.getWorkDir().resolve("records")), usageJournal);
         PlatformSettingsService platformSettings = new PlatformSettingsService(
                 config, configStore, notifications, records, java.time.Instant::now);
         ConfigurationDriftService configurationDrift = new ConfigurationDriftService(
@@ -99,7 +102,7 @@ public final class HrToolkitApplication {
                 new LinuxResourceCollector(), new MetricHistoryRepository(options.getWorkDir().resolve("metrics")),
                 new LogUsageHistoryRepository(options.getWorkDir().resolve("metrics").resolve("logs")),
                 hostProbe, config, java.time.Instant::now, notifications);
-        LogCenterService logs = new LogCenterService(config);
+        LogCenterService logs = new LogCenterService(config, usageJournal);
         LogCleanupService logCleanup = new LogCleanupService(
                 config, configStore, options.getWorkDir(), java.time.Instant::now, notifications, records,
                 scope -> capabilities.decision("tomcat".equals(scope)
@@ -152,6 +155,7 @@ public final class HrToolkitApplication {
                 hostProbe, initialization, capabilities, metrics, hostEnvironment, components, notifications,
                 logs, logCleanup, records, middleware, files, terminal, databaseUpgrade, databaseTerminal,
                 databaseBackup, packageUpgrade, platformSettings, configurationDrift);
+        server.setUsageJournal(usageJournal);
         Runtime.getRuntime().addShutdownHook(new Thread(server::close, "hr-toolkit-shutdown"));
         int boundPort = server.start();
         LOG.info("HR Toolkit Console started at http://{}:{}{}", options.getHost(), boundPort,

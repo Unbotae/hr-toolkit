@@ -13,6 +13,10 @@
 7. [开发计划](07-development-plan.md)
 8. [待验证事项](08-open-decisions-and-technical-spikes.md)
 
+## 后台运行说明
+
+- [本地使用日志：范围、字段、保留与人工收集](architecture/local-usage-journal.md)
+
 ## 设计文件
 
 - [产品级设计约束](../DESIGN.md)
