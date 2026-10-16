@@ -62,4 +62,4 @@
 - 本地测试脚本早期出现UUID格式、异步完成等待及新下载请求遗漏CSRF头三类夹具问题；已分别修正后复跑。缺少CSRF的403为正确权限拒绝，不作为产品漏洞。
 - 上一版交付包`releases/hr-toolkit-console-v2-20261016-020505.zip`原样保留，SHA256仍为`0560f58104e36a7446190688a37a9557347d60e3de3635ec8c0a2061cabef828`。用户插入的客户安装请求已另附`客户部署说明-20261016-020505.md`，没有把开发中JAR冒充上一版。
 
-GitHub同步结果以唯一项目进度主文档及本轮实际push/readback为准；本文件不另建待办状态。
+代码本地提交`8abb0d7`。本轮实际非交互push仍返回`unable to get password from user`，未同步GitHub；readback也须有认证，不把缓存origin/main当作已核实远端。后续状态以唯一项目进度主文档为准。
