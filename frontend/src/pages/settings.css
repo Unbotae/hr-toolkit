@@ -19,11 +19,6 @@
 .settings-content { min-width: 0; display: flex; flex-direction: column; }
 .settings-content > .settings-message { flex: 0 0 auto; }
 .settings-content > .settings-panel { flex: 1 1 auto; }
-.settings-content > .initialization-page--embedded { display: block; min-width: 0; min-height: 0; height: max(560px, calc(100vh - 160px)); }
-.initialization-page--embedded .setup-content { height: 100%; grid-template-rows: 52px minmax(0, 1fr) 64px; }
-.initialization-page--embedded .initialization-main { width: calc(100% - 32px); padding: 16px 0; }
-.initialization-page--embedded .module-bar { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
-.initialization-page--embedded .setup-header, .initialization-page--embedded .setup-footer { padding: 0 16px; }
 .settings-path { max-width: min(620px, 60vw); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
 .settings-state.is-warn { color: #a65f00; background: #fff5db; }
 .config-drift-list { padding: 4px 20px 0; }

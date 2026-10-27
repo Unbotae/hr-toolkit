@@ -12,7 +12,7 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 const moduleKeys = ["WORKSPACE", "DATABASE", "REDIS", "LOGS", "MIDDLEWARE", "FRONTEND", "WAR", "INTERFACE", "INJECTION", "FILES", "TERMINAL", "BACKUP"] as const;
-const labels = ["工作目录", "数据库", "Redis", "应用日志", "中间件", "前端升级", "WAR升级", "接口升级", "WAR注入", "文件传输", "终端", "数据库备份"];
+const labels = ["工作台内部目录", "数据库", "Redis", "应用日志", "中间件", "前端包", "后端WAR包", "接口包", "配置文件注入WAR包", "文件传输", "终端", "数据库备份"];
 
 function view(overrides: Partial<{ bindingVerified: boolean; statuses: Record<string, string> }> = {}) {
   return {
@@ -72,23 +72,23 @@ describe("InitializationPage", () => {
     render(<InitializationPage csrfToken="csrf" mode={mode}
       {...(mode === "settings" ? { initialView: { ...saved, state: "READY" } } : {})} />);
     await screen.findByLabelText("文件上传目录");
-    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^8 接口包/ }));
     else for (let index = 0; index < 7; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByLabelText("启用接口包")).toBeChecked();
-    for (const [label, value] of [["接口 JAR 路径", saved.interfacePackage.jarPath],
-      ["接口 application.yml", saved.interfacePackage.configPath], ["启动命令", saved.interfacePackage.startCommand],
+    for (const [label, value] of [["接口JAR路径", saved.interfacePackage.jarPath],
+      ["接口配置文件application.yml路径", saved.interfacePackage.configPath], ["启动命令", saved.interfacePackage.startCommand],
       ["端口", String(saved.interfacePackage.port)], ["健康检查地址", saved.interfacePackage.healthUrl]])
-      expect(screen.getByLabelText(label)).toHaveValue(value);
+      expect(screen.getByLabelText(label)).toHaveValue(label === "端口" ? Number(value) : value);
     await user.click(screen.getByRole("button", { name: "开始验证" }));
     expect(verify).toHaveBeenLastCalledWith("INTERFACE", { interfacePackage: { ...saved.interfacePackage, enabled: true } },
       "csrf", mode === "settings", "", "");
-    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
     else for (let index = 0; index < 4; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
-    for (const [label, value] of [["数据库服务器", saved.backup.host], ["SSH 端口", String(saved.backup.sshPort)],
-      ["SSH 用户名", saved.backup.username], ["DM 安装目录", saved.backup.installationDirectory],
-      ["远程备份目录", saved.backup.remoteDirectory], ["本地备份目录", saved.backup.localDirectory]])
-      expect(screen.getByLabelText(label)).toHaveValue(value);
-    expect(screen.getByLabelText("SSH 密码")).toHaveValue("");
+    for (const [label, value] of [["数据库服务器地址", saved.backup.host], ["数据库服务器SSH端口", String(saved.backup.sshPort)],
+      ["数据库服务器系统用户名", saved.backup.username], ["数据库服务器DM安装目录", saved.backup.installationDirectory],
+      ["数据库服务器备份暂存目录", saved.backup.remoteDirectory], ["工具箱服务器数据库备份保存目录", saved.backup.localDirectory]])
+      expect(screen.getByLabelText(label)).toHaveValue(label === "数据库服务器SSH端口" ? Number(value) : value);
+    expect(screen.getByLabelText("数据库服务器系统用户密码")).toHaveValue("");
     await user.click(screen.getByRole("button", { name: "开始验证" }));
     expect(verify).toHaveBeenLastCalledWith("BACKUP", { backup: { ...saved.backup, password: "" } },
       "csrf", mode === "settings", "", "");
@@ -101,13 +101,13 @@ describe("InitializationPage", () => {
     const verify = vi.spyOn(api, "initializationVerify").mockResolvedValue(saved);
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode="settings" initialView={saved} />);
-    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    await user.click(screen.getByRole("button", { name: /^8 接口包/ }));
     expect(screen.getByLabelText("启用接口包")).not.toBeChecked();
-    expect(screen.queryByLabelText("接口 JAR 路径")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("接口JAR路径")).not.toBeInTheDocument();
     await user.click(screen.getByLabelText("启用接口包"));
-    expect(screen.getByLabelText("接口 JAR 路径")).toHaveValue(base.interfacePackage.jarPath);
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
-    expect(screen.getByLabelText("DM 安装目录")).toHaveValue("");
+    expect(screen.getByLabelText("接口JAR路径")).toHaveValue(base.interfacePackage.jarPath);
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
+    expect(screen.getByLabelText("数据库服务器DM安装目录")).toHaveValue("");
     await user.click(screen.getByRole("button", { name: "开始验证" }));
     expect(verify).toHaveBeenCalledWith("BACKUP", { backup: { ...saved.backup, installationDirectory: "", password: "" } },
       "csrf", true, "", "");
@@ -120,26 +120,26 @@ describe("InitializationPage", () => {
       .mockResolvedValue(saved);
     const user = userEvent.setup();
     const { rerender } = render(<InitializationPage csrfToken="csrf" mode="settings" initialView={saved} />);
-    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
-    fireEvent.change(screen.getByLabelText("接口 JAR 路径"), { target: { value: "/submitted.jar" } });
+    await user.click(screen.getByRole("button", { name: /^8 接口包/ }));
+    fireEvent.change(screen.getByLabelText("接口JAR路径"), { target: { value: "/submitted.jar" } });
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    fireEvent.change(screen.getByLabelText("接口 JAR 路径"), { target: { value: "/newer.jar" } });
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
-    fireEvent.change(screen.getByLabelText("SSH 用户名"), { target: { value: "edited-user" } });
-    fireEvent.change(screen.getByLabelText("SSH 密码"), { target: { value: "typed-only-secret" } });
+    fireEvent.change(screen.getByLabelText("接口JAR路径"), { target: { value: "/newer.jar" } });
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
+    fireEvent.change(screen.getByLabelText("数据库服务器系统用户名"), { target: { value: "edited-user" } });
+    fireEvent.change(screen.getByLabelText("数据库服务器系统用户密码"), { target: { value: "typed-only-secret" } });
     await act(async () => { resolve(saved); });
-    expect(screen.getByLabelText("SSH 用户名")).toHaveValue("edited-user");
-    expect(screen.getByLabelText("SSH 密码")).toHaveValue("typed-only-secret");
-    expect(screen.getByRole("button", { name: /^8 接口升级 未验证/ })).toBeEnabled();
-    expect(screen.getByRole("button", { name: /^12 数据库备份 未验证/ })).toBeEnabled();
+    expect(screen.getByLabelText("数据库服务器系统用户名")).toHaveValue("edited-user");
+    expect(screen.getByLabelText("数据库服务器系统用户密码")).toHaveValue("typed-only-secret");
+    expect(screen.getByRole("button", { name: /^8 接口包 未验证/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^12 数据库备份环境 未验证/ })).toBeEnabled();
     rerender(<InitializationPage csrfToken="csrf" mode="settings" initialView={{ ...saved }} />);
-    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
-    expect(screen.getByLabelText("接口 JAR 路径")).toHaveValue("/newer.jar");
+    await user.click(screen.getByRole("button", { name: /^8 接口包/ }));
+    expect(screen.getByLabelText("接口JAR路径")).toHaveValue("/newer.jar");
     await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
-    expect(screen.getByLabelText("SSH 用户名")).toHaveValue("edited-user");
-    expect(screen.getByLabelText("SSH 密码")).toHaveValue("typed-only-secret");
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
+    expect(screen.getByLabelText("数据库服务器系统用户名")).toHaveValue("edited-user");
+    expect(screen.getByLabelText("数据库服务器系统用户密码")).toHaveValue("typed-only-secret");
   });
 
   it("requires only application.yml path before binding and shows the bound summary", async () => {
@@ -152,11 +152,11 @@ describe("InitializationPage", () => {
     expect(screen.getByRole("heading", { name: "绑定应用" })).toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: /Redis/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "绑定应用" })).toBeDisabled();
-    await user.type(screen.getByLabelText("application.yml 路径"), "/app/hr/application.yml");
+    await user.type(screen.getByLabelText("系统配置文件application.yml路径"), "/app/hr/application.yml");
     await user.click(screen.getByRole("button", { name: "绑定应用" }));
 
-    expect(await screen.findByRole("heading", { name: "工作目录" })).toBeInTheDocument();
-    expect(screen.getByText("/app/hr/logs")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "工作台内部目录" })).toBeInTheDocument();
+    expect(screen.getByText("/app/hr/application.yml")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "开始验证" })).toBeInTheDocument();
     expect(fetchMock.mock.calls[0][0]).toContain("api/init/bind");
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ path: "/app/hr/application.yml", applicationName: "HR应用", middlewareType: "TOMCAT", databaseType: "DM", interfaceEnabled: false });
@@ -171,7 +171,7 @@ describe("InitializationPage", () => {
     const user = userEvent.setup();
 
     render(<InitializationPage csrfToken="csrf-token" initialView={view({ bindingVerified: false })} />);
-    await user.type(screen.getByLabelText("application.yml 路径"), "/app/application.yml");
+    await user.type(screen.getByLabelText("系统配置文件application.yml路径"), "/app/application.yml");
     await user.click(screen.getByRole("button", { name: "绑定应用" }));
 
     expect(await screen.findByText("选择当前数据库")).toBeInTheDocument();
@@ -188,16 +188,16 @@ describe("InitializationPage", () => {
     const user = userEvent.setup();
 
     render(<InitializationPage csrfToken="csrf-token" initialView={view({ bindingVerified: false })} />);
-    await user.type(screen.getByLabelText("application.yml 路径"), "/app/application.yml");
+    await user.type(screen.getByLabelText("系统配置文件application.yml路径"), "/app/application.yml");
     await user.click(screen.getByRole("button", { name: "绑定应用" }));
     await user.click(await screen.findByRole("button", { name: "开始验证" }));
 
     expect(await screen.findByRole("button", { name: "重新验证" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "跳过该模块，下一步" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "工作目录" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "工作台内部目录" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "跳过该模块，下一步" }));
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("button", { name: /^1 工作目录 验证失败/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^1 工作台内部目录 验证失败/ })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "数据库" })).toBeInTheDocument();
   });
 
@@ -208,7 +208,7 @@ describe("InitializationPage", () => {
     const user = userEvent.setup();
 
     render(<InitializationPage csrfToken="csrf-token" mode="settings" onCompleted={onCompleted} initialView={{ ...view(), modules: view().modules.map((module) => ({ ...module, status: "PASSED" as const, message: "已通过" })) }} />);
-    expect(screen.getByRole("heading", { name: "工作目录" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "工作台内部目录" })).toBeInTheDocument();
     expect(screen.queryByLabelText("二级密码")).not.toBeInTheDocument();
     for (let index = 0; index < moduleKeys.length; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
     await user.click(screen.getByRole("button", { name: "保存验证结果" }));
@@ -224,21 +224,21 @@ describe("InitializationPage", () => {
     expect(container.querySelector(".initialization-page--embedded")).not.toBeNull();
     expect(container.querySelector("main")).toBeNull();
     expect(container.querySelector(".setup-rail")).toBeNull();
-    const middleware = screen.getByRole("button", { name: "5 中间件 未验证" });
+    const middleware = screen.getByRole("button", { name: "5 应用中间件 未验证" });
     expect(middleware).toBeEnabled();
     await user.click(middleware);
-    expect(screen.getByLabelText("Tomcat 安装目录")).toHaveValue("/app/tomcat");
+    expect(screen.getByLabelText("Tomcat安装目录")).toHaveValue("/app/tomcat");
   });
 
   it.each(["initialization", "settings"] as const)("only shows enabled interface fields and retains them across toggles in %s mode", async (mode) => {
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode={mode} initialView={passedView()} />);
-    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^8 接口包/ }));
     else for (let index = 0; index < 7; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
 
     const fields = [
-      ["接口 JAR 路径", "/app/interface.jar"],
-      ["接口 application.yml", "/app/interface.yml"],
+      ["接口JAR路径", "/app/interface.jar"],
+      ["接口配置文件application.yml路径", "/app/interface.yml"],
       ["启动命令", "java -jar /app/interface.jar"],
       ["端口", "19100"],
       ["健康检查地址", "http://127.0.0.1:19100/health"],
@@ -254,7 +254,7 @@ describe("InitializationPage", () => {
     expect(toggle).not.toBeChecked();
     for (const [label] of fields) expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
     await user.click(toggle);
-    for (const [label, value] of fields) expect(screen.getByLabelText(label)).toHaveValue(value);
+    for (const [label, value] of fields) expect(screen.getByLabelText(label)).toHaveValue(label === "端口" ? Number(value) : value);
   });
 
   it("shows interface fields immediately when the bound project enables the interface package", async () => {
@@ -262,9 +262,9 @@ describe("InitializationPage", () => {
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode="settings"
       initialView={{ ...draft, project: { ...draft.project, interfaceEnabled: true } }} />);
-    await user.click(screen.getByRole("button", { name: /^8 接口升级/ }));
+    await user.click(screen.getByRole("button", { name: /^8 接口包/ }));
     expect(screen.getByRole("checkbox", { name: "启用接口包" })).toBeChecked();
-    for (const label of ["接口 JAR 路径", "接口 application.yml", "启动命令", "端口", "健康检查地址"])
+    for (const label of ["接口JAR路径", "接口配置文件application.yml路径", "启动命令", "端口", "健康检查地址"])
       expect(screen.getByLabelText(label)).toBeInTheDocument();
   });
 
@@ -281,10 +281,10 @@ describe("InitializationPage", () => {
       modules: draft.modules.map((module) => module.key === "BACKUP" ? { ...module, status: "SKIPPED" as const } : module) });
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode={mode} initialView={draft} windowId="window-a" unlockToken="unlock" />);
-    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
     else for (let index = 0; index < 11; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
 
-    for (const label of ["数据库服务器", "SSH 端口", "SSH 用户名", "SSH 密码", "DM 安装目录", "远程备份目录", "本地备份目录"])
+    for (const label of ["数据库服务器地址", "数据库服务器SSH端口", "数据库服务器系统用户名", "数据库服务器系统用户密码", "数据库服务器DM安装目录", "数据库服务器备份暂存目录", "工具箱服务器数据库备份保存目录"])
       expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
     expect(screen.getByText("当前数据库类型不支持达梦备份")).toBeInTheDocument();
     const verifyButton = screen.getByRole("button", { name: status === "FAILED" ? "重新验证" : "开始验证" });
@@ -303,14 +303,14 @@ describe("InitializationPage", () => {
     const verify = vi.spyOn(api, "initializationVerify").mockResolvedValue(draft);
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode={mode} initialView={draft} windowId="window-a" unlockToken="unlock" />);
-    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
     else for (let index = 0; index < 11; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
 
     expect(screen.queryByText("当前数据库类型不支持达梦备份")).not.toBeInTheDocument();
-    for (const label of ["数据库服务器", "SSH 端口", "SSH 用户名", "SSH 密码", "DM 安装目录", "远程备份目录", "本地备份目录"])
+    for (const label of ["数据库服务器地址", "数据库服务器SSH端口", "数据库服务器系统用户名", "数据库服务器系统用户密码", "数据库服务器DM安装目录", "数据库服务器备份暂存目录", "工具箱服务器数据库备份保存目录"])
       expect(screen.getByLabelText(label)).toBeInTheDocument();
-    expect(screen.getByLabelText("SSH 密码")).toHaveAttribute("type", "password");
-    fireEvent.change(screen.getByLabelText("DM 安装目录"), { target: { value: "/opt/dm" } });
+    expect(screen.getByLabelText("数据库服务器系统用户密码")).toHaveAttribute("type", "password");
+    fireEvent.change(screen.getByLabelText("数据库服务器DM安装目录"), { target: { value: "/opt/dm" } });
     const button = screen.getByRole("button", { name: "开始验证" });
     expect(button).toBeEnabled();
     await user.click(button);
@@ -322,10 +322,10 @@ describe("InitializationPage", () => {
   it("defaults backup storage to the validated workspace and never uses the database login as the SSH login", async () => {
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
-    expect(screen.getByLabelText("本地备份目录")).toHaveValue("/actual/backups");
-    expect(screen.getByLabelText("SSH 用户名")).toHaveValue("dmdba");
-    expect(screen.getByLabelText("远程备份目录")).toHaveValue("/tmp/hr-toolkit-backups");
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
+    expect(screen.getByLabelText("工具箱服务器数据库备份保存目录")).toHaveValue("/actual/backups");
+    expect(screen.getByLabelText("数据库服务器系统用户名")).toHaveValue("dmdba");
+    expect(screen.getByLabelText("数据库服务器备份暂存目录")).toHaveValue("/tmp/hr-toolkit-backups");
   });
 
   it.each(["initialization", "settings"] as const)("retains a terminal failure and its reason in the summary when moving past it in %s mode", async (mode) => {
@@ -337,16 +337,16 @@ describe("InitializationPage", () => {
     const verify = vi.spyOn(api, "initializationVerify").mockResolvedValue(base);
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode={mode} initialView={draft} windowId="window-a" unlockToken="unlock" />);
-    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^11 终端/ }));
+    if (mode === "settings") await user.click(screen.getByRole("button", { name: /^11 命令行终端/ }));
     else for (let index = 0; index < 10; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
     await user.click(screen.getByRole("button", { name: "跳过该模块，下一步" }));
     expect(skip).not.toHaveBeenCalled();
-    expect(screen.getByRole("heading", { name: "数据库备份" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "数据库备份环境" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "下一步" }));
     const row = screen.getByText(reason).closest(".summary-status-row") as HTMLElement;
     expect(within(row).getByText("验证失败")).toHaveClass("status-failed");
     await user.click(within(row).getByRole("button", { name: "重试" }));
-    expect(screen.getByRole("heading", { name: "终端" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "命令行终端" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "重新验证" }));
     expect(verify).toHaveBeenCalledWith("TERMINAL", {}, "csrf", mode === "settings", "window-a", "unlock");
   });
@@ -358,8 +358,8 @@ describe("InitializationPage", () => {
     const skip = vi.spyOn(api, "initializationSkip").mockResolvedValue(base);
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" mode="settings" initialView={draft} />);
-    await user.click(screen.getByRole("button", { name: /^5 中间件/ }));
-    fireEvent.change(screen.getByLabelText("Tomcat 安装目录"), { target: { value: "/new/tomcat" } });
+    await user.click(screen.getByRole("button", { name: /^5 应用中间件/ }));
+    fireEvent.change(screen.getByLabelText("Tomcat安装目录"), { target: { value: "/new/tomcat" } });
     await user.click(screen.getByRole("button", { name: "跳过该模块" }));
     expect(skip).toHaveBeenCalledWith("MIDDLEWARE", "csrf", true, "", "");
   });
@@ -373,23 +373,23 @@ describe("InitializationPage", () => {
     fireEvent.change(screen.getByLabelText("应用日志目录"), { target: { value: "/edited/logs" } });
     await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    expect(await screen.findByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: /^1 工作台内部目录 未验证$/ })).toBeEnabled();
     expect(screen.getByRole("button", { name: /^4 应用日志 未验证$/ })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByRole("button", { name: "保存验证结果" })).toBeDisabled();
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/complete"))).toBe(false);
 
-    await user.click(screen.getByRole("button", { name: /^1 工作目录/ }));
+    await user.click(screen.getByRole("button", { name: /^1 工作台内部目录/ }));
     expect(screen.getByLabelText("文件上传目录")).toHaveValue("/edited/uploads");
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    expect(await screen.findByRole("button", { name: /^1 工作目录 已通过$/ })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: /^1 工作台内部目录 已通过$/ })).toBeEnabled();
     expect(screen.getByRole("button", { name: /^4 应用日志 未验证$/ })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: /^4 应用日志/ }));
     expect(screen.getByLabelText("应用日志目录")).toHaveValue("/edited/logs");
     await user.click(screen.getByRole("button", { name: "开始验证" }));
     expect(await screen.findByRole("button", { name: /^4 应用日志 已通过$/ })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByRole("button", { name: "保存验证结果" })).toBeEnabled();
     const requests = fetchMock.mock.calls.map(([, options]) => JSON.parse(String(options?.body)));
@@ -410,18 +410,18 @@ describe("InitializationPage", () => {
     const response = passedView();
     if (action === "skip") response.modules[0].status = "SKIPPED";
     await act(async () => { resolve(await jsonResponse(response)); });
-    expect(screen.getByRole("heading", { name: "工作目录" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
+    expect(screen.getByRole("heading", { name: "工作台内部目录" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^1 工作台内部目录 未验证$/ })).toBeEnabled();
     expect(screen.getByLabelText("文件上传目录")).toHaveValue("/newer/uploads");
     await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    expect(await screen.findByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    expect(await screen.findByRole("button", { name: /^1 工作台内部目录 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByRole("button", { name: "保存验证结果" })).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: /^1 工作目录/ }));
+    await user.click(screen.getByRole("button", { name: /^1 工作台内部目录/ }));
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    expect(await screen.findByRole("button", { name: /^1 工作目录 已通过$/ })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: /^1 工作台内部目录 已通过$/ })).toBeEnabled();
     expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({ paths: { uploadDirectory: "/newer/uploads" } });
   });
 
@@ -434,7 +434,7 @@ describe("InitializationPage", () => {
     await user.click(screen.getByRole("button", { name: /^4 应用日志/ }));
     fireEvent.change(screen.getByLabelText("应用日志目录"), { target: { value: "/newer/logs" } });
     await act(async () => { resolve(await jsonResponse(passedView())); });
-    expect(screen.getByRole("button", { name: /^1 工作目录 已通过$/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^1 工作台内部目录 已通过$/ })).toBeEnabled();
     expect(screen.getByRole("button", { name: /^4 应用日志 未验证$/ })).toBeEnabled();
     expect(screen.getByLabelText("应用日志目录")).toHaveValue("/newer/logs");
   });
@@ -445,8 +445,8 @@ describe("InitializationPage", () => {
     fireEvent.change(screen.getByLabelText("文件上传目录"), { target: { value: "/edited/uploads" } });
     rerender(<InitializationPage csrfToken="csrf" mode="settings" initialView={passedView()} />);
     expect(screen.getByLabelText("文件上传目录")).toHaveValue("/edited/uploads");
-    expect(screen.getByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: /^12 数据库备份/ }));
+    expect(screen.getByRole("button", { name: /^1 工作台内部目录 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^12 数据库备份环境/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByRole("button", { name: "保存验证结果" })).toBeDisabled();
   });
@@ -461,10 +461,10 @@ describe("InitializationPage", () => {
     fireEvent.change(screen.getByLabelText("文件上传目录"), { target: { value: "/bad/uploads" } });
     await user.click(screen.getByRole("button", { name: /^2 数据库/ }));
     await user.click(screen.getByRole("button", { name: "跳过该模块" }));
-    expect(await screen.findByRole("button", { name: /^1 工作目录 未验证$/ })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: /^1 工作目录/ }));
+    expect(await screen.findByRole("button", { name: /^1 工作台内部目录 未验证$/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^1 工作台内部目录/ }));
     await user.click(screen.getByRole("button", { name: "开始验证" }));
-    expect(await screen.findByRole("button", { name: /^1 工作目录 验证失败$/ })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: /^1 工作台内部目录 验证失败$/ })).toBeEnabled();
     expect(screen.getByRole("button", { name: "重新验证" })).toBeEnabled();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -486,10 +486,10 @@ describe("InitializationPage", () => {
     render(<InitializationPage csrfToken="csrf" mode="settings" initialView={view()} />);
     await user.click(screen.getByRole("button", { name: "更改绑定" }));
     expect(screen.getByRole("heading", { name: "绑定应用" })).toBeInTheDocument();
-    await user.type(screen.getByLabelText("application.yml 路径"), "/app/application.yml");
+    await user.type(screen.getByLabelText("系统配置文件application.yml路径"), "/app/application.yml");
     await user.click(screen.getByRole("button", { name: "绑定应用" }));
     expect(await screen.findByText("选择当前数据库")).toBeInTheDocument();
-    await user.type(screen.getByLabelText("application.yml 路径"), ".new");
+    await user.type(screen.getByLabelText("系统配置文件application.yml路径"), ".new");
     expect(screen.queryByText("选择当前数据库")).not.toBeInTheDocument();
   });
 
@@ -499,14 +499,14 @@ describe("InitializationPage", () => {
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" initialView={draft} />);
     for (let index = 0; index < 4; index += 1) await user.click(screen.getByRole("button", { name: "下一步" }));
-    expect(screen.getByRole("heading", { name: "中间件" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Tomcat 安装目录")).toHaveValue("/app/tomcat");
+    expect(screen.getByRole("heading", { name: "应用中间件" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Tomcat安装目录")).toHaveValue("/app/tomcat");
     expect(screen.getByLabelText("应用启动等待（秒）")).toHaveValue(900);
     await user.clear(screen.getByLabelText("应用启动等待（秒）"));
     await user.type(screen.getByLabelText("应用启动等待（秒）"), "1800");
     await user.click(screen.getByRole("button", { name: "开始验证" }));
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ middlewareType: "TOMCAT", paths: { tomcatHome: "/app/tomcat", tomcatStartupTimeoutSeconds: 1800 } });
-    await user.type(screen.getByLabelText("Tomcat 安装目录"), "2");
+    await user.type(screen.getByLabelText("Tomcat安装目录"), "2");
     await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(screen.getByRole("alert")).toHaveTextContent("请先验证");
   });
@@ -519,8 +519,8 @@ describe("InitializationPage", () => {
     expect(screen.getByRole("heading", { name: "应用日志" })).toBeInTheDocument();
     expect(screen.getByLabelText("应用日志目录")).toHaveValue("/app/hr/logs");
     expect(screen.queryByLabelText("文件上传目录")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /1 工作目录/ }));
-    expect(screen.getByRole("heading", { name: "工作目录" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /1 工作台内部目录/ }));
+    expect(screen.getByRole("heading", { name: "工作台内部目录" })).toBeInTheDocument();
     expect(screen.queryByLabelText("应用日志目录")).not.toBeInTheDocument();
   });
 
@@ -551,7 +551,7 @@ describe("InitializationPage", () => {
     const user = userEvent.setup();
     render(<InitializationPage csrfToken="csrf" initialView={view({ bindingVerified: false })} />);
     await user.click(screen.getByRole("button", { name: "绑定应用" }));
-    await user.type(screen.getByLabelText("application.yml 路径"), ".new");
+    await user.type(screen.getByLabelText("系统配置文件application.yml路径"), ".new");
     resolve(await jsonResponse({ view: view(), detection }));
     await waitFor(() => expect(screen.getByRole("button", { name: "绑定应用" })).not.toBeDisabled());
     expect(screen.getByRole("heading", { name: "绑定应用" })).toBeInTheDocument();

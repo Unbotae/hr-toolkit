@@ -115,12 +115,14 @@ public final class InitializationService {
                     passModule(key, "Redis 连接已验证");
                     break;
                 case LOGS:
-                    if (request != null && request.getPaths() != null
-                            && notBlank(request.getPaths().getApplicationLogDirectory())) {
-                        draft.setLogDirectory(Paths.get(request.getPaths().getApplicationLogDirectory())
-                                .toAbsolutePath().normalize().toString());
+                    String logDirectory = request != null && request.getPaths() != null
+                            && request.getPaths().getApplicationLogDirectory() != null
+                            ? request.getPaths().getApplicationLogDirectory() : draft.getLogDirectory();
+                    if (notBlank(logDirectory) && !Paths.get(logDirectory).isAbsolute()) {
+                        throw new IllegalArgumentException("应用日志目录必须使用绝对路径");
                     }
-                    verifyReadableDirectory(draft.getLogDirectory(), "应用日志目录");
+                    verifyReadableDirectory(logDirectory, "应用日志目录");
+                    draft.setLogDirectory(Paths.get(logDirectory).normalize().toString());
                     updateVerifiedLogSource(draft);
                     passModule(key, "应用日志目录可读取");
                     break;
@@ -724,6 +726,18 @@ public final class InitializationService {
 
     private InitializationView toView() {
         ToolkitConfig.Initialization draft = config.getInitialization();
+        String displayedLogDirectory = draft.getLogDirectory();
+        if (!notBlank(displayedLogDirectory) && draft.isBindingVerified()
+                && "DRAFT".equals(config.getInitializationState()) && notBlank(draft.getApplicationConfigPath())) {
+            try {
+                ApplicationConfigDetection detected = detector.detect(Paths.get(draft.getApplicationConfigPath()));
+                if (detected.getConfigFingerprint().equals(draft.getApplicationConfigFingerprint())) {
+                    displayedLogDirectory = detected.getLogDirectory();
+                }
+            } catch (IllegalArgumentException ignored) {
+                // A read-only draft suggestion must not change targets or block opening settings.
+            }
+        }
         InitializationProject project = new InitializationProject(
                 draft.getApplicationName(), draft.getMiddlewareType(), draft.getDatabaseType(),
                 draft.isRedisEnabled(), draft.isInterfaceEnabled());
@@ -732,7 +746,7 @@ public final class InitializationService {
         InitializationView.ApplicationConfigView application = new InitializationView.ApplicationConfigView(
                 draft.getApplicationConfigPath(), draft.getApplicationConfigFingerprint(), database.getId(),
                 database.getType(), database.getHost(), database.getPort(), database.getDatabase(), database.getUsername(),
-                redis.getHost(), redis.getPort(), redis.getDatabase(), notBlank(redis.getPassword()), draft.getLogDirectory());
+                redis.getHost(), redis.getPort(), redis.getDatabase(), notBlank(redis.getPassword()), displayedLogDirectory);
         ToolkitConfig.Paths savedPaths = draft.getPaths();
         InitializationPaths paths = pathsFrom(savedPaths);
         paths.setApplicationLogDirectory(draft.getLogDirectory());

@@ -165,24 +165,56 @@ public final class ApplicationConfigDetector {
 
     private static String logDirectory(Map<String, String> values) {
         String source = logSource(values);
-        return source == null ? null : resolve(values.get(source));
+        return source == null ? null : resolveLogValue(values.get(source), values, 0);
     }
 
     private static String logSource(Map<String, String> values) {
-        String[] preferred = {"logging.file.path", "log.path", "logs.path", "log_path"};
+        String[] preferred = {"logging.file.path", "logging.path", "logging.home", "LsLog.LOG_PATH",
+                "log.path", "logs.path", "log_path"};
         for (String key : preferred) {
             String actual = findKey(values, key);
-            if (actual != null && !resolve(values.get(actual)).isEmpty()) {
-                return actual;
-            }
-        }
-        for (Map.Entry<String, String> entry : values.entrySet()) {
-            String lower = entry.getKey().toLowerCase(Locale.ROOT);
-            if ((lower.contains("log") && lower.endsWith(".path")) || lower.endsWith("log_path")) {
-                return entry.getKey();
+            if (actual != null && !values.get(actual).trim().isEmpty()) {
+                String resolved = resolveLogValue(values.get(actual), values, 0);
+                if (resolved != null && !resolved.isEmpty()) return actual;
+                // An explicit but unresolved setting must not select another component's logs.
+                return null;
             }
         }
         return null;
+    }
+
+    // Resolve only against the bound YAML; the toolkit's own environment is not the application's.
+    private static String resolveLogValue(String value, Map<String, String> values, int depth) {
+        if (value == null || depth > 32) return null;
+        StringBuilder resolved = new StringBuilder();
+        int offset = 0;
+        int start;
+        while ((start = value.indexOf("${", offset)) >= 0) {
+            resolved.append(value, offset, start);
+            int nesting = 1;
+            int end = start + 2;
+            for (; end < value.length(); end++) {
+                if (value.startsWith("${", end)) {
+                    nesting++;
+                    end++;
+                } else if (value.charAt(end) == '}' && --nesting == 0) {
+                    break;
+                }
+            }
+            if (nesting != 0) return null;
+            String expression = value.substring(start + 2, end);
+            int separator = expression.indexOf(':');
+            String key = separator < 0 ? expression : expression.substring(0, separator);
+            String actual = findKey(values, key);
+            String replacement = actual == null
+                    ? (separator < 0 ? null : expression.substring(separator + 1)) : values.get(actual);
+            replacement = resolveLogValue(replacement, values, depth + 1);
+            if (replacement == null) return null;
+            resolved.append(replacement);
+            offset = end + 1;
+        }
+        resolved.append(value, offset, value.length());
+        return resolved.toString().trim();
     }
 
     private static String child(Map<String, String> values, String parent, String child) {

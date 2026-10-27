@@ -16,6 +16,92 @@ class ApplicationConfigDetectorTest {
     Path temporaryDirectory;
 
     @Test
+    void detectsExplicitApplicationLogDirectoryKeysWithTheirSource() throws Exception {
+        for (String key : new String[]{"logging.home", "logging.path", "logging.file.path",
+                "LsLog.LOG_PATH", "log.path", "logs.path", "log_path"}) {
+            ApplicationConfigDetection detection = detectYaml(key + ": /srv/hr/logs\n");
+            assertThat(detection.getLogDirectory()).as(key).isEqualTo("/srv/hr/logs");
+            assertThat(detection.getLogSourcePath()).as(key).isEqualTo(key);
+        }
+    }
+
+    @Test
+    void doesNotMistakeUnrelatedLogNamedFieldsForApplicationLogDirectories() throws Exception {
+        ApplicationConfigDetection detection = detectYaml("catalog.path: /srv/catalog\n" +
+                "audit.log.path: /srv/audit\nplugin.log_path: /srv/plugin\n" +
+                "logging.config: /srv/logback.xml\nlogging.file.name: /srv/hr/error.log\n");
+        assertThat(detection.getLogDirectory()).isNull();
+        assertThat(detection.getLogSourcePath()).isNull();
+    }
+
+    @Test
+    void resolvesLogReferencesFromTheEffectiveYamlBeforeTheirDefaults() throws Exception {
+        ApplicationConfigDetection detection = detectYaml("spring:\n  profiles:\n    active: production\n" +
+                "logging:\n  home: '${logging.path:/wrong/default}'\n" +
+                "---\nspring:\n  profiles: production\nlogging.path: '${log.path}/application'\n" +
+                "log.path: /srv/production\n" +
+                "---\nspring:\n  profiles: test\nlog.path: /srv/test\n");
+        assertThat(detection.getLogDirectory()).isEqualTo("/srv/production/application");
+        assertThat(detection.getLogSourcePath()).isEqualTo("logging.path");
+    }
+
+    @Test
+    void resolvesReferencesAndNestedDefaultsInLogHome() throws Exception {
+        ApplicationConfigDetection detection = detectYaml("logging:\n" +
+                "  home: '${LOG_HOME:${log.path:/srv/default}}/application'\n" +
+                "log.path: '${HR_LOG_ROOT:/srv/hr}'\n");
+        assertThat(detection.getLogDirectory()).isEqualTo("/srv/hr/application");
+        assertThat(detection.getLogSourcePath()).isEqualTo("logging.home");
+    }
+
+    @Test
+    void usesBoundYamlReferenceValuesInsteadOfDefaultsAndIgnoresUnusedDefaults() throws Exception {
+        ApplicationConfigDetection detection = detectYaml("logging.home: '${log_path:/wrong}/application'\n" +
+                "log_path: /srv/bound\n");
+        assertThat(detection.getLogDirectory()).isEqualTo("/srv/bound/application");
+        assertThat(detection.getLogSourcePath()).isEqualTo("logging.home");
+        assertThat(detectYaml("logging.home: '${LOG_HOME:${UNKNOWN}}'\nLOG_HOME: /srv/explicit\n")
+                .getLogDirectory()).isEqualTo("/srv/explicit");
+    }
+
+    @Test
+    void leavesUnresolvedAndCyclicLogReferencesForManualInput() throws Exception {
+        for (String yaml : new String[]{"logging.path: '${UNKNOWN_LOG_ROOT}/logs'\n",
+                "logging.path: '${logging.home}'\nlogging.home: '${logging.path}'\n",
+                "logging.path: '${logging.path}/logs'\n",
+                "logging.path: '${UNKNOWN_LOG_ROOT:${ALSO_UNKNOWN}}'\n",
+                "logging.path: '${UNCLOSED'\n"}) {
+            ApplicationConfigDetection detection = detectYaml(yaml);
+            assertThat(detection.getLogDirectory()).isNull();
+            assertThat(detection.getLogSourcePath()).isNull();
+        }
+    }
+
+    @Test
+    void neverFallsBackToAnotherLogDirectoryWhenAnExplicitHigherPrioritySettingIsUnresolved() throws Exception {
+        ApplicationConfigDetection detection = detectYaml("logging.file.path: '${APP_LOG_DIR}'\n" +
+                "log.path: /srv/other-component/logs\n");
+        assertThat(detection.getLogDirectory()).isNull();
+        assertThat(detection.getLogSourcePath()).isNull();
+    }
+
+    @Test
+    void skipsEmptyLogSettingsAndPreservesExistingKeyPriority() throws Exception {
+        ApplicationConfigDetection detection = detectYaml("logging.file.path: ''\n" +
+                "logging.path: ''\nlogging.home: /srv/home\nLsLog.LOG_PATH: /srv/legacy\n");
+        assertThat(detection.getLogDirectory()).isEqualTo("/srv/home");
+        assertThat(detection.getLogSourcePath()).isEqualTo("logging.home");
+        assertThat(detectYaml("logging.file.path: /srv/preferred\nlogging.home: /srv/home\n")
+                .getLogDirectory()).isEqualTo("/srv/preferred");
+    }
+
+    private ApplicationConfigDetection detectYaml(String yaml) throws Exception {
+        Path config = temporaryDirectory.resolve("logging.yml");
+        Files.write(config, yaml.getBytes(StandardCharsets.UTF_8));
+        return new ApplicationConfigDetector().detect(config);
+    }
+
+    @Test
     void detectsDatabaseRedisAndLogSettingsWithoutReturningPasswords() throws Exception {
         Path config = temporaryDirectory.resolve("application.yml");
         Files.write(config, ("spring:\n" +

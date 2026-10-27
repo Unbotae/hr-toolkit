@@ -21,6 +21,96 @@ class InitializationServiceTest {
     Path temporaryDirectory;
 
     @Test
+    void suggestsMissingLogsForAnOldBoundDraftWithoutSavingOrReplacingItsTargets() throws Exception {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("toolkit.yml"));
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"), new ApplicationConfigDetector());
+        Path application = temporaryDirectory.resolve("application.yml");
+        Path logs = Files.createDirectories(temporaryDirectory.resolve("recognized-logs"));
+        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:9/HR\n" +
+                "spring.datasource.username: HR\nlogging.home: '" + logs + "'\n").getBytes(StandardCharsets.UTF_8));
+        service.bindApplication("HR", "OTHER", "DM", false, application);
+        config.getInitialization().setLogDirectory(null);
+        config.getInitialization().setLogSourcePath(null);
+        store.save(config);
+        byte[] before = Files.readAllBytes(temporaryDirectory.resolve("toolkit.yml"));
+        assertThat(service.view().getApplicationConfig().getLogDirectory()).isEqualTo(logs.toString());
+        assertThat(config.getInitialization().getLogDirectory()).isNull();
+        assertThat(Files.readAllBytes(temporaryDirectory.resolve("toolkit.yml"))).isEqualTo(before);
+        config.getInitialization().setLogDirectory("/manual/target");
+        assertThat(service.view().getApplicationConfig().getLogDirectory()).isEqualTo("/manual/target");
+        config.getInitialization().setLogDirectory(null);
+        config.setInitializationState("READY");
+        assertThat(service.view().getApplicationConfig().getLogDirectory()).isNull();
+        config.setInitializationState("DRAFT");
+        Files.write(application, "logging.home: /changed/target\n".getBytes(StandardCharsets.UTF_8));
+        assertThat(service.view().getApplicationConfig().getLogDirectory()).isNull();
+    }
+
+    @Test
+    void bindsDetectedLogHomeAndPersistsVerifiedManualOverrideWithoutChangingApplicationYaml() throws Exception {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("toolkit.yml"));
+        Path work = temporaryDirectory.resolve("work");
+        InitializationService service = new InitializationService(config, store, work, new ApplicationConfigDetector());
+        Path detectedLogs = Files.createDirectories(temporaryDirectory.resolve("detected-logs"));
+        Path manualLogs = Files.createDirectories(temporaryDirectory.resolve("manual-logs"));
+        Path application = temporaryDirectory.resolve("application.yml");
+        byte[] originalYaml = ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n" +
+                "spring.datasource.username: HR\nlogging.home: '" + detectedLogs + "'\n")
+                .getBytes(StandardCharsets.UTF_8);
+        Files.write(application, originalYaml);
+
+        InitializationBindingResult bound = service.bindApplication("HR", "OTHER", "DM", false, application);
+        assertThat(bound.getDetection().getLogSourcePath()).isEqualTo("logging.home");
+        assertThat(bound.getView().getApplicationConfig().getLogDirectory()).isEqualTo(detectedLogs.toString());
+        assertThat(service.verifyModule("LOGS", new InitializationModuleRequest()).getModules())
+                .anyMatch(module -> "LOGS".equals(module.getKey()) && "PASSED".equals(module.getStatus()));
+        assertThat(store.load().getInitialization().getLogSourcePath()).isEqualTo("logging.home");
+
+        InitializationPaths paths = new InitializationPaths();
+        paths.setApplicationLogDirectory(manualLogs.resolve("unused/..").toString());
+        InitializationModuleRequest request = new InitializationModuleRequest();
+        request.setPaths(paths);
+        InitializationView result = service.verifyModule("LOGS", request);
+
+        assertThat(result.getModules()).anyMatch(module -> "LOGS".equals(module.getKey())
+                && "PASSED".equals(module.getStatus()));
+        assertThat(result.getApplicationConfig().getLogDirectory()).isEqualTo(manualLogs.toString());
+        assertThat(store.load().getInitialization().getLogDirectory()).isEqualTo(manualLogs.toString());
+        assertThat(store.load().getInitialization().getLogSourcePath()).isNull();
+        assertThat(Files.readAllBytes(application)).isEqualTo(originalYaml);
+    }
+
+    @Test
+    void rejectedLogDirectoriesDoNotReplaceTheLastSavedDirectoryOrSource() throws Exception {
+        Path original = Files.createDirectories(temporaryDirectory.resolve("original-logs"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().setBindingVerified(true);
+        config.getInitialization().setLogDirectory(original.toString());
+        config.getInitialization().setLogSourcePath("logging.home");
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("toolkit.yml"));
+        store.save(config);
+        InitializationService service = new InitializationService(config, store, temporaryDirectory.resolve("work"),
+                new ApplicationConfigDetector());
+        Path file = temporaryDirectory.resolve("not-a-directory");
+        Files.write(file, new byte[]{1});
+        for (String rejected : new String[]{temporaryDirectory.resolve("missing").toString(),
+                file.toString(), ".", "", "   "}) {
+            InitializationPaths paths = new InitializationPaths();
+            paths.setApplicationLogDirectory(rejected);
+            InitializationModuleRequest request = new InitializationModuleRequest();
+            request.setPaths(paths);
+            InitializationView result = service.verifyModule("LOGS", request);
+            assertThat(result.getModules()).as(rejected).anyMatch(module -> "LOGS".equals(module.getKey())
+                    && "FAILED".equals(module.getStatus()));
+            assertThat(result.getApplicationConfig().getLogDirectory()).isEqualTo(original.toString());
+            assertThat(store.load().getInitialization().getLogDirectory()).isEqualTo(original.toString());
+            assertThat(store.load().getInitialization().getLogSourcePath()).isEqualTo("logging.home");
+        }
+    }
+
+    @Test
     void restoresSafeSavedInterfaceAndBackupSnapshotsInDraftAndSettingsWithoutExposingSshSecrets() throws Exception {
         ObjectMapper json = new ObjectMapper();
         for (String state : new String[]{"DRAFT", "READY"}) {

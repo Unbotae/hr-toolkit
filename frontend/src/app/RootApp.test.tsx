@@ -48,7 +48,7 @@ describe("RootApp", () => {
     await user.click(screen.getByRole("button", { name: "登录" }));
 
     expect(await screen.findByRole("heading", { name: "绑定应用" })).toBeInTheDocument();
-    expect(screen.getByLabelText("application.yml 路径")).toBeInTheDocument();
+    expect(screen.getByLabelText("系统配置文件application.yml路径")).toBeInTheDocument();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
   });
 
