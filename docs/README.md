@@ -15,6 +15,8 @@
 
 ## 后台运行说明
 
+- [2026-10-28 登录页集成、真实密码找回及本地验收](implementation/2026-10-28-login-refresh-and-recovery.md)
+
 - [本地使用日志：范围、字段、保留与人工收集](architecture/local-usage-journal.md)
 
 ## 设计文件

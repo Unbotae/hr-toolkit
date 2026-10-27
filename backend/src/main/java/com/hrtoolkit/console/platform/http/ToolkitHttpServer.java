@@ -35,6 +35,7 @@ import com.hrtoolkit.console.platform.auth.Session;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
 import com.hrtoolkit.console.platform.auth.SessionService;
+import com.hrtoolkit.console.platform.auth.LoginPasswordRecoveryService;
 import com.hrtoolkit.console.platform.capability.CapabilityKey;
 import com.hrtoolkit.console.platform.capability.CapabilityService;
 import com.hrtoolkit.console.platform.capability.RiskOperationDeniedException;
@@ -124,6 +125,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final SessionService sessions;
     private final SecondaryUnlockService unlocks;
     private final SecondaryPasswordRecoveryService recovery;
+    private LoginPasswordRecoveryService loginRecovery;
     private final HostProbe hostProbe;
     private final InitializationService initialization;
     private final CapabilityService capabilities;
@@ -353,6 +355,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
     public void setUsageJournal(UsageJournal journal) { this.usageJournal = journal == null ? UsageJournal.disabled() : journal; }
 
+    public void setLoginPasswordRecovery(LoginPasswordRecoveryService service) { this.loginRecovery = service; }
+
     private final class RequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
         private final Queue<FullHttpRequest> pending = new ArrayDeque<FullHttpRequest>();
         private boolean sqlInFlight;
@@ -412,6 +416,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
                         exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : HttpResponseStatus.UNAUTHORIZED,
                         error(exception.isRateLimited() ? "RECOVERY_RATE_LIMITED" : "INVALID_SECURITY_ANSWER",
                                 exception.getMessage()), keepAlive, null);
+            } catch (LoginPasswordRecoveryService.RecoveryException exception) {
+                writeJson(context, HttpResponseStatus.valueOf(exception.getStatus()),
+                        error(exception.getCode(), exception.getMessage()), keepAlive, null);
             } catch (RiskOperationDeniedException exception) {
                 writeJson(context, HttpResponseStatus.FORBIDDEN,
                         error(exception.getReasonCode(), exception.getMessage()), keepAlive, null);
@@ -1266,6 +1273,33 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (id.isEmpty() || id.indexOf('/') >= 0) throw new IllegalArgumentException("执行记录编号无效");
             if (log) writeFileDownload(context, records.logFile(id), "text/plain; charset=UTF-8", keepAlive);
             else writeJson(context, HttpResponseStatus.OK, records.detail(id), keepAlive, null);
+            return;
+        }
+        if (HttpMethod.POST.equals(request.method()) && ("/api/auth/recovery/question".equals(path)
+                || "/api/auth/recovery/verify".equals(path) || "/api/auth/recovery/reset".equals(path))) {
+            String contentType = request.headers().get(HttpHeaderNames.CONTENT_TYPE, "");
+            if (!"application/json".equalsIgnoreCase(contentType.split(";", 2)[0].trim())) {
+                writeJson(context, HttpResponseStatus.UNSUPPORTED_MEDIA_TYPE,
+                        error("JSON_REQUIRED", "请使用 JSON 提交请求"), keepAlive, null);
+                return;
+            }
+            if (loginRecovery == null) {
+                writeJson(context, HttpResponseStatus.CONFLICT,
+                        error("RECOVERY_UNAVAILABLE", "密码找回服务尚未配置"), keepAlive, null);
+                return;
+            }
+            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
+                    new TypeReference<Map<String, String>>() { });
+            if (path.endsWith("/question")) {
+                writeJson(context, HttpResponseStatus.OK, Collections.singletonMap("question",
+                        loginRecovery.question(body.get("username"))), keepAlive, null);
+            } else if (path.endsWith("/verify")) {
+                writeJson(context, HttpResponseStatus.OK, Collections.singletonMap("resetToken",
+                        loginRecovery.verify(body.get("username"), body.get("answer"))), keepAlive, null);
+            } else {
+                loginRecovery.reset(body.get("username"), body.get("resetToken"), body.get("newPassword"), body.get("confirmation"));
+                writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive, expiredSessionCookie(isSecureProxy(request)));
+            }
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/auth/login".equals(path)) {

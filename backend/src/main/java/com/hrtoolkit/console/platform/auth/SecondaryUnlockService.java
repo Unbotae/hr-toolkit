@@ -105,6 +105,11 @@ public final class SecondaryUnlockService {
         }
     }
 
+    public void revokeAll() {
+        grants.clear();
+        failures.clear();
+    }
+
     private static void requireSessionAndWindow(Session session, String windowId) {
         if (session == null) {
             throw new IllegalArgumentException("登录会话无效");

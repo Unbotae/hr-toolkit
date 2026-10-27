@@ -911,6 +911,19 @@ export const api = {
     method: "POST",
     body: JSON.stringify({ username, password }),
   }),
+  loginRecoveryQuestion: (username: string) => request<{ question: string }>("api/auth/recovery/question", {
+    method: "POST",
+    body: JSON.stringify({ username }),
+  }),
+  verifyLoginRecovery: (username: string, answer: string) => request<{ resetToken: string }>("api/auth/recovery/verify", {
+    method: "POST",
+    body: JSON.stringify({ username, answer }),
+  }),
+  resetLoginPassword: (username: string, resetToken: string, newPassword: string, confirmation: string) =>
+    request<void>("api/auth/recovery/reset", {
+      method: "POST",
+      body: JSON.stringify({ username, resetToken, newPassword, confirmation }),
+    }),
   hostSnapshot: () => request<HostSnapshot>("api/init/host"),
   initializationDraft: () => request<InitializationView>("api/init/draft"),
   initializationBind: (input: { path: string; applicationName?: string; candidateId?: string; middlewareType: "TOMCAT" | "TONGWEB" | "BES" | "OTHER"; databaseType: "DM" | "MYSQL"; interfaceEnabled: boolean }, csrfToken: string, settingsMode = false, windowId?: string, unlockToken?: string) =>

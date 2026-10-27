@@ -44,6 +44,7 @@ import com.hrtoolkit.console.features.terminal.TerminalService;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
 import com.hrtoolkit.console.platform.auth.SessionService;
+import com.hrtoolkit.console.platform.auth.LoginPasswordRecoveryService;
 import com.hrtoolkit.console.platform.capability.CapabilityService;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
@@ -85,6 +86,39 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
 class ToolkitHttpServerTest {
+    @Test
+    void recoversLoginPasswordWithoutLoginAndInvalidatesOldSessions() throws Exception {
+        config.setInitializationState("READY");
+        Response loggedIn = request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        Response question = request("POST", "/api/auth/recovery/question", "{\"username\":\"admin\"}", null, null);
+        assertThat(question.status).isEqualTo(200);
+        assertThat(question.body).contains("项目名称").doesNotContain("HR3");
+        Response denied = request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"wrong\"}", null, null);
+        assertThat(denied.status).isEqualTo(401);
+        Response verified = request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"HR3\"}", null, null);
+        assertThat(verified.status).isEqualTo(200);
+        String token = new ObjectMapper().readTree(verified.body).path("resetToken").asText();
+        assertThat(token).isNotBlank();
+        String body = "{\"username\":\"admin\",\"resetToken\":\"" + token + "\",\"newPassword\":\"replacement-secret\",\"confirmation\":\"replacement-secret\"}";
+        assertThat(request("POST", "/api/auth/recovery/reset", body, null, null).status).isEqualTo(204);
+        assertThat(request("GET", "/api/bootstrap", null, loggedIn.cookie(), null).json().get("authenticated")).isEqualTo(false);
+        assertThat(request("POST", "/api/auth/recovery/reset", body, null, null).status).isEqualTo(401);
+        assertThat(request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null).status).isEqualTo(401);
+        assertThat(request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"replacement-secret\"}", null, null).status).isEqualTo(200);
+        assertThat(new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml")).load().getLogin().getPassword()).isEqualTo("replacement-secret");
+    }
+
+    @Test
+    void loginRecoveryRequiresInitializationAndLimitsAnswerAttemptsWithoutCookies() throws Exception {
+        assertThat(request("POST", "/api/auth/recovery/question", "{\"username\":\"admin\"}", null, null).status).isEqualTo(409);
+        config.setInitializationState("READY");
+        assertThat(request("POST", "/api/auth/recovery/reset", "{\"username\":\"admin\",\"resetToken\":\"fake\",\"newPassword\":\"replacement-secret\",\"confirmation\":\"replacement-secret\"}", null, null).status).isEqualTo(401);
+        for (int attempt = 0; attempt < 4; attempt++) {
+            assertThat(request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"wrong\"}", null, null).status).isEqualTo(401);
+        }
+        assertThat(request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"wrong\"}", null, null).status).isEqualTo(429);
+        assertThat(request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"HR3\"}", null, null).status).isEqualTo(429);
+    }
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private ToolkitHttpServer server;
@@ -451,6 +485,7 @@ class ToolkitHttpServerTest {
                 middleware, files, terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade,
                 platformSettings, configurationDrift, 1, 1);
         server.setUsageJournal(usage);
+        server.setLoginPasswordRecovery(new LoginPasswordRecoveryService(config, configStore, hasher, sessions, unlocks, Instant::now));
         int port = server.start();
         origin = "http://127.0.0.1:" + port + "/hr-toolkit";
     }

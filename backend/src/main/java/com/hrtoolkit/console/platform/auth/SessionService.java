@@ -13,7 +13,7 @@ import java.util.function.Supplier;
 
 public final class SessionService {
     private final String configuredUsername;
-    private final byte[] configuredPassword;
+    private byte[] configuredPassword;
     private final Duration idleTimeout;
     private final Supplier<Instant> clock;
     private final SecureRandom random = new SecureRandom();
@@ -29,7 +29,7 @@ public final class SessionService {
         this.clock = clock;
     }
 
-    public Optional<Session> login(String username, String password) {
+    public synchronized Optional<Session> login(String username, String password) {
         boolean usernameMatches = constantTimeEquals(bytes(configuredUsername), bytes(username));
         boolean passwordMatches = constantTimeEquals(configuredPassword, bytes(password));
         if (!usernameMatches || !passwordMatches) {
@@ -61,6 +61,11 @@ public final class SessionService {
         if (token != null) {
             sessions.remove(token);
         }
+    }
+
+    public synchronized void replacePassword(String password) {
+        configuredPassword = bytes(password);
+        sessions.clear();
     }
 
     public boolean isValidCsrf(Session session, String csrfToken) {

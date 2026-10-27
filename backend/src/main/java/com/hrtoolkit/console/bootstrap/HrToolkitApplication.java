@@ -36,6 +36,7 @@ import com.hrtoolkit.console.features.terminal.PtyTerminalProcessFactory;
 import com.hrtoolkit.console.features.terminal.TerminalService;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
+import com.hrtoolkit.console.platform.auth.LoginPasswordRecoveryService;
 import com.hrtoolkit.console.platform.auth.SessionService;
 import com.hrtoolkit.console.platform.capability.CapabilityService;
 import com.hrtoolkit.console.platform.config.RuntimeLayout;
@@ -156,6 +157,8 @@ public final class HrToolkitApplication {
                 logs, logCleanup, records, middleware, files, terminal, databaseUpgrade, databaseTerminal,
                 databaseBackup, packageUpgrade, platformSettings, configurationDrift);
         server.setUsageJournal(usageJournal);
+        server.setLoginPasswordRecovery(new LoginPasswordRecoveryService(
+                config, configStore, new SecretHasher(), sessions, unlocks, java.time.Instant::now));
         Runtime.getRuntime().addShutdownHook(new Thread(server::close, "hr-toolkit-shutdown"));
         int boundPort = server.start();
         LOG.info("HR Toolkit Console started at http://{}:{}{}", options.getHost(), boundPort,

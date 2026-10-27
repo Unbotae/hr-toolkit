@@ -98,6 +98,7 @@ public final class UsageRequestTracker {
             return null;
         }
         if (!("POST".equals(method) || "PUT".equals(method) || "DELETE".equals(method))) return null;
+        if ("/api/auth/recovery/reset".equals(path)) return action("登录安全", "重置登录密码", true);
         if (path.matches("/api/(init|settings/initialization)/modules/[A-Z]+/verify")) {
             String[] segments = path.split("/");
             return new Descriptor("配置设置", "验证模块", true, false, segments[segments.length - 2], "SUCCEEDED");
