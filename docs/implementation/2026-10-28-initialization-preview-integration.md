@@ -31,6 +31,8 @@ Java8最终干净构建：385测试，377通过、8环境跳过，0失败/错误
 
 预发布02：releases/hr-toolkit-console-v2-prerelease-20261028-2；JAR35641908字节，SHA256 53aa6f1196fbe484079acaca6ba43ae1597a93c307147dc5fea6184ded5168bd，内部仍SNAPSHOT。
 
+源码提交9001a3539d8aab098648be8d662467c6c16842b8已推送私有GitHub main并回读一致，运行配置、原始日志、凭据和发布JAR不提交。
+
 证据在.codex-tmp/initialization-*、tools/test-initialization-experience.cjs和既有tools/test-login-recovery.cjs。浏览器最初因选择器包含密码显隐按钮、Windows路径分隔符断言失败，均修正验证脚本后重跑；首轮装配回读发现静态资源版本不同步，重新装配、字节核对和两套包体验证后再发布，不上传中间包。
 
 本轮不验证完整业务升级/备份/还原，不启动实际HR组件；ARM/客户差异仍待环境实测。HR3已开始填写草稿，现场部署只能保留现有配置/work/logs并替换JAR，不再次重置或代初始化。
