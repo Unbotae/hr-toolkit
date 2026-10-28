@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.features.database.backup;
 
+import com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.notifications.NotificationService;
@@ -146,8 +148,10 @@ public final class DatabaseBackupService implements AutoCloseable {
             recordSettings("验证数据库备份环境", "SUCCEEDED", "SSH、dexp 和备份目录验证通过", executorName);
             return view();
         } catch (Exception exception) {
-            markBackupModule("FAILED", "数据库备份环境验证失败", message(exception));
-            throw new IllegalArgumentException("数据库备份环境验证失败：" + message(exception), exception);
+            InitializationConnectionDiagnostics.Failure diagnostic = InitializationConnectionDiagnostics.backup(exception, input.getPassword(),
+                    config.getInitialization().getDatabase().getPassword());
+            markBackupModule("FAILED", diagnostic.getMessage(), diagnostic.getTechnicalDetail());
+            throw diagnostic;
         }
     }
 

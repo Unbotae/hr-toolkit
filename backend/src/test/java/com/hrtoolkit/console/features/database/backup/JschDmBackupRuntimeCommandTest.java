@@ -27,6 +27,13 @@ class JschDmBackupRuntimeCommandTest {
     }
 
     @Test
+    void verificationProbeExplainsMissingPathPermissionAndToolStartupSeparately() {
+        String command = JschDmBackupRuntime.verificationCommand("/dm/bin/dexp", "/dm/bin/dimp", "/backup");
+        assertThat(command).contains("test -e '/dm/bin/dexp'", "SSH 远端工具路径不存在", "SSH 远端工具不可执行",
+                "SSH 远端备份目录", "DM 工具启动失败");
+    }
+
+    @Test
     void recognizesACompletedExportThatReturnsWarnings() {
         assertThat(JschDmBackupRuntime.exportCompletedWithWarnings(
                 "terminate export success with 2194 warnings")).isTrue();

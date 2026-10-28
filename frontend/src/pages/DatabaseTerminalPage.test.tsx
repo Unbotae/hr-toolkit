@@ -1,8 +1,10 @@
+/// <reference types="vite/client" />
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type DatabaseTerminalView } from "../api/client";
 import { DatabaseTerminalPage } from "./DatabaseTerminalPage";
+import terminalCss from "./database-terminal.css?raw";
 
 const disconnected: DatabaseTerminalView = {
   connection: { connected: false, configured: false, autoCommit: true, transactionDirty: false, executing: false,
@@ -16,6 +18,58 @@ const connected: DatabaseTerminalView = {
 
 describe("DatabaseTerminalPage", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  it("reserves the flexible workspace row even without an error banner", () => {
+    expect(terminalCss).toMatch(/\.db-terminal-workspace\s*\{[^}]*grid-row:\s*3\s*;/);
+    expect(terminalCss).toMatch(/\.db-terminal-topbar\s*\{[^}]*grid-row:\s*1\s*;/);
+    expect(terminalCss).toMatch(/\.db-terminal-error\s*\{[^}]*grid-row:\s*2\s*;/);
+    expect(terminalCss).toMatch(/\.db-results-pane\s*\{[^}]*min-height:\s*0\s*;/);
+    expect(terminalCss).toMatch(/\.db-results-pane\s*\{[^}]*grid-template-rows:\s*auto minmax\(0, 1fr\) auto\s*;/);
+    expect(terminalCss).toMatch(/\.db-result-table-wrap\s*\{[^}]*overflow:\s*auto\s*;/);
+  });
+
+  it("keeps accessible bounded splitters and preserves the split when the tree collapses", async () => {
+    vi.spyOn(api, "databaseTerminalStatus").mockResolvedValue(connected);
+    vi.spyOn(api, "databaseObjects").mockResolvedValue({ schema: "HR3", polledAt: "now", groups: [] });
+    const { container } = render(<DatabaseTerminalPage csrfToken="csrf" unlocked />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "执行 SQL" })).toBeEnabled());
+    const split = screen.getByRole("separator", { name: "调整编辑器与结果高度" });
+    const treeSplit = screen.getByRole("separator", { name: "调整对象树宽度" });
+    expect(split).toHaveAttribute("aria-orientation", "horizontal");
+    expect(treeSplit).toHaveAttribute("aria-orientation", "vertical");
+    fireEvent.keyDown(split, { key: "End" });
+    expect(split).toHaveAttribute("aria-valuenow", "72");
+    expect(container.querySelector(".db-editor-results")).toHaveStyle({ gridTemplateRows: "minmax(0, 72fr) 7px minmax(0, 28fr)" });
+    fireEvent.keyDown(split, { key: "Home" });
+    expect(split).toHaveAttribute("aria-valuenow", "25");
+    fireEvent.keyDown(split, { key: "ArrowDown" });
+    expect(split).toHaveAttribute("aria-valuenow", "30");
+    fireEvent.keyDown(treeSplit, { key: "End" });
+    expect(treeSplit).toHaveAttribute("aria-valuenow", "420");
+    fireEvent.keyDown(treeSplit, { key: "ArrowLeft" });
+    expect(treeSplit).toHaveAttribute("aria-valuenow", "410");
+    fireEvent.click(screen.getByRole("button", { name: "收起对象树" }));
+    expect(screen.queryByRole("separator", { name: "调整对象树宽度" })).not.toBeInTheDocument();
+    expect(split).toHaveAttribute("aria-valuenow", "30");
+    fireEvent.click(screen.getByRole("button", { name: "展开对象树" }));
+    expect(screen.getByRole("separator", { name: "调整对象树宽度" })).toHaveAttribute("aria-valuenow", "410");
+  });
+
+  it("drags the editor split within bounds and stops resizing on pointer cancellation", async () => {
+    vi.spyOn(api, "databaseTerminalStatus").mockResolvedValue(connected);
+    vi.spyOn(api, "databaseObjects").mockResolvedValue({ schema: "HR3", polledAt: "now", groups: [] });
+    render(<DatabaseTerminalPage csrfToken="csrf" unlocked />);
+    const split = await screen.findByRole("separator", { name: "调整编辑器与结果高度" });
+    vi.spyOn(split.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 700, 500));
+    fireEvent(split, new MouseEvent("pointerdown", { bubbles: true, clientY: 325 }));
+    fireEvent(document, new MouseEvent("pointermove", { clientY: 1000 }));
+    expect(split).toHaveAttribute("aria-valuenow", "72");
+    fireEvent(document, new MouseEvent("pointermove", { clientY: 0 }));
+    expect(split).toHaveAttribute("aria-valuenow", "25");
+    fireEvent(document, new MouseEvent("pointercancel"));
+    fireEvent(document, new MouseEvent("pointermove", { clientY: 350 }));
+    expect(split).toHaveAttribute("aria-valuenow", "25");
+  });
 
   const triggerName = "ZP_ENTRYMODEL_ZPRESUMEINFO_ENT";
   const openObjectMenu = async (previewSql: string | null = null, exportSql: string | null = null,

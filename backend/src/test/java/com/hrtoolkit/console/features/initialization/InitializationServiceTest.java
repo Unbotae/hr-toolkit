@@ -20,6 +20,18 @@ class InitializationServiceTest {
     @TempDir
     Path temporaryDirectory;
 
+    @Test void persistsChineseFailureSeparatelyFromTechnicalDetails() throws Exception {
+        ToolkitConfig config=ToolkitConfig.defaults();config.getInitialization().setBindingVerified(true);
+        InitializationService service=new InitializationService(config,new YamlConfigStore(temporaryDirectory.resolve("diagnostic.yml")),temporaryDirectory.resolve("work"),new ApplicationConfigDetector(),new InitializationDependencyVerifier(){
+            @Override public void verifyDatabase(ToolkitConfig.Database database){throw InitializationConnectionDiagnostics.database(new java.sql.SQLException("invalid password", "28000"));}
+            @Override public void verifyRedis(ToolkitConfig.Redis redis){}
+        },new SecretHasher());
+        service.verifyModule("DATABASE",null);
+        ToolkitConfig.ModuleState result=config.getInitialization().getModules().get("DATABASE");
+        assertThat(result.getMessage()).contains("数据库账号认证失败");
+        assertThat(result.getDetail()).contains("SQLState=28000");
+    }
+
     @Test
     void suggestsMissingLogsForAnOldBoundDraftWithoutSavingOrReplacingItsTargets() throws Exception {
         ToolkitConfig config = ToolkitConfig.defaults();

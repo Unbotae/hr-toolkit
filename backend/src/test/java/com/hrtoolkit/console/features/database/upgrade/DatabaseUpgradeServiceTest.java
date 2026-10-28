@@ -59,6 +59,17 @@ class DatabaseUpgradeServiceTest {
         assertThat(job.getMessage()).contains("预检完成");
     }
 
+    @Test void dateOnlyRangeCoversMidnightAndTheWholeLastDayForNativeExclusiveLowerBound() throws Exception {
+        FakeRuntime runtime=new FakeRuntime(); DatabaseUpgradeService service=service(runtime,direct()); uploadValidFile(service);
+        service.start("PREFLIGHT","2026-10-28","2026-10-28","admin");
+        assertThat(runtime.lastRequest.getBegin()).isEqualTo("2026-10-27 23:59:59.999999999");
+        assertThat(runtime.lastRequest.getEnd()).isEqualTo("2026-10-28 23:59:59.999999999");
+        java.time.LocalDateTime lower=java.time.LocalDateTime.parse(runtime.lastRequest.getBegin().replace(' ','T'));
+        java.time.LocalDateTime upper=java.time.LocalDateTime.parse(runtime.lastRequest.getEnd().replace(' ','T'));
+        assertThat(java.time.LocalDateTime.parse("2026-10-28T00:00:00").isAfter(lower)).isTrue();
+        assertThat(java.time.LocalDateTime.parse("2026-10-28T23:59:59.999999999").isAfter(upper)).isFalse();
+    }
+
     @Test
     void classifiesSqlFailureAndKeepsNativeFailureList() throws Exception {
         FakeRuntime runtime = new FakeRuntime(); runtime.failScript = true;
@@ -75,6 +86,18 @@ class DatabaseUpgradeServiceTest {
         assertThat(job.getFailures()).anyMatch(value -> value.contains("bad.sql"));
         assertThat(records.query(new ExecutionRecordFilter(null, null, "DATABASE", null,
                 null, null, null, 1, 50)).getRecords()).hasSize(1);
+    }
+
+    @Test
+    void rejectsReversedOrInvalidDateOnlyRangesWithoutStartingRunner() throws Exception {
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseUpgradeService service = service(runtime, direct());
+        uploadValidFile(service);
+        assertThatThrownBy(() -> service.start("PREFLIGHT", "2026-10-29", "2026-10-28", "admin"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("结束日期不能早于开始日期");
+        assertThatThrownBy(() -> service.start("PREFLIGHT", "2026-02-30", "2026-10-28", "admin"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("开始日期格式");
+        assertThat(runtime.lastRequest).isNull();
     }
 
     @Test

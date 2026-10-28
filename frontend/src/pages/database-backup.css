@@ -14,3 +14,45 @@
 .backup-live-log summary{cursor:pointer;font-size:12px;color:var(--color-text-secondary)}
 .backup-live-log summary svg{vertical-align:middle;margin-right:6px}
 .backup-live-log pre{max-height:260px;overflow:auto;margin:10px 0 0;padding:12px;background:var(--color-surface-muted);font:11px/1.65 var(--font-mono);color:var(--color-text);white-space:pre;tab-size:4}
+
+.database-backup-page .backup-workbench { border: 0; border-radius: 0; }
+.database-backup-page .backup-content { padding: 16px 0 0; }
+.database-backup-page .backup-operation-grid { grid-template-columns: minmax(340px, .9fr) minmax(0, 1.1fr); }
+.database-backup-page .backup-overview { min-width: 0; align-self: start; }
+.database-backup-page .backup-overview > header { min-height: 42px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--color-border); }
+.database-backup-page .backup-overview h2 { margin: 0; font-size: 14px; }
+.database-backup-page .backup-overview > header > span { color: var(--color-text-secondary); font-size: 13px; }
+.database-backup-page .backup-result-summary { margin: 0 0 16px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-bottom: 1px solid var(--color-border); }
+.database-backup-page .backup-result-summary > div { min-width: 0; padding: 12px 12px 16px 0; }
+.database-backup-page .backup-result-summary dt { font-size: 12px; color: var(--color-text-secondary); }
+.database-backup-page .backup-result-summary dd { margin: 8px 0 0; display: flex; align-items: start; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.database-backup-page .backup-result-summary dd svg { flex-shrink: 0; margin-top: 2px; }
+.database-backup-page .backup-result-summary dd small { display: block; margin-top: 6px; color: var(--color-text-secondary); font-size: 12px; }
+.database-backup-page .backup-result-summary .is-succeeded { color: var(--color-success); }
+.database-backup-page .backup-result-summary .is-failed { color: var(--color-danger); }
+.database-backup-page .backup-overview .backup-record-list { max-height: 48vh; overflow: auto; }
+.database-backup-page .record-main strong { font-size: 13px; }
+.database-backup-page .record-main span, .database-backup-page .record-main small { font-size: 12px; overflow-wrap: anywhere; }
+.database-backup-page .backup-running { min-width: 0; margin-bottom: 12px; padding: 12px 0; border-block: 1px solid var(--color-border); }
+.database-backup-page .backup-running > div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.database-backup-page .backup-running > div > svg { color: var(--color-primary); flex-shrink: 0; }
+.database-backup-page .backup-running > div > strong { overflow-wrap: anywhere; }
+.database-backup-page .backup-running > div > span { color: var(--color-text-secondary); font-size: 12px; }
+.database-backup-page .backup-running .backup-live-log { margin: 10px 0 0; padding-top: 0; border: 0; }
+.database-backup-page .backup-live-log li { font-size: 12px; overflow-wrap: anywhere; }
+.database-backup-page .schedule-grid { margin: 0; border: 0; min-width: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.database-backup-page .schedule-panel header .schedule-saved-state { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; font-size: 13px; }
+.database-backup-page .schedule-saved-state.is-enabled { color: var(--color-success); }
+.database-backup-page .schedule-saved-state.is-stopped { color: var(--color-text-secondary); }
+.database-backup-page .schedule-unsaved { color: var(--color-text); background: var(--color-warning-soft); padding: 4px 8px; border-radius: 4px; font-size: 13px; }
+.database-backup-page .schedule-synced { color: var(--color-text-secondary); font-size: 13px; }
+.database-backup-page button:focus-visible, .database-backup-page input:focus-visible, .database-backup-page select:focus-visible, .database-backup-page summary:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+@media (max-width: 1000px) {
+  .database-backup-page .backup-operation-grid { grid-template-columns: 1fr; }
+  .database-backup-page .backup-overview .backup-record-list { max-height: none; }
+}
+@media (max-width: 600px) {
+  .database-backup-page .backup-result-summary, .database-backup-page .schedule-grid { grid-template-columns: 1fr; }
+  .database-backup-page .backup-record-list article { grid-template-columns: 28px minmax(0, 1fr); }
+  .database-backup-page .record-actions { grid-column: 2; flex-wrap: wrap; }
+}

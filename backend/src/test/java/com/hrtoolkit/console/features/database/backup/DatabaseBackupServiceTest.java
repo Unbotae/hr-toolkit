@@ -28,6 +28,26 @@ class DatabaseBackupServiceTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void exposesChineseSshFailureAndPersistsOnlySanitizedTechnicalDetails() throws Exception {
+        ToolkitConfig config = configured();
+        config.getInitialization().getModules().put("BACKUP", new ToolkitConfig.ModuleState());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("ssh-failure.yml"));
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.verificationFailure = new com.jcraft.jsch.JSchException("Auth fail password=server-secret");
+        DatabaseBackupService service = service(config, store, runtime, Runnable::run);
+
+        assertThatThrownBy(() -> service.verify(new DatabaseBackupService.VerificationInput(
+                "10.0.0.8", 22, "dmdba", "server-secret", "/dm/bin/dexp", "/dm/bin/dimp",
+                "/remote", temporaryDirectory.resolve("backup").toString()), "admin"))
+                .isInstanceOf(com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics.Failure.class)
+                .hasMessageContaining("SSH 账号认证失败").hasMessageNotContaining("Auth fail");
+        ToolkitConfig.ModuleState failure = store.load().getInitialization().getModules().get("BACKUP");
+        assertThat(failure.getMessage()).contains("SSH 账号认证失败").doesNotContain("Auth fail");
+        assertThat(failure.getDetail()).contains("Auth fail").doesNotContain("server-secret");
+        assertThat(config.getDatabaseBackup().isVerified()).isFalse();
+    }
+
+    @Test
     void verifiesSshWithoutPersistingPasswordAndRunsSchemaBackup() throws Exception {
         ToolkitConfig config = configured();
         YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml"));
@@ -471,7 +491,9 @@ class DatabaseBackupServiceTest {
         volatile boolean failBackup;
         volatile boolean failFirstAttempt;
         volatile int attempts;
+        Exception verificationFailure;
         @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
+            if (verificationFailure != null) throw verificationFailure;
             lastVerificationRequest = request;
             Files.createDirectories(request.getPrivateKeyPath().getParent());
             Files.write(request.getPrivateKeyPath(), "private-key".getBytes(StandardCharsets.UTF_8));

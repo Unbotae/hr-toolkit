@@ -34,14 +34,14 @@ type AppShellProps = {
   onLock: () => void;
   onOpenSettings: () => void;
   onLogout: () => void;
-  onUnavailable: (label: string) => void;
+  onUnavailable: (label: string, requiresUnlock?: boolean) => void;
 };
 
-function NavigationLink({ item, collapsed, onUnavailable }: { item: NavigationItem; collapsed: boolean; onUnavailable: (label: string) => void }) {
+function NavigationLink({ item, collapsed, onUnavailable }: { item: NavigationItem; collapsed: boolean; onUnavailable: (label: string, requiresUnlock?: boolean) => void }) {
   const Icon = item.icon;
   if (item.disabled) {
     return (
-      <button className="nav-item nav-item--disabled" type="button" title={item.disabledReason} aria-label={`${item.label}，${item.disabledReason}`} onClick={() => onUnavailable(item.disabledReason ?? "当前不可用")}>
+      <button className="nav-item nav-item--disabled" type="button" title={item.disabledReason} aria-label={`${item.label}，${item.disabledReason}`} onClick={() => onUnavailable(item.disabledReason ?? "当前不可用", item.requiresUnlock)}>
         <Icon size={18} /><span>{item.label}</span><span className="nav-item__lock" aria-hidden="true">·</span>
       </button>
     );

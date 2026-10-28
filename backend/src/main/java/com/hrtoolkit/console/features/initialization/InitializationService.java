@@ -178,7 +178,10 @@ public final class InitializationService {
                     throw new IllegalArgumentException("未知初始化模块");
             }
         } catch (IOException | RuntimeException exception) {
-            failModule(key, safeMessage(exception));
+            if (exception instanceof InitializationConnectionDiagnostics.Failure) {
+                InitializationConnectionDiagnostics.Failure diagnostic = (InitializationConnectionDiagnostics.Failure) exception;
+                setModule(key, "FAILED", diagnostic.getMessage(), diagnostic.getTechnicalDetail());
+            } else failModule(key, safeMessage(exception));
         }
         store.save(config);
         return toView();

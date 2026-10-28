@@ -1,8 +1,10 @@
+/// <reference types="vite/client" />
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type ExecutionRecord } from "../api/client";
 import { ExecutionRecordsPage } from "./ExecutionRecordsPage";
+import recordsCss from "./execution-records.css?raw";
 
 const cleanupRecord: ExecutionRecord = {
   id: "record-cleanup-001", startedAt: "2026-09-27T01:00:00Z", finishedAt: "2026-09-27T01:00:02Z",
@@ -15,6 +17,29 @@ const cleanupRecord: ExecutionRecord = {
 
 describe("ExecutionRecordsPage", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("keeps the table in its flexible row and wraps controls without clipping them", () => {
+    expect(recordsCss).toMatch(/\.records-table-wrap\s*\{[^}]*grid-row:\s*3\s*;/);
+    expect(recordsCss).toMatch(/\.records-footer\s*\{[^}]*grid-row:\s*4\s*;/);
+    expect(recordsCss).toMatch(/\.records-toolbar\s*\{[^}]*flex-wrap:\s*wrap\s*;/);
+    expect(recordsCss).not.toMatch(/max-height:\s*116px/);
+    expect(recordsCss).toMatch(/\.records-keyword input\s*\{[^}]*height:\s*100%\s*;[^}]*border:\s*0\s*;/);
+  });
+
+  it("labels a single-border keyword wrapper and submits its value with Enter", async () => {
+    vi.spyOn(api, "executionRecords").mockResolvedValue({
+      records: [], total: 0, page: 1, pageSize: 50, modules: [], operations: [], executors: [],
+    });
+    const user = userEvent.setup();
+    render(<ExecutionRecordsPage />);
+    await screen.findByText("暂无符合条件的执行记录");
+    const keyword = screen.getByRole("textbox", { name: "记录关键字" });
+    expect(keyword.closest("label")).toHaveTextContent("关键字");
+    expect(keyword.parentElement).toHaveClass("records-keyword");
+    expect(screen.getByRole("group", { name: "记录筛选操作" })).toContainElement(screen.getByRole("button", { name: "查询" }));
+    await user.type(keyword, "record-001{Enter}");
+    await waitFor(() => expect(api.executionRecords).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: "record-001", page: 1 })));
+  });
 
   it("filters immutable records and opens complete details", async () => {
     vi.spyOn(api, "executionRecords").mockResolvedValue({

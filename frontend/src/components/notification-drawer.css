@@ -1,0 +1,21 @@
+.side-drawer--events { width: min(480px, 100vw); }
+.side-drawer--events .notice-list { min-height: 0; }
+.side-drawer--events .notice { padding: 16px 0; }
+.side-drawer--events .notice__heading { align-items: flex-start; }
+.side-drawer--events .notice__heading h3 { min-width: 0; margin: 0; font-size: 14px; font-weight: 600; line-height: 22px; overflow-wrap: anywhere; }
+.side-drawer--events .notice__heading > span { padding-top: 2px; font-size: 12px; }
+.side-drawer--events .notice__object { margin: 4px 0; color: var(--color-text-secondary); font-size: 12px; line-height: 20px; overflow-wrap: anywhere; }
+.side-drawer--events .notice__summary { margin: 4px 0 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--color-text); font-size: 13px; line-height: 21px; overflow-wrap: anywhere; }
+.side-drawer--events .notice__meta { min-height: 32px; }
+.side-drawer--events .notice__meta time { color: var(--color-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.side-drawer--events .notice__meta button { width: 32px; height: 32px; }
+.side-drawer--events .notice__timeline { margin: 8px 0; padding: 10px; border: 0; background: var(--color-surface-subtle); }
+.side-drawer--events .notice__timeline > div { grid-template-columns: 92px minmax(0, 1fr); font-size: 12px; overflow-wrap: anywhere; }
+.side-drawer--events .notice__timeline p { margin: 0 0 8px; font-size: 12px; line-height: 20px; color: var(--color-text-secondary); }
+.side-drawer--events .notice__timeline p:last-child { margin-bottom: 0; }
+.side-drawer--events .notice__actions button { min-height: 30px; font-size: 12px; }
+.side-drawer--events .notice-state { min-height: 100px; }
+.side-drawer--events button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.side-drawer--events button:disabled { cursor: not-allowed; opacity: .55; }
+.side-drawer--events button:not(:disabled):active { background: var(--color-primary-soft); }
+@media (prefers-reduced-motion: reduce) { .side-drawer--events .spin { animation: none; } }

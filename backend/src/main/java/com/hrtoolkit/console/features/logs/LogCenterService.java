@@ -451,6 +451,7 @@ public final class LogCenterService implements AutoCloseable {
     private void discoverApplicationSources(Path root, List<LogSource> result) {
         try (DirectoryStream<Path> entries = Files.newDirectoryStream(root)) {
             for (Path entry : entries) {
+                if (isDruidLog(entry)) continue;
                 if (Files.isSymbolicLink(entry)) continue;
                 if (isReadableRegularFile(entry) && isCurrentLog(entry)) {
                     result.add(toSource(entry, "应用日志", entry.getFileName().toString(), false));
@@ -459,7 +460,7 @@ public final class LogCenterService implements AutoCloseable {
                     List<Path> dated = new ArrayList<Path>();
                     try (DirectoryStream<Path> files = Files.newDirectoryStream(entry)) {
                         for (Path file : files) {
-                            if (!isReadableRegularFile(file) || !isCurrentLog(file)) continue;
+                            if (isDruidLog(file) || !isReadableRegularFile(file) || !isCurrentLog(file)) continue;
                             if (DATED_LOG_NAME.matcher(file.getFileName().toString()).matches()) dated.add(file);
                             else current.add(file);
                         }
@@ -485,13 +486,14 @@ public final class LogCenterService implements AutoCloseable {
                                           boolean nestedDirectories) {
         try (DirectoryStream<Path> entries = Files.newDirectoryStream(root)) {
             for (Path entry : entries) {
+                if ("应用日志".equals(group) && isDruidLog(entry)) continue;
                 if (Files.isSymbolicLink(entry)) continue;
                 if (isReadableRegularFile(entry)) {
                     addHistoryFile(entry, group, root.getFileName().toString(), result);
                 } else if (nestedDirectories && Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
                     try (DirectoryStream<Path> files = Files.newDirectoryStream(entry)) {
                         for (Path file : files) {
-                            if (isReadableRegularFile(file)) {
+                            if (!isDruidLog(file) && isReadableRegularFile(file)) {
                                 addHistoryFile(file, group, entry.getFileName().toString(), result);
                             }
                         }
@@ -531,6 +533,13 @@ public final class LogCenterService implements AutoCloseable {
         } catch (RuntimeException ignored) {
             // A file that changes during discovery must not hide the remaining history.
         }
+    }
+
+    private static boolean isDruidLog(Path path) {
+        String name = path.getFileName().toString();
+        if ("druid".equalsIgnoreCase(name) || "druid.log".equalsIgnoreCase(name)) return true;
+        Matcher matcher = APPLICATION_HISTORY_NAME.matcher(name);
+        return matcher.matches() && "druid".equalsIgnoreCase(matcher.group(1));
     }
 
     private Path resolveSource(String sourceId) {

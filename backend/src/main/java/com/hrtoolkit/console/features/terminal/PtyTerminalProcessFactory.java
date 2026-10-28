@@ -27,12 +27,19 @@ public final class PtyTerminalProcessFactory implements TerminalProcessFactory {
 
     @Override public TerminalProcess open(int columns, int rows) throws Exception {
         boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-        String[] command = windows ? new String[] {"cmd.exe", "/Q"} : new String[] {"/bin/sh", "-i"};
+        String[] command = new String[] {"cmd.exe", "/Q"};
         Map<String, String> environment = new HashMap<String, String>(System.getenv());
+        String directory = new File(System.getProperty("user.home", workingDirectory.toString())).getCanonicalPath();
+        if (!windows) {
+            LinuxLoginShellResolver.Launch launch = new LinuxLoginShellResolver().resolve(environment, workingDirectory);
+            command = launch.command;
+            environment = launch.environment;
+            directory = launch.directory;
+        }
         environment.put("TERM", "xterm-256color");
         environment.put("COLORTERM", "truecolor");
         PtyProcess process = new PtyProcessBuilder(command).setEnvironment(environment)
-                .setDirectory(new File(System.getProperty("user.home", workingDirectory.toString())).getCanonicalPath())
+                .setDirectory(directory)
                 .setInitialColumns(columns).setInitialRows(rows).setRedirectErrorStream(true).start();
         return new TerminalProcess() {
             @Override public InputStream output() { return process.getInputStream(); }

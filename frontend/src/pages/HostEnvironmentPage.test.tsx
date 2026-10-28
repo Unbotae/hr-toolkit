@@ -39,7 +39,7 @@ function renderPage() {
 describe("HostEnvironmentPage", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("shows factual system hardware java and command information", async () => {
+  it("shows full system hardware storage and java without collection commands", async () => {
     vi.spyOn(api, "hostEnvironment").mockResolvedValue(environment());
     renderPage();
 
@@ -48,7 +48,11 @@ describe("HostEnvironmentPage", () => {
     expect(screen.getByText("Kunpeng-920")).toBeInTheDocument();
     expect(screen.getByText("8 核")).toBeInTheDocument();
     expect(screen.getByText("1.8.0_412")).toBeInTheDocument();
-    expect(screen.getByText("cat /etc/os-release")).toBeInTheDocument();
+    expect(screen.queryByText("cat /etc/os-release")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "采集命令" })).not.toBeInTheDocument();
+    expect(screen.getByText(/上次采集时间/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "存储空间" })).toBeInTheDocument();
+    expect(screen.getByText("系统根目录 /")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "主机环境" })).toHaveAttribute("aria-selected", "true");
   });
 
@@ -93,5 +97,27 @@ describe("HostEnvironmentPage", () => {
 
     expect(executeCopy).toHaveBeenCalledWith("copy");
     expect(screen.getByRole("button", { name: "已复制" })).toBeInTheDocument();
+  });
+
+  it("shows zero remaining space as a measured value and uses the same decimal units as resource status", async () => {
+    vi.spyOn(api, "hostEnvironment").mockResolvedValue(environment({ hardware: {
+      ...environment().hardware,
+      disks: [{ device: "/dev/vda1", mountPoint: "/", totalBytes: 100_000_000_000, usableBytes: 0 }],
+    } }));
+    renderPage();
+    expect(await screen.findByText("0 B")).toBeInTheDocument();
+    expect(screen.getByText("100 GB")).toBeInTheDocument();
+    expect(screen.getByText("32 GB")).toBeInTheDocument();
+  });
+
+  it("reports clipboard rejection without claiming the summary was copied", async () => {
+    vi.spyOn(api, "hostEnvironment").mockResolvedValue(environment());
+    const user = userEvent.setup();
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) } });
+    renderPage();
+    await screen.findByText("hr3");
+    await user.click(screen.getByRole("button", { name: "复制环境摘要" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("复制失败，请重试");
+    expect(screen.queryByRole("button", { name: "已复制" })).not.toBeInTheDocument();
   });
 });

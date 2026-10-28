@@ -159,6 +159,75 @@ class ResourceMetricsServiceTest {
         assertThat(hostProbes).hasValue(1);
     }
 
+    @Test
+    void prefersApplicationConfigMountOverSeparateLogsAndChoosesDeepestContainingMount() throws Exception {
+        Path app = Files.createDirectories(temporaryDirectory.resolve("deploy/hr"));
+        Path configFile = Files.write(app.resolve("application.yml"), new byte[0]);
+        Path logs = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().setApplicationConfigPath(configFile.toString());
+        config.getInitialization().setLogDirectory(logs.toString());
+
+        ResourceMetricsView view = diskView(config,
+                new HostSnapshot.Disk("base", temporaryDirectory.toString(), 1000L, 500L),
+                new HostSnapshot.Disk("app", app.toString(), 1000L, 500L),
+                new HostSnapshot.Disk("logs", logs.toString(), 1000L, 500L));
+
+        assertThat(view.getSelectedDiskId()).isEqualTo("app@" + app);
+        assertThat(view.getDisks()).hasSize(3);
+    }
+
+    @Test
+    void matchesMountPathComponentsNotTextPrefixesAndCanUseMiddlewareDeployment() throws Exception {
+        Path app = Files.createDirectories(temporaryDirectory.resolve("app-extra"));
+        Path notContaining = Files.createDirectories(temporaryDirectory.resolve("app"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().getPaths().setTomcatHome(app.toString());
+
+        ResourceMetricsView view = diskView(config,
+                new HostSnapshot.Disk("base", temporaryDirectory.toString(), 1000L, 500L),
+                new HostSnapshot.Disk("not-app", notContaining.toString(), 1000L, 500L));
+
+        assertThat(view.getSelectedDiskId()).isEqualTo("base@" + temporaryDirectory);
+    }
+
+    @Test
+    void actualDeploymentTakesPriorityOverSeparatelyMountedExternalConfiguration() throws Exception {
+        Path configPath = Files.write(temporaryDirectory.resolve("application.yml"), new byte[0]);
+        Path deployment = Files.createDirectories(temporaryDirectory.resolve("data/hr/tomcat"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().setApplicationConfigPath(configPath.toString());
+        config.getInitialization().getPaths().setTomcatHome(deployment.toString());
+        assertThat(diskView(config,
+                new HostSnapshot.Disk("system", temporaryDirectory.toString(), 1000L, 500L),
+                new HostSnapshot.Disk("application", deployment.toString(), 1000L, 500L)).getSelectedDiskId())
+                .isEqualTo("application@" + deployment);
+    }
+
+    @Test
+    void unknownApplicationPathKeepsLogMountFallbackAndMissingMountsStayEmpty() throws Exception {
+        Path logs = Files.createDirectories(temporaryDirectory.resolve("logs-fallback"));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().setApplicationConfigPath("relative/application.yml");
+        config.getInitialization().setLogDirectory(logs.toString());
+        assertThat(diskView(config,
+                new HostSnapshot.Disk("base", temporaryDirectory.toString(), 1000L, 500L),
+                new HostSnapshot.Disk("logs", logs.toString(), 1000L, 500L)).getSelectedDiskId())
+                .isEqualTo("logs@" + logs);
+        assertThat(diskView(config).getSelectedDiskId()).isNull();
+    }
+
+    private ResourceMetricsView diskView(ToolkitConfig config, HostSnapshot.Disk... disks) throws Exception {
+        Instant now = Instant.parse("2026-10-28T00:00:00Z");
+        ResourceMetricsService service = new ResourceMetricsService(
+                () -> sample(now.toEpochMilli(), 10.0d, 20.0d),
+                new MetricHistoryRepository(temporaryDirectory.resolve("disk-metrics"), ZoneId.of("UTC"), 7),
+                () -> new HostSnapshot("Linux", "1", "x86_64", "host", 4, 1000L, 500L, Arrays.asList(disks)),
+                config, () -> now);
+        service.refresh();
+        return service.view(MetricRange.SIXTY_SECONDS);
+    }
+
     private static HostProbe emptyHost() {
         return () -> new HostSnapshot("Linux", "1", "x86_64", "host", 4,
                 1000L, 500L, Collections.<HostSnapshot.Disk>emptyList());

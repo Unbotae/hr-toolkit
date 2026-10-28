@@ -17,6 +17,19 @@ function view(overrides: Partial<MiddlewareControlView> = {}): MiddlewareControl
 describe("MiddlewareControlPage", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
+  it("places the compact Redis controls before Tomcat without issuing operations", async () => {
+    vi.spyOn(api, "middlewareStatus").mockResolvedValue(view());
+    const operate = vi.spyOn(api, "operateTomcat");
+    const flush = vi.spyOn(api, "flushRedis");
+    render(<MiddlewareControlPage csrfToken="csrf" unlocked />);
+    const redis = await screen.findByRole("region", { name: "Redis" });
+    const tomcat = screen.getByRole("region", { name: "Tomcat" });
+    expect(redis.nextElementSibling).toBe(tomcat);
+    expect(operate).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+    expect(screen.getByText("启动或重启 Tomcat 后在此显示日志。")).toBeInTheDocument();
+  });
+
   it("shows independent Tomcat and Redis status in one workbench", async () => {
     vi.spyOn(api, "middlewareStatus").mockResolvedValue(view());
     render(<MiddlewareControlPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window-a" />);

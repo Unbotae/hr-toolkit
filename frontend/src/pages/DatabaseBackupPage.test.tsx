@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { api } from "../api/client";
@@ -20,7 +20,134 @@ const view = { available: true, configured: true, running: false, unavailableRea
     fileVersion: "", nextRunAt: null, lastRunAt: null }, activeJob: null,
   records: [{ id: "r1", kind: "SCHEMA_MANUAL", status: "SUCCEEDED", fileName: "hr3.dmp",
     filePath: "/backup/hr3.dmp", logPath: "/backup/hr3.log", sizeBytes: 2048, startedAt: "2026-09-27T09:00:00Z",
-    finishedAt: "2026-09-27T09:01:00Z", message: "数据库备份完成", command: "dexp ..." }] };
+    finishedAt: "2026-09-27T09:01:00Z", message: "数据库备份完成", command: "dexp ...", fileAvailable: true }] };
+
+test("separates the saved schedule state from unsaved edits across refresh and failed saves", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  vi.mocked(api.saveDatabaseBackupSchedule).mockRejectedValueOnce(new Error("保存失败"))
+    .mockResolvedValueOnce({ ...view, settings: { ...view.settings, scheduleEnabled: true, hour: 9 } });
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  expect(screen.getByText("已停止")).toBeInTheDocument();
+  const toggle = screen.getByRole("switch", { name: "自动备份计划" });
+  expect(toggle).not.toBeChecked();
+  await user.click(toggle);
+  await user.selectOptions(screen.getByLabelText("执行时间"), "9");
+  expect(screen.getByText("已停止")).toBeInTheDocument();
+  expect(screen.getByText("有未保存修改")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "刷新数据库备份状态" }));
+  expect(toggle).toBeChecked();
+  expect(screen.getByLabelText("执行时间")).toHaveValue("9");
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
+  expect(screen.getByText("已停止")).toBeInTheDocument();
+  expect(screen.getByText("有未保存修改")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  expect(await screen.findByText("已启用")).toBeInTheDocument();
+  expect(screen.queryByText("有未保存修改")).not.toBeInTheDocument();
+  expect(api.saveDatabaseBackupSchedule).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: true, hour: 9 }), "csrf", "window", "unlock");
+  await user.click(toggle);
+  expect(screen.getByText("已启用")).toBeInTheDocument();
+  vi.mocked(api.saveDatabaseBackupSchedule).mockResolvedValueOnce({ ...view, settings: { ...view.settings, hour: 9 } });
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  await waitFor(() => expect(screen.queryByText("有未保存修改")).not.toBeInTheDocument());
+  expect(screen.getByText("已停止")).toBeInTheDocument();
+});
+
+test.each(["resolve", "reject"] as const)("ignores a pre-save GET that finishes with %s after schedule save", async (outcome) => {
+  let resolveRead!: (value: Awaited<ReturnType<typeof api.databaseBackup>>) => void;
+  let rejectRead!: (reason: Error) => void;
+  const saved = { ...view, settings: { ...view.settings, scheduleEnabled: true, hour: 9 } };
+  vi.mocked(api.databaseBackup).mockReset().mockResolvedValueOnce(view).mockImplementationOnce(() => new Promise((resolve, reject) => {
+    resolveRead = resolve; rejectRead = reject;
+  })).mockResolvedValue(saved);
+  vi.mocked(api.saveDatabaseBackupSchedule).mockReset().mockResolvedValue(saved);
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  await user.click(screen.getByRole("switch", { name: "自动备份计划" }));
+  await user.selectOptions(screen.getByLabelText("执行时间"), "9");
+  await user.click(screen.getByRole("button", { name: "刷新数据库备份状态" }));
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  expect(await screen.findByText("已启用")).toBeInTheDocument();
+  await act(async () => {
+    if (outcome === "resolve") resolveRead(view);
+    else rejectRead(new Error("旧请求读取失败"));
+  });
+  expect(screen.getByText("已启用")).toBeInTheDocument();
+  expect(screen.getByRole("switch", { name: "自动备份计划" })).toBeChecked();
+  expect(screen.getByLabelText("执行时间")).toHaveValue("9");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByText("有未保存修改")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "刷新数据库备份状态" }));
+  expect(screen.getByText("已启用")).toBeInTheDocument();
+});
+
+test("does not start another state GET while saving a schedule", async () => {
+  const saved = { ...view, settings: { ...view.settings, scheduleEnabled: true } };
+  let finishSave!: (value: Awaited<ReturnType<typeof api.saveDatabaseBackupSchedule>>) => void;
+  vi.mocked(api.databaseBackup).mockReset().mockResolvedValue(view);
+  vi.mocked(api.saveDatabaseBackupSchedule).mockReset().mockImplementationOnce(() => new Promise((resolve) => { finishSave = resolve; }));
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  await user.click(screen.getByRole("switch", { name: "自动备份计划" }));
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  await user.click(screen.getByRole("button", { name: "刷新数据库备份状态" }));
+  expect(api.databaseBackup).toHaveBeenCalledTimes(1);
+  await act(async () => finishSave(saved));
+  expect(await screen.findByText("已启用")).toBeInTheDocument();
+});
+
+test("shows results and only counts confirmed existing backup files", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, records: [
+    { ...view.records[0], id: "deleted", fileName: "deleted.dmp", fileAvailable: false },
+    { ...view.records[0], id: "unknown", fileName: "unknown.dmp", fileAvailable: undefined },
+    { ...view.records[0], id: "failed", fileName: "failed.dmp", status: "FAILED", fileAvailable: false },
+    view.records[0],
+  ] });
+  render(<DatabaseBackupPage csrfToken="csrf" />);
+  expect(await screen.findByText("当前备份总数 1 份")).toBeInTheDocument();
+  expect(screen.getByText("上次结果")).toBeInTheDocument();
+  expect(screen.getByText("下次执行")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "下载 hr3.dmp" })).toBeEnabled();
+  expect(screen.queryByText("deleted.dmp")).not.toBeInTheDocument();
+  expect(screen.queryByText("unknown.dmp")).not.toBeInTheDocument();
+  expect(screen.queryByText("任务进度")).not.toBeInTheDocument();
+});
+
+test("keeps the last automatic result separate from newer manual and restore results", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, records: [
+    { ...view.records[0], id: "restore", kind: "TABLE_RESTORE", fileName: "restore.dmp", finishedAt: "2026-09-27T12:01:00Z", message: "较新单表还原完成" },
+    { ...view.records[0], id: "manual", kind: "SCHEMA_MANUAL", fileName: "manual.dmp", finishedAt: "2026-09-27T11:01:00Z", message: "较新手动备份完成" },
+    { ...view.records[0], id: "auto", kind: "SCHEMA_AUTO", fileName: "auto.dmp", finishedAt: "2026-09-27T09:01:00Z", status: "FAILED", fileAvailable: false, message: "自动备份导出失败" },
+  ] });
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" />);
+  const overview = await screen.findByRole("region", { name: "备份概况" });
+  expect(within(overview).getByText("上次结果")).toBeInTheDocument();
+  expect(within(overview).getAllByText(/较新单表还原完成/)).toHaveLength(2);
+  await user.click(screen.getByRole("tab", { name: "自动备份" }));
+  const automaticOverview = screen.getByRole("region", { name: "备份概况" });
+  expect(within(automaticOverview).getByText("上次自动备份")).toBeInTheDocument();
+  expect(within(automaticOverview).getByText("自动备份导出失败")).toBeInTheDocument();
+  expect(within(automaticOverview).queryByText("较新单表还原完成", { exact: true })).not.toBeInTheDocument();
+  expect(within(automaticOverview).getByText("当前备份总数 2 份")).toBeInTheDocument();
+  expect(within(automaticOverview).getByRole("button", { name: "下载 manual.dmp" })).toBeInTheDocument();
+  await user.click(screen.getByRole("tab", { name: "模式备份" }));
+  expect(within(screen.getByRole("region", { name: "备份概况" })).getByText("较新单表还原完成", { exact: true })).toBeInTheDocument();
+});
+
+test("does not substitute a manual result when no automatic backup has completed", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  render(<DatabaseBackupPage csrfToken="csrf" />);
+  await userEvent.click(await screen.findByRole("tab", { name: "自动备份" }));
+  const overview = screen.getByRole("region", { name: "备份概况" });
+  expect(within(overview).getByText("上次自动备份")).toBeInTheDocument();
+  expect(within(overview).getByText("暂无自动备份结果")).toBeInTheDocument();
+  expect(within(overview).queryByText("数据库备份完成", { exact: true })).not.toBeInTheDocument();
+});
 
 test("renders four practical backup work areas and starts schema backup", async () => {
   vi.mocked(api.databaseBackup).mockResolvedValue(view);

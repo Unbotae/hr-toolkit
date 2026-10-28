@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -48,6 +48,14 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 describe("App", () => {
+  it("offers a centered immediate unlock action for a locked operation", async () => {
+    const user = userEvent.setup(); renderApp();
+    await user.click(await screen.findByRole("button", { name: "数据库终端，输入二级密码后可用" }));
+    expect(screen.getByRole("dialog", { name: "请先解锁二级功能" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "立即解锁" }));
+    expect(screen.queryByRole("dialog", { name: "请先解锁二级功能" })).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "解锁运维操作" })).toBeInTheDocument();
+  });
   afterEach(() => vi.restoreAllMocks());
 
   it("opens on resource usage with the configured project identity", async () => {
@@ -161,7 +169,7 @@ describe("App", () => {
     await user.type(screen.getByLabelText("二级密码"), "wrong");
     await user.click(screen.getByRole("button", { name: "解锁运维操作" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("二级密码错误");
+    expect(await within(screen.getByRole("dialog", { name: "解锁运维操作" })).findByRole("alert")).toHaveTextContent("二级密码错误");
     expect(screen.getByRole("dialog", { name: "解锁运维操作" })).toBeInTheDocument();
     expect(window.sessionStorage.getItem("hr-unlock-token")).toBeNull();
   });

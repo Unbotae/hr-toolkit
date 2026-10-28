@@ -56,9 +56,11 @@ export function ExecutionRecordsPage() {
       <label>操作<select aria-label="执行操作" value={draft.operation} onChange={(event) => setDraft({ ...draft, operation: event.target.value })}><option value="">全部</option>{page?.operations.map((value) => <option key={value}>{value}</option>)}</select></label>
       <label>结果<select aria-label="执行结果" value={draft.result} onChange={(event) => setDraft({ ...draft, result: event.target.value })}><option value="">全部</option><option value="SUCCEEDED">成功</option><option value="FAILED">失败</option><option value="INTERRUPTED">已中断</option></select></label>
       <label>执行人<select aria-label="执行人" value={draft.executor} onChange={(event) => setDraft({ ...draft, executor: event.target.value })}><option value="">全部</option>{page?.executors.map((value) => <option key={value}>{value}</option>)}</select></label>
-      <div className="records-keyword"><Search size={15} /><input aria-label="记录关键字" placeholder="功能、目标、编号" value={draft.keyword} onChange={(event) => setDraft({ ...draft, keyword: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") applyFilters(); }} /></div>
-      <button className="is-primary" onClick={applyFilters}>查询</button>
-      <button onClick={reset}>重置</button>
+      <label className="records-keyword-field">关键字<span className="records-keyword"><Search size={15} aria-hidden="true" /><input aria-label="记录关键字" placeholder="功能、目标、编号" value={draft.keyword} onChange={(event) => setDraft({ ...draft, keyword: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") applyFilters(); }} /></span></label>
+      <div className="records-filter-actions" role="group" aria-label="记录筛选操作">
+        <button className="is-primary" onClick={applyFilters}>查询</button>
+        <button onClick={reset}>重置</button>
+      </div>
       <button className="records-export" onClick={() => void exportRecords()} disabled={!page?.total}><FileDown size={15} />导出当前结果</button>
     </div>
     {error && <div className="records-error" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭提示" onClick={() => setError(null)}><X size={15} /></button></div>}

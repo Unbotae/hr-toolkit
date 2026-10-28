@@ -21,6 +21,7 @@ import { SettingsPage } from "../pages/SettingsPage";
 import { PackageUpgradePage } from "../pages/PackageUpgradePage";
 import { SideDrawer } from "../components/SideDrawer";
 import { UnlockDialog } from "../components/UnlockDialog";
+import { UnlockRequiredDialog } from "../components/UnlockRequiredDialog";
 import { PasswordResetDialog } from "../components/PasswordResetDialog";
 import { ToastRegion } from "../components/ToastRegion";
 import { api } from "../api/client";
@@ -35,6 +36,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   const [mobileOpen, setMobileOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
+  const [unlockRequired, setUnlockRequired] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recoveryQuestion, setRecoveryQuestion] = useState<string | null>(null);
   const [recoveryLoadError, setRecoveryLoadError] = useState<string | null>(null);
@@ -201,7 +203,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
         onOpenSettings={() => navigate("/settings")}
         onLogout={() => { void api.logout(csrfToken).then(() => { clearUnlockToken(); onLoggedOut(); })
           .catch((reason) => setToast(reason instanceof Error ? reason.message : "退出失败")); }}
-        onUnavailable={(message) => setToast(message)}
+        onUnavailable={(message, requiresUnlock) => { if (requiresUnlock) setUnlockRequired(true); else setToast(message); }}
       >
         <Routes>
           <Route path="/" element={<Navigate to="/server/status" replace />} />
@@ -249,6 +251,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
         onMarkRead={(id) => void updateNotifications(() => api.markNotificationRead(id, csrfToken))}
         onHandle={(id) => void updateNotifications(() => api.handleNotification(id, csrfToken))} />
       <UnlockDialog open={unlockOpen} onClose={closeUnlock} onUnlock={unlock} onForgotPassword={openRecovery} />
+      {unlockRequired && <UnlockRequiredDialog onClose={() => setUnlockRequired(false)} onUnlock={() => { setUnlockRequired(false); setUnlockOpen(true); }} />}
       <PasswordResetDialog
         open={recoveryOpen}
         question={recoveryQuestion}

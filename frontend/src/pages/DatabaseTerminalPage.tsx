@@ -33,9 +33,12 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
   const [objectMenu, setObjectMenu] = useState<{ item: ObjectItem; x: number; y: number } | null>(null);
   const objectMenuRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const resizeCleanup = useRef<() => void>(noop);
   const currentView = useRef(view);
   currentView.current = view;
   const active = tabs.find((tab) => tab.id === activeId) ?? tabs[0];
+
+  useEffect(() => () => resizeCleanup.current(), []);
 
   useLayoutEffect(() => {
     if (!objectMenu) return;
@@ -186,26 +189,34 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
     return filtered.sort((left, right) => String(left[sortColumn] ?? "").localeCompare(String(right[sortColumn] ?? ""), "zh-CN") * (sortAsc ? 1 : -1));
   }, [filter, sortAsc, sortColumn, view?.result?.rows]);
 
+  const startResize = (event: React.PointerEvent, move: (next: PointerEvent) => void) => {
+    event.preventDefault(); resizeCleanup.current();
+    const stop = () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", stop);
+      document.removeEventListener("pointercancel", stop);
+      resizeCleanup.current = noop;
+    };
+    resizeCleanup.current = stop;
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", stop);
+    document.addEventListener("pointercancel", stop);
+  };
   const beginTreeResize = (event: React.PointerEvent) => {
     const start = event.clientX; const width = treeWidth;
-    const move = (next: PointerEvent) => setTreeWidth(Math.max(210, Math.min(420, width + next.clientX - start)));
-    const up = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up); };
-    document.addEventListener("pointermove", move); document.addEventListener("pointerup", up);
+    startResize(event, (next) => setTreeWidth(Math.max(210, Math.min(420, width + next.clientX - start))));
   };
   const beginPanelResize = (event: React.PointerEvent) => {
     const container = (event.currentTarget.parentElement as HTMLElement); const rect = container.getBoundingClientRect();
-    const move = (next: PointerEvent) => setEditorPercent(Math.max(25, Math.min(72, (next.clientY - rect.top) / rect.height * 100)));
-    const up = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up); };
-    document.addEventListener("pointermove", move); document.addEventListener("pointerup", up);
+    if (rect.height <= 7) return;
+    startResize(event, (next) => setEditorPercent(Math.max(25, Math.min(72, (next.clientY - rect.top) / (rect.height - 7) * 100))));
   };
   const beginColumnResize = (event: React.PointerEvent, index: number) => {
     event.preventDefault(); event.stopPropagation();
     const start = event.clientX; const width = columnWidths[index] ?? 150;
-    const move = (next: PointerEvent) => setColumnWidths((values) => ({
+    startResize(event, (next) => setColumnWidths((values) => ({
       ...values, [index]: Math.max(80, Math.min(520, width + next.clientX - start)),
-    }));
-    const up = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up); };
-    document.addEventListener("pointermove", move); document.addEventListener("pointerup", up);
+    })));
   };
 
   if (!unlocked) return <div className="db-terminal-locked"><Database size={24} /><strong>数据库终端需要二级密码</strong></div>;
@@ -235,7 +246,13 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
                 <span>{item.name}</span></button>)}</div>}
         </section>)}</div>
       </aside>}
-      {treeOpen && <div className="db-tree-resizer" onPointerDown={beginTreeResize} />}
+      {treeOpen && <div className="db-tree-resizer" role="separator" aria-label="调整对象树宽度" aria-orientation="vertical"
+        tabIndex={0} aria-valuemin={210} aria-valuemax={420} aria-valuenow={treeWidth} onPointerDown={beginTreeResize}
+        onKeyDown={(event) => {
+          const next = event.key === "Home" ? 210 : event.key === "End" ? 420
+            : event.key === "ArrowLeft" ? treeWidth - 10 : event.key === "ArrowRight" ? treeWidth + 10 : null;
+          if (next !== null) { event.preventDefault(); setTreeWidth(Math.max(210, Math.min(420, next))); }
+        }} />}
       <main className="db-query-pane">
         <div className="db-query-toolbar">
           <button type="button" className="is-primary" aria-label="执行 SQL" onClick={() => void execute()} disabled={running || pageLoading || !view?.connection.connected}><Play size={14} />执行</button>
@@ -247,14 +264,20 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
           <button type="button" className="db-tree-toggle" aria-label={treeOpen ? "收起对象树" : "展开对象树"} onClick={() => setTreeOpen((value) => !value)}>
             {treeOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}</button>
         </div>
-        <div className="db-editor-results">
-          <section className="db-editor-pane" style={{ height: `${editorPercent}%` }}>
+        <div className="db-editor-results" style={{ gridTemplateRows: `minmax(0, ${editorPercent}fr) 7px minmax(0, ${100 - editorPercent}fr)` }}>
+          <section className="db-editor-pane">
             <div className="db-sql-tabs">{tabs.map((tab) => <button type="button" className={tab.id === activeId ? "is-active" : ""} key={tab.id} onClick={() => setActiveId(tab.id)}>
               <span>{tab.name}</span><X size={11} onClick={(event) => { event.stopPropagation(); closeTab(tab.id); }} /></button>)}
               <button type="button" aria-label="新建 SQL 页" onClick={() => addTab()}><Plus size={14} /></button></div>
             <textarea ref={editorRef} aria-label="SQL 编辑器" value={active.sql} onChange={(e) => updateSql(e.target.value)} spellCheck={false} />
           </section>
-          <div className="db-horizontal-resizer" onPointerDown={beginPanelResize}><i /></div>
+          <div className="db-horizontal-resizer" role="separator" aria-label="调整编辑器与结果高度" aria-orientation="horizontal"
+            tabIndex={0} aria-valuemin={25} aria-valuemax={72} aria-valuenow={editorPercent} onPointerDown={beginPanelResize}
+            onKeyDown={(event) => {
+              const next = event.key === "Home" ? 25 : event.key === "End" ? 72
+                : event.key === "ArrowUp" ? editorPercent - 5 : event.key === "ArrowDown" ? editorPercent + 5 : null;
+              if (next !== null) { event.preventDefault(); setEditorPercent(Math.max(25, Math.min(72, next))); }
+            }}><i /></div>
           <section className="db-results-pane">
             <header><div><button type="button" className={resultTab === "result" ? "is-active" : ""} onClick={() => setResultTab("result")}>结果</button>
               <button type="button" className={resultTab === "message" ? "is-active" : ""} onClick={() => setResultTab("message")}>消息</button></div>

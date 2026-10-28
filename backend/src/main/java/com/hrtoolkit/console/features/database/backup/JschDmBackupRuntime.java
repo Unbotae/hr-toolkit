@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.features.database.backup;
 
+import com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics;
 import com.jcraft.jsch.ChannelExec;
 import com.jcraft.jsch.ChannelSftp;
 import com.jcraft.jsch.JSch;
@@ -44,7 +45,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             }
             String checks = verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory());
             ExecResult checked = exec(passwordSession, checks, null);
-            if (checked.exitCode != 0) throw new IllegalArgumentException("远端工具或目录校验失败：" + checked.output.trim());
+            if (checked.exitCode != 0) throw InitializationConnectionDiagnostics.remoteBackupCheck(checked.exitCode, checked.output);
 
             KeyPair keyPair = KeyPair.genKeyPair(passwordClient, KeyPair.RSA, 3072);
             String publicKey;
@@ -75,9 +76,11 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         try {
             keySession.connect(CONNECT_TIMEOUT);
             ExecResult result = exec(keySession, verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory()), null);
-            if (result.exitCode != 0) throw new IllegalArgumentException("专用 SSH 密钥复验失败：" + result.output.trim());
+            if (result.exitCode != 0) throw InitializationConnectionDiagnostics.remoteBackupCheck(result.exitCode, result.output);
             String first = firstLine(result.output);
             return new Verification(first, result.output.trim(), dexpPath, dimpPath);
+        } catch (Exception failure) {
+            throw new IllegalArgumentException("专用 SSH 密钥复验失败", failure);
         } finally { keySession.disconnect(); }
     }
 
@@ -181,10 +184,24 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         return "export LD_LIBRARY_PATH=" + shell(directory) + ":${LD_LIBRARY_PATH:-}; " + command;
     }
     static String verificationCommand(String dexpPath, String dimpPath, String remoteDirectory) {
-        return "set -e; test -x " + shell(dexpPath) + "; test -x " + shell(dimpPath)
-                + "; mkdir -p " + shell(remoteDirectory) + "; test -w " + shell(remoteDirectory)
-                + "; uname -srm; " + withToolEnvironment(dexpPath, shell(dexpPath) + " HELP >/dev/null 2>&1")
-                + "; " + withToolEnvironment(dimpPath, shell(dimpPath) + " HELP >/dev/null 2>&1");
+        return "set -e; " + executableCheck(dexpPath) + executableCheck(dimpPath)
+                + "mkdir -p " + shell(remoteDirectory) + " || { printf '%s\\n' "
+                + shell("SSH 远端备份目录创建失败：" + remoteDirectory) + " >&2; exit 23; }; "
+                + "test -w " + shell(remoteDirectory) + " && test -x " + shell(remoteDirectory)
+                + " || { printf '%s\\n' " + shell("SSH 远端备份目录不可写或不可访问：" + remoteDirectory) + " >&2; exit 21; }; "
+                + "uname -srm; " + toolStartupCheck(dexpPath) + toolStartupCheck(dimpPath);
+    }
+
+    private static String executableCheck(String path) {
+        return "test -e " + shell(path) + " || { printf '%s\\n' "
+                + shell("SSH 远端工具路径不存在或不可访问：" + path) + " >&2; exit 20; }; "
+                + "test -f " + shell(path) + " && test -x " + shell(path) + " || { printf '%s\\n' "
+                + shell("SSH 远端工具不可执行：" + path) + " >&2; exit 21; }; ";
+    }
+
+    private static String toolStartupCheck(String path) {
+        return withToolEnvironment(path, shell(path) + " HELP 2>&1") + " || { printf '%s\\n' "
+                + shell("DM 工具启动失败：" + path) + " >&2; exit 22; }; ";
     }
 
     static boolean exportCompletedWithWarnings(String output) {

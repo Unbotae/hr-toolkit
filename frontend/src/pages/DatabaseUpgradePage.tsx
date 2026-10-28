@@ -1,4 +1,4 @@
-import { AlertCircle, Check, Database, Download, FileUp, LoaderCircle, Play, RotateCcw, SearchCheck, Trash2, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, Check, Database, Download, FileUp, LoaderCircle, Play, RotateCcw, SearchCheck, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type DatabaseUpgradeUpload, type DatabaseUpgradeView } from "../api/client";
 import "./database-upgrade.css";
@@ -13,7 +13,6 @@ function bytes(value: number) {
   if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1024 ** 2).toFixed(1)} MB`;
 }
-function inputDate(value: string) { return value ? `${value}:00`.replace("T", " ") : ""; }
 function download(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
   anchor.href = url; anchor.download = name; anchor.click(); URL.revokeObjectURL(url);
@@ -72,7 +71,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   };
   const start = async (mode: "PREFLIGHT" | "EXECUTE") => {
     setSubmitting(true); setError(null); if (mode === "EXECUTE") setExecuteError(null);
-    try { setData(await api.startDatabaseUpgrade(mode, inputDate(begin), inputDate(end), csrfToken, windowId, unlockToken));
+    try { setData(await api.startDatabaseUpgrade(mode, begin, end, csrfToken, windowId, unlockToken));
       setConfirmExecute(false); }
     catch (reason) { const message = reason instanceof Error ? reason.message : "数据库升级启动失败";
       setError(message); if (mode === "EXECUTE") setExecuteError(message); }
@@ -93,6 +92,9 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const job = data?.job; const busy = job?.status === "RUNNING" || Boolean(upload);
   const usable = Boolean(data?.file.valid && data.database.verified && !busy);
   const progress = job?.total ? Math.min(100, Math.round(job.currentIndex / job.total * 100)) : 0;
+  const scriptWarning = Boolean(job?.finishedAt && job.status === "FAILED" && job.errorCategory === "SCRIPT" && job.failedCount > 0);
+  const resultClass = scriptWarning ? "warning" : job?.status.toLowerCase();
+  const resultMessage = scriptWarning ? `执行完成，含 ${job!.failedCount} 条脚本错误` : job?.message;
 
   return <div className="db-upgrade-page">
     <header className="page-heading db-upgrade-heading"><div><h1>数据库升级</h1></div>
@@ -113,9 +115,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
             : data.file.present ? <div className="db-file-detail">
               <div className={`db-file-state ${data.file.valid ? "is-valid" : "is-invalid"}`}>
                 {data.file.valid ? <Check size={15} /> : <X size={15} />}<b>{data.file.name}</b><span>{data.file.valid ? "检测通过" : "文件无效"}</span></div>
-              <dl><div><dt>文件大小</dt><dd>{bytes(data.file.sizeBytes)}</dd></div><div><dt>脚本数量</dt><dd>{data.file.scriptCount} 条脚本</dd></div>
-                <div><dt>日期范围</dt><dd>{data.file.minDate || "-"}<br />{data.file.maxDate || "-"}</dd></div>
-                <div><dt>SHA256</dt><dd className="db-file-hash">{data.file.sha256 || "-"}</dd></div></dl>
+              <dl><div><dt>文件大小</dt><dd>{bytes(data.file.sizeBytes)}</dd></div><div><dt>脚本数量</dt><dd>{data.file.scriptCount} 条脚本</dd></div></dl>
               {data.file.error && <p>{data.file.error}</p>}
             </div> : <div className="db-file-empty"><FileUp size={22} /><strong>选择 UpdTabSql.db</strong></div>}
         </div>
@@ -126,23 +126,27 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
             <span>{data.database.type.toUpperCase()} · {data.database.database}</span>
             <strong>{data.database.username}@{data.database.host}:{data.database.port}</strong></> : <>
             <span>当前目标</span><strong>尚未绑定并验证数据库</strong></>}</div></div>
-          <div className="db-date-fields"><label>开始时间<input type="datetime-local" value={begin} onChange={(e) => setBegin(e.target.value)} /></label>
-            <label>结束时间<input type="datetime-local" value={end} onChange={(e) => setEnd(e.target.value)} /></label></div>
+          <div className="db-date-fields"><label>开始日期<input type="date" value={begin} onChange={(e) => setBegin(e.target.value)} /></label>
+            <label>结束日期（含当天）<input type="date" value={end} onChange={(e) => setEnd(e.target.value)} /></label></div>
           <div className="db-run-actions"><button type="button" onClick={() => requireRisk(() => void start("PREFLIGHT"))} disabled={!usable || submitting}>
             <SearchCheck size={15} />脚本预检</button><button type="button" className="is-danger" onClick={() => requireRisk(() => setConfirmExecute(true))}
               disabled={!usable || submitting}><Play size={14} />执行升级</button></div>
         </div>
       </section>
       <section className="db-job-pane">
-        <header><strong>执行状态</strong>{job && <span className={`db-job-status is-${job.status.toLowerCase()}`}>{job.message}</span>}</header>
+        <header><strong>执行状态</strong>{job && <span role="status" className={`db-job-status is-${resultClass}`}>
+          {scriptWarning ? <AlertTriangle size={15} /> : job.status === "FAILED" ? <AlertCircle size={15} /> : null}{resultMessage}</span>}</header>
         {!job ? <div className="db-job-empty">暂无执行任务</div> : <div className="db-job-content">
           <div className="db-stage-list">{stages.map((item) => { const state = job.stages.find((value) => value.key === item.key);
-            const status = state?.status ?? "WAITING"; return <div className={`db-stage is-${status.toLowerCase()}`} key={item.key}>
-              <span>{status === "RUNNING" ? <LoaderCircle size={14} className="is-spinning" /> : status === "SUCCEEDED" ? <Check size={14} /> : status === "FAILED" ? <X size={14} /> : null}</span>
-              <div><b>{item.label}</b><small>{state?.message ?? "等待执行"}</small></div></div>; })}</div>
+            const status = state?.status ?? "WAITING";
+            const warningStage = scriptWarning && status === "FAILED" && (item.key === "EXECUTE" || item.key === "SUMMARY");
+            return <div className={`db-stage is-${warningStage ? "warning" : status.toLowerCase()}`} key={item.key}>
+              <span>{warningStage ? <AlertTriangle size={14} /> : status === "RUNNING" ? <LoaderCircle size={14} className="is-spinning" /> : status === "SUCCEEDED" ? <Check size={14} /> : status === "FAILED" ? <X size={14} /> : null}</span>
+              <div><b>{item.label}</b><small>{warningStage ? resultMessage : state?.message ?? "等待执行"}</small></div></div>; })}</div>
           <div className="db-job-main"><div className="db-progress-summary"><div><span>执行进度</span><strong>{job.currentIndex} / {job.total || job.candidateScripts}</strong></div>
             <div className="db-progress-track"><i style={{ width: `${progress}%` }} /></div>
-            <div className="db-counters"><span>成功 <b>{job.okCount}</b></span><span>跳过 <b>{job.skippedCount}</b></span><span>失败 <b>{job.failedCount}</b></span></div></div>
+            <div className={`db-counters${scriptWarning ? " has-errors" : ""}`} aria-label="脚本结果统计"><span>成功 <b>{job.okCount}</b></span><span>跳过 <b>{job.skippedCount}</b></span><span>失败 <b>{job.failedCount}</b></span></div>
+            </div>
             <pre>{job.log || "等待运行时输出"}</pre><footer><span>{job.currentScript || job.strategy}</span><div>
               {job.fullLogAvailable && <button type="button" onClick={() => void downloadArtifact("full", job.id)}><Download size={13} />完整日志</button>}
               {job.failureLogAvailable && <button type="button" onClick={() => void downloadArtifact("failures", job.id)}><Download size={13} />失败清单</button>}

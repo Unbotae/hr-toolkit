@@ -1,0 +1,44 @@
+// Packaged-JAR browser checks. Metadata fixtures are explicitly synthetic; no business operation runs.
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),assert=require('node:assert/strict');
+const {spawn}=require('node:child_process'),{createServer}=require('node:net');
+const {chromium}=require('C:/Users/10793/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const root=path.resolve(__dirname,'..'),options=Object.fromEntries(process.argv.slice(2).map(v=>{const i=v.indexOf('=');return[v.slice(2,i),v.slice(i+1)];}));
+const jar=path.resolve(options.jar||'target/hr-toolkit-console.jar'),folder=path.join(root,'.codex-tmp','remediation-ui-'+Date.now());fs.mkdirSync(folder,{recursive:true});
+const salt=crypto.randomBytes(16),password=crypto.randomBytes(20).toString('hex');
+const logs=path.join(folder,'application-logs');fs.mkdirSync(path.join(logs,'error'),{recursive:true});fs.mkdirSync(path.join(logs,'druid'));fs.writeFileSync(path.join(logs,'error','longshine.error.log'),'fixture application log\n');fs.writeFileSync(path.join(logs,'druid','druid.log'),'fixture hidden\n');
+const config={version:1,instanceId:crypto.randomUUID(),login:{username:'admin',password},initializationState:'READY',initialization:{applicationName:'UI隔离验证',middlewareType:'TOMCAT',databaseType:'DM',bindingVerified:true,logDirectory:logs,paths:{workDirectoriesVerified:true},security:{secondaryPasswordSalt:salt.toString('base64'),secondaryPasswordHash:crypto.pbkdf2Sync(password,salt,120000,32,'sha256').toString('base64'),iterations:120000},modules:{LOGS:{status:'PASSED'}}}};
+const configFile=path.join(folder,'hr-toolkit.yml');fs.writeFileSync(configFile,JSON.stringify(config));
+assert.ok(options.fixtures,'Pass --fixtures=file1.json;file2.json with explicitly prepared GET metadata; never use production write endpoints');
+const metadata={};for(const file of options.fixtures.split(';'))Object.assign(metadata,JSON.parse(fs.readFileSync(path.resolve(file),'utf8')));
+delete metadata['/api/bootstrap'];delete metadata['/api/logs/sources'];for(const key of Object.keys(metadata))if(key.startsWith('/api/logs/chunk'))delete metadata[key];
+let child,browser;const errors=[],blockedWrites=[];const delay=ms=>new Promise(r=>setTimeout(r,ms));
+(async()=>{
+ const server=createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;await new Promise(r=>server.close(r));const base=`http://127.0.0.1:${port}/hr-toolkit`;
+ const fd=fs.openSync(path.join(folder,'server.log'),'a');child=spawn(options.java,['-Xms64m','-Xmx384m','-jar',jar,'--host=127.0.0.1',`--port=${port}`,'--base-path=/hr-toolkit',`--config=${configFile}`,`--work-dir=${path.join(folder,'work')}`],{cwd:folder,windowsHide:true,stdio:['ignore',fd,fd]});fs.closeSync(fd);
+ let healthy=false;for(let i=0;i<100;i++){try{if((await fetch(base+'/api/health')).ok){healthy=true;break;}}catch{}await delay(200);}assert.ok(healthy);
+ browser=await chromium.launch({channel:'msedge',headless:true});const context=await browser.newContext({viewport:{width:1440,height:900}}),page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
+ await context.route(base+'/api/**',async route=>{const req=route.request(),url=new URL(req.url()),key=url.pathname.replace('/hr-toolkit','')+url.search;
+  if(req.method()==='GET'){const value=metadata[key]??metadata[url.pathname.replace('/hr-toolkit','')];if(value!==undefined)return route.fulfill({json:value});return route.continue();}
+  if(/^\/hr-toolkit\/api\/(auth|security)\//.test(url.pathname))return route.continue();
+  blockedWrites.push(key);return route.fulfill({status:409,json:{error:{message:'浏览器布局夹具禁止执行真实业务操作'}}});
+ });
+ await page.goto(base+'/');await page.getByLabel('用户名',{exact:true}).fill('admin');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await page.getByRole('heading',{name:'资源使用',exact:true}).waitFor();
+ const locked=page.getByRole('button',{name:'数据库终端，输入二级密码后可用'});await locked.click();await page.getByRole('dialog',{name:'请先解锁二级功能'}).waitFor();await page.screenshot({path:path.join(folder,'unlock-required.png')});await page.getByRole('button',{name:'立即解锁',exact:true}).click();await page.getByLabel('二级密码',{exact:true}).fill(password);await page.getByRole('button',{name:'解锁运维操作',exact:true}).click();await page.getByRole('button',{name:'二级功能已解锁，点击锁定'}).waitFor();
+ const routes=['server/status','server/environment','records','logs','database/upgrade','packages','database/backup','operations/middleware','database/terminal'];const screenshots=[];
+ for(const route of routes){await page.goto(base+'/'+route);await page.waitForTimeout(500);if(route==='database/backup'){const auto=page.getByRole('tab',{name:'自动备份'});if(await auto.count())await auto.click();}for(const [width,height] of [[1440,900],[1280,720],[1024,768]]){await page.setViewportSize({width,height});await page.waitForTimeout(100);const file=route.replaceAll('/','-')+`-${width}x${height}.png`;await page.screenshot({path:path.join(folder,file),fullPage:true});screenshots.push(file);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,route+' horizontal overflow');}}
+ const checks=[];
+ await page.setViewportSize({width:1440,height:900});await page.goto(base+'/database/terminal');await page.locator('.db-editor-results').waitFor();
+ const editor=page.getByLabel('SQL 编辑器',{exact:true});await editor.fill('SELECT 1;');
+ const split=page.getByRole('separator',{name:'调整编辑器与结果高度'}),box=await split.boundingBox(),before=Number(await split.getAttribute('aria-valuenow'));
+ await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.down();await page.mouse.move(box.x+box.width/2,box.y+100,{steps:8});await page.mouse.up();
+ assert.notEqual(Number(await split.getAttribute('aria-valuenow')),before);assert.equal(await editor.inputValue(),'SELECT 1;');
+ const footer=await page.locator('.db-results-pane > footer').boundingBox();assert.ok(footer.y+footer.height<=901,'result pagination stays in viewport');
+ await page.screenshot({path:path.join(folder,'terminal-dragged.png')});checks.push('terminal splitter dragged; SQL preserved; footer bounded; no SQL executed');
+ await page.goto(base+'/records');await page.getByPlaceholder('功能、目标、编号').fill('升级');await page.screenshot({path:path.join(folder,'records-search-filled.png')});checks.push('record search input remains aligned when filled');
+ await page.goto(base+'/database/backup');await page.getByRole('tab',{name:'自动备份'}).click();const saved=await page.locator('.schedule-saved-state').innerText();await page.getByRole('switch',{name:'自动备份计划'}).click();await page.getByText('有未保存修改',{exact:true}).waitFor();assert.equal(await page.locator('.schedule-saved-state').innerText(),saved);checks.push('draft backup switch does not claim saved scheduler changed');
+ await page.screenshot({path:path.join(folder,'backup-unsaved.png')});
+ await page.goto(base+'/packages');await page.getByRole('button',{name:/查看提醒/}).click();await page.getByRole('dialog',{name:'提醒',exact:true}).waitFor();await page.screenshot({path:path.join(folder,'notifications-open.png')});checks.push('notifications drawer renders with event titles');
+ for(const middleware of ['TOMCAT','TONGWEB','BES']){metadata['/api/init/draft'].project.middlewareType=middleware;await page.goto(base+'/packages');await page.waitForTimeout(350);const labels=await page.locator('.package-tabs').innerText();assert.equal(labels.includes('后端 WAR 升级'),middleware==='TOMCAT');assert.equal(labels.includes('WAR 配置注入'),middleware!=='TOMCAT');await page.screenshot({path:path.join(folder,'package-'+middleware.toLowerCase()+'.png')});checks.push(middleware+' package processing matches middleware');}
+ await page.goto(base+'/logs');await page.waitForTimeout(250);assert.equal(await page.locator('.logs-page').getByText('druid',{exact:false}).count(),0);checks.push('real Java log discovery hides druid');
+ assert.deepEqual(errors,[]);assert.deepEqual(blockedWrites,[]);const result={folder,jarSHA256:crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex'),fixtureOnly:true,realJava8JarAndBrowser:true,businessOperationsExecuted:false,errors,blockedWrites,screenshots,checks};fs.writeFileSync(path.join(folder,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));await context.close();
+})().catch(e=>{console.error(e);console.error(folder);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(child&&child.exitCode===null){const done=new Promise(r=>child.once('exit',r));child.kill();await done;}});

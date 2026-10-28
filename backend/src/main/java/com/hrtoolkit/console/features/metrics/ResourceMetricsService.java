@@ -241,23 +241,45 @@ public final class ResourceMetricsService implements AutoCloseable {
         if (disks.isEmpty()) {
             return null;
         }
+        ToolkitConfig.Initialization app = config.getInitialization();
+        for (String candidate : new String[]{app.getPaths().getTomcatHome(), app.getPaths().getFrontendDirectory(),
+                app.getApplicationConfigPath()}) {
+            try {
+                if (candidate == null || candidate.trim().isEmpty()) continue;
+                Path path = Paths.get(candidate);
+                if (!path.isAbsolute()) continue;
+                ResourceMetricsView.Disk deployment = containingDisk(disks, path.toRealPath());
+                if (deployment != null) return deployment.getId();
+            } catch (IOException | RuntimeException ignored) {
+                // Unknown deployment paths retain the previous log-mount/default behavior.
+            }
+        }
         String configured = config.getInitialization().getLogDirectory();
         ResourceMetricsView.Disk selected = null;
         if (configured != null && !configured.trim().isEmpty()) {
             try {
                 Path logPath = Paths.get(configured).toAbsolutePath().normalize();
-                for (ResourceMetricsView.Disk disk : disks) {
-                    Path mount = Paths.get(disk.getMountPoint()).toAbsolutePath().normalize();
-                    if (logPath.startsWith(mount)
-                            && (selected == null || mount.getNameCount() > Paths.get(selected.getMountPoint()).getNameCount())) {
-                        selected = disk;
-                    }
-                }
+                selected = containingDisk(disks, logPath);
             } catch (RuntimeException ignored) {
                 // Fall back to the first real file system.
             }
         }
         return (selected == null ? disks.get(0) : selected).getId();
+    }
+
+    private ResourceMetricsView.Disk containingDisk(List<ResourceMetricsView.Disk> disks, Path path) {
+        ResourceMetricsView.Disk selected = null;
+        int deepest = -1;
+        for (ResourceMetricsView.Disk disk : disks) {
+            try {
+                Path mount = Paths.get(disk.getMountPoint()).toAbsolutePath().normalize();
+                if (path.startsWith(mount) && mount.getNameCount() > deepest) {
+                    selected = disk;
+                    deepest = mount.getNameCount();
+                }
+            } catch (RuntimeException ignored) { }
+        }
+        return selected;
     }
 
     private void refreshSafely() {

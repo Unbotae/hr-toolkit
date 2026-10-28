@@ -98,6 +98,9 @@
 @keyframes app-shell-spin { to { transform: rotate(360deg); } }
 
 .unlock-dialog { width: min(480px, 100%); overflow: hidden; border-radius: 8px; background: var(--color-surface); box-shadow: var(--shadow-float); }
+.unlock-required { width: min(380px, 100%); padding: 28px 24px 22px; display: grid; justify-items: center; gap: 18px; }
+.unlock-required h2 { margin: 0; font-size: 18px; }
+.unlock-required__actions { display: flex; justify-content: center; gap: 12px; }
 .unlock-dialog__header { min-height: 72px; padding: 0 18px; display: grid; grid-template-columns: 38px 1fr 34px; align-items: center; gap: 10px; border-bottom: 1px solid var(--color-border); }
 .unlock-dialog__icon { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 7px; color: var(--color-primary); background: var(--color-primary-soft); }
 .unlock-dialog__header h2 { margin: 0; font-size: 17px; }

@@ -76,6 +76,14 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
     {error && <div className="middleware-error" role="alert">{error}</div>}
     {loading && !data ? <div className="middleware-loading"><LoaderCircle size={18} className="is-spinning" />正在读取状态</div>
       : data && <div className="middleware-workspace">
+        <section className="middleware-redis" aria-labelledby="redis-title">
+          <div className="middleware-title-icon"><Waypoints size={18} /></div>
+          <div className="redis-identity"><h2 id="redis-title">Redis</h2><span className={`runtime-state runtime-state--${redis?.status.toLowerCase()}`}><i />{statusText(redis?.status ?? "UNAVAILABLE")}</span></div>
+          <div className="redis-fact"><span>连接</span><code>{redis?.host ? `${redis.host}:${redis.port}` : "-"}</code></div>
+          <div className="redis-fact"><span>逻辑库</span><strong>DB {redis?.database ?? "-"}</strong></div>
+          <div className={`redis-result${redis?.error ? " redis-result--error" : ""}`}>{redis?.error ?? redis?.lastMessage ?? ""}</div>
+          <button type="button" className="redis-clear" disabled={!redis?.available || submitting} onClick={() => requestAction("redis")}><Trash2 size={15} />清理缓存</button>
+        </section>
         <section className="middleware-tomcat" aria-labelledby="tomcat-title">
           <div className="middleware-section-head">
             <div className="middleware-title-icon"><Server size={18} /></div>
@@ -111,14 +119,6 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
           </div>
         </section>
 
-        <section className="middleware-redis" aria-labelledby="redis-title">
-          <div className="middleware-title-icon"><Waypoints size={18} /></div>
-          <div className="redis-identity"><h2 id="redis-title">Redis</h2><span className={`runtime-state runtime-state--${redis?.status.toLowerCase()}`}><i />{statusText(redis?.status ?? "UNAVAILABLE")}</span></div>
-          <div className="redis-fact"><span>连接</span><code>{redis?.host ? `${redis.host}:${redis.port}` : "-"}</code></div>
-          <div className="redis-fact"><span>逻辑库</span><strong>DB {redis?.database ?? "-"}</strong></div>
-          <div className={`redis-result${redis?.error ? " redis-result--error" : ""}`}>{redis?.error ?? redis?.lastMessage ?? ""}</div>
-          <button type="button" className="redis-clear" disabled={!redis?.available || submitting} onClick={() => requestAction("redis")}><Trash2 size={15} />清理缓存</button>
-        </section>
       </div>}
 
     {confirmAction && <div className="operation-dialog-backdrop" role="presentation">

@@ -1,5 +1,5 @@
 import { AlertCircle, Archive, CalendarClock, Check, Database, Download, Eye, FileClock, LoaderCircle, RotateCcw, Table2, Trash2, UploadCloud, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type DatabaseBackupView } from "../api/client";
 import "./database-backup.css";
 
@@ -15,6 +15,11 @@ function download(blob: Blob, name: string) { const url = URL.createObjectURL(bl
 function readBlobText(blob: Blob) { if (typeof blob.text === "function") return blob.text(); return new Promise<string>((resolve, reject) => {
   const reader = new FileReader(); reader.onload = () => resolve(String(reader.result ?? "")); reader.onerror = () => reject(reader.error); reader.readAsText(blob, "UTF-8");
 }); }
+function savedSchedule(settings: DatabaseBackupView["settings"]) {
+  return { enabled: settings.scheduleEnabled, cycle: settings.cycle || "DAILY", weekday: settings.weekday || 1,
+    hour: settings.hour, retentionCopies: settings.retentionCopies || 7, retentionDays: settings.retentionDays || 30,
+    fileVersion: settings.fileVersion || "" };
+}
 
 export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = "", windowId = "", onRequireUnlock = () => undefined }: {
   csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
@@ -28,19 +33,53 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const [manual, setManual] = useState({ databaseHost: "", databasePort: 5236, databaseUsername: "", databasePassword: "",
     schema: "", fileName: "", localDirectory: "", remoteDirectory: "", fileVersion: "" });
   const [schedule, setSchedule] = useState({ enabled: false, cycle: "DAILY", weekday: 1, hour: 0, retentionCopies: 7, retentionDays: 30, fileVersion: "" });
-  const load = useCallback(async (quiet = false) => { if (!quiet) setLoading(true); setError(null); try { const result = await api.databaseBackup(); setView(result);
-    setSchedule({ enabled: result.settings.scheduleEnabled, cycle: result.settings.cycle || "DAILY", weekday: result.settings.weekday || 1,
-      hour: result.settings.hour, retentionCopies: result.settings.retentionCopies || 7, retentionDays: result.settings.retentionDays || 30,
-      fileVersion: result.settings.fileVersion || "" }); } catch (reason) { setError(reason instanceof Error ? reason.message : "备份状态读取失败"); }
-    finally { if (!quiet) setLoading(false); } }, []);
-  useEffect(() => { void load(); }, [load]);
+  const scheduleDirty = useRef(false);
+  const stateGeneration = useRef(0);
+  const mutationPending = useRef(false);
+  const load = useCallback(async (quiet = false) => {
+    if (mutationPending.current) return;
+    const generation = ++stateGeneration.current;
+    if (!quiet) setLoading(true);
+    setError(null);
+    try {
+      const result = await api.databaseBackup();
+      if (generation !== stateGeneration.current) return;
+      setView(result);
+      if (!scheduleDirty.current) setSchedule(savedSchedule(result.settings));
+    } catch (reason) {
+      if (generation === stateGeneration.current) setError(reason instanceof Error ? reason.message : "备份状态读取失败");
+    } finally {
+      if (generation === stateGeneration.current) setLoading(false);
+    }
+  }, []);
+  useEffect(() => { void load(); return () => { stateGeneration.current++; }; }, [load]);
   useEffect(() => { if (!view || manualReady) return; setManual({ databaseHost: view.databaseHost, databasePort: view.databasePort || 5236,
     databaseUsername: view.databaseUsername, databasePassword: "", schema: view.schema, fileName: "",
     localDirectory: view.settings.localDirectory, remoteDirectory: view.settings.remoteDirectory, fileVersion: "" }); setManualReady(true); }, [view, manualReady]);
   useEffect(() => { if (!view?.running) return; const timer = window.setInterval(() => void load(true), 1200); return () => window.clearInterval(timer); }, [view?.running, load]);
-  const operate = async (action: () => Promise<DatabaseBackupView>) => { if (!unlocked) { onRequireUnlock(); return; } setBusy(true); setError(null);
-    try { setView(await action()); } catch (reason) { setError(reason instanceof Error ? reason.message : "操作失败"); } finally { setBusy(false); } };
+  const operate = async (action: () => Promise<DatabaseBackupView>) => {
+    if (!unlocked) { onRequireUnlock(); return; }
+    if (mutationPending.current) return;
+    mutationPending.current = true;
+    stateGeneration.current++;
+    setLoading(false); setBusy(true); setError(null);
+    try { setView(await action()); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "操作失败"); }
+    finally { mutationPending.current = false; setBusy(false); }
+  };
   const activeBusy = busy || Boolean(view?.running);
+  const unsavedSchedule = Boolean(view && JSON.stringify(schedule) !== JSON.stringify(savedSchedule(view.settings)));
+  const editSchedule = (changes: Partial<typeof schedule>) => {
+    const next = { ...schedule, ...changes };
+    scheduleDirty.current = !view || JSON.stringify(next) !== JSON.stringify(savedSchedule(view.settings));
+    setSchedule(next);
+  };
+  const saveSchedule = () => operate(async () => {
+    const result = await api.saveDatabaseBackupSchedule(schedule, csrfToken, windowId, unlockToken);
+    scheduleDirty.current = false;
+    setSchedule(savedSchedule(result.settings));
+    return result;
+  });
   const openDetail = async (record: DatabaseBackupView["records"][number]) => {
     setDetail(record); setDetailLog(""); setDetailLogError(null); setDetailLoading(true);
     try { setDetailLog(await readBlobText(await api.downloadDatabaseBackupLog(record.id, csrfToken, windowId, unlockToken))); }
@@ -52,6 +91,12 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     try { download(await loader(), name); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "备份文件下载失败"); }
   };
+  const existingBackups = view?.records.filter((record) => record.fileAvailable === true) ?? [];
+  const overview = view && <section className="backup-overview" aria-label="备份概况"><BackupSummary view={view} automatic={tab === "schedule"} />
+    {view.running && <JobPanel job={view.activeJob} />}
+    <header><h2>现有备份</h2><span>当前备份总数 {existingBackups.length} 份</span></header>
+    <RecordRows records={existingBackups} filesOnly onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/>
+  </section>;
   return <div className="database-backup-page">
     <header className="page-heading"><div><h1>数据库备份</h1></div><button className="icon-command" aria-label="刷新数据库备份状态" onClick={() => void load()}>
       <RotateCcw size={15} className={loading ? "is-spinning" : undefined} /></button></header>
@@ -76,17 +121,21 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
             </div>
               <button aria-label="开始备份" className="backup-primary" disabled={!view.available || activeBusy || !manual.databaseHost.trim() || !manual.databaseUsername.trim() || !manual.schema.trim()} onClick={() => void operate(() => api.startSchemaBackup(manual, csrfToken, windowId, unlockToken))}>
                 {activeBusy ? <LoaderCircle size={15} className="is-spinning" /> : <UploadCloud size={15} />}{activeBusy ? "正在备份" : "开始备份"}</button></div></section>
-          <JobPanel job={view.activeJob} />
+          {overview}
         </div>}
-        {tab === "schedule" && <div className="backup-operation-grid"><section className="schedule-panel"><header><div><h2>自动模式备份</h2><span>始终使用当前应用连接和模式</span></div><label className="switch"><input type="checkbox" checked={schedule.enabled} onChange={(e) => setSchedule({ ...schedule, enabled: e.target.checked })} /><i /></label></header>
-          <div className="schedule-grid"><label><span>周期</span><select value={schedule.cycle} onChange={(e) => setSchedule({ ...schedule, cycle: e.target.value })}><option value="DAILY">每天</option><option value="THREE_DAYS">每三天</option><option value="WEEKLY">每周</option></select></label>
-            {schedule.cycle === "WEEKLY" && <label><span>星期</span><select value={schedule.weekday} onChange={(e) => setSchedule({ ...schedule, weekday: Number(e.target.value) })}>{["一","二","三","四","五","六","日"].map((v,i)=><option value={i+1} key={v}>星期{v}</option>)}</select></label>}
-            <label><span>执行时间</span><select value={schedule.hour} onChange={(e) => setSchedule({ ...schedule, hour: Number(e.target.value) })}>{Array.from({length:24},(_,i)=><option value={i} key={i}>{String(i).padStart(2,"0")}:00</option>)}</select></label>
-            <label><span>保留份数</span><input type="number" min={1} max={365} value={schedule.retentionCopies} onChange={(e)=>setSchedule({...schedule,retentionCopies:Number(e.target.value)})}/></label>
-            <label><span>保留天数</span><input type="number" min={1} max={3650} value={schedule.retentionDays} onChange={(e)=>setSchedule({...schedule,retentionDays:Number(e.target.value)})}/></label>
-            <label><span>FILE_VERSION</span><input value={schedule.fileVersion} onChange={(e)=>setSchedule({...schedule,fileVersion:e.target.value})} placeholder="可留空"/></label></div>
-          <footer><div><span>下次执行</span><strong>{view.settings.nextRunAt ? new Date(view.settings.nextRunAt).toLocaleString() : "未安排"}</strong></div>
-            <button className="backup-primary" disabled={!view.available || busy} onClick={() => void operate(() => api.saveDatabaseBackupSchedule(schedule, csrfToken, windowId, unlockToken))}>保存计划</button></footer></section><JobPanel job={view.activeJob}/></div>}
+        {tab === "schedule" && <div className="backup-operation-grid"><section className="schedule-panel"><header><div><h2>自动模式备份</h2>
+          <span className={`schedule-saved-state ${view.settings.scheduleEnabled ? "is-enabled" : "is-stopped"}`}>
+            {view.settings.scheduleEnabled ? <Check size={14}/> : <X size={14}/>}{view.settings.scheduleEnabled ? "已启用" : "已停止"}</span></div>
+          <label className="switch" title="修改后需保存计划"><input role="switch" aria-label="自动备份计划" type="checkbox" checked={schedule.enabled} disabled={busy} onChange={(e) => editSchedule({ enabled: e.target.checked })} /><i /></label></header>
+          <fieldset className="schedule-grid" disabled={busy}><label><span>周期</span><select value={schedule.cycle} onChange={(e) => editSchedule({ cycle: e.target.value })}><option value="DAILY">每天</option><option value="THREE_DAYS">每三天</option><option value="WEEKLY">每周</option></select></label>
+            {schedule.cycle === "WEEKLY" && <label><span>星期</span><select value={schedule.weekday} onChange={(e) => editSchedule({ weekday: Number(e.target.value) })}>{["一","二","三","四","五","六","日"].map((v,i)=><option value={i+1} key={v}>星期{v}</option>)}</select></label>}
+            <label><span>执行时间</span><select value={schedule.hour} onChange={(e) => editSchedule({ hour: Number(e.target.value) })}>{Array.from({length:24},(_,i)=><option value={i} key={i}>{String(i).padStart(2,"0")}:00</option>)}</select></label>
+            <label><span>保留份数</span><input type="number" min={1} max={365} value={schedule.retentionCopies} onChange={(e)=>editSchedule({retentionCopies:Number(e.target.value)})}/></label>
+            <label><span>保留天数</span><input type="number" min={1} max={3650} value={schedule.retentionDays} onChange={(e)=>editSchedule({retentionDays:Number(e.target.value)})}/></label>
+            <label><span>FILE_VERSION</span><input value={schedule.fileVersion} onChange={(e)=>editSchedule({fileVersion:e.target.value})} placeholder="可留空"/></label></fieldset>
+          <footer><span className={unsavedSchedule ? "schedule-unsaved" : "schedule-synced"} role="status">{unsavedSchedule ? "有未保存修改" : "计划已保存"}</span>
+            <button className="backup-primary" disabled={!view.available || busy || !unsavedSchedule} onClick={() => void saveSchedule()}>{busy ? "正在保存" : "保存计划"}</button></footer></section>
+          {overview}</div>}
         {tab === "table" && <div className="table-backup-layout"><section><header><h2>单表备份</h2><span>执行前先校验表是否存在</span></header><div className="backup-form">
           <label><span>表名</span><input value={table} onChange={(e)=>setTable(e.target.value)} placeholder={`${view.schema || "SCHEMA"}.A01`} /></label>
           <label><span>FILE_VERSION</span><input value={fileVersion} onChange={(e)=>setFileVersion(e.target.value)} placeholder="可留空" /></label>
@@ -116,20 +165,33 @@ function Detail({ label, value, wide = false, mono = false }: { label: string; v
   return <div className={wide ? "is-wide" : ""}><dt>{label}</dt><dd className={mono ? "is-mono" : ""}>{value || "-"}</dd></div>;
 }
 
-function JobPanel({ job }: { job: DatabaseBackupView["activeJob"] }) { return <section className="backup-progress"><header><h2>任务进度</h2><span className={job ? `is-${job.status.toLowerCase()}` : ""}>{job?.message ?? "暂无任务"}</span></header>
-  <div>{job ? job.stages.map((stage) => <div className={`backup-stage is-${stage.status.toLowerCase()}`} key={stage.key}><span>{stage.status === "RUNNING" ? <LoaderCircle className="is-spinning" size={14}/> : stage.status === "SUCCEEDED" ? <Check size={14}/> : stage.status === "FAILED" ? <X size={14}/> : null}</span><div><strong>{stage.label}</strong><small>{stage.message}</small></div></div>) : <div className="backup-empty">开始备份后在此查看进度</div>}</div>
-  {job?.log && <details className="backup-live-log" open><summary><FileClock size={14}/>执行日志</summary><pre>{job.log}</pre></details>}
-  </section>; }
+function BackupSummary({ view, automatic = false }: { view: DatabaseBackupView; automatic?: boolean }) {
+  const last = [...view.records].filter((record) => record.finishedAt && (!automatic || record.kind === "SCHEMA_AUTO"))
+    .sort((a, b) => Date.parse(b.finishedAt!) - Date.parse(a.finishedAt!))[0];
+  return <dl className="backup-result-summary"><div><dt>{automatic ? "上次自动备份" : "上次结果"}</dt><dd className={last ? `is-${last.status.toLowerCase()}` : ""}>{last ? <>
+    {last.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}<span>{last.message}<small>{new Date(last.finishedAt!).toLocaleString()}</small></span></> : automatic ? "暂无自动备份结果" : "暂无备份结果"}</dd></div>
+    <div><dt>下次执行</dt><dd>{view.settings.scheduleEnabled && view.settings.nextRunAt ? new Date(view.settings.nextRunAt).toLocaleString() : "未安排"}</dd></div></dl>;
+}
 
-function RecordRows({ records, compact = false, onDetail, onAction, onDownload, csrfToken, windowId, unlockToken }: { records: DatabaseBackupView["records"]; compact?: boolean;
+function JobPanel({ job }: { job: DatabaseBackupView["activeJob"] }) {
+  if (!job) return <div className="backup-running" role="status"><LoaderCircle size={14} className="is-spinning"/>备份正在运行，等待任务详情</div>;
+  const stage = job.stages.find((item) => item.status === "RUNNING");
+  return <div className="backup-running"><div role="status"><LoaderCircle size={14} className="is-spinning"/><strong>{job.message}</strong>
+    <span>{stage?.label ?? "执行中"} · {job.stages.filter((item) => item.status === "SUCCEEDED").length} / {job.stages.length} 阶段</span></div>
+    <details className="backup-live-log"><summary><FileClock size={14}/>执行日志</summary>
+      <ol>{job.stages.map((item) => <li key={item.key}>{item.label}：{item.message}</li>)}</ol>
+      <pre>{job.log || "等待运行时输出"}</pre></details></div>;
+}
+
+function RecordRows({ records, compact = false, filesOnly = false, onDetail, onAction, onDownload, csrfToken, windowId, unlockToken }: { records: DatabaseBackupView["records"]; compact?: boolean; filesOnly?: boolean;
   onDetail: (record: DatabaseBackupView["records"][number]) => Promise<void>;
   onAction: (action: () => Promise<DatabaseBackupView>) => Promise<void>;
   onDownload: (loader: () => Promise<Blob>, name: string) => Promise<void>; csrfToken:string;windowId:string;unlockToken:string }) {
-  if (!records.length) return <div className="backup-empty">暂无备份记录</div>;
+  if (!records.length) return <div className="backup-empty">{filesOnly ? "暂无可用备份文件" : "暂无备份记录"}</div>;
   return <div className={`backup-record-list${compact ? " is-compact" : ""}`}>{records.map((record) => <article key={record.id}><div className={`record-status is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div>
-    <div className="record-main"><strong>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small>{record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : record.message}</small></div>
+    <div className="record-main"><strong title={record.fileName}>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small>{record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : `${record.status === "SUCCEEDED" ? "成功" : record.status === "FAILED" ? "失败" : record.status} · ${record.message}`}</small></div>
     <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDownload(()=>api.downloadDatabaseBackup(record.id,csrfToken,windowId,unlockToken),record.fileName)}><Download size={14}/></button>}
       <button title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => void onDownload(()=>api.downloadDatabaseBackupLog(record.id,csrfToken,windowId,unlockToken),`${record.fileName}.log`)}><FileClock size={14}/></button>
-      {record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "还原该表"} aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
-      <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button></div></article>)}</div>;
+      {!filesOnly && record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "还原该表"} aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
+      {!filesOnly && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button>}</div></article>)}</div>;
 }

@@ -88,7 +88,7 @@ public final class RuntimeInitializationDependencyVerifier implements Initializa
                 loader.close();
             }
         } catch (Exception exception) {
-            throw new IllegalArgumentException("数据库连接验证失败：" + message(exception), exception);
+            throw InitializationConnectionDiagnostics.database(exception, database.getPassword());
         }
     }
 

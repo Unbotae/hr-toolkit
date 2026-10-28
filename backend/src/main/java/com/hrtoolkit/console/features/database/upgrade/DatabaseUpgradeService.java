@@ -23,8 +23,12 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -41,7 +45,9 @@ public final class DatabaseUpgradeService implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     public static final long MAX_FILE_BYTES = 250L * 1024L * 1024L;
     private static final Duration UPLOAD_IDLE_TIMEOUT = Duration.ofMinutes(10L);
-    private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter DATE_TIME = new DateTimeFormatterBuilder()
+            .appendPattern("yyyy-MM-dd HH:mm:ss")
+            .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).toFormatter();
     private static final Pattern CANDIDATE = Pattern.compile("candidate scripts=(\\d+)");
     private static final Pattern SCRIPT = Pattern.compile("\\[(\\d+)/(\\d+)]\\s+Sql_ID=\\S+\\s+(.*)");
     private static final Pattern DONE = Pattern.compile("done\\. ok=(\\d+), skipped=(\\d+), failed=(\\d+)");
@@ -134,8 +140,10 @@ public final class DatabaseUpgradeService implements AutoCloseable {
     }
 
     public synchronized DatabaseUpgradeView start(String rawMode, String rawBegin, String rawEnd, String executorName) {
-        String mode = normalizeMode(rawMode); String begin = normalizeDate(rawBegin, "开始日期");
-        String end = normalizeDate(rawEnd, "结束日期");
+        String mode = normalizeMode(rawMode); String begin = normalizeDate(rawBegin, "开始日期", false);
+        String end = normalizeDate(rawEnd, "结束日期", true);
+        if (isDateOnly(rawBegin) && isDateOnly(rawEnd) && LocalDate.parse(rawEnd.trim()).isBefore(LocalDate.parse(rawBegin.trim())))
+            throw new IllegalArgumentException("结束日期不能早于开始日期");
         if (!begin.isEmpty() && !end.isEmpty() && LocalDateTime.parse(end, DATE_TIME).isBefore(LocalDateTime.parse(begin, DATE_TIME)))
             throw new IllegalArgumentException("结束日期不能早于开始日期");
         if (!config.getInitialization().isDatabaseVerified()) throw new IllegalArgumentException("当前数据库连接尚未验证");
@@ -276,10 +284,19 @@ public final class DatabaseUpgradeService implements AutoCloseable {
         if (!"PREFLIGHT".equals(mode) && !"EXECUTE".equals(mode)) throw new IllegalArgumentException("升级模式无效");
         return mode;
     }
-    private static String normalizeDate(String value, String label) {
+    private static boolean isDateOnly(String value) { return text(value).trim().matches("\\d{4}-\\d{2}-\\d{2}"); }
+    private static String normalizeDate(String value, String label, boolean end) {
         String text = DatabaseUpgradeService.text(value).trim(); if (text.isEmpty()) return "";
-        try { return LocalDateTime.parse(text, DATE_TIME).format(DATE_TIME); }
-        catch (DateTimeParseException exception) { throw new IllegalArgumentException(label + "格式应为 yyyy-MM-dd HH:mm:ss"); }
+        try {
+            if (isDateOnly(text)) {
+                LocalDate date = LocalDate.parse(text);
+                // The native runner excludes its lower bound and includes its upper bound.
+                return (end ? date.atTime(LocalTime.MAX) : date.atStartOfDay().minusNanos(1)).format(DATE_TIME);
+            }
+            return LocalDateTime.parse(text, DATE_TIME).format(DATE_TIME);
+        } catch (DateTimeParseException exception) {
+            throw new IllegalArgumentException(label + "格式应为 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss");
+        }
     }
     private Upload requireUpload(String id) { if (upload == null || !upload.id.equals(id)) throw new IllegalArgumentException("上传会话不存在"); return upload; }
     private MutableJob requireJob(String id) { MutableJob value = job; if (value == null || !value.id.equals(id)) throw new IllegalArgumentException("升级任务不存在"); return value; }

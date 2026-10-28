@@ -15,6 +15,13 @@ function draft(): InitializationView {
 }
 
 describe("confirmed initialization experience", () => {
+  it("prioritizes Chinese validation guidance and folds distinct technical details", async () => {
+    const value=draft(); value.modules![1]={...value.modules![1],status:"FAILED",message:"数据库认证失败，请检查数据库账号和密码",detail:"SQLState=28000: invalid user or password"};
+    const user=userEvent.setup();render(<InitializationPage csrfToken="csrf" mode="settings" initialView={value}/>);
+    await user.click(screen.getByRole("button",{name:/^2 数据库 验证失败/}));
+    const alert=screen.getByRole("alert");expect(within(alert).getByText("数据库认证失败，请检查数据库账号和密码")).toBeInTheDocument();
+    const details=alert.querySelector("details");expect(details).not.toHaveAttribute("open");expect(within(alert).getByText("技术详情")).toBeInTheDocument();
+  });
   afterEach(() => vi.restoreAllMocks());
 
   it("uses the company brand and grouped sidebar instead of a top module grid", async () => {

@@ -80,7 +80,7 @@ class LogCenterServiceTest {
     @Test
     void keepsOnlyTheNewestDatedLogAsTheCurrentSource() throws Exception {
         Path logRoot = Files.createDirectories(temporaryDirectory.resolve("log_path"));
-        Path druid = Files.createDirectories(logRoot.resolve("druid"));
+        Path druid = Files.createDirectories(logRoot.resolve("audit"));
         Path older = druid.resolve("druid-2026-09-01.log");
         Path current = druid.resolve("druid-2026-09-28.log");
         Files.write(older, "old".getBytes(StandardCharsets.UTF_8));
@@ -91,7 +91,21 @@ class LogCenterServiceTest {
         assertThat(sources).extracting(LogSource::getPath)
                 .containsExactly(current.toString());
         assertThat(sources).extracting(LogSource::getLabel)
-                .containsExactly("druid");
+                .containsExactly("audit");
+    }
+
+    @Test
+    void hidesDruidFromDefaultDiscoveryWithoutDeletingItsFiles() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("druid-hidden"));
+        Path file = Files.createDirectories(root.resolve("druid")).resolve("druid.log");
+        Files.write(file, "still present".getBytes(StandardCharsets.UTF_8));
+        Files.write(root.resolve("longshine.druid.log"), new byte[0]);
+        Files.write(root.resolve("longshine.druid.2026-10-28.0.log"), new byte[0]);
+        LogCenterService service = service(root, null);
+        assertThat(service.sources()).isEmpty();
+        assertThat(service.historyFiles()).isEmpty();
+        assertThat(service.validateCustom(file).isCustom()).isTrue();
+        assertThat(Files.readAllBytes(file)).isEqualTo("still present".getBytes(StandardCharsets.UTF_8));
     }
 
     @Test

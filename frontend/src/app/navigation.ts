@@ -28,6 +28,7 @@ export type NavigationItem = {
   risk?: boolean;
   disabled: boolean;
   disabledReason?: string;
+  requiresUnlock?: boolean;
 };
 
 export type NavigationGroup = {
@@ -62,6 +63,8 @@ const operationItems: ItemSeed[] = [
   { id: "file-transfer", label: "文件传输", path: "/files", icon: Files, risk: true, anyCapabilities: ["file.browse", "file.write"] },
   { id: "terminal", label: "命令行终端", path: "/terminal", icon: SquareTerminal, risk: true, anyCapabilities: ["shell.open"] },
 ];
+const operationOrder = ["database-upgrade", "package-upgrade", "database-backup", "middleware", "database-terminal", "terminal", "file-transfer"];
+operationItems.sort((a, b) => operationOrder.indexOf(a.id) - operationOrder.indexOf(b.id));
 
 export function buildNavigation(capabilities: NavigationCapabilities): NavigationGroup[] {
   const resolve = (item: ItemSeed): NavigationItem => {
@@ -84,6 +87,7 @@ export function buildNavigation(capabilities: NavigationCapabilities): Navigatio
         ...item,
         disabled: true,
         disabledReason: "输入二级密码后可用",
+        requiresUnlock: true,
       };
     }
     return { ...item, disabled: false };
