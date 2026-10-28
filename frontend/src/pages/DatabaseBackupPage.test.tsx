@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import { DatabaseBackupPage } from "./DatabaseBackupPage";
 
@@ -10,6 +10,8 @@ vi.mock("../api/client", async () => {
     startTableBackup: vi.fn(), saveDatabaseBackupSchedule: vi.fn(), deleteDatabaseBackup: vi.fn(),
     restoreTableBackup: vi.fn(), downloadDatabaseBackup: vi.fn(), downloadDatabaseBackupLog: vi.fn() } };
 });
+
+beforeEach(() => vi.resetAllMocks());
 
 const view = { available: true, configured: true, running: false, unavailableReason: null,
   database: "HR3", schema: "HR3", databaseHost: "127.0.0.1", databasePort: 5236,
@@ -21,6 +23,45 @@ const view = { available: true, configured: true, running: false, unavailableRea
   records: [{ id: "r1", kind: "SCHEMA_MANUAL", status: "SUCCEEDED", fileName: "hr3.dmp",
     filePath: "/backup/hr3.dmp", logPath: "/backup/hr3.log", sizeBytes: 2048, startedAt: "2026-09-27T09:00:00Z",
     finishedAt: "2026-09-27T09:01:00Z", message: "数据库备份完成", command: "dexp ...", fileAvailable: true }] };
+
+test.each([false, true])("keeps the inline header badge on the saved state until an explicit save: enabled=%s", async (enabled) => {
+  const initial = { ...view, settings: { ...view.settings, scheduleEnabled: enabled } };
+  const saved = { ...view, settings: { ...view.settings, scheduleEnabled: !enabled } };
+  let finishSave!: (value: Awaited<ReturnType<typeof api.saveDatabaseBackupSchedule>>) => void;
+  vi.mocked(api.databaseBackup).mockReset().mockResolvedValue(initial);
+  vi.mocked(api.saveDatabaseBackupSchedule).mockReset().mockImplementationOnce(() => new Promise((resolve) => { finishSave = resolve; }));
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  const title = screen.getByRole("heading", { name: "自动模式备份" });
+  const header = title.closest("header")!;
+  const badge = title.nextElementSibling!;
+  const toggle = within(header).getByRole("switch", { name: "自动备份计划" }) as HTMLInputElement;
+  expect(title.parentElement).toHaveClass("schedule-heading");
+  expect(badge).toHaveClass("schedule-saved-state", enabled ? "is-enabled" : "is-stopped");
+  expect(badge).toHaveTextContent(enabled ? "已启用" : "已停止");
+  expect(within(header).getByText("启用")).toBeVisible();
+  expect(toggle.closest("label")).toHaveClass("schedule-switch-control");
+  expect(title.parentElement).not.toContainElement(toggle);
+  expect(toggle.checked).toBe(enabled);
+
+  await user.click(toggle);
+  expect(toggle.checked).toBe(!enabled);
+  expect(badge).toHaveTextContent(enabled ? "已启用" : "已停止");
+  expect(screen.getByText("有未保存修改")).toBeInTheDocument();
+  expect(api.saveDatabaseBackupSchedule).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  expect(toggle).toBeDisabled();
+  expect(badge).toHaveTextContent(enabled ? "已启用" : "已停止");
+  await act(async () => finishSave(saved));
+  expect(badge).toHaveTextContent(enabled ? "已停止" : "已启用");
+  expect(badge).toHaveClass(enabled ? "is-stopped" : "is-enabled");
+  expect(toggle).toBeEnabled();
+  expect(screen.getByText("计划已保存")).toBeInTheDocument();
+  expect(screen.queryByText("有未保存修改")).not.toBeInTheDocument();
+  expect(api.saveDatabaseBackupSchedule).toHaveBeenCalledTimes(1);
+  expect(api.saveDatabaseBackupSchedule).toHaveBeenCalledWith(expect.objectContaining({ enabled: !enabled }), "csrf", "window", "unlock");
+});
 
 test("separates the saved schedule state from unsaved edits across refresh and failed saves", async () => {
   vi.mocked(api.databaseBackup).mockResolvedValue(view);

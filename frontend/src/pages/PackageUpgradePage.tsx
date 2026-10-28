@@ -1,14 +1,14 @@
-import { AlertCircle, Check, Download, Eye, FileArchive, LoaderCircle, RotateCcw, RotateCw, UploadCloud, X } from "lucide-react";
+import { AlertCircle, Check, Download, Eye, FileArchive, FileInput, LoaderCircle, PanelsTopLeft, Plug, RotateCcw, RotateCw, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type InitializationProject, type PackageKind, type PackageUpgradeView } from "../api/client";
 import { packageVersion } from "./package-upgrade-helpers";
 import "./package-upgrade.css";
 
-const tabs: Array<{ kind: PackageKind; label: string; accept: string }> = [
-  { kind: "FRONTEND", label: "前端包升级", accept: ".zip" },
-  { kind: "WAR", label: "后端 WAR 升级", accept: ".war" },
-  { kind: "INTERFACE", label: "接口 JAR 升级", accept: ".jar" },
-  { kind: "INJECT", label: "WAR 配置注入", accept: ".war" },
+const tabs: Array<{ kind: PackageKind; label: string; accept: string; icon: typeof FileArchive }> = [
+  { kind: "FRONTEND", label: "前端包升级", accept: ".zip", icon: PanelsTopLeft },
+  { kind: "WAR", label: "后端 WAR 升级", accept: ".war", icon: FileArchive },
+  { kind: "INTERFACE", label: "接口 JAR 升级", accept: ".jar", icon: Plug },
+  { kind: "INJECT", label: "WAR 配置注入", accept: ".war", icon: FileInput },
 ];
 type MiddlewareDiscovery = { status: "LOADING" | "UNKNOWN" }
   | { status: "READY"; type: NonNullable<InitializationProject["middlewareType"]> }
@@ -108,9 +108,21 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
       {middleware.status === "LOADING" ? <LoaderCircle size={14} className="is-spinning"/> : <AlertCircle size={14}/>}
       {middleware.status === "LOADING" ? "正在识别中间件" : "中间件类型未识别"}</div>}
     <section className="package-workbench">
-      <nav className="package-tabs" aria-label="程序包类型">{visibleTabs.map((tab) => { const item = view?.packages[tab.kind]; const version = packageVersion(item?.currentVersion, item?.versionSource); return <button key={tab.kind}
-        className={kind === tab.kind ? "is-active" : ""} onClick={() => setKind(tab.kind)} title={version.detail}><span>{tab.label}</span><small>当前 <span>{version.label}</span></small></button>; })}</nav>
-      {loading && !view ? <div className="package-loading"><LoaderCircle className="is-spinning" size={18}/>正在读取</div> : state && <div className="package-body">
+      <nav className="package-tabs" role="tablist" aria-label="程序包类型" onKeyDown={(event) => {
+        const current = visibleTabs.findIndex((tab) => tab.kind === kind);
+        const next = event.key === "ArrowRight" ? (current + 1) % visibleTabs.length
+          : event.key === "ArrowLeft" ? (current - 1 + visibleTabs.length) % visibleTabs.length
+            : event.key === "Home" ? 0 : event.key === "End" ? visibleTabs.length - 1 : -1;
+        if (next < 0) return;
+        event.preventDefault();
+        const nextKind = visibleTabs[next].kind;
+        setKind(nextKind);
+        event.currentTarget.querySelector<HTMLButtonElement>(`#package-tab-${nextKind}`)?.focus();
+      }}>{visibleTabs.map((tab) => { const item = view?.packages[tab.kind]; const version = packageVersion(item?.currentVersion, item?.versionSource); const Icon = tab.icon; return <button key={tab.kind}
+        type="button" role="tab" id={`package-tab-${tab.kind}`} aria-controls={`package-panel-${tab.kind}`} aria-selected={kind === tab.kind} tabIndex={kind === tab.kind ? 0 : -1}
+        className={kind === tab.kind ? "is-active" : ""} onClick={() => setKind(tab.kind)} title={version.detail}>
+        <Icon size={16} aria-hidden="true"/><span className="package-tab-copy"><strong>{tab.label}</strong><small>当前 <span>{version.label}</span></small></span></button>; })}</nav>
+      {loading && !view ? <div className="package-loading"><LoaderCircle className="is-spinning" size={18}/>正在读取</div> : state && <div className="package-body" role="tabpanel" id={`package-panel-${kind}`} aria-labelledby={`package-tab-${kind}`}>
         <section className="package-operation">
           <header><div><span className="package-symbol"><FileArchive size={19}/></span><div><h2>{state.label}</h2><p>{state.currentPath || "尚未配置当前包路径"}</p></div></div>
             <span className={state.available ? "is-ready" : "is-disabled"}>{state.available ? "可用" : "当前不可用"}</span></header>

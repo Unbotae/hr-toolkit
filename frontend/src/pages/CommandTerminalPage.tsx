@@ -94,7 +94,7 @@ export function CommandTerminalPage({ csrfToken, unlocked = false, unlockToken =
             : <button type="button" aria-label="连接终端" onClick={() => void connect()}><Plug size={14} />连接终端</button>}
             {state !== "connected" && state !== "idle" && <button type="button" aria-label="重新连接" onClick={() => void connect()}><RefreshCw size={14} /></button>}</div>
         </div>
-        <div className="terminal-canvas" ref={mountRef} aria-label="Shell 终端" />
+        <div className="terminal-canvas"><div className="terminal-mount" ref={mountRef} aria-label="Shell 终端" /></div>
       </section>
       <aside className="terminal-shortcuts"><header><strong>常用命令</strong><span>点击填入终端</span></header>
         <div>{shortcuts.map(([label, command]) => <button type="button" key={command} aria-label={`填入 ${command}`} disabled={state !== "connected"}

@@ -1,0 +1,12 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const root = path.resolve(__dirname, '..');
+const html = fs.readFileSync(path.join(root, 'frontend/index.html'), 'utf8');
+assert.match(html, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="\/src\/assets\/login\/company-favicon\.svg"/);
+const icon = fs.readFileSync(path.join(root, 'frontend/src/assets/login/company-favicon.svg'), 'utf8');
+const source = fs.readFileSync(path.join(root, 'frontend/src/assets/login/company-logo.png'));
+assert.match(icon, /viewBox="-6 -2 132 132"/);
+assert.deepEqual(Buffer.from(icon.match(/base64,([^"\s]+)/)[1], 'base64'), source);
+assert.ok(!icon.includes('http://111.') && !icon.includes('https://'));
+console.log('PASS: explicit favicon uses the exact company logo, offline and without external assets');

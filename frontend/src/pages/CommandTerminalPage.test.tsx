@@ -25,6 +25,13 @@ class FakeSocket {
 describe("CommandTerminalPage", () => {
   afterEach(() => { vi.restoreAllMocks(); FakeSocket.instances = []; write.mockClear(); paste.mockClear(); });
 
+  it("measures the PTY in an unpadded inner mount so the last row remains visible", () => {
+    render(<CommandTerminalPage csrfToken="csrf" />);
+    const mount = screen.getByLabelText("Shell 终端");
+    expect(mount).toHaveClass("terminal-mount");
+    expect(mount.parentElement).toHaveClass("terminal-canvas");
+  });
+
   it("opens a PTY websocket and fills rather than executes shortcut commands", async () => {
     vi.stubGlobal("WebSocket", FakeSocket);
     vi.spyOn(api, "terminalTicket").mockResolvedValue({ ticket: "ticket-1", expiresAt: "2026-09-27T10:00:30Z" });

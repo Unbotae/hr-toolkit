@@ -41,9 +41,24 @@
 .database-backup-page .backup-running .backup-live-log { margin: 10px 0 0; padding-top: 0; border: 0; }
 .database-backup-page .backup-live-log li { font-size: 12px; overflow-wrap: anywhere; }
 .database-backup-page .schedule-grid { margin: 0; border: 0; min-width: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.database-backup-page .schedule-panel header .schedule-saved-state { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; font-size: 13px; }
-.database-backup-page .schedule-saved-state.is-enabled { color: var(--color-success); }
-.database-backup-page .schedule-saved-state.is-stopped { color: var(--color-text-secondary); }
+.database-backup-page .schedule-panel > header { padding: 10px 16px; gap: 12px; flex-wrap: wrap; }
+.database-backup-page .schedule-heading { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.database-backup-page .schedule-heading h2 { font-size: 14px; line-height: 22px; }
+.database-backup-page .schedule-panel header .schedule-saved-state { display: inline-flex; align-items: center; gap: 4px; margin-top: 0; padding: 3px 7px; border-radius: 4px; font-size: 12px; line-height: 18px; font-weight: 600; white-space: nowrap; }
+.database-backup-page .schedule-saved-state.is-enabled { color: var(--color-success); background: var(--color-success-soft); }
+.database-backup-page .schedule-saved-state.is-stopped { color: var(--color-text-secondary); background: var(--color-surface-muted); }
+.database-backup-page .schedule-switch-control { min-height: 34px; margin-left: auto; display: flex; flex: 0 0 auto; align-items: center; gap: 6px; color: var(--color-text-secondary); font-size: 12px; cursor: pointer; }
+.database-backup-page .schedule-switch-control input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.database-backup-page .schedule-switch-control > span { width: 30px; height: 17px; position: relative; border-radius: 10px; background: var(--color-border-strong); transition: background .16s ease; }
+.database-backup-page .schedule-switch-control > span::after { content: ""; width: 13px; height: 13px; position: absolute; top: 2px; left: 2px; border-radius: 50%; background: var(--color-surface); box-shadow: 0 1px 3px rgba(15, 35, 65, .22); transition: transform .16s ease; }
+.database-backup-page .schedule-switch-control input:checked + span { background: var(--color-primary); }
+.database-backup-page .schedule-switch-control input:checked + span::after { transform: translateX(13px); }
+.database-backup-page .schedule-switch-control input:focus-visible + span { outline: 2px solid var(--color-primary); outline-offset: 3px; }
+.database-backup-page .schedule-switch-control input:disabled + span { opacity: .55; }
+.database-backup-page .schedule-switch-control:has(input:disabled) { cursor: not-allowed; }
+@media (prefers-reduced-motion: reduce) {
+  .database-backup-page .schedule-switch-control > span, .database-backup-page .schedule-switch-control > span::after { transition: none; }
+}
 .database-backup-page .schedule-unsaved { color: var(--color-text); background: var(--color-warning-soft); padding: 4px 8px; border-radius: 4px; font-size: 13px; }
 .database-backup-page .schedule-synced { color: var(--color-text-secondary); font-size: 13px; }
 .database-backup-page button:focus-visible, .database-backup-page input:focus-visible, .database-backup-page select:focus-visible, .database-backup-page summary:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }

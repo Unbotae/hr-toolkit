@@ -123,10 +123,10 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
                 {activeBusy ? <LoaderCircle size={15} className="is-spinning" /> : <UploadCloud size={15} />}{activeBusy ? "正在备份" : "开始备份"}</button></div></section>
           {overview}
         </div>}
-        {tab === "schedule" && <div className="backup-operation-grid"><section className="schedule-panel"><header><div><h2>自动模式备份</h2>
+        {tab === "schedule" && <div className="backup-operation-grid"><section className="schedule-panel"><header><div className="schedule-heading"><h2>自动模式备份</h2>
           <span className={`schedule-saved-state ${view.settings.scheduleEnabled ? "is-enabled" : "is-stopped"}`}>
             {view.settings.scheduleEnabled ? <Check size={14}/> : <X size={14}/>}{view.settings.scheduleEnabled ? "已启用" : "已停止"}</span></div>
-          <label className="switch" title="修改后需保存计划"><input role="switch" aria-label="自动备份计划" type="checkbox" checked={schedule.enabled} disabled={busy} onChange={(e) => editSchedule({ enabled: e.target.checked })} /><i /></label></header>
+          <label className="schedule-switch-control" title="修改后需保存计划"><input role="switch" aria-label="自动备份计划" type="checkbox" checked={schedule.enabled} disabled={busy} onChange={(e) => editSchedule({ enabled: e.target.checked })} /><span aria-hidden="true" />启用</label></header>
           <fieldset className="schedule-grid" disabled={busy}><label><span>周期</span><select value={schedule.cycle} onChange={(e) => editSchedule({ cycle: e.target.value })}><option value="DAILY">每天</option><option value="THREE_DAYS">每三天</option><option value="WEEKLY">每周</option></select></label>
             {schedule.cycle === "WEEKLY" && <label><span>星期</span><select value={schedule.weekday} onChange={(e) => editSchedule({ weekday: Number(e.target.value) })}>{["一","二","三","四","五","六","日"].map((v,i)=><option value={i+1} key={v}>星期{v}</option>)}</select></label>}
             <label><span>执行时间</span><select value={schedule.hour} onChange={(e) => editSchedule({ hour: Number(e.target.value) })}>{Array.from({length:24},(_,i)=><option value={i} key={i}>{String(i).padStart(2,"0")}:00</option>)}</select></label>

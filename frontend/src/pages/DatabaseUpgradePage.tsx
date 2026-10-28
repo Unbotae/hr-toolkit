@@ -94,7 +94,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const progress = job?.total ? Math.min(100, Math.round(job.currentIndex / job.total * 100)) : 0;
   const scriptWarning = Boolean(job?.finishedAt && job.status === "FAILED" && job.errorCategory === "SCRIPT" && job.failedCount > 0);
   const resultClass = scriptWarning ? "warning" : job?.status.toLowerCase();
-  const resultMessage = scriptWarning ? `执行完成，含 ${job!.failedCount} 条脚本错误` : job?.message;
+  const resultMessage = scriptWarning ? `执行结束 · ${job!.failedCount} 条失败` : job?.message;
 
   return <div className="db-upgrade-page">
     <header className="page-heading db-upgrade-heading"><div><h1>数据库升级</h1></div>
@@ -140,9 +140,12 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
           <div className="db-stage-list">{stages.map((item) => { const state = job.stages.find((value) => value.key === item.key);
             const status = state?.status ?? "WAITING";
             const warningStage = scriptWarning && status === "FAILED" && (item.key === "EXECUTE" || item.key === "SUMMARY");
+            const stageMessage = warningStage ? item.key === "EXECUTE"
+              ? job.mode === "PREFLIGHT" ? "脚本预检结束" : "脚本执行结束"
+              : `${job.failedCount} 条脚本未通过` : state?.message ?? "等待执行";
             return <div className={`db-stage is-${warningStage ? "warning" : status.toLowerCase()}`} key={item.key}>
               <span>{warningStage ? <AlertTriangle size={14} /> : status === "RUNNING" ? <LoaderCircle size={14} className="is-spinning" /> : status === "SUCCEEDED" ? <Check size={14} /> : status === "FAILED" ? <X size={14} /> : null}</span>
-              <div><b>{item.label}</b><small>{warningStage ? resultMessage : state?.message ?? "等待执行"}</small></div></div>; })}</div>
+              <div><b>{item.label}</b><small>{stageMessage}</small></div></div>; })}</div>
           <div className="db-job-main"><div className="db-progress-summary"><div><span>执行进度</span><strong>{job.currentIndex} / {job.total || job.candidateScripts}</strong></div>
             <div className="db-progress-track"><i style={{ width: `${progress}%` }} /></div>
             <div className={`db-counters${scriptWarning ? " has-errors" : ""}`} aria-label="脚本结果统计"><span>成功 <b>{job.okCount}</b></span><span>跳过 <b>{job.skippedCount}</b></span><span>失败 <b>{job.failedCount}</b></span></div>

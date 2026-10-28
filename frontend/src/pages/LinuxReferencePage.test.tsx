@@ -1,11 +1,30 @@
+/// <reference types="vite/client" />
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LinuxReferencePage } from "./LinuxReferencePage";
 import { linuxCommandCategories } from "./linux-reference-data";
+import referenceCss from "./linux-reference.css?raw";
 
 describe("LinuxReferencePage", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("uses explicit readable typography and roomier command rows without scaling the page", () => {
+    const style = document.createElement("style");
+    style.textContent = referenceCss;
+    document.head.append(style);
+    try {
+      render(<LinuxReferencePage />);
+      const row = screen.getByRole("row", { name: /当前用户 whoami/ });
+      expect(getComputedStyle(row).minHeight).toBe("64px");
+      expect(getComputedStyle(within(row).getByText("whoami")).fontSize).toBe("12px");
+      expect(getComputedStyle(within(row).getByText("查看当前 shell 使用的账号。")).fontSize).toBe("13px");
+      expect(getComputedStyle(within(row).getByText("当前用户")).fontSize).toBe("12px");
+      expect(getComputedStyle(screen.getByRole("searchbox", { name: "搜索 Linux 命令" })).fontSize).toBe("13px");
+      expect(referenceCss).not.toMatch(/\b(?:zoom|transform)\s*:/);
+      expect(referenceCss).not.toMatch(/font-size\s*:[^;}]*\b(?:vw|vh|vmin|vmax)\b/);
+    } finally { style.remove(); }
+  });
 
   it("shows the operations categories and keeps simple commands free of examples", () => {
     render(<LinuxReferencePage />);
