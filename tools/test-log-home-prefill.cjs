@@ -56,16 +56,16 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal((await verify()).status,'FAILED');
     await page.getByText(/目录可访问，未找到可读取的应用日志/).first().waitFor();
     await page.screenshot({path:path.join(folder,'empty-rejected-1440x900.png')});
-    fs.mkdirSync(path.join(logs,'error')); fs.writeFileSync(path.join(logs,'error','other.error.log'),'unrelated');
+    fs.writeFileSync(path.join(logs,'other.error.log'),'unrelated');
     assert.equal((await verify()).status,'FAILED');
-    fs.writeFileSync(path.join(logs,'error','longshine.error.2020-08-27.5.log'),'');
-    const accepted = await verify(); assert.equal(accepted.status,'PASSED'); assert.match(accepted.message,/longshine.error.2020-08-27.5.log/);
+    fs.mkdirSync(path.join(logs,'error')); fs.mkdirSync(path.join(logs,'info'));
+    const accepted = await verify(); assert.equal(accepted.status,'PASSED'); assert.match(accepted.message,/日志分类目录：error、info/);
     for (const [width,height] of [[1440,900],[1280,720],[1024,768]]) {
       await page.setViewportSize({width,height}); await page.screenshot({path:path.join(folder,`identified-${width}x${height}.png`)});
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     }
   }
   assert.deepEqual(errors,[]); assert.deepEqual(externalRequests,[]);
-  const result={jarSHA256:crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex'),fixtureOnly:true,logDirectory:logs,realPackagedApiAndUi:true,prefillConfigurationUnchanged:true,identityScenarios:identity?['empty rejected','unrelated rejected','old archive accepted']:[],errors,externalRequests};
+  const result={jarSHA256:crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex'),fixtureOnly:true,logDirectory:logs,realPackagedApiAndUi:true,prefillConfigurationUnchanged:true,identityScenarios:identity?['empty root rejected','unrelated flat file rejected','empty error/info folders accepted']:[],errors,externalRequests};
   fs.writeFileSync(path.join(folder,'result.json'),JSON.stringify(result,null,2)); console.log(JSON.stringify({folder,...result},null,2));
 })().catch(error=>{console.error(error);console.error(folder);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(child&&child.exitCode===null){const done=new Promise(resolve=>child.once('exit',resolve));child.kill();await done;}});

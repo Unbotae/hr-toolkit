@@ -32,22 +32,26 @@ class ApplicationLogIdentityTest {
         Path target = temp.resolve("logs").resolve(relative); Files.createDirectories(target.getParent());
         Files.write(target, new byte[0]);
     }
-    @Test void rejectsAnAccessibleEmptyDirectoryAndStandardFolderNamesAlone() throws Exception {
+    @Test void acceptsStandardCategoryFoldersWithoutRequiringLogFiles() throws Exception {
         InitializationService service = service(null);
         status(service.verifyModule("LOGS", null), "FAILED");
         Files.createDirectories(temp.resolve("logs/error")); Files.createDirectories(temp.resolve("logs/info"));
-        status(service.verifyModule("LOGS", null), "FAILED");
+        status(service.verifyModule("LOGS", null), "PASSED");
+    }
+    @Test void acceptsCategoryFoldersWhenNameCannotBeResolvedAndFilesAreNamedDifferently() throws Exception {
+        InitializationService service = service("${UNKNOWN_LOG_NAME}"); file("error/longshine.log");
+        status(service.verifyModule("LOGS", null), "PASSED");
     }
     @Test void rejectsUnrelatedTextWrongPrefixAndFakeArchiveNames() throws Exception {
         InitializationService service = service("longshine");
-        for (String name : new String[]{"readme.txt", "other.error.log", "longshine.error.log.bak", "error/longshine.error.2026-99-99.0.log"}) file(name);
+        for (String name : new String[]{"readme.txt", "other.error.log", "longshine.error.log.bak", "longshine.error.2026-99-99.0.log"}) file(name);
         status(service.verifyModule("LOGS", null), "FAILED");
     }
     @Test void acceptsReadableCurrentLogEvenEmptyAndReportsEvidence() throws Exception {
         InitializationService service = service("longshine"); file("error/longshine.error.log");
         InitializationView view = service.verifyModule("LOGS", null); status(view, "PASSED");
         assertThat(view.getModules()).anySatisfy(m -> {assertThat(m.getKey()).isEqualTo("LOGS");
-            assertThat(m.getMessage()).contains("longshine.error.log");});
+            assertThat(m.getMessage()).contains("日志分类目录", "error");});
     }
     @Test void acceptsOnlyHistoricalLogsWithoutRequiringRecentModification() throws Exception {
         InitializationService service = service(null); file("info/longshine.info.2020-08-27.5.log");

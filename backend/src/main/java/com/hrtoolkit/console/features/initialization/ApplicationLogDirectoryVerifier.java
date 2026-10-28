@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Identifies HR log files without reading their contents or following child links. */
+/** Accepts the standard HR log layout, or existing flat log files, without writing logs. */
 final class ApplicationLogDirectoryVerifier {
     private static final int MAX_ENTRIES = 20000;
     private static final int MAX_DIRECTORIES = 256;
@@ -23,6 +23,12 @@ final class ApplicationLogDirectoryVerifier {
         Path root = Paths.get(rawPath).normalize();
         if (!root.isAbsolute()) throw new IllegalArgumentException("应用日志目录必须使用绝对路径");
         if (!Files.isDirectory(root) || !Files.isReadable(root)) throw new IllegalArgumentException("应用日志目录不存在或不可读取");
+        List<String> categories = new ArrayList<String>();
+        for (String name : new String[]{"error", "info", "api", "druid", "metrics", "performance", "sql", "sqlerror"}) {
+            Path category = root.resolve(name);
+            if (Files.isDirectory(category, LinkOption.NOFOLLOW_LINKS) && Files.isReadable(category)) categories.add(name);
+        }
+        if (!categories.isEmpty()) return "已识别日志分类目录：" + String.join("、", categories);
         if (prefix == null || prefix.trim().isEmpty() || prefix.contains("/") || prefix.contains("\\")
                 || prefix.contains("${") || prefix.chars().anyMatch(Character::isISOControl)) {
             throw new IllegalArgumentException("配置中的 logging.name 无法识别，请检查应用配置中的日志名称");
