@@ -12,14 +12,21 @@ public final class ApplicationConfigDetection {
     private final String logDirectory;
     private final String logSourcePath;
     private final String configFingerprint;
+    private final String logName;
 
     public ApplicationConfigDetection(List<DatabaseCandidate> databases, RedisCandidate redis,
                                       String logDirectory, String logSourcePath, String configFingerprint) {
+        this(databases, redis, logDirectory, logSourcePath, configFingerprint, "longshine");
+    }
+
+    public ApplicationConfigDetection(List<DatabaseCandidate> databases, RedisCandidate redis,
+                                      String logDirectory, String logSourcePath, String configFingerprint, String logName) {
         this.databases = Collections.unmodifiableList(new ArrayList<DatabaseCandidate>(databases));
         this.redis = redis;
         this.logDirectory = logDirectory;
         this.logSourcePath = logSourcePath;
         this.configFingerprint = configFingerprint;
+        this.logName = logName;
     }
 
     public List<DatabaseCandidate> getDatabases() { return databases; }
@@ -27,6 +34,7 @@ public final class ApplicationConfigDetection {
     public String getLogDirectory() { return logDirectory; }
     public String getLogSourcePath() { return logSourcePath; }
     public String getConfigFingerprint() { return configFingerprint; }
+    public String getLogName() { return logName; }
 
     public static final class DatabaseCandidate {
         private final String id;

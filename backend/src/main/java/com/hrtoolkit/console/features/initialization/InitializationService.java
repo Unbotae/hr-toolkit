@@ -121,10 +121,10 @@ public final class InitializationService {
                     if (notBlank(logDirectory) && !Paths.get(logDirectory).isAbsolute()) {
                         throw new IllegalArgumentException("应用日志目录必须使用绝对路径");
                     }
-                    verifyReadableDirectory(logDirectory, "应用日志目录");
+                    String logEvidence = verifyApplicationLogs(logDirectory);
                     draft.setLogDirectory(Paths.get(logDirectory).normalize().toString());
                     updateVerifiedLogSource(draft);
-                    passModule(key, "应用日志目录可读取");
+                    passModule(key, logEvidence);
                     break;
                 case MIDDLEWARE:
                     verifyMiddleware(request);
@@ -331,7 +331,7 @@ public final class InitializationService {
         }
         String applicationLogDirectory = notBlank(paths.getApplicationLogDirectory())
                 ? paths.getApplicationLogDirectory() : config.getInitialization().getLogDirectory();
-        verifyReadableDirectory(applicationLogDirectory, "应用日志目录");
+        verifyApplicationLogs(applicationLogDirectory);
         verifyWritable(paths.getUploadDirectory(), "文件上传目录");
         verifyWritable(paths.getBackupDirectory(), "数据库备份目录");
         verifyWritable(paths.getPackageDirectory(), "升级包目录");
@@ -380,9 +380,7 @@ public final class InitializationService {
             throw new IllegalArgumentException("application.yml 在识别后发生变化，请重新识别");
         }
         Path logDirectory = Paths.get(draft.getLogDirectory()).toAbsolutePath().normalize();
-        if (!Files.isDirectory(logDirectory) || !Files.isReadable(logDirectory)) {
-            throw new IllegalArgumentException("应用日志目录不可读取，请重新识别");
-        }
+        ApplicationLogDirectoryVerifier.verify(logDirectory.toString(), current.getLogName());
 
         dependencyVerifier.verifyDatabase(draft.getDatabase());
         if (draft.isRedisEnabled()) {
@@ -591,14 +589,9 @@ public final class InitializationService {
         }
     }
 
-    private static void verifyReadableDirectory(String rawPath, String label) {
-        if (!notBlank(rawPath)) {
-            throw new IllegalArgumentException(label + "不能为空");
-        }
-        Path directory = Paths.get(rawPath).toAbsolutePath().normalize();
-        if (!Files.isDirectory(directory) || !Files.isReadable(directory)) {
-            throw new IllegalArgumentException(label + "不存在或不可读取");
-        }
+    private String verifyApplicationLogs(String directory) throws IOException {
+        ApplicationConfigDetection detected = detector.detect(Paths.get(config.getInitialization().getApplicationConfigPath()));
+        return ApplicationLogDirectoryVerifier.verify(directory, detected.getLogName());
     }
 
     private static void verifyTomcat(String rawPath) {

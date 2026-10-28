@@ -72,6 +72,7 @@ class ConfigurationDriftServiceTest {
     private Fixture fixture() throws Exception {
         Path application = temporaryDirectory.resolve("application.yml");
         Path logDirectory = Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Files.write(logDirectory.resolve("longshine.info.log"), new byte[0]);
         Files.write(application, yaml(5236, 6379, logDirectory.toString()).getBytes(StandardCharsets.UTF_8));
         ApplicationConfigDetector detector = new ApplicationConfigDetector();
         ApplicationConfigDetection detected = detector.detect(application);

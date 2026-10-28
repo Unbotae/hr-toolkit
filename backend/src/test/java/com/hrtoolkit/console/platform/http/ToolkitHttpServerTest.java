@@ -1293,6 +1293,7 @@ class ToolkitHttpServerTest {
     void completesInitializationThroughProtectedApiWithoutReturningSecuritySecrets() throws Exception {
         Path logs = temporaryDirectory.resolve("logs");
         Files.createDirectories(logs);
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         Path application = temporaryDirectory.resolve("application.yml");
         Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR3\n" +
                 "spring.datasource.username: HR3\n" +
@@ -1416,6 +1417,7 @@ class ToolkitHttpServerTest {
         assertThat(login.json().get("initializationState")).isEqualTo("UNINITIALIZED");
         String[] auth = {login.cookie(), (String) login.json().get("csrfToken")};
         Path logs = Files.createDirectories(temporaryDirectory.resolve("modular-logs"));
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         Files.write(logs.resolve("fixture.log"), "fixture logs\n".getBytes(StandardCharsets.UTF_8));
         Path application = temporaryDirectory.resolve("modular-application.yml");
         Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR3\n"

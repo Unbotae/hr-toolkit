@@ -8,9 +8,11 @@ const options = Object.fromEntries(process.argv.slice(2).map(arg => { const i = 
 const jar = path.resolve(options.jar || 'target/hr-toolkit-console.jar'), java = options.java || 'java';
 fs.mkdirSync(folder, { recursive: true });
 const bound = path.join(folder, 'config', 'application.yml'), embedded = path.join(folder, 'tomcat', 'webapps', 'longshine', 'WEB-INF', 'classes', 'application.yml');
+const identity = options.identity === 'true', logs = identity ? path.join(folder, 'application-logs').replaceAll('\\', '/') : '/home/javaweb/logs';
+if (identity) fs.mkdirSync(logs, { recursive: true });
 fs.mkdirSync(path.dirname(bound), { recursive: true }); fs.mkdirSync(path.dirname(embedded), { recursive: true });
 fs.writeFileSync(bound, 'spring.datasource.url: jdbc:dm://127.0.0.1:9/EXTERNAL\nspring.datasource.username: EXTERNAL\n');
-fs.writeFileSync(embedded, '#Mybatis输出sql日志\nlogging:\n  home: /home/javaweb/logs\n  name: longshine\n  level:\n    com.beenflash.web.base.common.system.mapper: debug\n');
+fs.writeFileSync(embedded, `#Mybatis输出sql日志\nlogging:\n  home: '${logs}'\n  name: longshine\n  level:\n    com.beenflash.web.base.common.system.mapper: debug\n`);
 const encode = value => Buffer.from(fs.realpathSync.native(value)).toString('base64url');
 const password = crypto.randomBytes(20).toString('hex');
 const configPath = path.join(folder, 'hr-toolkit.yml');
@@ -40,10 +42,30 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   await page.getByRole('heading',{name:'工作台内部目录',exact:true}).waitFor();
   for(let i=0;i<3;i++) await page.getByRole('button',{name:'下一步',exact:true}).click();
   await page.getByRole('heading',{name:'应用日志',exact:true}).waitFor();
-  assert.equal(await page.getByLabel('应用日志目录',{exact:true}).inputValue(),'/home/javaweb/logs');
+  assert.equal(await page.getByLabel('应用日志目录',{exact:true}).inputValue(),logs);
   await page.screenshot({path:path.join(folder,'prefilled-1440x900.png')});
   assert.deepEqual(fs.readFileSync(configPath), before);
+  if (identity) {
+    const verify = async () => {
+      const response = page.waitForResponse(r=>r.url().endsWith('/api/init/modules/LOGS/verify') && r.request().method()==='POST');
+      await page.getByRole('button',{name:/^(开始验证|重新验证)$/}).click();
+      const raw = await (await response).json();
+      const value = raw.data || raw;
+      assert.ok(value.modules, JSON.stringify(raw)); return value.modules.find(m=>m.key==='LOGS');
+    };
+    assert.equal((await verify()).status,'FAILED');
+    await page.getByText(/目录可访问，未找到可读取的应用日志/).first().waitFor();
+    await page.screenshot({path:path.join(folder,'empty-rejected-1440x900.png')});
+    fs.mkdirSync(path.join(logs,'error')); fs.writeFileSync(path.join(logs,'error','other.error.log'),'unrelated');
+    assert.equal((await verify()).status,'FAILED');
+    fs.writeFileSync(path.join(logs,'error','longshine.error.2020-08-27.5.log'),'');
+    const accepted = await verify(); assert.equal(accepted.status,'PASSED'); assert.match(accepted.message,/longshine.error.2020-08-27.5.log/);
+    for (const [width,height] of [[1440,900],[1280,720],[1024,768]]) {
+      await page.setViewportSize({width,height}); await page.screenshot({path:path.join(folder,`identified-${width}x${height}.png`)});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    }
+  }
   assert.deepEqual(errors,[]); assert.deepEqual(externalRequests,[]);
-  const result={jarSHA256:crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex'),fixtureOnly:true,logDirectory:'/home/javaweb/logs',realPackagedApiAndUi:true,configurationUnchanged:true,errors,externalRequests};
+  const result={jarSHA256:crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex'),fixtureOnly:true,logDirectory:logs,realPackagedApiAndUi:true,prefillConfigurationUnchanged:true,identityScenarios:identity?['empty rejected','unrelated rejected','old archive accepted']:[],errors,externalRequests};
   fs.writeFileSync(path.join(folder,'result.json'),JSON.stringify(result,null,2)); console.log(JSON.stringify({folder,...result},null,2));
 })().catch(error=>{console.error(error);console.error(folder);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(child&&child.exitCode===null){const done=new Promise(resolve=>child.once('exit',resolve));child.kill();await done;}});

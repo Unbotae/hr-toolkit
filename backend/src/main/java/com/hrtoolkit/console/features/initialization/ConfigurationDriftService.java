@@ -73,7 +73,7 @@ public final class ConfigurationDriftService implements AutoCloseable {
         String logDirectory = manualLogs ? initialization.getLogDirectory() : detection.getLogDirectory();
         if (blank(logDirectory)) throw new IllegalArgumentException("应用日志目录未配置");
         Path logs = Paths.get(logDirectory).toAbsolutePath().normalize();
-        if (!Files.isDirectory(logs) || !Files.isReadable(logs)) throw new IllegalArgumentException("应用日志目录不可读取");
+        ApplicationLogDirectoryVerifier.verify(logs.toString(), detection.getLogName());
         verifier.verifyDatabase(database);
         if (config.getInitialization().isRedisEnabled()) {
             if (detection.getRedis() == null) throw new IllegalArgumentException("配置中未识别到 Redis 连接");

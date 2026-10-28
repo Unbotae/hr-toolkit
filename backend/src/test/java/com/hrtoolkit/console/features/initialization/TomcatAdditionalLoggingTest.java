@@ -33,6 +33,34 @@ class TomcatAdditionalLoggingTest {
     @Test void readsProvidedLoggingHomeDirectlyWithoutTomcat() throws Exception {
         assertThat(detector().detect(embedded("one")).getLogDirectory()).isEqualTo("/home/javaweb/logs");
     }
+    @Test void externalDirectoryDoesNotSuppressTheEmbeddedLoggingNameAndKeepsItAfterStop() throws Exception {
+        Path bound = external("one", "logging.home: /external/logs\n"); Path inside = embedded("one");
+        write(inside, "logging.home: /inside/logs\nlogging.name: hr3\n");
+        Path cmd = process("101", "one", bound, "additional-location");
+        ApplicationConfigDetection detected = detector().detect(bound);
+        assertThat(detected.getLogDirectory()).isEqualTo("/external/logs");
+        assertThat(detected.getLogName()).isEqualTo("hr3");
+        String source = detected.getLogSourcePath(); Files.delete(cmd);
+        assertThat(new ApplicationConfigDetector(temp.resolve("proc"), () -> source).detect(bound).getLogName()).isEqualTo("hr3");
+    }
+    @Test void dottedProfileSelectorsAndActiveSettingsChooseOnlyTheEffectiveLoggingName() throws Exception {
+        for (String selector : new String[]{"spring.config.activate.on-profile", "spring.profiles"}) {
+            Path bound = external("one", "spring.profiles.active: prod\nlogging.name: hr-prod\n---\n"
+                    + selector + ": test\nlogging.name: hr-test\n");
+            assertThat(detector().detect(bound).getLogName()).as(selector).isEqualTo("hr-prod");
+            external("one", "spring.profiles.active: prod\nlogging.name: hr-base\n---\n"
+                    + selector + ": prod\nlogging.name: hr-live\n");
+            assertThat(detector().detect(bound).getLogName()).isEqualTo("hr-live");
+        }
+    }
+    @Test void externalNameReferencesCanResolvePropertiesFromTheAssociatedEmbeddedConfiguration() throws Exception {
+        Path inside = embedded("one"); write(inside, "hr.logName: hr3\n");
+        for (String value : new String[]{"${hr.logName}", "${hr.logName:longshine}"}) {
+            Path bound = external("one", "logging.home: /external/logs\nlogging.name: '" + value + "'\n");
+            process("101", "one", bound, "additional-location");
+            assertThat(detector().detect(bound).getLogName()).as(value).isEqualTo("hr3");
+        }
+    }
     @Test void mergesOnlyLoggingFromTheUniqueTomcatUsingThisAdditionalFile() throws Exception {
         Path bound = external("one", ""); embedded("one"); process("101", "one", bound, "additional-location");
         ApplicationConfigDetection result = detector().detect(bound);
@@ -100,6 +128,7 @@ class TomcatAdditionalLoggingTest {
     @Test void autofillsAnExistingDraftWithoutSavingAndKeepsSourceThroughVerificationAfterRestart() throws Exception {
         Path bound = external("one", ""), inside = embedded("one");
         Path logs = Files.createDirectories(temp.resolve("business-logs"));
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         write(inside, "logging.home: '" + logs + "'\n");
         Path cmd = process("101", "one", bound, "additional-location");
         com.hrtoolkit.console.platform.config.ToolkitConfig config = com.hrtoolkit.console.platform.config.ToolkitConfig.defaults();

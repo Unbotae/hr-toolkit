@@ -55,6 +55,8 @@ class InitializationServiceTest {
         InitializationService service = new InitializationService(config, store, work, new ApplicationConfigDetector());
         Path detectedLogs = Files.createDirectories(temporaryDirectory.resolve("detected-logs"));
         Path manualLogs = Files.createDirectories(temporaryDirectory.resolve("manual-logs"));
+        Files.write(detectedLogs.resolve("longshine.error.log"), new byte[0]);
+        Files.write(manualLogs.resolve("longshine.info.log"), new byte[0]);
         Path application = temporaryDirectory.resolve("application.yml");
         byte[] originalYaml = ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n" +
                 "spring.datasource.username: HR\nlogging.home: '" + detectedLogs + "'\n")
@@ -302,6 +304,8 @@ class InitializationServiceTest {
         store.save(config);
         Path original = Files.createDirectories(temporaryDirectory.resolve("configured-logs"));
         Path manual = Files.createDirectories(temporaryDirectory.resolve("manual-logs"));
+        Files.write(original.resolve("longshine.error.log"), new byte[0]);
+        Files.write(manual.resolve("longshine.info.log"), new byte[0]);
         Path application = temporaryDirectory.resolve("log-source-application.yml");
         Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\nlogging.file.path: '"
                 + original.toString().replace("\\", "/") + "'\n").getBytes(StandardCharsets.UTF_8));
@@ -478,6 +482,7 @@ class InitializationServiceTest {
                 "logging.file.path: " + temporaryDirectory.resolve("logs").toString().replace("\\", "\\\\") + "\n")
                 .getBytes(StandardCharsets.UTF_8));
         Files.createDirectories(temporaryDirectory.resolve("logs"));
+        Files.write(temporaryDirectory.resolve("logs/longshine.info.log"), new byte[0]);
 
         ApplicationConfigDetection detection = service.detectApplication(application);
         assertThat(detection.getDatabases()).hasSize(1);
@@ -518,6 +523,7 @@ class InitializationServiceTest {
 
         Path logs = temporaryDirectory.resolve("logs");
         Files.createDirectories(logs);
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         Files.write(application, ("spring.datasource.url: jdbc:mysql://127.0.0.1:3306/hr\n" +
                 "spring.datasource.username: hr\n" +
                 "logging.file.path: " + logs.toString().replace("\\", "\\\\") + "\n")
@@ -551,6 +557,7 @@ class InitializationServiceTest {
 
         Path logs = temporaryDirectory.resolve("log_path");
         Files.createDirectories(logs);
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         InitializationPaths paths = InitializationPaths.defaults(work);
         paths.setApplicationLogDirectory(logs.toString());
         InitializationView validated = service.saveAndValidatePaths(paths);
@@ -579,6 +586,7 @@ class InitializationServiceTest {
         service.saveProject(new InitializationProject("HR", "OTHER", "DM", true, false));
         Path logs = temporaryDirectory.resolve("logs");
         Files.createDirectories(logs);
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         Path application = temporaryDirectory.resolve("application.yml");
         Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n" +
                 "spring.datasource.username: HR\n" +
@@ -623,6 +631,7 @@ class InitializationServiceTest {
         service.saveProject(new InitializationProject("HR", "OTHER", "DM", false, false));
         Path logs = temporaryDirectory.resolve("logs");
         Files.createDirectories(logs);
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         Path application = temporaryDirectory.resolve("application.yml");
         Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n" +
                 "spring.datasource.username: HR\n" +
@@ -655,6 +664,7 @@ class InitializationServiceTest {
                 new ApplicationConfigDetector(), verifier, new SecretHasher());
         Path logs = temporaryDirectory.resolve("logs");
         Files.createDirectories(logs);
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         Path application = temporaryDirectory.resolve("application.yml");
         Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR\n" +
                 "spring.datasource.username: HR\n" +
@@ -700,6 +710,7 @@ class InitializationServiceTest {
         service.bindApplication("HR", "OTHER", "DM", false, application);
         Path logs = temporaryDirectory.resolve("manual-log-path");
         Files.createDirectories(logs);
+        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
         InitializationModuleRequest request = new InitializationModuleRequest();
         InitializationPaths paths = InitializationPaths.defaults(work);
         paths.setApplicationLogDirectory(logs.toString());

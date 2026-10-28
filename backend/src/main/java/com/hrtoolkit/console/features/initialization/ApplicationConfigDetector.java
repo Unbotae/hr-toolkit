@@ -47,23 +47,24 @@ public final class ApplicationConfigDetector {
             List<JsonNode> roots = readRoots(bytes);
             Map<String, String> values = effectiveValues(roots);
             String logs = logDirectory(values), source = logSource(values);
-            if (configuredLogKey(values) == null) {
-                Path embedded = additionalLogs.find(normalized);
-                if (embedded != null) {
+            Map<String, String> effectiveLogs = values;
+            boolean externalDirectory = configuredLogKey(values) != null;
+            Path embedded = additionalLogs.find(normalized);
+            if (embedded != null) {
                     try {
                         List<JsonNode> combined = readRoots(Files.readAllBytes(embedded));
                         combined.addAll(roots);
                         Map<String, String> logValues = effectiveValues(combined);
-                        logs = logDirectory(logValues);
-                        String key = logSource(logValues);
+                        effectiveLogs = logValues;
+                        if (!externalDirectory) logs = logDirectory(logValues);
+                        String key = externalDirectory ? source : logSource(logValues);
                         if (logs != null && key != null) source = TomcatAdditionalLogSource.provenance(normalized, embedded, key);
                     } catch (IOException | IllegalArgumentException | SecurityException ignored) {
                         // Optional log discovery must not invalidate the explicit database/Redis binding.
                     }
-                }
             }
             return new ApplicationConfigDetection(
-                    databases(values), redis(values), logs, source, sha256(bytes));
+                    databases(values), redis(values), logs, source, sha256(bytes), logName(effectiveLogs));
         } catch (IllegalArgumentException exception) {
             throw exception;
         } catch (Exception exception) {
@@ -98,20 +99,33 @@ public final class ApplicationConfigDetector {
         Set<String> defaults = new LinkedHashSet<String>(Collections.singleton("default"));
         for (JsonNode root : roots) {
             if (!selector(root).isMissingNode()) continue;
-            JsonNode profiles = root.path("spring").path("profiles");
-            if (profiles.has("active")) active = profileNames(profiles.path("active"));
-            if (profiles.has("default")) defaults = profileNames(profiles.path("default"));
-            included.addAll(profileNames(profiles.path("include")));
+            JsonNode chosen = property(root, "spring.profiles.active");
+            JsonNode fallback = property(root, "spring.profiles.default");
+            if (!chosen.isMissingNode()) active = profileNames(chosen);
+            if (!fallback.isMissingNode()) defaults = profileNames(fallback);
+            included.addAll(profileNames(property(root, "spring.profiles.include")));
         }
         active.addAll(included);
         return active.isEmpty() ? defaults : active;
     }
 
     private static JsonNode selector(JsonNode root) {
-        JsonNode modern = root.path("spring").path("config").path("activate").path("on-profile");
+        JsonNode modern = property(root, "spring.config.activate.on-profile");
         if (!modern.isMissingNode()) return modern;
-        JsonNode legacy = root.path("spring").path("profiles");
+        JsonNode legacy = property(root, "spring.profiles");
         return legacy.isTextual() || legacy.isArray() ? legacy : modern;
+    }
+
+    private static JsonNode property(JsonNode root, String key) {
+        if (root.has(key)) return root.path(key);
+        for (int split = key.indexOf('.'); split >= 0; split = key.indexOf('.', split + 1)) {
+            String head = key.substring(0, split);
+            if (root.has(head)) {
+                JsonNode found = property(root.path(head), key.substring(split + 1));
+                if (!found.isMissingNode()) return found;
+            }
+        }
+        return com.fasterxml.jackson.databind.node.MissingNode.getInstance();
     }
 
     private static Set<String> profileNames(JsonNode node) {
@@ -135,7 +149,7 @@ public final class ApplicationConfigDetector {
     private static boolean profileApplies(JsonNode root, Set<String> active) {
         JsonNode selector = selector(root);
         if (selector.isMissingNode()) return true;
-        boolean modern = root.path("spring").path("config").path("activate").has("on-profile");
+        boolean modern = !property(root, "spring.config.activate.on-profile").isMissingNode();
         boolean positive = false;
         boolean matched = false;
         for (String name : profileNames(selector)) {
@@ -192,6 +206,11 @@ public final class ApplicationConfigDetector {
     private static String logDirectory(Map<String, String> values) {
         String source = logSource(values);
         return source == null ? null : resolveLogValue(values.get(source), values, 0);
+    }
+
+    private static String logName(Map<String, String> values) {
+        String key = findKey(values, "logging.name");
+        return key == null ? "longshine" : resolveLogValue(values.get(key), values, 0);
     }
 
     private static String logSource(Map<String, String> values) {
