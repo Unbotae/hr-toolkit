@@ -76,7 +76,7 @@ public final class HrToolkitApplication {
                 java.time.Instant::now
         );
         InitializationService initialization = new InitializationService(
-                config, configStore, options.getWorkDir(), new ApplicationConfigDetector());
+                config, configStore, options.getWorkDir(), new ApplicationConfigDetector(() -> config.getInitialization().getLogSourcePath()));
         SecondaryUnlockService unlocks = new SecondaryUnlockService(
                 config.getInitialization().getSecurity(), new SecretHasher(), java.time.Instant::now);
         SecondaryPasswordRecoveryService recovery = new SecondaryPasswordRecoveryService(
@@ -95,7 +95,7 @@ public final class HrToolkitApplication {
         PlatformSettingsService platformSettings = new PlatformSettingsService(
                 config, configStore, notifications, records, java.time.Instant::now);
         ConfigurationDriftService configurationDrift = new ConfigurationDriftService(
-                config, configStore, new ApplicationConfigDetector(),
+                config, configStore, new ApplicationConfigDetector(() -> config.getInitialization().getLogSourcePath()),
                 new RuntimeInitializationDependencyVerifier(options.getWorkDir()), notifications, java.time.Instant::now);
         configurationDrift.checkNow();
         CapabilityService capabilities = new CapabilityService(config, options.getConfigPath(), configurationDrift);

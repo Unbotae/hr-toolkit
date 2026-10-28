@@ -8,6 +8,7 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -25,6 +26,13 @@ public final class ApplicationConfigDetector {
     private static final Pattern JDBC = Pattern.compile("^jdbc:(dm|mysql)://([^/:?;]+)(?::(\\d+))?/([^?;]+).*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{[^}:]+:([^}]+)}");
     private final ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
+    private final TomcatAdditionalLogSource additionalLogs;
+
+    public ApplicationConfigDetector() { this(Paths.get("/proc"), () -> null); }
+    public ApplicationConfigDetector(java.util.function.Supplier<String> savedLogSource) { this(Paths.get("/proc"), savedLogSource); }
+    ApplicationConfigDetector(Path processDirectory, java.util.function.Supplier<String> savedLogSource) {
+        additionalLogs = new TomcatAdditionalLogSource(processDirectory, savedLogSource);
+    }
 
     public ApplicationConfigDetection detect(Path path) {
         Path normalized = path == null ? null : path.normalize();
@@ -36,34 +44,52 @@ public final class ApplicationConfigDetector {
         }
         try {
             byte[] bytes = Files.readAllBytes(normalized);
-            Map<String, String> values = new LinkedHashMap<String, String>();
-            List<JsonNode> roots = new ArrayList<JsonNode>();
-            try (MappingIterator<JsonNode> documents = mapper.readerFor(JsonNode.class).readValues(bytes)) {
-                while (documents.hasNextValue()) {
-                    JsonNode root = documents.nextValue();
-                    if (root == null || root.isNull()) {
-                        continue;
+            List<JsonNode> roots = readRoots(bytes);
+            Map<String, String> values = effectiveValues(roots);
+            String logs = logDirectory(values), source = logSource(values);
+            if (configuredLogKey(values) == null) {
+                Path embedded = additionalLogs.find(normalized);
+                if (embedded != null) {
+                    try {
+                        List<JsonNode> combined = readRoots(Files.readAllBytes(embedded));
+                        combined.addAll(roots);
+                        Map<String, String> logValues = effectiveValues(combined);
+                        logs = logDirectory(logValues);
+                        String key = logSource(logValues);
+                        if (logs != null && key != null) source = TomcatAdditionalLogSource.provenance(normalized, embedded, key);
+                    } catch (IOException | IllegalArgumentException | SecurityException ignored) {
+                        // Optional log discovery must not invalidate the explicit database/Redis binding.
                     }
-                    if (!root.isObject()) {
-                        throw new IllegalArgumentException("application.yml YAML 内容无效");
-                    }
-                    roots.add(root);
                 }
             }
-            if (roots.isEmpty()) {
-                throw new IllegalArgumentException("application.yml YAML 内容无效");
-            }
-            Set<String> active = activeProfiles(roots);
-            for (JsonNode root : roots) {
-                if (profileApplies(root, active)) flatten(root, "", values);
-            }
             return new ApplicationConfigDetection(
-                    databases(values), redis(values), logDirectory(values), logSource(values), sha256(bytes));
+                    databases(values), redis(values), logs, source, sha256(bytes));
         } catch (IllegalArgumentException exception) {
             throw exception;
         } catch (Exception exception) {
             throw new IllegalArgumentException("application.yml YAML 解析失败", exception);
         }
+    }
+
+    private List<JsonNode> readRoots(byte[] bytes) throws IOException {
+        List<JsonNode> roots = new ArrayList<JsonNode>();
+        try (MappingIterator<JsonNode> documents = mapper.readerFor(JsonNode.class).readValues(bytes)) {
+            while (documents.hasNextValue()) {
+                JsonNode root = documents.nextValue();
+                if (root == null || root.isNull()) continue;
+                if (!root.isObject()) throw new IllegalArgumentException("application.yml YAML 内容无效");
+                roots.add(root);
+            }
+        }
+        if (roots.isEmpty()) throw new IllegalArgumentException("application.yml YAML 内容无效");
+        return roots;
+    }
+
+    private static Map<String, String> effectiveValues(List<JsonNode> roots) {
+        Map<String, String> values = new LinkedHashMap<String, String>();
+        Set<String> active = activeProfiles(roots);
+        for (JsonNode root : roots) if (profileApplies(root, active)) flatten(root, "", values);
+        return values;
     }
 
     private static Set<String> activeProfiles(List<JsonNode> roots) {
@@ -169,15 +195,19 @@ public final class ApplicationConfigDetector {
     }
 
     private static String logSource(Map<String, String> values) {
+        String key = configuredLogKey(values);
+        if (key == null) return null;
+        String resolved = resolveLogValue(values.get(key), values, 0);
+        return resolved == null || resolved.isEmpty() ? null : key;
+    }
+
+    private static String configuredLogKey(Map<String, String> values) {
         String[] preferred = {"logging.file.path", "logging.path", "logging.home", "LsLog.LOG_PATH",
                 "log.path", "logs.path", "log_path"};
         for (String key : preferred) {
             String actual = findKey(values, key);
             if (actual != null && !values.get(actual).trim().isEmpty()) {
-                String resolved = resolveLogValue(values.get(actual), values, 0);
-                if (resolved != null && !resolved.isEmpty()) return actual;
-                // An explicit but unresolved setting must not select another component's logs.
-                return null;
+                return actual;
             }
         }
         return null;

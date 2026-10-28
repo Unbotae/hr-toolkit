@@ -457,17 +457,18 @@ public final class InitializationService {
     }
 
     private void updateVerifiedLogSource(ToolkitConfig.Initialization draft) {
-        draft.setLogSourcePath(null);
+        String source = null;
         if (!notBlank(draft.getApplicationConfigPath())) return;
         try {
             ApplicationConfigDetection detection = detector.detect(Paths.get(draft.getApplicationConfigPath()));
             if (notBlank(detection.getLogDirectory()) && Paths.get(detection.getLogDirectory()).toAbsolutePath().normalize()
                     .equals(Paths.get(draft.getLogDirectory()).toAbsolutePath().normalize())) {
-                draft.setLogSourcePath(detection.getLogSourcePath());
+                source = detection.getLogSourcePath();
             }
         } catch (RuntimeException ignored) {
             // A verified manual log directory remains usable when the application YAML is unavailable.
         }
+        draft.setLogSourcePath(source);
     }
 
     private void verifyInterface(ToolkitConfig.InterfacePackage value) {
