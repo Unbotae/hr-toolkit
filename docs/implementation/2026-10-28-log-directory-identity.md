@@ -39,3 +39,5 @@
 部署前实际用户已手动保存/app/hr3/log_path，旧版标为PASSED/目录可读取，不再是上轮自动建议的/home/javaweb/logs。未擅自恢复路径。部署后公网实际点击重新验证，当前/app/hr3/log_path被正确拒绝，提示未找到可读应用日志，LOGS PASSED→FAILED，其余模块、项目、应用连接/路径、DRAFT不变；未替用户完成初始化或跳过。正确配置目录/home/javaweb/logs经同一精确包只读现场探针识别到实际文件，留待用户自行修改路径再验证。
 
 现场证据maintenance/hr3-log-identity-20261028/{deployment,browser-before,browser-verification,linux-probe}.json及三尺寸截图；前后截图均已实际观察。最终失败是对原手动错误目录的真实判定，不是补丁部署失败。
+
+代码提交17f0472417c2368d6f5c16ab53d45bec9de9eb24已推送私有GitHub main，ls-remote回读一致。运行配置、测试日志、截图、发布二进制及维护脚本未提交；此文档收尾不重新构建已验证JAR。
