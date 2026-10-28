@@ -92,8 +92,8 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     catch (reason) { setError(reason instanceof Error ? reason.message : "备份文件下载失败"); }
   };
   const existingBackups = view?.records.filter((record) => record.fileAvailable === true) ?? [];
-  const overview = view && <section className="backup-overview" aria-label="备份概况"><BackupSummary view={view} automatic={tab === "schedule"} />
-    {view.running && <JobPanel job={view.activeJob} />}
+  const automaticOverview = view && <section className="backup-overview" aria-label="备份概况"><BackupSummary view={view} automatic />
+    {view.running && <RunningJobPanel job={view.activeJob} />}
     <header><h2>现有备份</h2><span>当前备份总数 {existingBackups.length} 份</span></header>
     <RecordRows records={existingBackups} filesOnly onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/>
   </section>;
@@ -121,7 +121,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
             </div>
               <button aria-label="开始备份" className="backup-primary" disabled={!view.available || activeBusy || !manual.databaseHost.trim() || !manual.databaseUsername.trim() || !manual.schema.trim()} onClick={() => void operate(() => api.startSchemaBackup(manual, csrfToken, windowId, unlockToken))}>
                 {activeBusy ? <LoaderCircle size={15} className="is-spinning" /> : <UploadCloud size={15} />}{activeBusy ? "正在备份" : "开始备份"}</button></div></section>
-          {overview}
+          <JobPanel job={view.activeJob} />
         </div>}
         {tab === "schedule" && <div className="backup-operation-grid"><section className="schedule-panel"><header><div className="schedule-heading"><h2>自动模式备份</h2>
           <span className={`schedule-saved-state ${view.settings.scheduleEnabled ? "is-enabled" : "is-stopped"}`}>
@@ -135,7 +135,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
             <label><span>FILE_VERSION</span><input value={schedule.fileVersion} onChange={(e)=>editSchedule({fileVersion:e.target.value})} placeholder="可留空"/></label></fieldset>
           <footer><span className={unsavedSchedule ? "schedule-unsaved" : "schedule-synced"} role="status">{unsavedSchedule ? "有未保存修改" : "计划已保存"}</span>
             <button className="backup-primary" disabled={!view.available || busy || !unsavedSchedule} onClick={() => void saveSchedule()}>{busy ? "正在保存" : "保存计划"}</button></footer></section>
-          {overview}</div>}
+          {automaticOverview}</div>}
         {tab === "table" && <div className="table-backup-layout"><section><header><h2>单表备份</h2><span>执行前先校验表是否存在</span></header><div className="backup-form">
           <label><span>表名</span><input value={table} onChange={(e)=>setTable(e.target.value)} placeholder={`${view.schema || "SCHEMA"}.A01`} /></label>
           <label><span>FILE_VERSION</span><input value={fileVersion} onChange={(e)=>setFileVersion(e.target.value)} placeholder="可留空" /></label>
@@ -174,6 +174,17 @@ function BackupSummary({ view, automatic = false }: { view: DatabaseBackupView; 
 }
 
 function JobPanel({ job }: { job: DatabaseBackupView["activeJob"] }) {
+  return <section className="backup-progress" aria-label="备份任务进度"><header><h2>任务进度</h2>
+    <span className={job ? `is-${job.status.toLowerCase()}` : ""}>{job?.message ?? "暂无任务"}</span></header>
+    <div>{job ? job.stages.map((stage) => <div className={`backup-stage is-${stage.status.toLowerCase()}`} key={stage.key}>
+      <span>{stage.status === "RUNNING" ? <LoaderCircle className="is-spinning" size={14}/> : stage.status === "SUCCEEDED" ? <Check size={14}/> : stage.status === "FAILED" ? <X size={14}/> : null}</span>
+      <div><strong>{stage.label}</strong><small>{stage.message}</small></div>
+    </div>) : <div className="backup-empty">开始备份后在此查看进度</div>}</div>
+    {job?.log && <details className="backup-live-log" open><summary><FileClock size={14}/>执行日志</summary><pre>{job.log}</pre></details>}
+  </section>;
+}
+
+function RunningJobPanel({ job }: { job: DatabaseBackupView["activeJob"] }) {
   if (!job) return <div className="backup-running" role="status"><LoaderCircle size={14} className="is-spinning"/>备份正在运行，等待任务详情</div>;
   const stage = job.stages.find((item) => item.status === "RUNNING");
   return <div className="backup-running"><div role="status"><LoaderCircle size={14} className="is-spinning"/><strong>{job.message}</strong>

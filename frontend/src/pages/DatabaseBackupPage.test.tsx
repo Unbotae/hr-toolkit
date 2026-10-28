@@ -141,7 +141,7 @@ test("does not start another state GET while saving a schedule", async () => {
   expect(await screen.findByText("已启用")).toBeInTheDocument();
 });
 
-test("shows results and only counts confirmed existing backup files", async () => {
+test("shows automatic results and only counts confirmed existing backup files on the automatic tab", async () => {
   vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, records: [
     { ...view.records[0], id: "deleted", fileName: "deleted.dmp", fileAvailable: false },
     { ...view.records[0], id: "unknown", fileName: "unknown.dmp", fileAvailable: undefined },
@@ -149,8 +149,9 @@ test("shows results and only counts confirmed existing backup files", async () =
     view.records[0],
   ] });
   render(<DatabaseBackupPage csrfToken="csrf" />);
+  await userEvent.click(await screen.findByRole("tab", { name: "自动备份" }));
   expect(await screen.findByText("当前备份总数 1 份")).toBeInTheDocument();
-  expect(screen.getByText("上次结果")).toBeInTheDocument();
+  expect(screen.getByText("上次自动备份")).toBeInTheDocument();
   expect(screen.getByText("下次执行")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "下载 hr3.dmp" })).toBeEnabled();
   expect(screen.queryByText("deleted.dmp")).not.toBeInTheDocument();
@@ -166,9 +167,8 @@ test("keeps the last automatic result separate from newer manual and restore res
   ] });
   const user = userEvent.setup();
   render(<DatabaseBackupPage csrfToken="csrf" />);
-  const overview = await screen.findByRole("region", { name: "备份概况" });
-  expect(within(overview).getByText("上次结果")).toBeInTheDocument();
-  expect(within(overview).getAllByText(/较新单表还原完成/)).toHaveLength(2);
+  expect(await screen.findByRole("heading", { name: "任务进度" })).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "备份概况" })).not.toBeInTheDocument();
   await user.click(screen.getByRole("tab", { name: "自动备份" }));
   const automaticOverview = screen.getByRole("region", { name: "备份概况" });
   expect(within(automaticOverview).getByText("上次自动备份")).toBeInTheDocument();
@@ -177,7 +177,41 @@ test("keeps the last automatic result separate from newer manual and restore res
   expect(within(automaticOverview).getByText("当前备份总数 2 份")).toBeInTheDocument();
   expect(within(automaticOverview).getByRole("button", { name: "下载 manual.dmp" })).toBeInTheDocument();
   await user.click(screen.getByRole("tab", { name: "模式备份" }));
-  expect(within(screen.getByRole("region", { name: "备份概况" })).getByText("较新单表还原完成", { exact: true })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "任务进度" })).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "备份概况" })).not.toBeInTheDocument();
+});
+
+test("keeps the manual task panel visible before a backup starts", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  render(<DatabaseBackupPage csrfToken="csrf" />);
+  const panel = await screen.findByRole("region", { name: "备份任务进度" });
+  expect(within(panel).getByRole("heading", { name: "任务进度" })).toBeInTheDocument();
+  expect(within(panel).getByText("开始备份后在此查看进度")).toBeInTheDocument();
+  expect(screen.queryByText("现有备份")).not.toBeInTheDocument();
+  expect(screen.queryByText("下次执行")).not.toBeInTheDocument();
+});
+
+test.each(["RUNNING", "SUCCEEDED", "FAILED"])("retains manual stages and native log when the task is %s", async (status) => {
+  vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, running: status === "RUNNING", activeJob: {
+    id: "manual", kind: "SCHEMA_MANUAL", status, message: `手动任务 ${status}`,
+    startedAt: view.polledAt, finishedAt: status === "RUNNING" ? null : view.polledAt,
+    stages: [
+      { key: "CHECK", label: "运行条件", status: "SUCCEEDED", message: "运行条件检查通过" },
+      { key: "EXPORT", label: "远端导出", status, message: "原生导出状态" },
+    ], log: "原生导出日志\nA01 导出记录",
+  } } as never);
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked />);
+  const panel = await screen.findByRole("region", { name: "备份任务进度" });
+  expect(within(panel).getByText(`手动任务 ${status}`)).toBeInTheDocument();
+  expect(within(panel).getByText("运行条件检查通过")).toBeInTheDocument();
+  expect(within(panel).getByText("原生导出状态").closest(".backup-stage")).toHaveClass(`is-${status.toLowerCase()}`);
+  expect(within(panel).getByText(/A01 导出记录/).closest("details")).toHaveAttribute("open");
+  await user.click(screen.getByRole("tab", { name: "自动备份" }));
+  expect(screen.getByRole("region", { name: "备份概况" })).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "备份任务进度" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("tab", { name: "模式备份" }));
+  expect(within(screen.getByRole("region", { name: "备份任务进度" })).getByText(/A01 导出记录/)).toBeInTheDocument();
 });
 
 test("does not substitute a manual result when no automatic backup has completed", async () => {
