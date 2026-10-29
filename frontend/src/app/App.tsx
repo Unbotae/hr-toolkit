@@ -37,6 +37,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [unlockRequired, setUnlockRequired] = useState(false);
+  const [unlockRequiredTarget, setUnlockRequiredTarget] = useState("");
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recoveryQuestion, setRecoveryQuestion] = useState<string | null>(null);
   const [recoveryLoadError, setRecoveryLoadError] = useState<string | null>(null);
@@ -203,7 +204,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
         onOpenSettings={() => navigate("/settings")}
         onLogout={() => { void api.logout(csrfToken).then(() => { clearUnlockToken(); onLoggedOut(); })
           .catch((reason) => setToast(reason instanceof Error ? reason.message : "退出失败")); }}
-        onUnavailable={(message, requiresUnlock) => { if (requiresUnlock) setUnlockRequired(true); else setToast(message); }}
+        onUnavailable={(message, requiresUnlock, target) => { if (requiresUnlock) { setUnlockRequiredTarget(target ?? ""); setUnlockRequired(true); } else setToast(message); }}
       >
         <Routes>
           <Route path="/" element={<Navigate to="/server/status" replace />} />
@@ -251,7 +252,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
         onMarkRead={(id) => void updateNotifications(() => api.markNotificationRead(id, csrfToken))}
         onHandle={(id) => void updateNotifications(() => api.handleNotification(id, csrfToken))} />
       <UnlockDialog open={unlockOpen} onClose={closeUnlock} onUnlock={unlock} onForgotPassword={openRecovery} />
-      {unlockRequired && <UnlockRequiredDialog onClose={() => setUnlockRequired(false)} onUnlock={() => { setUnlockRequired(false); setUnlockOpen(true); }} />}
+      <UnlockRequiredDialog open={unlockRequired} target={unlockRequiredTarget} onClose={() => setUnlockRequired(false)} onUnlock={() => { setUnlockRequired(false); setUnlockOpen(true); }} />
       <PasswordResetDialog
         open={recoveryOpen}
         question={recoveryQuestion}

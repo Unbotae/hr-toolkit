@@ -15,6 +15,9 @@ import type { MutableRefObject, ReactNode } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import type { NavigationGroup, NavigationItem } from "./navigation";
 
+const companyLogo = new URL("../assets/login/company-logo.png", import.meta.url).href;
+const companySymbol = new URL("../assets/login/company-favicon.svg", import.meta.url).href;
+
 type AppShellProps = {
   children: ReactNode;
   applicationName: string;
@@ -34,14 +37,14 @@ type AppShellProps = {
   onLock: () => void;
   onOpenSettings: () => void;
   onLogout: () => void;
-  onUnavailable: (label: string, requiresUnlock?: boolean) => void;
+  onUnavailable: (label: string, requiresUnlock?: boolean, target?: string) => void;
 };
 
-function NavigationLink({ item, collapsed, onUnavailable }: { item: NavigationItem; collapsed: boolean; onUnavailable: (label: string, requiresUnlock?: boolean) => void }) {
+function NavigationLink({ item, collapsed, onUnavailable }: { item: NavigationItem; collapsed: boolean; onUnavailable: AppShellProps["onUnavailable"] }) {
   const Icon = item.icon;
   if (item.disabled) {
     return (
-      <button className="nav-item nav-item--disabled" type="button" title={item.disabledReason} aria-label={`${item.label}，${item.disabledReason}`} onClick={() => onUnavailable(item.disabledReason ?? "当前不可用", item.requiresUnlock)}>
+      <button className="nav-item nav-item--disabled" type="button" title={item.disabledReason} aria-label={`${item.label}，${item.disabledReason}`} onClick={() => onUnavailable(item.disabledReason ?? "当前不可用", item.requiresUnlock, item.label)}>
         <Icon size={18} /><span>{item.label}</span><span className="nav-item__lock" aria-hidden="true">·</span>
       </button>
     );
@@ -63,8 +66,10 @@ export function AppShell(props: AppShellProps) {
       <div className="mobile-scrim" onClick={props.onCloseMobile} aria-hidden="true" />
       <aside className="sidebar">
         <div className="brand">
-          <span className="brand__mark">HR</span>
-          <div><strong>HR 运维工作台</strong><span>现场实施控制台</span></div>
+          <img className="brand__logo" src={companyLogo} alt="新人力" />
+          <img className="brand__symbol" src={companySymbol} alt="" />
+          <span className="brand__separator" aria-hidden="true" />
+          <strong className="brand__title">实施控制台</strong>
           <button className="sidebar__mobile-close" type="button" aria-label="关闭导航" onClick={props.onCloseMobile}><X size={18} /></button>
         </div>
         <nav aria-label="主导航" data-collapsed={props.collapsed}>

@@ -1,5 +1,6 @@
 import { LockKeyhole, X } from "lucide-react";
 import { FormEvent, useEffect, useRef, useState } from "react";
+import { AccessDialog } from "./AccessDialog";
 
 type UnlockDialogProps = {
   open: boolean;
@@ -13,37 +14,34 @@ export function UnlockDialog({ open, onClose, onUnlock, onForgotPassword }: Unlo
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const generation = useRef(0);
 
   useEffect(() => {
+    generation.current += 1;
     if (!open) return;
     setPassword("");
     setError(null);
     setSubmitting(false);
-    window.setTimeout(() => inputRef.current?.focus(), 0);
-    const closeOnEscape = (event: KeyboardEvent) => event.key === "Escape" && onClose();
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [open, onClose]);
-
-  if (!open) return null;
+  }, [open]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!password.trim() || submitting) return;
     setError(null);
     setSubmitting(true);
+    const requestGeneration = generation.current;
     try {
       await onUnlock(password);
     } catch (reason) {
+      if (requestGeneration !== generation.current) return;
       setError(reason instanceof Error ? reason.message : "解锁失败");
       setSubmitting(false);
-      window.setTimeout(() => inputRef.current?.focus(), 0);
+      window.setTimeout(() => { if (requestGeneration === generation.current) inputRef.current?.focus(); }, 0);
     }
   };
 
   return (
-    <div className="overlay overlay--center" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section className="unlock-dialog" role="dialog" aria-modal="true" aria-labelledby="unlock-title">
+    <AccessDialog open={open} labelledBy="unlock-title" initialFocus={inputRef} onClose={onClose}>
         <div className="unlock-dialog__header">
           <span className="unlock-dialog__icon"><LockKeyhole size={20} /></span>
           <div><h2 id="unlock-title">解锁运维操作</h2><span>仅在当前浏览器窗口生效</span></div>
@@ -73,7 +71,6 @@ export function UnlockDialog({ open, onClose, onUnlock, onForgotPassword }: Unlo
             </button>
           </div>
         </form>
-      </section>
-    </div>
+    </AccessDialog>
   );
 }

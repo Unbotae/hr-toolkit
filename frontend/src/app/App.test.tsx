@@ -48,6 +48,42 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 describe("App", () => {
+  it("uses the company brand and original scroll log icon in the application shell", async () => {
+    renderApp();
+    expect(screen.getByRole("img", { name: "新人力" })).toBeInTheDocument();
+    expect(screen.getByText("实施控制台")).toBeInTheDocument();
+    expect(screen.queryByText("HR 运维工作台")).not.toBeInTheDocument();
+    const logLink = await screen.findByRole("link", { name: "日志中心" });
+    expect(logLink.querySelector(".lucide-scroll-text")).not.toBeNull();
+  });
+
+  it("shows the requested operation and a close control in the unlock prompt", async () => {
+    const user = userEvent.setup(); renderApp();
+    const trigger = await screen.findByRole("button", { name: "数据库终端，输入二级密码后可用" });
+    await user.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "请先解锁二级功能" });
+    expect(within(dialog).getByText("数据库终端", { exact: true })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "关闭提示" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "请先解锁二级功能" })).not.toBeInTheDocument());
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("keeps keyboard focus inside the password dialog and cancels without unlocking", async () => {
+    const user = userEvent.setup(); renderApp();
+    const trigger = screen.getByRole("button", { name: "二级功能未解锁" });
+    await user.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "解锁运维操作" });
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    await user.click(trigger);
+    const reopened = screen.getByRole("dialog", { name: "解锁运维操作" });
+    within(reopened).getByRole("button", { name: "取消" }).focus();
+    await user.tab();
+    expect(within(reopened).getByRole("button", { name: "关闭解锁窗口" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(screen.queryByRole("button", { name: "二级功能已解锁，点击锁定" })).not.toBeInTheDocument();
+  });
   it("offers a centered immediate unlock action for a locked operation", async () => {
     const user = userEvent.setup(); renderApp();
     await user.click(await screen.findByRole("button", { name: "数据库终端，输入二级密码后可用" }));

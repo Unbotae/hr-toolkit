@@ -1206,7 +1206,7 @@ class ToolkitHttpServerTest {
         Response index = request("GET", "/", null, null, null);
         assertThat(index.status).isEqualTo(200);
         assertThat(index.contentType).startsWith("text/html");
-        assertThat(index.body).contains("HR 运维工作台");
+        assertThat(index.body).contains("<title>HR控制台</title>");
         assertThat(index.body).contains("<base href=\"/hr-toolkit/\"");
         assertThat(index.contentSecurityPolicy).contains("default-src 'self'", "frame-ancestors 'none'");
         assertThat(index.referrerPolicy).isEqualTo("no-referrer");

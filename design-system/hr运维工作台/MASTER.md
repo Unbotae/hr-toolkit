@@ -10,9 +10,13 @@
 |---|---|---|---|
 | 主色 | `#2563EB` | `--color-primary` | 主按钮、选中导航、关键链接 |
 | 主色悬停 | `#1D4ED8` | `--color-primary-hover` | 主按钮 hover |
-| 主色浅底 | `#EEF4FF` | `--color-primary-soft` | 当前导航、选中行、轻提示 |
+| 主色浅底 | `#EEF4FF` | `--color-primary-soft` | 选中行、轻提示；导航选中使用白底蓝字 |
 | 应用背景 | `#F7F9FC` | `--color-bg` | 页面背景 |
-| 导航背景 | `#FFFFFF` | `--color-sidebar` | 左侧导航 |
+| 导航背景 | `#EAF0F7` | `--color-sidebar` | 左侧导航，与白色工作表面分开 |
+| 导航边框 | `#D9E2EE` | `--color-sidebar-border` | 导航分隔 |
+| 导航文字 | `#40536E` | `--color-sidebar-text` | 导航正文 |
+| 导航辅助文字 | `#5D6F89` | `--color-sidebar-muted` | 分组及折叠入口 |
+| 导航悬停 | `#E0E8F3` | `--color-sidebar-hover` | 导航悬停，选中使用白底蓝字 |
 | 表面 | `#FFFFFF` | `--color-surface` | 面板、编辑区、表格 |
 | 表面次级 | `#F9FAFB` | `--color-surface-muted` | 表头、工具栏、只读区 |
 | 边框 | `#E8EBF0` | `--color-border` | 面板、输入框、分隔线 |
@@ -191,6 +195,7 @@ font-family: "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", mon
 
 - 普通状态过渡 `120–180ms ease-out`。
 - 只允许 spinner、进度条、折叠、抽屉和焦点过渡等功能性动效。
+- 解锁提示/密码窗口使用200ms淡入上移、140ms退出；开启减少动态效果时禁用。退出子树inert，不可再次聚焦；关闭恢复触发点，转入其他弹窗时交接焦点，不改业务校验语义。
 - 遵循 `prefers-reduced-motion`。
 - 禁止页面入场动画、数字滚动、背景漂浮元素和布局位移动画。
 
