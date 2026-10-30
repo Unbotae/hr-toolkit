@@ -23,4 +23,16 @@
 
 官方视图字段依据：https://eco.dameng.com/document/dm/zh-cn/pm/dm8-admin-manual-appendix2.html
 
-本轮不更新远端控制台、业务系统或桌面安装包。
+初轮只在本机验证。随后用户明确授权更新hr3，并先备份现配置、临时恢复DMDEMOTEST环境；其他环境和桌面安装包不更新。
+
+## HR3试点（2026-10-30）
+
+已发布到`http://111.228.1.214:82/hr-toolkit/`。82入口原先代理另一套分离部署后端，本轮先保存Nginx、应用yml、工具箱yml和Tomcat配置到服务器受限时间戳归档，再仅恢复82的前端根目录和8082代理；工具箱自身绑定原本就是5236/DMDEMOTEST，因此不改数据库连接配置。
+
+HR3原Tomcat进程与TCP源端口42600、V$SESSIONS中DMDEMOTEST会话的客户端端口相符；工具箱查询USER也返回DMDEMOTEST。原有ENABLE_MONITOR和ENABLE_MONITOR_BP均为1，未修改开关。公网真实浏览器的只读2222标记查询能够在调试页面捕获、筛选并查看，三尺寸截图已复核。
+
+登录页初始化完成、密码输入框可见、无页面脚本错误；未输入业务账号进行登录或写库操作。仅打开登录页时观察到GetCustTag接口成功，但没有捕获到新的数据库SQL，不能据此声称完成了某个真实业务过程的参数/调用链验收。
+
+更换工具箱JAR时保留配置、密码、work和日志；14个非Nginx业务进程、10个受保护配置文件复核未变，Nginx只平滑重载，原HR3业务和数据库未重启。发布代码为53be485，JAR SHA256为41acf3c223fa704df7659ede4845869403237908d432c7433823f0f25331bf6e。
+
+另发现工具箱前端升级目录仍是`/app/hr3/webapps`，实际当前静态目录是`/app/hr3/webapp/webapp`。本轮保持原配置，不进行前端包升级；后续测试该功能前必须对齐目录并重新验证。证据位于工作区maintenance/sql-debug-preview-20261030/hr3。
