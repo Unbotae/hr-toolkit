@@ -148,6 +148,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final ConfigurationDriftService configurationDrift;
     private final int httpWorkerThreads;
     private final ThreadPoolExecutor sqlExecutor;
+    private final ThreadPoolExecutor debugExecutor=new ThreadPoolExecutor(2,2,0L,TimeUnit.MILLISECONDS,
+            new SynchronousQueue<Runnable>(),runnable->{Thread worker=new Thread(runnable,"hr-toolkit-sql-observer");worker.setDaemon(true);return worker;},new ThreadPoolExecutor.AbortPolicy());
     private final AtomicBoolean closing = new AtomicBoolean();
     private final ConcurrentMap<String, SqlExecution> sqlExecutions = new ConcurrentHashMap<String, SqlExecution>();
     private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
@@ -301,6 +303,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     public synchronized void close() {
         if (!closing.compareAndSet(false, true)) return;
         closeResource("SQL executor admission", sqlExecutor::shutdown);
+        closeResource("SQL observer admission", debugExecutor::shutdownNow);
         Channel listener = channel; channel = null;
         if (listener != null) closeResource("HTTP listener", () -> listener.close().syncUninterruptibly());
         closeResource("HTTP connections", () -> connections.close().awaitUninterruptibly());
@@ -354,6 +357,20 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     public void setUsageJournal(UsageJournal journal) { this.usageJournal = journal == null ? UsageJournal.disabled() : journal; }
+
+    private com.hrtoolkit.console.features.database.debug.SqlDebugService sqlDebug;
+    public void setSqlDebug(com.hrtoolkit.console.features.database.debug.SqlDebugService service) { this.sqlDebug = service; }
+    private Map<String,Object> readSqlDebug(Session session,String windowId,String action,String query) {
+        Map<String,Object> view;
+        try {view=sqlDebug.view(session.getToken()+":"+windowId,action,query);}
+        catch(RuntimeException error){if(!"view".equals(action))recordSqlDebugAction(session,action,"FAILED",error.getMessage());throw error;}
+        if(!"view".equals(action))recordSqlDebugAction(session,action,Boolean.TRUE.equals(view.get("failed"))?"FAILED":"SUCCEEDED",String.valueOf(view.get("message")));
+        return view;
+    }
+    private void recordSqlDebugAction(Session session,String action,String outcome,String message) {
+        java.time.Instant at=java.time.Instant.now();
+        records.record(new ExecutionRecordInput("DATABASE_DEBUG","SQL调试",action,config.getInitialization().getDatabase().getDatabase(),session.getUsername(),outcome,message,null,Collections.<String,String>emptyMap(),Collections.<String,String>emptyMap(),Collections.<ExecutionStep>emptyList(),"",Collections.<String>emptyList(),Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),at,at));
+    }
 
     public void setLoginPasswordRecovery(LoginPasswordRecoveryService service) { this.loginRecovery = service; }
 
@@ -456,6 +473,27 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 sqlExecutions.remove(execution.key, execution);
                 completeSql(context, keepAlive, null, exception);
             }
+        }
+
+        private void observeSql(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,
+                                String action,String query,boolean keepAlive) {
+            UsageRequestTracker.Scope scope=UsageRequestTracker.current();
+            sqlInFlight=true;context.channel().config().setAutoRead(false);
+            try {debugExecutor.execute(()->{
+                Object result=null;Throwable failure=null;
+                try(UsageRequestTracker.Binding ignored=UsageRequestTracker.activate(scope)) {
+                    try {
+                        if(closing.get())throw new RejectedExecutionException("Server closing");
+                        Session session=sessions.find(sessionId).orElse(null);
+                        riskOperations.require(session,windowId,unlockToken,CapabilityKey.DB_TERMINAL);
+                        result=readSqlDebug(session,windowId,action,query);
+                    }catch(Throwable error){failure=error;}
+                }
+                final Object response=result;final Throwable error=failure;
+                try {context.executor().execute(()->{
+                    try(UsageRequestTracker.Binding ignored=UsageRequestTracker.activate(scope)) {completeSql(context,keepAlive,response,error);}
+                });}catch(RejectedExecutionException ignored){/* Channel has already closed. */}
+            });}catch(RejectedExecutionException error){completeSql(context,keepAlive,null,error);}
         }
 
         private void completeSql(ChannelHandlerContext context, boolean keepAlive, Object result, Throwable failure) {
@@ -986,6 +1024,20 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (HttpMethod.GET.equals(request.method()) && "/api/packages/injected/download".equals(path)) {
             if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT).isPresent()) return;
             writeFileDownload(context, packageUpgrade.injectedWar(), "application/java-archive", keepAlive); return;
+        }
+        if (path.equals("/api/database/debug")) {
+            Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
+            if(!session.isPresent())return;
+            if(sqlDebug==null)throw new IllegalArgumentException("SQL调试服务未启用");
+            String debugWindow=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
+            String action="view";
+            if(HttpMethod.POST.equals(request.method())) {
+                Map<String,Object> input=JSON.readValue(request.content().toString(StandardCharsets.UTF_8),new TypeReference<Map<String,Object>>(){});
+                action=String.valueOf(input.get("action"));
+                if(!"start".equals(action)&&!"stop".equals(action))throw new IllegalArgumentException("调试操作无效");
+            } else if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
+            ((RequestHandler)context.handler()).observeSql(context,session.get().getToken(),debugWindow,
+                    request.headers().get("X-Unlock-Token"),action,firstQueryParameter(decoder.parameters(),"q"),keepAlive);return;
         }
         if (path.startsWith("/api/database/terminal")) {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_TERMINAL);

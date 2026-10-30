@@ -15,6 +15,7 @@ import { FileTransferPage } from "../pages/FileTransferPage";
 import { CommandTerminalPage } from "../pages/CommandTerminalPage";
 import { DatabaseUpgradePage } from "../pages/DatabaseUpgradePage";
 import { DatabaseTerminalPage } from "../pages/DatabaseTerminalPage";
+import { SqlDebugPage } from "../pages/SqlDebugPage";
 import { PlaceholderPage } from "../pages/PlaceholderPage";
 import { DatabaseBackupPage } from "../pages/DatabaseBackupPage";
 import { SettingsPage } from "../pages/SettingsPage";
@@ -231,6 +232,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
           <Route path="/database/terminal" element={riskPage("数据库终端", <DatabaseTerminalPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
+          <Route path="/database/debug" element={riskPage("SQL 调试", <SqlDebugPage csrfToken={csrfToken} windowId={browserWindowId()} unlockToken={storedUnlockToken()??""} />)} />
           <Route path="/database/backup" element={riskPage("数据库备份", <DatabaseBackupPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />

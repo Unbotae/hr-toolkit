@@ -610,6 +610,25 @@ class ToolkitHttpServerTest {
     }
 
     @Test
+    void sqlObserverKeepsSlowConnectionsOffHttpEventLoopsAndRequiresUnlock() throws Exception {
+        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
+        CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> workerName=new java.util.concurrent.atomic.AtomicReference<String>();
+        server.setSqlDebug(new com.hrtoolkit.console.features.database.debug.SqlDebugService(config,(db,user,password)->{
+            workerName.set(Thread.currentThread().getName());entered.countDown();release.await();throw new java.sql.SQLException("password=private");
+        }));
+        assertThat(request("GET","/api/database/debug",null,auth[0],auth[1]).status).isEqualTo(403);
+        ExecutorService requests=Executors.newSingleThreadExecutor();
+        try {
+            Future<Response> observation=requests.submit(()->requestWithUnlockToken("POST","/api/database/debug","{\"action\":\"start\"}",auth[0],auth[1],auth[2]));
+            assertThat(entered.await(2,TimeUnit.SECONDS)).isTrue();
+            assertThat(request("GET","/api/health",null,null,null).status).isEqualTo(200);
+            assertThat(workerName.get()).startsWith("hr-toolkit-sql-observer");release.countDown();
+            Response failed=observation.get(3,TimeUnit.SECONDS);assertThat(failed.status).isEqualTo(400);assertThat(failed.body).doesNotContain("password=private");
+        }finally{release.countDown();requests.shutdownNow();}
+    }
+
+    @Test
     void pipelinedResponseWaitsForExecuteAndChannelDisconnectDoesNotCancelSql() throws Exception {
         String[] auth = terminalAuth();
         SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=4");

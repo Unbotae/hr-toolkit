@@ -635,6 +635,9 @@ function riskHeaders(csrfToken: string, windowId: string, unlockToken: string) {
   return { "X-CSRF-Token": csrfToken, "X-Browser-Window-Id": windowId, "X-Unlock-Token": unlockToken };
 }
 
+export type SqlDebugRow={id:string;time:string;session:string;sql:string;durationMs:number;result:string;parameters:string;nestedSql:(string|null)[]};
+export type SqlDebugView={running:boolean;database:string;username:string;startedAt:string|null;message:string|null;total:number;rows:SqlDebugRow[]};
+
 function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: string, unlockToken?: string) {
   return settingsMode ? riskHeaders(csrfToken, windowId ?? "", unlockToken ?? "") : { "X-CSRF-Token": csrfToken };
 }
@@ -718,6 +721,7 @@ export const api = {
   downloadDatabaseUpgradeFailures: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/failures`),
   databaseTerminalStatus: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal", { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
+  sqlDebug: (csrfToken:string,windowId:string,unlockToken:string,action?:"start"|"stop") => request<SqlDebugView>("api/database/debug",{method:action?"POST":"GET",headers:riskHeaders(csrfToken,windowId,unlockToken),...(action?{body:JSON.stringify({action})}:{})}),
   connectDatabaseTerminal: (temporary: boolean, username: string, password: string, csrfToken: string,
                             windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal/connect", { method: "POST",
