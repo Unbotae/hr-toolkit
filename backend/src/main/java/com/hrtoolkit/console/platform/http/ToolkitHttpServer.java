@@ -509,7 +509,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             });}catch(RejectedExecutionException error){completeSql(context,keepAlive,null,error);}
         }
 
-        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,String query,String direction,int depth,boolean refresh,boolean candidates,boolean keepAlive) {
+        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,String query,String direction,int depth,boolean refresh,boolean candidates,String analysis,boolean keepAlive) {
             UsageRequestTracker.Scope scope=UsageRequestTracker.current();
             java.util.function.BooleanSupplier allowed=()->{
                 if(closing.get()||!context.channel().isActive())return false;
@@ -525,7 +525,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     Session session=sessions.find(sessionId).orElse(null);
                     riskOperations.require(session,windowId,unlockToken,CapabilityKey.DB_TERMINAL);
                     if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new RiskOperationDeniedException("CONFIG_DRIFT_DETECTED","数据库配置已变更，请重新验证");
-                    result=databaseRelations.inspect(query,direction,depth,refresh,candidates,allowed);
+                    result=databaseRelations.inspect(query,direction,depth,refresh,candidates,analysis,allowed);
                 }catch(Throwable error){failure=error;}
                 final Object response=result;final Throwable error=failure;
                 try {context.executor().execute(()->{
@@ -1072,12 +1072,15 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
             if(databaseRelations==null)throw new IllegalArgumentException("数据库关系服务未启用");
             String window=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
-            String rawDepth=firstQueryParameter(decoder.parameters(),"depth");int depth=1;
-            if(rawDepth!=null){try{depth=Integer.parseInt(rawDepth);}catch(NumberFormatException invalid){throw new IllegalArgumentException("关系层数必须是1至3的整数");}}
-            if(depth<1||depth>3)throw new IllegalArgumentException("关系层数必须是1至3的整数");
+            String analysis=firstQueryParameter(decoder.parameters(),"analysis");if(analysis==null)analysis="references";
+            if(!java.util.Arrays.asList("references","update").contains(analysis))throw new IllegalArgumentException("关系分析方式无效");
+            String rawDepth=firstQueryParameter(decoder.parameters(),"depth");int depth="update".equals(analysis)?4:1;
+            int maxDepth="update".equals(analysis)?6:3;
+            if(rawDepth!=null){try{depth=Integer.parseInt(rawDepth);}catch(NumberFormatException invalid){throw new IllegalArgumentException("关系层数必须为有效整数");}}
+            if(depth<1||depth>maxDepth)throw new IllegalArgumentException("关系层数超出允许范围");
             boolean refresh=relationsBoolean(firstQueryParameter(decoder.parameters(),"refresh"),false);
             boolean candidates=relationsBoolean(firstQueryParameter(decoder.parameters(),"candidates"),true);
-            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,request.headers().get("X-Unlock-Token"),firstQueryParameter(decoder.parameters(),"query"),firstQueryParameter(decoder.parameters(),"direction"),depth,refresh,candidates,keepAlive);return;
+            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,request.headers().get("X-Unlock-Token"),firstQueryParameter(decoder.parameters(),"query"),firstQueryParameter(decoder.parameters(),"direction"),depth,refresh,candidates,analysis,keepAlive);return;
         }
         if (path.equals("/api/database/debug")) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);

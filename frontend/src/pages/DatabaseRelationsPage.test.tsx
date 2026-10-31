@@ -22,6 +22,8 @@ function submit(query = "EMP") {
 async function renderReady(ui: Parameters<typeof render>[0]) {
   const page = render(ui);
   await act(async () => {});
+  const references = screen.queryByRole("tab", {name: "对象引用"});
+  if (references?.getAttribute("aria-selected") === "false") fireEvent.click(references);
   return page;
 }
 beforeEach(() => {props.windowId = `window-${Math.random()}`; context.mockReset(); context.mockResolvedValue({schema: "DMDEMO", bindingId: "binding-a"}); request.mockReset(); request.mockResolvedValue(data());});
@@ -309,7 +311,7 @@ describe("DatabaseRelationsPage", () => {
     expect(screen.queryByLabelText("数据库对象关系图")).not.toBeInTheDocument();
     fireEvent.click(within(chooser).getByRole("button", {name: "查询 B.ID"}));
     await screen.findByRole("region", {name: "关系图"});
-    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "B.ID", "both", {depth: 1, candidates: true, refresh: false});
+    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "B.ID", "both", {analysis: "references", depth: 1, candidates: true, refresh: false});
   });
 
   it("highlights connected objects and dims unrelated objects without relying on color alone", async () => {
@@ -372,9 +374,9 @@ describe("DatabaseRelationsPage", () => {
     fireEvent.change(screen.getByLabelText("关系深度"), {target: {value: "3"}});
     fireEvent.click(screen.getByLabelText("包含候选引用")); submit();
     await screen.findByRole("region", {name: "关系图"});
-    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "EMP", "both", {depth: 3, candidates: false, refresh: false});
+    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "EMP", "both", {analysis: "references", depth: 3, candidates: false, refresh: false});
     fireEvent.click(screen.getByRole("button", {name: "刷新快照"}));
-    await waitFor(() => expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "EMP", "both", {depth: 3, candidates: false, refresh: true}));
+    await waitFor(() => expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "EMP", "both", {analysis: "references", depth: 3, candidates: false, refresh: true}));
   });
 
   it("restores in-memory workspace and history on route remount but clears it on unlock change", async () => {
@@ -419,7 +421,7 @@ describe("DatabaseRelationsPage", () => {
     fireEvent.change(screen.getByLabelText("关系方向"), {target: {value: "upstream"}});
     submit(` ${query} `);
     await screen.findByRole("region", {name: "关系图"});
-    expect(request).toHaveBeenCalledWith("csrf", props.windowId, "unlock", query, "upstream", {depth: 1, candidates: true, refresh: false});
+    expect(request).toHaveBeenCalledWith("csrf", props.windowId, "unlock", query, "upstream", {analysis: "references", depth: 1, candidates: true, refresh: false});
     expect(screen.getByLabelText("对象类型统计")).toHaveTextContent("表 1");
     expect(screen.getByLabelText("关系类型统计")).toHaveTextContent("读取 1");
   });
@@ -521,7 +523,7 @@ describe("DatabaseRelationsPage", () => {
     const list = await screen.findByRole("region", {name: "对象清单"});
     fireEvent.click(within(list).getByRole("button", {name: "查询 T59.ID"}));
     await screen.findByRole("region", {name: "关系清单"});
-    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "T59.ID", "downstream", {depth: 1, candidates: true, refresh: false});
+    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "T59.ID", "downstream", {analysis: "references", depth: 1, candidates: true, refresh: false});
     expect(screen.getByLabelText("查询对象")).toHaveValue("T59.ID");
   });
 
@@ -610,7 +612,7 @@ describe("DatabaseRelationsPage", () => {
     const details = note.closest("details") ?? note.querySelector("details");
     expect(details).not.toBeNull();
     expect(details).not.toHaveAttribute("open");
-    const summary = within(note).getByText("覆盖范围与限制（6项）");
+    const summary = within(note).getByLabelText("覆盖范围与限制");
     for (const warning of warnings) expect(within(note).getByText(warning)).not.toBeVisible();
     fireEvent.click(summary);
     expect(details).toHaveAttribute("open");
@@ -697,7 +699,7 @@ describe("DatabaseRelationsPage", () => {
     await screen.findByRole("region", {name: "关系图"});
     await act(async () => {resolve({...data(), schema: "STALE"});});
     expect(screen.queryByText("STALE")).not.toBeInTheDocument();
-    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "NEW", "both", {depth: 1, candidates: true, refresh: false});
+    expect(request).toHaveBeenLastCalledWith("csrf", props.windowId, "unlock", "NEW", "both", {analysis: "references", depth: 1, candidates: true, refresh: false});
   });
 
   it("invalidates pending work when credentials change or page unmounts", async () => {

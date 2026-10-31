@@ -634,7 +634,7 @@ class ToolkitHttpServerTest {
     @Test void databaseRelationsRejectsUnboundedOrMalformedQueryOptions() throws Exception {
         String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
         server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config,(db,user,password)->{throw new AssertionError("Must not connect");}));
-        for(String option:new String[]{"depth=0","depth=4","depth=invalid","refresh=invalid","candidates=invalid"})
+        for(String option:new String[]{"depth=0","depth=4","depth=invalid","refresh=invalid","candidates=invalid","analysis=invalid","analysis=update&depth=7","analysis=update&depth=0"})
             assertThat(requestWithUnlockToken("GET","/api/database/relations?"+option,null,auth[0],auth[1],auth[2]).status).as(option).isEqualTo(400);
     }
 
@@ -650,6 +650,8 @@ class ToolkitHttpServerTest {
         Response mysql=requestWithUnlockToken("GET","/api/database/relations?query=",null,auth[0],auth[1],auth[2]);
         assertThat(mysql.status).isEqualTo(200);
         assertThat(mysql.json()).containsEntry("databaseType","MYSQL");
+        Response impact=requestWithUnlockToken("GET","/api/database/relations?query=&analysis=update&depth=6",null,auth[0],auth[1],auth[2]);
+        assertThat(impact.status).isEqualTo(200);assertThat(impact.json()).containsEntry("analysis","update");
         assertThat(usageEvents()).noneMatch(event -> "数据库关系".equals(event.get("feature")));
     }
 

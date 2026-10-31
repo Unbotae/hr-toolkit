@@ -1,6 +1,12 @@
 import {afterEach,expect,test,vi} from "vitest";
 import {api} from "./client";
 afterEach(()=>vi.restoreAllMocks());
+test("selects field update analysis without changing the reference API default",async()=>{
+ const fetch=vi.spyOn(window,"fetch").mockResolvedValue(new Response("{}",{status:200}));
+ await api.databaseRelations("csrf","window","unlock","A01.A0190","both",{analysis:"update"});
+ const url=new URL(String(fetch.mock.calls[0][0]),window.location.href);
+ expect(url.searchParams.get("analysis")).toBe("update");expect(url.searchParams.get("depth")).toBe("4");
+});
 test("checks the current binding without asking for database metadata",async()=>{
  const fetch=vi.spyOn(window,"fetch").mockResolvedValue(new Response(JSON.stringify({schema:"DMDEMO",bindingId:"opaque-binding-id"}),{status:200}));
  await expect(api.databaseRelationsContext("csrf","window","unlock")).resolves.toEqual({schema:"DMDEMO",bindingId:"opaque-binding-id"});

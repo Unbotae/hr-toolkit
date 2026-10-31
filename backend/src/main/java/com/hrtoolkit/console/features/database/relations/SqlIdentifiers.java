@@ -9,6 +9,7 @@ final class SqlIdentifiers {
     final String clean;
     final boolean complete, tokenLimited;
     private final String original;
+    String originalText() { return original; }
     private final int[] statementAt;
     private final Map<List<String>, Map<Integer, Integer>> tableScopes = new HashMap<List<String>, Map<Integer, Integer>>();
     private final Map<List<String>, Map<Integer, String>> aliasScopes = new HashMap<List<String>, Map<Integer, String>>();

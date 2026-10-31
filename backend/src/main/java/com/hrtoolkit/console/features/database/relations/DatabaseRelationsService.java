@@ -19,7 +19,13 @@ public final class DatabaseRelationsService implements AutoCloseable {
 
     public Map<String, Object> inspect(String query, String direction, int depth, boolean refresh,
                                        boolean candidates, BooleanSupplier authorized) {
-        if (depth < 1 || depth > 3) throw new IllegalArgumentException("关系深度必须为 1 到 3");
+        return inspect(query,direction,depth,refresh,candidates,"references",authorized);
+    }
+
+    public Map<String, Object> inspect(String query, String direction, int depth, boolean refresh,
+                                       boolean candidates, String analysis, BooleanSupplier authorized) {
+        if (!Arrays.asList("references","update").contains(analysis)) throw new IllegalArgumentException("关系分析方式无效");
+        if (depth < 1 || depth > ("update".equals(analysis)?6:3)) throw new IllegalArgumentException("关系深度超出范围");
         boolean acquired = false;
         try {
             acquired = lock.tryLock(250, TimeUnit.MILLISECONDS);
@@ -28,7 +34,7 @@ public final class DatabaseRelationsService implements AutoCloseable {
             if (closed) throw new IllegalArgumentException("数据库关系服务已关闭");
             List<Object> startedBinding = bindingKey(config.getInitialization().getDatabase());
             identifyBinding(startedBinding);
-            Map<String, Object> result = inspectLocked(query, direction, depth, refresh, candidates, authorized);
+            Map<String, Object> result = inspectLocked(query, direction, depth, refresh, candidates, analysis, authorized);
             require(authorized);
             if (closed || !startedBinding.equals(bindingKey(config.getInitialization().getDatabase())))
                 throw new IllegalArgumentException("数据库绑定已变化或关系服务已关闭，请重新查询");
@@ -67,7 +73,7 @@ public final class DatabaseRelationsService implements AutoCloseable {
     public Map<String, Object> inspect(String query, String direction) { return inspect(query, direction, () -> true); }
 
     private Map<String, Object> inspectLocked(String query, String direction, int depth, boolean refresh,
-                                               boolean candidates, BooleanSupplier authorized) {
+                                               boolean candidates, String analysis, BooleanSupplier authorized) {
         String term = query == null ? "" : query.trim();
         String mode = direction == null || direction.trim().isEmpty() ? "both" : direction.trim().toLowerCase(Locale.ROOT);
         if (!Arrays.asList("both", "upstream", "downstream").contains(mode)) throw new IllegalArgumentException("依赖方向无效");
@@ -84,6 +90,7 @@ public final class DatabaseRelationsService implements AutoCloseable {
         List<String> warnings = new ArrayList<String>();
         result.put("schema", schema); result.put("query", term); result.put("nodes", nodes); result.put("edges", edges);
         result.put("databaseType", type);
+        result.put("analysis", analysis);
         result.put("warnings", warnings); result.put("truncated", false);
         result.put("rootId", null); result.put("snapshotAt", null); result.put("cached", false);
         Map<String, Object> emptyCoverage = new LinkedHashMap<String, Object>();
@@ -102,7 +109,8 @@ public final class DatabaseRelationsService implements AutoCloseable {
         require(authorized);
         RelationMetadata data = metadata(db, refresh, authorized);
         result.put("snapshotAt", data.snapshotAt); result.put("cached", cacheHit); result.put("coverage", data.coverage());
-        warnings.addAll(data.warnings); result.put("truncated", data.truncated);
+        for(String warning:data.warnings) if(!"update".equals(analysis)||(!warning.startsWith("源码标识符命中")&&!warning.startsWith("关系层数表示"))) warnings.add(warning);
+        result.put("truncated", data.truncated);
         Map<String, RelationMetadata.Node> all = new LinkedHashMap<String, RelationMetadata.Node>(data.objects);
         for (RelationMetadata.Node field : data.fields) all.put(field.id, field);
         List<RelationMetadata.Node> selected = select(data, parts, schema);
@@ -117,7 +125,8 @@ public final class DatabaseRelationsService implements AutoCloseable {
         }
         RelationMetadata.Node seed = selected.get(0);
         result.put("rootId", seed.id);
-        RelationGraph.expand(data, all, seed, schema, mode, depth, candidates, nodes, edges, warnings, result);
+        if("update".equals(analysis)) ChangeImpactGraph.expand(data,all,seed,schema,depth,nodes,edges,warnings,result);
+        else RelationGraph.expand(data, all, seed, schema, mode, depth, candidates, nodes, edges, warnings, result);
         return result;
     }
 
