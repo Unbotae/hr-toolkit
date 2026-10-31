@@ -30,6 +30,12 @@ class UsageRequestTrackerTest {
         assertThat(lines()).isEmpty();
     }
 
+    @Test void relationInspectionRecordsActionButNeverQueryContents() throws Exception {
+        try(UsageRequestTracker.Binding ignored=UsageRequestTracker.begin(journal(),"GET","/api/database/relations?query=private-input","admin")){completed(200);}
+        assertThat(lines()).hasSize(1);
+        assertThat(lines().get(0)).contains("查询数据库关系").doesNotContain("private-input");
+    }
+
     @Test void waitsForFileTransferAndRecordsFailureRatherThanPretendingItWasDownloaded() throws Exception {
         EmbeddedChannel channel=new EmbeddedChannel();ChannelPromise result=channel.newPromise();
         try(UsageRequestTracker.Binding ignored=UsageRequestTracker.begin(journal(),"GET","/api/files/download?path=private","admin")){

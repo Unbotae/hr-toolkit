@@ -48,6 +48,7 @@ const safeItems: ItemSeed[] = [
 ];
 
 const operationItems: ItemSeed[] = [
+  { id:"database-relations",label:"数据库关系",path:"/database/relations",icon:Database,risk:true,anyCapabilities:["db.terminal"] },
   { id:"sql-debug",label:"SQL 调试",path:"/database/debug",icon:Activity,risk:true,anyCapabilities:["db.terminal"] },
   { id: "middleware", label: "中间件控制", path: "/operations/middleware", icon: ServerCog, risk: true, anyCapabilities: ["tomcat.control", "redis.flushdb"] },
   { id: "database-upgrade", label: "数据库升级", path: "/database/upgrade", icon: Boxes, risk: true, anyCapabilities: ["db.update"] },
@@ -64,7 +65,7 @@ const operationItems: ItemSeed[] = [
   { id: "file-transfer", label: "文件传输", path: "/files", icon: Files, risk: true, anyCapabilities: ["file.browse", "file.write"] },
   { id: "terminal", label: "命令行终端", path: "/terminal", icon: SquareTerminal, risk: true, anyCapabilities: ["shell.open"] },
 ];
-const operationOrder = ["database-upgrade", "package-upgrade", "database-backup", "middleware", "database-terminal", "sql-debug", "terminal", "file-transfer"];
+const operationOrder = ["database-upgrade", "package-upgrade", "database-backup", "middleware", "database-terminal", "sql-debug", "database-relations", "terminal", "file-transfer"];
 operationItems.sort((a, b) => operationOrder.indexOf(a.id) - operationOrder.indexOf(b.id));
 
 export function buildNavigation(capabilities: NavigationCapabilities): NavigationGroup[] {

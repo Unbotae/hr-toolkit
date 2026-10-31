@@ -610,6 +610,28 @@ class ToolkitHttpServerTest {
     }
 
     @Test
+    void databaseRelationsRequiresWindowUnlockBeforeReadingMetadata() throws Exception {
+        String[] auth=terminalAuth();
+        assertThat(request("GET","/api/database/relations?query=A01",null,auth[0],auth[1]).status).isEqualTo(403);
+    }
+
+    @Test void databaseRelationsKeepsMetadataOffEventLoopsAndHidesConnectionSecrets() throws Exception {
+        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
+        CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
+        server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config,(db,user,password)->{
+            entered.countDown();release.await();throw new java.sql.SQLException("password=private");
+        }));
+        ExecutorService requests=Executors.newSingleThreadExecutor();
+        try {
+            Future<Response> inspection=requests.submit(()->requestWithUnlockToken("GET","/api/database/relations?query=A01",null,auth[0],auth[1],auth[2]));
+            assertThat(entered.await(2,TimeUnit.SECONDS)).isTrue();
+            assertThat(request("GET","/api/health",null,null,null).status).isEqualTo(200);
+            release.countDown();Response failed=inspection.get(3,TimeUnit.SECONDS);
+            assertThat(failed.status).isEqualTo(400);assertThat(failed.body).doesNotContain("password=private");
+        }finally{release.countDown();requests.shutdownNow();}
+    }
+
+    @Test
     void sqlObserverKeepsSlowConnectionsOffHttpEventLoopsAndRequiresUnlock() throws Exception {
         String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
         CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);

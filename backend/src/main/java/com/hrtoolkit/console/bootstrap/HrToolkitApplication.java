@@ -158,6 +158,7 @@ public final class HrToolkitApplication {
                 databaseBackup, packageUpgrade, platformSettings, configurationDrift);
         server.setUsageJournal(usageJournal);
         server.setSqlDebug(new com.hrtoolkit.console.features.database.debug.SqlDebugService(config, databaseRuntime));
+        server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config, databaseRuntime));
         server.setLoginPasswordRecovery(new LoginPasswordRecoveryService(
                 config, configStore, new SecretHasher(), sessions, unlocks, java.time.Instant::now));
         Runtime.getRuntime().addShutdownHook(new Thread(server::close, "hr-toolkit-shutdown"));

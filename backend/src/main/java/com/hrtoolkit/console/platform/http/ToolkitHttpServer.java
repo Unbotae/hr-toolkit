@@ -151,6 +151,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final ThreadPoolExecutor debugExecutor=new ThreadPoolExecutor(2,2,0L,TimeUnit.MILLISECONDS,
             new SynchronousQueue<Runnable>(),runnable->{Thread worker=new Thread(runnable,"hr-toolkit-sql-observer");worker.setDaemon(true);return worker;},new ThreadPoolExecutor.AbortPolicy());
     private final AtomicBoolean closing = new AtomicBoolean();
+    private final ThreadPoolExecutor relationsExecutor=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
+            new SynchronousQueue<Runnable>(),runnable->{Thread worker=new Thread(runnable,"hr-toolkit-relations");worker.setDaemon(true);return worker;},new ThreadPoolExecutor.AbortPolicy());
     private final ConcurrentMap<String, SqlExecution> sqlExecutions = new ConcurrentHashMap<String, SqlExecution>();
     private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
     private EventLoopGroup bossGroup;
@@ -304,6 +306,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!closing.compareAndSet(false, true)) return;
         closeResource("SQL executor admission", sqlExecutor::shutdown);
         closeResource("SQL observer admission", debugExecutor::shutdownNow);
+        closeResource("Database relations admission", relationsExecutor::shutdownNow);
+        if(databaseRelations!=null)closeResource("Database relations connections",databaseRelations::close);
         if(sqlDebug!=null)closeResource("SQL observer sampling",sqlDebug::close);
         Channel listener = channel; channel = null;
         if (listener != null) closeResource("HTTP listener", () -> listener.close().syncUninterruptibly());
@@ -360,6 +364,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
     public void setUsageJournal(UsageJournal journal) { this.usageJournal = journal == null ? UsageJournal.disabled() : journal; }
 
     private com.hrtoolkit.console.features.database.debug.SqlDebugService sqlDebug;
+    private com.hrtoolkit.console.features.database.relations.DatabaseRelationsService databaseRelations;
+    public void setDatabaseRelations(com.hrtoolkit.console.features.database.relations.DatabaseRelationsService service) { this.databaseRelations=service; }
     public void setSqlDebug(com.hrtoolkit.console.features.database.debug.SqlDebugService service) { this.sqlDebug = service;service.setAvailability(()->configurationDrift==null||!configurationDrift.isAffected("DATABASE")); }
     private Map<String,Object> readSqlDebug(Session session,String windowId,String action,String query) {
         Map<String,Object> view;
@@ -494,6 +500,34 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 try {context.executor().execute(()->{
                     try(UsageRequestTracker.Binding ignored=UsageRequestTracker.activate(scope)) {completeSql(context,keepAlive,response,error);}
                 });}catch(RejectedExecutionException ignored){/* Channel has already closed. */}
+            });}catch(RejectedExecutionException error){completeSql(context,keepAlive,null,error);}
+        }
+
+        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,String query,String direction,boolean keepAlive) {
+            UsageRequestTracker.Scope scope=UsageRequestTracker.current();
+            java.util.function.BooleanSupplier allowed=()->{
+                if(closing.get()||!context.channel().isActive())return false;
+                riskOperations.require(sessions.find(sessionId).orElse(null),windowId,unlockToken,CapabilityKey.DB_TERMINAL);
+                if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new IllegalArgumentException("数据库配置已变更，请重新验证");
+                return true;
+            };
+            sqlInFlight=true;context.channel().config().setAutoRead(false);
+            try {relationsExecutor.execute(()->{
+                Object result=null;Throwable failure=null;
+                try {
+                    if(closing.get())throw new RejectedExecutionException("Server closing");
+                    Session session=sessions.find(sessionId).orElse(null);
+                    riskOperations.require(session,windowId,unlockToken,CapabilityKey.DB_TERMINAL);
+                    if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new IllegalArgumentException("数据库配置已变更，请重新验证");
+                    result=databaseRelations.inspect(query,direction,allowed);
+                }catch(Throwable error){failure=error;}
+                final Object response=result;final Throwable error=failure;
+                try {context.executor().execute(()->{
+                    try(UsageRequestTracker.Binding ignored=UsageRequestTracker.activate(scope)){
+                        try {if(error==null&&!allowed.getAsBoolean())throw new IllegalArgumentException("数据库关系查询授权已失效");completeSql(context,keepAlive,response,error);}
+                        catch(RuntimeException revoked){completeSql(context,keepAlive,null,revoked);}
+                    }
+                });}catch(RejectedExecutionException ignored){}
             });}catch(RejectedExecutionException error){completeSql(context,keepAlive,null,error);}
         }
 
@@ -1025,6 +1059,14 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (HttpMethod.GET.equals(request.method()) && "/api/packages/injected/download".equals(path)) {
             if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT).isPresent()) return;
             writeFileDownload(context, packageUpgrade.injectedWar(), "application/java-archive", keepAlive); return;
+        }
+        if (path.equals("/api/database/relations")) {
+            Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
+            if(!session.isPresent())return;
+            if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
+            if(databaseRelations==null)throw new IllegalArgumentException("数据库关系服务未启用");
+            String window=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
+            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,request.headers().get("X-Unlock-Token"),firstQueryParameter(decoder.parameters(),"query"),firstQueryParameter(decoder.parameters(),"direction"),keepAlive);return;
         }
         if (path.equals("/api/database/debug")) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);

@@ -90,6 +90,7 @@ public final class UsageRequestTracker {
             if ("/api/logs/history/find".equals(path)) return action("日志中心", "查找日志内容", true);
             if ("/api/logs/history/time".equals(path)) return action("日志中心", "定位日志时间", true);
             if ("/api/database/terminal/definition".equals(path)) return action("数据库终端", "查看对象定义", true);
+            if ("/api/database/relations".equals(path)) return action("数据库关系", "查询数据库关系", true);
             if (path.matches("/api/database/backup/records/[^/]+/(dmp|log)")) return download("数据库备份", "下载备份文件或日志");
             if ("/api/packages/injected/download".equals(path)) return download("程序包升级", "下载注入WAR");
             if (path.matches("/api/packages/records/[^/]+/log")

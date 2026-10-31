@@ -722,6 +722,7 @@ export const api = {
   downloadDatabaseUpgradeFailures: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/failures`),
   databaseTerminalStatus: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal", { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
+  databaseRelations: (csrfToken:string,windowId:string,unlockToken:string,query:string,direction:string="both") => request<{schema:string;query:string;nodes:{id:string;name:string;type:string}[];edges:{source:string;target:string;kind:string;evidence:string;code:string;line:number;confidence:string}[];warnings:string[];truncated:boolean}>(`api/database/relations?query=${encodeURIComponent(query)}&direction=${encodeURIComponent(direction)}`,{headers:riskHeaders(csrfToken,windowId,unlockToken)}),
   sqlDebug: (csrfToken:string,windowId:string,unlockToken:string,action?:"start"|"stop") => request<SqlDebugView>("api/database/debug",{method:action?"POST":"GET",headers:riskHeaders(csrfToken,windowId,unlockToken),...(action?{body:JSON.stringify({action})}:{})}),
   connectDatabaseTerminal: (temporary: boolean, username: string, password: string, csrfToken: string,
                             windowId: string, unlockToken: string) =>
