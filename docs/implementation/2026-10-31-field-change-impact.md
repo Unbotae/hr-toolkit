@@ -23,3 +23,13 @@
 本机独立随机测试模式验证 `EMP.NAME → TR_EMP → P_SYNC → USERS → TR_USERS → AUDIT`，实际修改的仅为该模式的自建测试数据，结束后删除且回查模式不存在。正式 DMDEMO A01 仅采集元数据/源码，没有进行人员修改或业务过程调用。冻结 JAR、自动测试、四种窗口实拍和 HR3 保护验证结果见本轮交付证据；不把隔离样例等同于所有客户业务路径验收。
 
 发布仅替换 HR3 实施工具箱服务，保留初始化、绑定、密码及工作目录。其他 HR、业务中间件、共享数据库、Nginx及桌面包不变。现场无 aarch64 环境，本轮不新增 ARM 验收声明。
+
+### 2026-10-31 实测结果
+
+- Temurin Java 8：531 项，523 通过、8 项既有环境跳过、0 失败；新增影响分析 17 项通过。前端全量 32 文件、379 项通过，TypeScript、Vite、文档门禁及 Impeccable 检查通过。
+- 最终冻结 JAR 的隔离实库链路 22 项断言通过，实际姓名写入目标表及审计表与图一致；测试模式删除后回查不存在。`serviceLoadedFrom` 核对确为冻结 JAR，没有以临时后端 class 覆盖它。
+- 本机及 HR3 均实际检查 1920×1080、1440×900、1280×720、1024×768，检查折叠证据、窄屏打开证据、跨页恢复、模式切换清图、CSV、非法参数及无整页溢出。1440 窗口主工作区 1184×750，顶部起点 y=126；1280 窗口高 570，1024 窗口高 618。
+- HR3 A01.A0190 只读分析返回 12 个对象、54 条源码/字典关系；图中合并相同类型的平行分支，点击仍保留完整证据。动态路径清楚标记未展开，不宣称这些分支已经在业务中执行。
+- 仅 `hr-toolkit-hr3.service` 从 PID 1746938 切到 1753791；JAR SHA256 `40b1eb30b863249a6b98ecdcdebbeca91101b446743c1ff59055b393903b95f3`，前端 `index-DhsxLzP9.js`。原 JAR 留在 `/app/hr3/hr-toolkit/version-archive-change-impact-20261031-142820`。
+- 配置 SHA256、初始化/密码/DMDEMO 绑定、work/logs 目录身份均保持；15 个其他保护进程、10 个保护文件回查不变。源码提交 `2a26eb8a44c8614ecb0a8cb61dba4712a39c8ab4` 已推送且回读远端 main 一致。
+- 实拍和保护证据位于运维项目根目录 `maintenance/sql-debug-preview-20261030/{local-change-impact-r2-20261031,hr3-change-impact-20261031}`，隔离实库证据在 `E:/hr-toolkit-lab/private/change-impact-fixture-20261031/final-r2`。发布物在 `releases/hr-toolkit-console-v2-20261031-change-impact-r2`；不替换桌面交付包。
