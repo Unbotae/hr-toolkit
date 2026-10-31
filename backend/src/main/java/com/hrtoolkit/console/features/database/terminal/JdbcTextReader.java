@@ -5,8 +5,15 @@ import java.io.Reader;
 import java.sql.Clob;
 import java.sql.SQLException;
 
-final class JdbcTextReader {
+public final class JdbcTextReader {
     private JdbcTextReader() { }
+
+    public static String read(java.sql.ResultSet result, int column, int limit) throws SQLException {
+        Object value = result.getObject(column);
+        String text = value instanceof Clob ? read((Clob)value, limit)
+                : value == null ? result.getString(column) : String.valueOf(value);
+        return text == null ? null : text.substring(0, Math.min(limit, text.length()));
+    }
 
     // Read one extra character to detect truncation without materializing the LOB.
     static String read(Clob value, int limit) throws SQLException {

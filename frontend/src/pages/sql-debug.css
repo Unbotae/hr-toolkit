@@ -1,1 +1,82 @@
-.sql-debug-page{height:100%;display:flex;flex-direction:column;gap:14px;min-height:0}.sql-debug-heading{display:flex;align-items:center;justify-content:space-between}.sql-debug-heading h1{font-size:24px;margin:0}.sql-debug-heading small{font-size:12px;font-weight:400;color:#687b93;margin-left:8px}.sql-debug-heading>span{display:flex;align-items:center;gap:8px;font-size:13px;color:#687b93}.sql-debug-toolbar{display:flex;gap:10px;align-items:center;background:#fff;padding:12px;border:1px solid #e0e7f0;border-radius:6px;font-size:13px;flex-wrap:wrap}.sql-debug-toolbar button{display:flex;align-items:center;gap:6px;min-height:36px;padding:0 12px;border:1px solid #d1dceb;border-radius:4px;background:white}.sql-debug-toolbar button.primary{background:#2861ee;color:white;border-color:#2861ee}.sql-debug-toolbar button:disabled{opacity:.5;cursor:not-allowed}.sql-debug-toolbar label{display:flex;align-items:center;gap:8px;margin-left:auto;border:1px solid #d1dceb;border-radius:4px;padding:0 10px;min-width:240px;flex:0 1 370px;height:36px}.sql-debug-toolbar input{width:100%;min-width:0;border:0;outline:0;background:transparent}.sql-debug-live{color:#008f65}.sql-debug-notice{font-size:12px;color:#687b93;line-height:1.6}.sql-debug-error{background:#fff3ed;color:#9d3817;padding:10px;border-radius:4px;font-size:13px}.sql-debug-body{display:grid;grid-template-columns:minmax(0,1fr) 320px;flex:1;min-height:320px;border:1px solid #e0e7f0;border-radius:6px;background:white;overflow:hidden}.sql-debug-table{overflow:auto;min-width:0}.sql-debug-table table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px}.sql-debug-table th{background:#f4f7fb;color:#61738a;font-weight:500;text-align:left;position:sticky;top:0}.sql-debug-table th,.sql-debug-table td{padding:12px;border-bottom:1px solid #e7ecf3;vertical-align:top;overflow-wrap:anywhere}.sql-debug-table th:first-child{width:155px}.sql-debug-table th:nth-child(3){width:85px}.sql-debug-table th:last-child{width:135px}.sql-debug-table code{font-size:12px;white-space:pre-wrap}.sql-debug-table tbody tr{cursor:pointer}.sql-debug-table tbody tr:hover,.sql-debug-table .selected{background:#edf3ff}.sql-debug-detail{padding:16px;border-left:1px solid #e0e7f0;overflow:auto;min-width:0}.sql-debug-detail h2{font-size:15px;margin:0 0 20px}.sql-debug-detail p,.sql-debug-empty{font-size:13px;color:#8593a8}.sql-debug-empty{padding:60px 20px;text-align:center}.sql-debug-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f6fb;padding:12px;border-radius:4px;font-size:12px}.sql-debug-detail dl{font-size:12px;line-height:1.7}.sql-debug-detail dt{color:#687b93}.sql-debug-detail dd{margin:0 0 12px}@media(max-width:1100px){.sql-debug-body{grid-template-columns:minmax(0,1fr) 260px}.sql-debug-table th:last-child{width:100px}}@media(max-width:760px){.sql-debug-body{grid-template-columns:1fr;overflow:auto}.sql-debug-detail{border-left:0;border-top:1px solid #e0e7f0}.sql-debug-toolbar label{margin-left:0;flex:1 1 100%}}
+.sql-debug-page { height:calc(100dvh - var(--topbar-height) - 42px); display:flex; flex-direction:column; gap:12px; min-height:400px; color:var(--color-text); font-size:13px; letter-spacing:0; }
+.sql-debug-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.sql-debug-heading h1 { font-size:22px; line-height:30px; margin:0; font-weight:600; }
+.sql-debug-heading > span { display:flex; align-items:center; gap:8px; color:var(--color-text-secondary); overflow-wrap:anywhere; }
+.sql-debug-toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding-bottom:12px; border-bottom:1px solid var(--color-border); }
+.sql-debug-page button { cursor:pointer; font:inherit; color:inherit; }
+.sql-debug-toolbar > button { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:34px; padding:0 12px; border:1px solid var(--color-border-strong); border-radius:4px; background:var(--color-surface); white-space:nowrap; }
+.sql-debug-toolbar > button.primary { background:var(--color-primary); border-color:var(--color-primary); color:var(--color-surface); }
+.sql-debug-toolbar > button.primary:hover:not(:disabled) { background:var(--color-primary-hover); }
+.sql-debug-page button:disabled { opacity:.5; cursor:not-allowed; }
+.sql-debug-page button:focus-visible, .sql-debug-toolbar label:focus-within { outline:2px solid var(--color-primary); outline-offset:2px; }
+.sql-debug-toolbar label { display:flex; align-items:center; gap:8px; margin-left:auto; border:1px solid var(--color-border-strong); border-radius:4px; padding:0 8px; flex:0 1 360px; min-width:220px; height:34px; color:var(--color-text-secondary); }
+.sql-debug-toolbar input { width:100%; min-width:0; border:0; outline:0; background:transparent; color:var(--color-text); font:inherit; caret-color:var(--color-primary); }
+.sql-debug-toolbar input::placeholder { color:var(--color-text-secondary); }
+.sql-debug-toolbar label button, .sql-debug-panel-heading button, .sql-debug-node-label > button:not(.sql-debug-node-select) { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; width:28px; height:28px; padding:0; border:0; border-radius:4px; background:transparent; }
+.sql-debug-page button:hover:not(:disabled) { background-color:var(--color-surface-hover); }
+.sql-debug-live { color:var(--color-success); }
+.sql-debug-notice { font-size:12px; color:var(--color-text-secondary); line-height:1.6; overflow-wrap:anywhere; }
+.sql-debug-error { background:var(--color-danger-soft); color:var(--color-danger); padding:10px 12px; border-radius:4px; overflow-wrap:anywhere; }
+.sql-debug-body { display:grid; grid-template-columns:minmax(220px,.8fr) minmax(300px,1.3fr) minmax(260px,1fr); flex:1; min-height:0; border-top:1px solid var(--color-border); border-bottom:1px solid var(--color-border); background:var(--color-surface); overflow:hidden; }
+.sql-debug-requests, .sql-debug-calls, .sql-debug-detail { display:flex; flex-direction:column; min-width:0; min-height:0; }
+.sql-debug-calls, .sql-debug-detail { border-left:1px solid var(--color-border); }
+.sql-debug-panel-heading { display:flex; align-items:center; gap:8px; min-height:40px; padding:0 12px; border-bottom:1px solid var(--color-border); flex-shrink:0; }
+.sql-debug-panel-heading h2 { margin:0 auto 0 0; font-size:14px; line-height:22px; font-weight:600; }
+.sql-debug-panel-heading > span { color:var(--color-text-secondary); font-size:12px; }
+.sql-debug-request-list, .sql-debug-tree-scroll, .sql-debug-detail-content { overflow:auto; min-height:0; flex:1; }
+.sql-debug-request { display:flex; flex-direction:column; gap:6px; width:100%; padding:12px; border:0; border-bottom:1px solid var(--color-border); text-align:left; background:transparent; }
+.sql-debug-request-meta { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px 8px; font-size:12px; color:var(--color-text-secondary); font-variant-numeric:tabular-nums; }
+.sql-debug-request code { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; line-height:20px; }
+.sql-debug-request-result { font-size:12px; line-height:18px; overflow-wrap:anywhere; }
+.sql-debug-page .selected, .sql-debug-page .selected:hover:not(:disabled) { background:var(--color-primary-soft); }
+.sql-debug-match { color:var(--color-primary); font-size:12px; }
+.sql-debug-tree { list-style:none; padding:0; margin:0; }
+.sql-debug-tree-columns, .sql-debug-tree > li { display:grid; grid-template-columns:minmax(160px,1fr) 64px 88px; align-items:center; min-width:320px; }
+.sql-debug-tree-columns { position:sticky; top:0; z-index:1; padding:8px 0; background:var(--color-surface-subtle); color:var(--color-text-secondary); font-size:12px; }
+.sql-debug-tree-columns > span:first-child { padding-left:12px; }
+.sql-debug-tree-columns > span:not(:first-child) { text-align:right; padding-right:8px; }
+.sql-debug-tree > li { min-height:64px; border-bottom:1px solid var(--color-border); }
+.sql-debug-node-label { display:flex; align-items:flex-start; min-width:0; }
+.sql-debug-tree-spacer { width:28px; flex-shrink:0; }
+.sql-debug-node-select { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; min-width:0; width:100%; padding:8px 4px; border:0; background:transparent; text-align:left; }
+.sql-debug-node-name { font-weight:600; overflow-wrap:anywhere; }
+.sql-debug-node-kind { font-size:12px; color:var(--color-text-secondary); overflow-wrap:anywhere; }
+.sql-debug-node-select code { width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:12px; }
+.sql-debug-node-errors { display:flex; align-items:center; gap:4px; font-size:12px; color:var(--color-danger); }
+.sql-debug-number { padding-right:8px; text-align:right; font-size:12px; font-variant-numeric:tabular-nums; }
+.sql-debug-coverage { padding:8px 12px; border-top:1px solid var(--color-border); max-height:120px; overflow:auto; flex-shrink:0; color:var(--color-text-secondary); font-size:12px; }
+.sql-debug-coverage summary { cursor:pointer; }
+.sql-debug-coverage summary:focus-visible { outline:2px solid var(--color-primary); outline-offset:2px; }
+.sql-debug-root-errors { padding:10px 12px; border-bottom:1px solid var(--color-border); max-height:160px; overflow:auto; flex-shrink:0; }
+.sql-debug-root-errors h3 { display:flex; align-items:center; gap:6px; margin:0; font-size:13px; color:var(--color-danger); }
+.sql-debug-root-errors p { margin:4px 0; }
+.sql-debug-root-errors pre { margin:6px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; line-height:20px; }
+.sql-debug-coverage p { margin:4px 0; overflow-wrap:anywhere; }
+.sql-debug-detail-content { padding:12px 16px; }
+.sql-debug-detail h3, .sql-debug-coverage h3 { font-size:13px; font-weight:600; line-height:20px; margin:16px 0 8px; overflow-wrap:anywhere; }
+.sql-debug-detail h3:first-child, .sql-debug-coverage h3 { margin-top:0; }
+.sql-debug-detail dl { display:grid; grid-template-columns:84px minmax(0,1fr); gap:8px; line-height:20px; margin:12px 0 20px; }
+.sql-debug-detail dt { color:var(--color-text-secondary); }
+.sql-debug-detail dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.sql-debug-page pre, .sql-debug-page code { font-family:"Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+.sql-debug-detail pre { display:block; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--color-canvas); padding:10px; border-radius:4px; font-size:12px; line-height:20px; margin:0 0 12px; }
+.sql-debug-empty, .sql-debug-unselected { padding:32px 16px; color:var(--color-text-secondary); line-height:22px; overflow-wrap:anywhere; }
+.sql-debug-unselected { grid-column:span 2; border-left:1px solid var(--color-border); }
+.sql-debug-page mark { color:var(--color-text); background:var(--color-warning-soft); text-decoration:underline; text-decoration-color:var(--color-warning); text-underline-offset:3px; }
+.sql-debug-page ::selection { background:var(--color-primary-soft); color:var(--color-text); }
+@media (max-width:1200px) {
+  .sql-debug-body { grid-template-columns:220px minmax(0,1fr); grid-template-rows:minmax(200px,1fr) minmax(180px,.8fr); }
+  .sql-debug-requests { grid-row:span 2; }
+  .sql-debug-detail { grid-column:2; border-top:1px solid var(--color-border); }
+  .sql-debug-unselected { grid-column:2; grid-row:span 2; }
+}
+@media (max-width:760px) {
+  .sql-debug-heading { align-items:flex-start; }
+  .sql-debug-heading > span { max-width:50%; }
+  .sql-debug-toolbar label { margin-left:0; flex:1 1 100%; min-width:0; }
+  .sql-debug-body { display:flex; flex-direction:column; overflow:auto; }
+  .sql-debug-requests { flex:0 0 auto; max-height:240px; }
+  .sql-debug-calls { flex:0 0 auto; max-height:360px; }
+  .sql-debug-detail { flex:0 0 auto; }
+  .sql-debug-calls, .sql-debug-detail, .sql-debug-unselected { border-left:0; border-top:1px solid var(--color-border); }
+}

@@ -304,6 +304,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!closing.compareAndSet(false, true)) return;
         closeResource("SQL executor admission", sqlExecutor::shutdown);
         closeResource("SQL observer admission", debugExecutor::shutdownNow);
+        if(sqlDebug!=null)closeResource("SQL observer sampling",sqlDebug::close);
         Channel listener = channel; channel = null;
         if (listener != null) closeResource("HTTP listener", () -> listener.close().syncUninterruptibly());
         closeResource("HTTP connections", () -> connections.close().awaitUninterruptibly());
@@ -359,7 +360,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     public void setUsageJournal(UsageJournal journal) { this.usageJournal = journal == null ? UsageJournal.disabled() : journal; }
 
     private com.hrtoolkit.console.features.database.debug.SqlDebugService sqlDebug;
-    public void setSqlDebug(com.hrtoolkit.console.features.database.debug.SqlDebugService service) { this.sqlDebug = service; }
+    public void setSqlDebug(com.hrtoolkit.console.features.database.debug.SqlDebugService service) { this.sqlDebug = service;service.setAvailability(()->configurationDrift==null||!configurationDrift.isAffected("DATABASE")); }
     private Map<String,Object> readSqlDebug(Session session,String windowId,String action,String query) {
         Map<String,Object> view;
         try {view=sqlDebug.view(session.getToken()+":"+windowId,action,query);}

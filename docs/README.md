@@ -15,6 +15,8 @@
 
 ## 后台运行说明
 
+- [2026-10-31 SQL调用树、本地实测和hr3发布门禁](implementation/2026-10-31-sql-call-tree.md)
+
 - [2026-10-28 登录页集成、真实密码找回及本地验收](implementation/2026-10-28-login-refresh-and-recovery.md)
 - [2026-10-28 Shell与页面体验整改、HR3验证及交付](implementation/2026-10-28-shell-and-experience-remediation.md)
 - [2026-10-28 截图反馈微调、新人力页签图标及限定发布](implementation/2026-10-28-ui-followup-and-favicon.md)

@@ -635,8 +635,9 @@ function riskHeaders(csrfToken: string, windowId: string, unlockToken: string) {
   return { "X-CSRF-Token": csrfToken, "X-Browser-Window-Id": windowId, "X-Unlock-Token": unlockToken };
 }
 
-export type SqlDebugRow={id:string;time:string;session:string;sql:string;durationMs:number;result:string;parameters:string;nestedSql:(string|null)[]};
-export type SqlDebugView={running:boolean;database:string;username:string;startedAt:string|null;message:string|null;total:number;rows:SqlDebugRow[]};
+export type SqlDebugNode={id:string;parentId:string|null;kind:string;name:string;sql:string;level:number;count:number;durationMs:number;parameters:string;returnValue:string;outputParameters:string;affectedRows:string;errors:string[];relationship?:string};
+export type SqlDebugRow={id:string;time:string;session:string;sql:string;durationMs:number;result:string;parameters:string;nestedSql:(string|null)[];nodes?:SqlDebugNode[];errors?:string[]};
+export type SqlDebugView={running:boolean;database:string;username:string;startedAt:string|null;message:string|null;total:number;rows:SqlDebugRow[];coverage?:string[];failed?:boolean};
 
 function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: string, unlockToken?: string) {
   return settingsMode ? riskHeaders(csrfToken, windowId ?? "", unlockToken ?? "") : { "X-CSRF-Token": csrfToken };
