@@ -14,7 +14,7 @@
 
 最终Java8报告456条，448通过、8环境跳过，零失败及错误。前端253条串行通过；首次并行一次日志页既有查找计数测试失败，串行复跑恢复，未改日志页。类型检查、Vite构建、差异格式和Impeccable检测通过。
 
-最终JAR SHA256：`e599029073d7d226ffdc1fd1d70d805a867d062e8e66473083a79b6d983ead84`。本地冻结候选位于`releases/hr-toolkit-console-v2-20261031-sql-call-tree-preview/hr-toolkit-console.jar`；不是已部署通过版本。
+最终JAR SHA256：`e599029073d7d226ffdc1fd1d70d805a867d062e8e66473083a79b6d983ead84`。本地冻结包位于`releases/hr-toolkit-console-v2-20261031-sql-call-tree-preview/hr-toolkit-console.jar`；用户确认保留DMDEMO后，已仅在hr3部署并完成下述只读和页面回验。
 
 后续审查发现执行号后来出现多个入口时，早先缓存的参数也应撤销；已与调用明细/异常一并撤销，不再显示无法唯一归属的旧参数，补回归并重新全量通过。
 
@@ -26,15 +26,20 @@
 
 实机发现原生SQL_HISTORY与二进制BINDDATA联查时部分VARCHAR原文为空；不带二进制列的查询能读原文。修正版将入口与参数拆为有界批量查询，补回归。初次发布不能算完整通过。
 
-修正版再次发布前，hr3由其他操作重启、绑定从DMDEMOTEST变为DMDEMO；保护门禁在写入前阻止覆盖。当前修正版只在本地，已询问用户是否保留DMDEMO继续。配置和业务服务不自动改回旧状态，后续以用户回复和实时核对为准。
+修正版再次发布前，hr3由其他操作重启、绑定从DMDEMOTEST变为DMDEMO；保护门禁先在写入前阻止覆盖，未自动改回旧配置。后续用户明确回复“保留DMDEMO，继续更新”，才按新绑定继续。
+
+最终仅更新`/app/hr3/hr-toolkit/hr-toolkit-console.jar`，控制台PID1718227→1724869，旧包留在`/app/hr3/hr-toolkit/version-archive-call-tree-20261031-105619/hr-toolkit-console.jar`。配置SHA仍为`f1d012f01f1fa7e7eccd53a860de64c05e10cd693437ddf6d822f245c494ef3c`，原工作/日志目录身份未变，未重置初始化、密码、任务或历史。15个非目标保护进程和10份保护文件在发布及浏览器验证后均一致，未主动重启HR业务、数据库、Redis或Nginx。
+
+两轮真实浏览器登录/解锁、开始观察、独立数据库终端执行只读`SELECT '2222-call-tree-hr3-readonly' AS PROBE, USER AS CONNECTED_USER FROM DUAL`、断开、观察命中、停止及搜索均通过。实际查询返回DMDEMO；最新捕获1条对应入口，SQL非空，没有观察器反馈。1440x900、1280x720、1024x768截图与文档不溢出、详情可见检查通过，页面错误列表为空。未在远端创建或调用未知业务过程；多层调用验证仍来自上方本地实库，二者不混淆。
+
+部署证据`maintenance/sql-debug-preview-20261030/hr3-calls-final-20261031/`；实机截图及采集`calls-ui/hr3-live-*.png`、`hr3-live-capture.json`、`hr3-probe-execution.json`、`hr3-browser-result.json`。之前失败快照单独保留，不覆盖为成功。
 
 ## 明确未完成
 
-- 最终修正版hr3发布、实际接口与浏览器回验，等待绑定确认。
 - 真实HR业务按钮与具体过程逐项对照，尚未执行业务写入或未知过程。
 - 原生监控未保证所有触发器/内置函数出现；输入参数不是完整二进制解码，输出参数/返回值/影响行数仍未采集；不是无损Profiler。
 - ARM、其他达梦版本、MySQL未作为本轮兼容验收。
 
 工作区证据：`maintenance/sql-debug-preview-20261030/`下的`routine-product-result.json`、`calls-ui/`、`hr3-calls-20261031/`。原始SQL不提交GitHub。
 
-代码已提交并推送GitHub main，提交`11526766f29346ed527c62d0da3eed3b4b9b657b`，已回读远端相同SHA。本地预览18230已使用冻结的e599修正版；最后一轮实际浏览器入口采集、三尺寸调用树截图和搜索/异常检查再次通过。远端最终验收仍未完成，不能因GitHub已同步而标成完成。
+代码已提交并推送GitHub main，提交`11526766f29346ed527c62d0da3eed3b4b9b657b`，已回读远端相同SHA。本地预览18230已使用冻结的e599修正版；实际浏览器入口采集、三尺寸调用树截图和搜索/异常检查再次通过。hr3的最终包发布及只读页面验收现已通过；上方未完成项仍保留，不把发布成功扩大为全部HR业务验收。

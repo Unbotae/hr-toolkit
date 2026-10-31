@@ -17,7 +17,7 @@
 
 本机隔离15236、随机新建且结束后删除的测试用户，实际调用P_OUTER→P_LEAF→F_TEXT、内部SELECT、单独函数调用、匿名块中的动态SQL、自定义异常和已处理异常；真实SqlDebugService采集到调用层级及异常。调用连接关闭后，无浏览器请求参与的后台采样保留5条观察开始后的入口，V$SESSIONS对应行数为0。V$SESSION_HISTORY还含同一连接创建对象的历史，不当作本次入口数。发现原SYSDATE秒级精度会混入开始前同秒的DDL，已改为数据库SYSTIMESTAMP转普通TIMESTAMP保留小数秒，并在实库验证排除所有开始前DDL。测试对象已finally删除，未执行既有业务过程或更改实例设置。
 
-实库证据在工作区maintenance/sql-debug-preview-20261030/routine-product-result.json。浏览器先以本地实际HTTP采集只读SQL；调用树复杂样例使用这份真实产品输出回放做UI校验，不能当作HR业务操作验收。实际HR3部署和验收结果后续另记。
+实库证据在工作区maintenance/sql-debug-preview-20261030/routine-product-result.json。浏览器先以本地实际HTTP采集只读SQL；调用树复杂样例使用这份真实产品输出回放做UI校验，不能当作HR业务操作验收。用户确认保留DMDEMO后，最终e599修正版已仅发布hr3；两轮只读查询/实际采集、搜索及三尺寸页面通过，保护配置/进程未变。具体原包、哈希与验收缺口见[限定验收](implementation/2026-10-31-sql-call-tree.md)。
 
 ### 仍然不能声称完整采集的部分
 
