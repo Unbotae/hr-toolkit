@@ -15,6 +15,8 @@
 
 ## 后台运行说明
 
+- [2026-10-31 江苏中心 HR1 更新与初始化](implementation/2026-10-31-hr1-js-release.md)
+
 - [2026-10-31 字段变更影响链路与大画布验收](implementation/2026-10-31-field-change-impact.md)
 
 - [2026-10-31 数据库关系产品化、查询范围与验证](implementation/2026-10-31-database-relations-product.md)
