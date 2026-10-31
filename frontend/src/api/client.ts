@@ -601,14 +601,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     let message = "请求失败";
+    let code: string | undefined;
     try {
       const body = await response.json() as ApiErrorBody;
       notifyExpiredSession(response.status, body);
       message = body.error?.message || message;
+      code = body.error?.code;
     } catch {
       // Keep a stable message when the server response is not JSON.
     }
-    throw new Error(message);
+    throw Object.assign(new Error(message), {status: response.status, code});
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
@@ -637,6 +639,8 @@ function riskHeaders(csrfToken: string, windowId: string, unlockToken: string) {
 
 export type SqlDebugNode={id:string;parentId:string|null;kind:string;name:string;sql:string;level:number;count:number;durationMs:number;parameters:string;returnValue:string;outputParameters:string;affectedRows:string;errors:string[];relationship?:string};
 export type SqlDebugRow={id:string;time:string;session:string;sql:string;durationMs:number;result:string;parameters:string;nestedSql:(string|null)[];nodes?:SqlDebugNode[];errors?:string[]};
+export type DatabaseRelationsOptions={depth?:number;refresh?:boolean;candidates?:boolean};
+export type DatabaseRelationsView={schema:string;query:string;bindingId?:string;rootId?:string|null;snapshotAt?:string;cached?:boolean;coverage?:{objects:number;columns:number;sources:number;sourceCharacters:number;sourceComplete:boolean;nativeComplete:boolean;unmappedSources?:number};nodes:{id:string;name:string;type:string;distance?:number}[];edges:{source:string;target:string;kind:string;evidence:string;code:string;line:number;confidence:string;distance?:number;triggerEvent?:string;triggerStatus?:string;triggerTiming?:string}[];warnings:string[];truncated:boolean};
 export type SqlDebugView={running:boolean;database:string;username:string;startedAt:string|null;message:string|null;total:number;rows:SqlDebugRow[];coverage?:string[];failed?:boolean};
 
 function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: string, unlockToken?: string) {
@@ -722,7 +726,8 @@ export const api = {
   downloadDatabaseUpgradeFailures: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/failures`),
   databaseTerminalStatus: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal", { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
-  databaseRelations: (csrfToken:string,windowId:string,unlockToken:string,query:string,direction:string="both") => request<{schema:string;query:string;nodes:{id:string;name:string;type:string}[];edges:{source:string;target:string;kind:string;evidence:string;code:string;line:number;confidence:string}[];warnings:string[];truncated:boolean}>(`api/database/relations?query=${encodeURIComponent(query)}&direction=${encodeURIComponent(direction)}`,{headers:riskHeaders(csrfToken,windowId,unlockToken)}),
+  databaseRelationsContext: (csrfToken:string,windowId:string,unlockToken:string) => request<{schema:string;bindingId:string;databaseType?:string}>("api/database/relations?query=",{headers:riskHeaders(csrfToken,windowId,unlockToken)}),
+  databaseRelations: (csrfToken:string,windowId:string,unlockToken:string,query:string,direction:string="both",options:DatabaseRelationsOptions={}) => request<DatabaseRelationsView>(`api/database/relations?${new URLSearchParams({query,direction,depth:String(options.depth??1),refresh:String(options.refresh??false),candidates:String(options.candidates??true)})}`,{headers:riskHeaders(csrfToken,windowId,unlockToken)}),
   sqlDebug: (csrfToken:string,windowId:string,unlockToken:string,action?:"start"|"stop") => request<SqlDebugView>("api/database/debug",{method:action?"POST":"GET",headers:riskHeaders(csrfToken,windowId,unlockToken),...(action?{body:JSON.stringify({action})}:{})}),
   connectDatabaseTerminal: (temporary: boolean, username: string, password: string, csrfToken: string,
                             windowId: string, unlockToken: string) =>

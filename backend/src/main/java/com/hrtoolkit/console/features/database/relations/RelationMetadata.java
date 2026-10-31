@@ -2,34 +2,52 @@ package com.hrtoolkit.console.features.database.relations;
 
 import java.sql.*;
 import java.util.*;
+import java.time.Instant;
+import com.hrtoolkit.console.features.database.terminal.JdbcTextReader;
 
 /** One bounded dictionary pass; never reads business rows or invokes business code. */
 final class RelationMetadata {
-    static final int OBJECT_LIMIT = 5000, ROW_LIMIT = 20000, SOURCE_LIMIT = 500, COLUMN_LIMIT = 100000;
+    static final int OBJECT_LIMIT = 5000, ROW_LIMIT = 20000, SOURCE_LIMIT = 5000, COLUMN_LIMIT = 100000;
+    static final int SOURCE_CHAR_LIMIT = 8000000, OBJECT_CHAR_LIMIT = 262144, LINE_CHAR_LIMIT = 262144;
+    private final int sourceCharBudget, sourceTokenBudget;
     private final long deadline = System.nanoTime() + 15000000000L;
     final Map<String, Node> objects = new LinkedHashMap<String, Node>();
     final List<Node> fields = new ArrayList<Node>();
     final List<Map<String, Object>> edges = new ArrayList<Map<String, Object>>();
     final Map<String, Source> sources = new LinkedHashMap<String, Source>();
+    private final Set<List<String>> unmappedSources = new HashSet<List<String>>();
     final List<String> warnings = new ArrayList<String>();
     boolean truncated;
+    boolean sourceComplete = true, nativeComplete = true, readingSource;
+    long sourceCharacters;
+    String snapshotAt;
+
+    RelationMetadata() { this(Runtime.getRuntime().maxMemory()); }
+    private RelationMetadata(long maxHeap) {
+        sourceCharBudget = sourceBudget(maxHeap); sourceTokenBudget = tokenBudget(maxHeap);
+    }
 
     static RelationMetadata load(Connection connection, String schema) {
-        RelationMetadata data = new RelationMetadata();
+        return load(connection, schema, Runtime.getRuntime().maxMemory());
+    }
+
+    static RelationMetadata load(Connection connection, String schema, long maxHeap) {
+        RelationMetadata data = new RelationMetadata(maxHeap);
         data.objects(connection, schema);
         data.dependencies(connection, schema);
         data.triggers(connection, schema);
         data.columns(connection, schema);
         data.source(connection, schema);
+        data.attachEvidence(schema, data.deadline);
+        data.snapshotAt = Instant.now().toString();
         data.warnings.add("源码标识符命中仅为候选，不能证明执行、调用、读写或字段归属；不分析动态 SQL 字符串。");
         data.warnings.add("源码证据仅覆盖 ALL_SOURCE 中的过程、函数和触发器；不展开视图定义及跨模式依赖。元数据快照最多缓存 60 秒。");
-        data.warnings.add("关系包含直接及间接依赖，非实际执行路径。");
+        data.warnings.add("关系层数表示元数据依赖距离，非实际执行路径。");
         return data;
     }
 
     private void objects(Connection connection, String schema) {
         String sql = "SELECT A.OBJECT_ID,A.OBJECT_NAME,A.OBJECT_TYPE FROM ALL_OBJECTS A "
-                + "JOIN SYS.SYSOBJECTS O ON O.ID=A.OBJECT_ID "
                 + "WHERE A.OWNER=? AND A.OBJECT_TYPE IN ('TABLE','VIEW','PROCEDURE','FUNCTION','TRIGGER') "
                 + "ORDER BY A.OBJECT_ID";
         try (PreparedStatement statement = prepare(connection, sql, OBJECT_LIMIT + 1, schema);
@@ -83,7 +101,7 @@ final class RelationMetadata {
     }
 
     private void triggers(Connection connection, String schema) {
-        String sql = "SELECT TRIGGER_NAME,TABLE_NAME FROM ALL_TRIGGERS WHERE OWNER=? AND TABLE_OWNER=? "
+        String sql = "SELECT TRIGGER_NAME,TABLE_NAME,TRIGGERING_EVENT,STATUS,TRIGGERING_TYPE FROM ALL_TRIGGERS WHERE OWNER=? AND TABLE_OWNER=? "
                 + "AND BASE_OBJECT_TYPE IN ('TABLE','VIEW') ORDER BY TRIGGER_NAME";
         Map<String, Node> triggers = new HashMap<String, Node>(), tables = new HashMap<String, Node>();
         for (Node node : objects.values()) {
@@ -99,14 +117,21 @@ final class RelationMetadata {
                 if (expired()) break;
                 if (++count > ROW_LIMIT || edges.size() >= ROW_LIMIT) { partial("触发器挂接关系达到读取上限，未完整覆盖。"); break; }
                 Node source = triggers.get(rows.getString(1)), target = tables.get(rows.getString(2));
-                if (source != null && target != null && existing.add(source.id + "|" + target.id + "|TRIGGER_ATTACHMENT"))
-                    edges.add(edge(source.id, target.id, "TRIGGER_ATTACHMENT", "ALL_TRIGGERS", "", null, "configured"));
+                if (source != null && target != null && existing.add(source.id + "|" + target.id + "|TRIGGER_ATTACHMENT")) {
+                    Map<String, Object> edge = edge(source.id, target.id, "TRIGGER_ATTACHMENT", "ALL_TRIGGERS", "", null, "configured");
+                    edge.put("triggerEvent", rows.getString(3)); edge.put("triggerStatus", rows.getString(4));
+                    edge.put("triggerTiming", rows.getString(5)); edges.add(edge);
+                }
             }
         } catch (SQLException e) { partial("无法完整读取触发器挂接字典，请检查元数据权限或查询超时。"); }
     }
 
     private void source(Connection connection, String schema) {
-        String sql = "SELECT NAME,TYPE,LINE,SUBSTR(TEXT,1,4000) FROM ALL_SOURCE WHERE OWNER=? "
+        readingSource = true;
+        if (sourceCharBudget == 0) {
+            partial("最大堆内存不足 32 MiB，未读取源码；原生依赖仍可查看。"); readingSource = false; return;
+        }
+        String sql = "SELECT NAME,TYPE,LINE,TEXT FROM ALL_SOURCE WHERE OWNER=? "
                 + "AND TYPE IN ('PROC','PROCEDURE','FUNCTION','TRIG','TRIGGER') ORDER BY NAME,TYPE,LINE";
         Map<String, List<Node>> byName = new HashMap<String, List<Node>>();
         for (Node node : objects.values()) if (!node.table()) {
@@ -115,7 +140,6 @@ final class RelationMetadata {
             named.add(node);
         }
         Set<String> coverage = new HashSet<String>();
-        int chars = 0;
         try (PreparedStatement statement = prepare(connection, sql, ROW_LIMIT + 1, schema);
              ResultSet rows = statement.executeQuery()) {
             int count = 0;
@@ -124,31 +148,82 @@ final class RelationMetadata {
                 if (++count > ROW_LIMIT) { partial("源码读取达到 20000 行上限，未覆盖其余源码。"); break; }
                 String name = rows.getString(1), type = rows.getString(2), key = name + ":" + type;
                 if (!coverage.contains(key) && coverage.size() >= SOURCE_LIMIT) {
-                    partial("源码读取达到 500 个对象上限，未覆盖其余源码。"); break;
+                    partial("源码读取达到 5000 个对象上限，未覆盖其余源码。"); break;
                 }
                 coverage.add(key);
                 List<Node> named = byName.get(name);
-                if (named == null) continue;
+                if (named == null) { unmappedSources.add(Arrays.asList(name, type)); continue; }
                 Node owner = null;
                 for (Node node : named) if (sourceTypeMatches(node.type, type)) {
                     if (owner != null) { owner = null; break; }
                     owner = node;
                 }
-                if (owner == null) continue;
-                String text = rows.getString(4);
-                if (text == null) continue;
-                if (text.length() >= 4000) partial("源码单行达到 4000 字符上限，该行可能不完整。");
-                if ((chars += text.length()) > 2000000) { partial("源码总量达到 200 万字符上限，未覆盖其余源码。"); break; }
+                if (owner == null) { unmappedSources.add(Arrays.asList(name, type)); continue; }
                 Source source = sources.get(owner.id);
                 if (source == null) { source = new Source(owner); sources.put(owner.id, source); }
-                if (source.text.length() + text.length() > 64000) { partial("单个对象源码达到 64000 字符上限，该对象证据不完整。"); continue; }
+                int remaining = Math.min(OBJECT_CHAR_LIMIT - source.characters,
+                        (int) (sourceCharBudget - sourceCharacters));
+                int limit = Math.min(LINE_CHAR_LIMIT, remaining);
+                String text = JdbcTextReader.read(rows, 4, limit + 1);
+                if (text == null) continue;
+                if (text.length() > limit) {
+                    partial("源码达到单行 262144、单对象 262144 或固定总字符预算 " + sourceCharBudget + "，证据不完整。");
+                    text = text.substring(0, limit);
+                }
+                sourceCharacters += text.length(); source.characters += text.length();
                 source.append(rows.getInt(3), text);
+                if (sourceCharacters >= sourceCharBudget) {
+                    if (rows.next()) partial("源码总量达到固定 " + sourceCharBudget + " 字符上限，未覆盖其余源码。");
+                    break;
+                }
             }
         } catch (SQLException e) { partial("无法完整读取源码字典，请检查元数据权限或查询超时。"); }
+        if (!unmappedSources.isEmpty()) partial("有 " + unmappedSources.size()
+                + " 个可访问源码对象不在已加载对象字典中或类型无法唯一匹配；源码证据覆盖不完整，未推断为可见业务对象。");
         Iterator<Source> iterator = sources.values().iterator();
+        int indexedTokens = 0;
         while (iterator.hasNext()) {
             Source source = iterator.next();
-            if (expired()) iterator.remove(); else source.scan();
+            if (expired()) break;
+            source.scan(sourceTokenBudget - indexedTokens, deadline);
+            indexedTokens += source.scanned.tokens.size();
+            if (!source.scanned.complete) {
+                if (source.scanned.tokenLimited) partial("源码索引达到固定 " + sourceTokenBudget + " 个 token 总预算，部分源码未完整索引。");
+                else partial("源码标识符扫描达到元数据时间预算，部分源码未完整索引。");
+            }
+        }
+        readingSource = false;
+    }
+
+    static int sourceBudget(long maxHeap) {
+        return maxHeap < 32L * 1024 * 1024 ? 0 : (int) Math.min(SOURCE_CHAR_LIMIT, maxHeap / 48);
+    }
+
+    static int tokenBudget(long maxHeap) {
+        // Fixed per snapshot so unreclaimed garbage cannot change normal refresh coverage.
+        return maxHeap < 32L * 1024 * 1024 ? 0 : (int) Math.min(Integer.MAX_VALUE, maxHeap / 768);
+    }
+
+    Map<String, Object> coverage() {
+        Map<String, Object> result = new LinkedHashMap<String, Object>();
+        result.put("objects", objects.size()); result.put("columns", fields.size()); result.put("sources", sources.size());
+        result.put("sourceCharacters", sourceCharacters); result.put("sourceComplete", sourceComplete);
+        result.put("unmappedSources", unmappedSources.size());
+        result.put("nativeComplete", nativeComplete); return result;
+    }
+
+    void attachEvidence(String schema, long deadline) {
+        try {
+            for (Map<String, Object> edge : edges) {
+                SqlIdentifiers.checkBudget(deadline);
+                Source source = sources.get(edge.get("source")); Node target = objects.get(edge.get("target"));
+                if (source == null || source.scanned == null || target == null) continue;
+                SqlIdentifiers.Token token = source.scanned.match(target.name, schema, false, deadline);
+                if (token != null) { edge.put("code", source.scanned.code(token)); edge.put("line", source.lineAt(token.offset)); }
+            }
+        } catch (SqlIdentifiers.BudgetExceeded exhausted) {
+            truncated = true; sourceComplete = false;
+            warnings.add("源码证据附加达到元数据时间预算，部分原生关系没有源码片段。");
         }
     }
 
@@ -173,7 +248,11 @@ final class RelationMetadata {
         partial("元数据读取已达到 15 秒总预算，结果覆盖不完整。"); return true;
     }
 
-    void partial(String warning) { truncated = true; if (!warnings.contains(warning)) warnings.add(warning); }
+    void partial(String warning) {
+        truncated = true;
+        if (readingSource) sourceComplete = false; else nativeComplete = false;
+        if (!warnings.contains(warning)) warnings.add(warning);
+    }
 
     static Map<String, Object> edge(String source, String target, String kind, String evidence, String code, Integer line, String confidence) {
         Map<String, Object> edge = new LinkedHashMap<String, Object>();
@@ -195,16 +274,33 @@ final class RelationMetadata {
 
     static final class Source {
         final Node owner;
-        final StringBuilder text = new StringBuilder();
-        final List<Integer> nativeLines = new ArrayList<Integer>();
+        private StringBuilder text = new StringBuilder();
+        private int[] offsets = new int[16], lines = new int[16];
+        private int size;
+        int characters;
         SqlIdentifiers scanned;
         Source(Node owner) { this.owner = owner; }
         void append(int firstLine, String value) {
             int line = firstLine;
-            for (int i = 0; i < value.length(); i++) { nativeLines.add(line); if (value.charAt(i) == '\n') line++; }
+            addLine(text.length(), line);
+            for (int i = 0; i < value.length(); i++) if (value.charAt(i) == '\n') addLine(text.length() + i + 1, ++line);
             text.append(value);
-            if (!value.endsWith("\n")) { text.append('\n'); nativeLines.add(line); }
+            if (!value.endsWith("\n")) text.append('\n');
         }
-        void scan() { scanned = new SqlIdentifiers(text.toString()); }
+        private void addLine(int offset, int line) {
+            if (size > 0 && offsets[size - 1] == offset) { lines[size - 1] = line; return; }
+            if (size == offsets.length) { offsets = Arrays.copyOf(offsets, size * 2); lines = Arrays.copyOf(lines, size * 2); }
+            offsets[size] = offset; lines[size++] = line;
+        }
+        int lineAt(int offset) {
+            int index = Arrays.binarySearch(offsets, 0, size, offset);
+            if (index < 0) index = -index - 2;
+            return index < 0 ? 1 : lines[index];
+        }
+        void scan() { scan(Integer.MAX_VALUE, System.nanoTime() + 5000000000L); }
+        void scan(int tokenLimit, long deadline) {
+            scanned = new SqlIdentifiers(text.toString(), tokenLimit, deadline);
+            text = null;
+        }
     }
 }

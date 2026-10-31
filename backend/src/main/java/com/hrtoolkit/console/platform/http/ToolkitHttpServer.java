@@ -458,7 +458,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
         private UsageRequestTracker.Binding trackUsage(FullHttpRequest request) {
             try {
-                String path = new QueryStringDecoder(request.uri()).path();
+                QueryStringDecoder decoder = new QueryStringDecoder(request.uri());
+                String path = decoder.path();
+                if (HttpMethod.GET.equals(request.method()) && belongsToBasePath(path)
+                        && "/api/database/relations".equals(stripBasePath(path))) {
+                    String query = firstQueryParameter(decoder.parameters(), "query");
+                    if (query == null || query.trim().isEmpty()) return UsageRequestTracker.activate(null);
+                }
                 String actor = currentSession(request).map(Session::getUsername).orElse("");
                 return UsageRequestTracker.begin(usageJournal, request.method().name(),
                         belongsToBasePath(path) ? stripBasePath(path) : "", actor);
@@ -503,12 +509,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
             });}catch(RejectedExecutionException error){completeSql(context,keepAlive,null,error);}
         }
 
-        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,String query,String direction,boolean keepAlive) {
+        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,String query,String direction,int depth,boolean refresh,boolean candidates,boolean keepAlive) {
             UsageRequestTracker.Scope scope=UsageRequestTracker.current();
             java.util.function.BooleanSupplier allowed=()->{
                 if(closing.get()||!context.channel().isActive())return false;
                 riskOperations.require(sessions.find(sessionId).orElse(null),windowId,unlockToken,CapabilityKey.DB_TERMINAL);
-                if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new IllegalArgumentException("数据库配置已变更，请重新验证");
+                if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new RiskOperationDeniedException("CONFIG_DRIFT_DETECTED","数据库配置已变更，请重新验证");
                 return true;
             };
             sqlInFlight=true;context.channel().config().setAutoRead(false);
@@ -518,8 +524,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     if(closing.get())throw new RejectedExecutionException("Server closing");
                     Session session=sessions.find(sessionId).orElse(null);
                     riskOperations.require(session,windowId,unlockToken,CapabilityKey.DB_TERMINAL);
-                    if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new IllegalArgumentException("数据库配置已变更，请重新验证");
-                    result=databaseRelations.inspect(query,direction,allowed);
+                    if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new RiskOperationDeniedException("CONFIG_DRIFT_DETECTED","数据库配置已变更，请重新验证");
+                    result=databaseRelations.inspect(query,direction,depth,refresh,candidates,allowed);
                 }catch(Throwable error){failure=error;}
                 final Object response=result;final Throwable error=failure;
                 try {context.executor().execute(()->{
@@ -1066,7 +1072,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
             if(databaseRelations==null)throw new IllegalArgumentException("数据库关系服务未启用");
             String window=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
-            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,request.headers().get("X-Unlock-Token"),firstQueryParameter(decoder.parameters(),"query"),firstQueryParameter(decoder.parameters(),"direction"),keepAlive);return;
+            String rawDepth=firstQueryParameter(decoder.parameters(),"depth");int depth=1;
+            if(rawDepth!=null){try{depth=Integer.parseInt(rawDepth);}catch(NumberFormatException invalid){throw new IllegalArgumentException("关系层数必须是1至3的整数");}}
+            if(depth<1||depth>3)throw new IllegalArgumentException("关系层数必须是1至3的整数");
+            boolean refresh=relationsBoolean(firstQueryParameter(decoder.parameters(),"refresh"),false);
+            boolean candidates=relationsBoolean(firstQueryParameter(decoder.parameters(),"candidates"),true);
+            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,request.headers().get("X-Unlock-Token"),firstQueryParameter(decoder.parameters(),"query"),firstQueryParameter(decoder.parameters(),"direction"),depth,refresh,candidates,keepAlive);return;
         }
         if (path.equals("/api/database/debug")) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
@@ -1825,6 +1836,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private static String firstQueryParameter(Map<String, List<String>> parameters, String name) {
         List<String> values = parameters.get(name);
         return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    private static boolean relationsBoolean(String value,boolean fallback) {
+        if(value==null)return fallback;
+        if("true".equals(value))return true;
+        if("false".equals(value))return false;
+        throw new IllegalArgumentException("关系查询开关参数必须是true或false");
     }
 
     private static String requiredQueryParameter(Map<String, List<String>> parameters, String name, String message) {

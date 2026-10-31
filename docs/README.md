@@ -15,6 +15,8 @@
 
 ## 后台运行说明
 
+- [2026-10-31 数据库关系产品化、查询范围与验证](implementation/2026-10-31-database-relations-product.md)
+
 - [2026-10-31 数据库关系图体验版、只读边界及验收](implementation/2026-10-31-database-relations-demo.md)
 
 - [2026-10-31 SQL调用树、本地实测和hr3发布门禁](implementation/2026-10-31-sql-call-tree.md)

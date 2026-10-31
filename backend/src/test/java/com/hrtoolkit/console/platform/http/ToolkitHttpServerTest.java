@@ -631,6 +631,28 @@ class ToolkitHttpServerTest {
         }finally{release.countDown();requests.shutdownNow();}
     }
 
+    @Test void databaseRelationsRejectsUnboundedOrMalformedQueryOptions() throws Exception {
+        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
+        server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config,(db,user,password)->{throw new AssertionError("Must not connect");}));
+        for(String option:new String[]{"depth=0","depth=4","depth=invalid","refresh=invalid","candidates=invalid"})
+            assertThat(requestWithUnlockToken("GET","/api/database/relations?"+option,null,auth[0],auth[1],auth[2]).status).as(option).isEqualTo(400);
+    }
+
+    @Test void relationContextChecksDoNotCreateOperationRecordsOrConnectToDatabase() throws Exception {
+        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
+        server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config,(db,user,password)->{throw new AssertionError("Context check must not connect");}));
+        for(int i=0;i<3;i++) {
+            Response response=requestWithUnlockToken("GET","/api/database/relations?query=",null,auth[0],auth[1],auth[2]);
+            assertThat(response.status).isEqualTo(200);
+            assertThat(response.json()).containsEntry("databaseType","DM");
+        }
+        config.getInitialization().getDatabase().setType("mysql");
+        Response mysql=requestWithUnlockToken("GET","/api/database/relations?query=",null,auth[0],auth[1],auth[2]);
+        assertThat(mysql.status).isEqualTo(200);
+        assertThat(mysql.json()).containsEntry("databaseType","MYSQL");
+        assertThat(usageEvents()).noneMatch(event -> "数据库关系".equals(event.get("feature")));
+    }
+
     @Test
     void sqlObserverKeepsSlowConnectionsOffHttpEventLoopsAndRequiresUnlock() throws Exception {
         String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
