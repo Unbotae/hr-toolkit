@@ -7,6 +7,7 @@ export const kindLabel = (kind: string) => kindLabels[kind.trim().toUpperCase()]
 export const confidenceLabel = (confidence: string) => confidenceLabels[confidence.trim().toLowerCase()] ?? (confidence || "未提供置信度");
 const triggerLabels: Record<string, string> = {INSERT: "插入", UPDATE: "更新", DELETE: "删除", TRUNCATE: "截断", LOGON: "登录", LOGOFF: "退出登录",
   BEFORE: "执行前", AFTER: "执行后", "BEFORE EACH ROW": "每行执行前", "AFTER EACH ROW": "每行执行后",
+  "BEFORE ROW": "每行执行前", "AFTER ROW": "每行执行后",
   "INSTEAD OF": "替代执行", INSTEAD_OF: "替代执行", ENABLED: "启用", DISABLED: "禁用", ENABLE: "启用", DISABLE: "禁用", Y: "启用", N: "禁用"};
 export function triggerLabel(value: string) {
   const normalized = value.trim().toUpperCase().replace(/\s+/g, " ");

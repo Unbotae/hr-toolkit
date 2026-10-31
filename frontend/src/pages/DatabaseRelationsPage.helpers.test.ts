@@ -3,6 +3,7 @@ import {relationsCsv, triggerLabel} from "./DatabaseRelationsPage.helpers";
 
 describe("native trigger labels", () => {
   it.each([["Y", "启用"], ["N", "禁用"], ["BEFORE EACH ROW", "每行执行前"], ["AFTER EACH ROW", "每行执行后"],
+    ["BEFORE ROW", "每行执行前"], ["AFTER ROW", "每行执行后"],
     ["INSERT OR UPDATE", "插入或更新"], ["DELETE OR INSERT OR UPDATE", "删除或插入或更新"],
     [" insert  or update ", "插入或更新"], ["INSERT OR CUSTOM_EVENT", "INSERT OR CUSTOM_EVENT"], ["CUSTOM_TIMING", "CUSTOM_TIMING"]])(
     "translates only unambiguous native values: %s", (native, expected) => {expect(triggerLabel(native)).toBe(expected);});
