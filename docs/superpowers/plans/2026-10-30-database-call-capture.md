@@ -57,4 +57,4 @@ Files: maintenance/sql-debug-preview-20261030/隔离fixture与证据。
 - [x] 代码审查并处理明确问题；检查原生能力缺口。
 - [ ] 读取远端当前绑定/进程/配置，备份控制台JAR，仅替换hr3服务。
 - [ ] hr3只读调用采集/页面复核，其他环境保护项比对。
-- [ ] 更新主进度和设计证据，提交GitHub并回读main SHA。
+- [x] 更新主进度和设计证据，提交GitHub并回读main SHA；代码提交11526766f29346ed527c62d0da3eed3b4b9b657b，远端main已核对相同。

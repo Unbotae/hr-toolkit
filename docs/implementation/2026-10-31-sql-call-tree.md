@@ -36,3 +36,5 @@
 - ARM、其他达梦版本、MySQL未作为本轮兼容验收。
 
 工作区证据：`maintenance/sql-debug-preview-20261030/`下的`routine-product-result.json`、`calls-ui/`、`hr3-calls-20261031/`。原始SQL不提交GitHub。
+
+代码已提交并推送GitHub main，提交`11526766f29346ed527c62d0da3eed3b4b9b657b`，已回读远端相同SHA。本地预览18230已使用冻结的e599修正版；最后一轮实际浏览器入口采集、三尺寸调用树截图和搜索/异常检查再次通过。远端最终验收仍未完成，不能因GitHub已同步而标成完成。
