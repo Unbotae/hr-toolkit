@@ -24,10 +24,8 @@ import java.util.concurrent.TimeUnit;
 
 public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     private static final int CONNECT_TIMEOUT_MILLIS = 3000;
-    private static final long TOMCAT_TIMEOUT_MILLIS = 120000L;
     // HR cold starts can spend several minutes deploying the WAR and opening the first datasource.
     private static final long APPLICATION_TIMEOUT_MILLIS = 900000L;
-    private static final long STOP_TIMEOUT_MILLIS = 60000L;
     private final RuntimeComponentProbe componentProbe;
 
     public LinuxMiddlewareRuntime(Path workDirectory) { this.componentProbe = new RuntimeComponentProbe(workDirectory); }
@@ -58,12 +56,15 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     public void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception {
         long applicationTimeout = "STOP".equals(action) ? APPLICATION_TIMEOUT_MILLIS : applicationTimeoutMillis(config);
         Path home = Paths.get(config.getInitialization().getPaths().getTomcatHome()).toAbsolutePath().normalize();
+        if (!"START".equals(action) && !"STOP".equals(action) && !"RESTART".equals(action)) throw new IllegalArgumentException("不支持的 Tomcat 操作");
+        TomcatLifecycle lifecycle = new TomcatLifecycle(home, new TomcatLifecycle.NativePlatform());
+        TomcatLifecycle.RunnableScript scripts = start -> runScript(home.resolve("bin").resolve(start ? "startup.sh" : "shutdown.sh"), home, config, listener);
+        if (lifecycle.managedUnit() != null) listener.onLog("Tomcat 由 systemd 服务管理：" + lifecycle.managedUnit());
         Path catalina = home.resolve("logs").resolve("catalina.out");
         long logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
         if ("STOP".equals(action) || "RESTART".equals(action)) {
             listener.onStage("TOMCAT", "RUNNING", "正在停止 Tomcat");
-            runScript(home.resolve("bin").resolve("shutdown.sh"), home, config, listener);
-            awaitTomcat(config, false, STOP_TIMEOUT_MILLIS, catalina, logOffset, listener);
+            lifecycle.stop(scripts);
             listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 已停止");
             if ("STOP".equals(action)) return;
         }
@@ -72,12 +73,15 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         listener.onStage("FRONTEND", "WAITING", "等待前端资源就绪");
         logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
         long startupStartedAt = System.currentTimeMillis();
-        runScript(home.resolve("bin").resolve("startup.sh"), home, config, listener);
-        awaitTomcat(config, true, TOMCAT_TIMEOUT_MILLIS, catalina, logOffset, listener);
+        lifecycle.start(scripts);
         listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 进程和端口已就绪");
         listener.onStage("APPLICATION", "RUNNING", "正在等待 HR 应用响应");
         awaitApplication(config, applicationTimeout, home, catalina, logOffset, startupStartedAt, listener);
+        lifecycle.verifyRunning();
         listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
+        if (!blank(config.getInitialization().getPaths().getFrontendDirectory())) {
+            com.hrtoolkit.console.features.packages.FrontendReleaseVerifier.verifyInstalled(config, tomcatStatus(config).getPort());
+        }
         verifyFrontend(config, listener);
     }
 
@@ -100,14 +104,8 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         if (!Files.isExecutable(script)) throw new IllegalArgumentException("脚本不可执行：" + script);
         ProcessBuilder builder = new ProcessBuilder(script.toString()).directory(home.toFile()).redirectErrorStream(true);
         applyExternalApplicationConfig(builder, config);
-        Process process = builder.start();
-        String output = readLimited(process.getInputStream(), 128 * 1024);
-        if (!process.waitFor(30, TimeUnit.SECONDS)) {
-            process.destroy();
-            throw new IllegalStateException("Tomcat 脚本执行超时");
-        }
+        String output = TomcatLifecycle.NativePlatform.execute(builder);
         if (!output.trim().isEmpty()) listener.onLog(output.trim());
-        if (process.exitValue() != 0) throw new IllegalStateException("Tomcat 脚本退出码 " + process.exitValue());
     }
 
     static void applyExternalApplicationConfig(ProcessBuilder builder, ToolkitConfig config) {
@@ -121,19 +119,6 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         } else if (!existing.contains("-Dspring.config.location=")) {
             builder.environment().put("CATALINA_OPTS", existing + " " + option);
         }
-    }
-
-    private void awaitTomcat(ToolkitConfig config, boolean running, long timeout, Path log, long offset,
-                             OperationListener listener) throws Exception {
-        long deadline = System.currentTimeMillis() + timeout;
-        long cursor = offset;
-        while (System.currentTimeMillis() < deadline) {
-            cursor = emitLog(log, cursor, listener);
-            boolean current = "RUNNING".equals(tomcatStatus(config).getStatus());
-            if (current == running) return;
-            Thread.sleep(1000L);
-        }
-        throw new IllegalStateException(running ? "Tomcat 启动超时" : "Tomcat 停止超时");
     }
 
     private void awaitApplication(ToolkitConfig config, long timeout, Path home, Path log, long offset,
@@ -218,12 +203,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     }
 
     static boolean isTomcatCommandLine(String commandLine, Path home) {
-        if (commandLine == null || home == null) return false;
-        String normalized = commandLine.replace('\0', ' ');
-        String root = home.toAbsolutePath().normalize().toString();
-        return normalized.contains("org.apache.catalina.startup.Bootstrap")
-                && (normalized.contains("-Dcatalina.base=" + root)
-                || normalized.contains("-Dcatalina.home=" + root));
+        return home != null && TomcatLifecycle.matches(commandLine, home);
     }
 
     private static boolean tomcatProcessAlive(Path home) {

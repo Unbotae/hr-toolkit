@@ -1,5 +1,11 @@
 # HR 运维工作台 V2 开发文档
 
+## 旧版线上维护
+
+- [2026-11-08 SC 程序包升级权限与服务管理修复](implementation/2026-11-08-sc-upgrade-repair.md)
+
+SC 单机发布线的维护修复单独验收，中控改造按原计划续接。
+
 ## 当前中控节点改造
 
 - [2026-11-01 已批准完整开发基线](superpowers/specs/2026-11-01-center-node-baseline.md)

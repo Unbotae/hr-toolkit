@@ -127,11 +127,46 @@ public final class PackageUpgradeService implements AutoCloseable {
     private void writeActiveMarker(MutableJob job){Map<String,String> marker=new LinkedHashMap<String,String>();marker.put("id",job.id);marker.put("kind",job.kind);marker.put("operation",job.operation);marker.put("executor",job.executor);marker.put("startedAt",job.startedAt.toString());Path temp=activeMarker.resolveSibling(activeMarker.getFileName()+".tmp");try{JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(),marker);try{Files.move(temp,activeMarker,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}catch(IOException exception){Files.move(temp,activeMarker,StandardCopyOption.REPLACE_EXISTING);}}catch(IOException exception){throw new IllegalArgumentException("程序包任务状态保存失败",exception);}}
     private void clearActiveMarker(){try{Files.deleteIfExists(activeMarker);}catch(IOException exception){throw new IllegalStateException("程序包任务状态清理失败",exception);}}
     private static Instant parseInstant(String value,Instant fallback){try{return Instant.parse(value);}catch(Exception ignored){return fallback;}}
-    private void deployFrontend(MutableJob job,Path source)throws Exception{Path target=requiredDirectory(config.getInitialization().getPaths().getFrontendDirectory(),"前端部署目录不可用");Path staging=root.resolve("staging").resolve(job.id);deleteTree(staging);Files.createDirectories(staging);
-        job.stage("UPLOAD","SUCCEEDED","程序包检查通过",clock.get());job.stage("BACKUP","RUNNING","正在备份当前前端",clock.get());job.previousPackage=backupDirectory(target,"FRONTEND",job.startedAt);job.previousVersion=version(target);job.stage("BACKUP","SUCCEEDED","当前前端已备份",clock.get());
-        job.stage("PREPARE","RUNNING","正在解压新版本",clock.get());extractFrontend(source,staging);job.stage("PREPARE","SUCCEEDED","包结构检查通过",clock.get());job.stage("DEPLOY","RUNNING","正在替换前端目录",clock.get());
-        Path old=target.resolveSibling(target.getFileName()+".hr-toolkit-old");deleteTree(old);if(Files.exists(target))Files.move(target,old,StandardCopyOption.REPLACE_EXISTING);try{Files.move(staging,target,StandardCopyOption.REPLACE_EXISTING);deleteTree(old);}catch(Exception e){if(Files.exists(old)&&!Files.exists(target))Files.move(old,target,StandardCopyOption.REPLACE_EXISTING);throw e;}
-        if(!hasFrontendEntry(target))throw new IllegalStateException("部署后未找到前端入口文件");job.stage("DEPLOY","SUCCEEDED","新前端已部署",clock.get());job.stage("VERIFY","SUCCEEDED","前端文件检查通过",clock.get());}
+    private void deployFrontend(MutableJob job, Path source) throws Exception {
+        Path target = requiredDirectory(config.getInitialization().getPaths().getFrontendDirectory(), "前端部署目录不可用");
+        Path staging = root.resolve("staging").resolve(job.id);
+        Path old = target.resolveSibling(target.getFileName() + ".hr-toolkit-old-" + job.id);
+        job.stage("UPLOAD", "SUCCEEDED", "程序包检查通过", clock.get());
+        job.stage("PREPARE", "RUNNING", "正在检查客户皮肤及登录资源", clock.get());
+        try {
+            String customer = FrontendReleaseVerifier.customerTag(config, middleware);
+            Files.createDirectories(staging);
+            extractFrontend(source, staging);
+            FrontendReleaseVerifier.verify(staging, customer);
+            FrontendPermissions.prepare(staging, target);
+            List<FrontendPermissions.ReaderIdentity> readers = FrontendPermissions.nginxReaders(customer != null);
+            FrontendPermissions.verifyParent(target, readers);
+            job.stage("PREPARE", "SUCCEEDED", customer == null ? "包结构与静态资源已检查" : "客户 " + customer + " 的登录资源已检查", clock.get());
+            job.stage("BACKUP", "RUNNING", "正在备份当前前端", clock.get());
+            job.previousPackage = backupDirectory(target, "FRONTEND", job.startedAt);
+            job.previousVersion = version(target);
+            job.stage("BACKUP", "SUCCEEDED", "当前前端已备份", clock.get());
+            job.stage("DEPLOY", "RUNNING", "正在替换前端目录", clock.get());
+            Files.move(target, old);
+            try {
+                Files.move(staging, target);
+                FrontendPermissions.verifyPublished(target, readers);
+                FrontendReleaseVerifier.verify(target, customer);
+            } catch (Exception failure) {
+                // Keep the old deployment until checks run at the real published path.
+                try {
+                    Path failed = target.resolveSibling(target.getFileName() + ".hr-toolkit-failed-" + job.id);
+                    if (Files.exists(target)) Files.move(target, failed);
+                    Files.move(old, target);
+                    deleteTree(failed);
+                } catch (Exception restoreFailure) { failure.addSuppressed(restoreFailure); }
+                throw failure;
+            }
+            deleteTree(old);
+            job.stage("DEPLOY", "SUCCEEDED", "新前端已部署", clock.get());
+            job.stage("VERIFY", "SUCCEEDED", readers.isEmpty() ? "登录静态资源已校验" : "Nginx 实际身份的目录遍历与资源读取校验通过", clock.get());
+        } finally { deleteTree(staging); }
+    }
     private void deployWar(MutableJob job,Path source,boolean clearRedis)throws Exception{Path target=warTarget();Files.createDirectories(target.getParent());job.stage("UPLOAD","SUCCEEDED","WAR 包检查通过",clock.get());job.stage("BACKUP","RUNNING","正在备份当前 WAR",clock.get());job.previousPackage=backupFile(target,"WAR",job.startedAt);job.previousVersion=version(target);job.stage("BACKUP","SUCCEEDED","当前 WAR 已备份",clock.get());
         job.stage("STOP","RUNNING","正在停止 Tomcat",clock.get());middleware.operateTomcat(config,"STOP",stopListener(job));job.stage("STOP","SUCCEEDED","Tomcat 已停止",clock.get());job.stage("DEPLOY","RUNNING","正在清理并部署新 WAR",clock.get());
         Files.deleteIfExists(target);deleteTree(target.getParent().resolve("longshine"));Files.copy(source,target,StandardCopyOption.REPLACE_EXISTING);job.stage("DEPLOY","SUCCEEDED","新 WAR 已部署",clock.get());if(clearRedis){job.stage("CACHE","RUNNING","正在清理当前 Redis 逻辑库",clock.get());middleware.flushRedis(config.getInitialization().getRedis());job.stage("CACHE","SUCCEEDED","Redis 缓存已清理",clock.get());}

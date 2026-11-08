@@ -20,6 +20,14 @@ class LinuxMiddlewareRuntimeTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void doesNotMatchAPrefixDirectoryOrSharedCatalinaHomeWithDifferentBase() {
+        Path home = temporaryDirectory.resolve("tomcat").toAbsolutePath().normalize();
+        assertThat(LinuxMiddlewareRuntime.isTomcatCommandLine("java -Dcatalina.base=" + home
+                + "-other org.apache.catalina.startup.Bootstrap start", home)).isFalse();
+        assertThat(LinuxMiddlewareRuntime.isTomcatCommandLine("java -Dcatalina.home=" + home
+                + " -Dcatalina.base=/another-instance org.apache.catalina.startup.Bootstrap start", home)).isFalse();
+    }
+    @Test
     void usesTheConfiguredColdStartupWindowAndRejectsUnboundedValues() {
         ToolkitConfig config = ToolkitConfig.defaults();
         assertThat(LinuxMiddlewareRuntime.applicationTimeoutMillis(config)).isEqualTo(900000L);

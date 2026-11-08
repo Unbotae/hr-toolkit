@@ -29,6 +29,42 @@ class PackageUpgradeServiceTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void rejectsAMissingBoundCustomerSkinBeforeChangingThePublishedTree() throws Exception {
+        com.sun.net.httpserver.HttpServer backend = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        backend.createContext("/longshine/api/Com/GetCustTag", exchange -> {
+            byte[] tag = "peccbj".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, tag.length);
+            exchange.getResponseBody().write(tag);
+            exchange.close();
+        });
+        backend.start();
+        try {
+            Path frontend = Files.createDirectories(temporaryDirectory.resolve("bound-webapp"));
+            Files.write(frontend.resolve("login.html"), "old SC login".getBytes(StandardCharsets.UTF_8));
+            ToolkitConfig config = ToolkitConfig.defaults();
+            config.setInitializationState("READY");
+            config.getInitialization().setApplicationConfigPath(temporaryDirectory.resolve("application.yml").toString());
+            config.getInitialization().getPaths().setTomcatHome(temporaryDirectory.resolve("tomcat").toString());
+            config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+            config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+            MiddlewareRuntime runtime = new FakeMiddleware() {
+                @Override public TomcatStatus tomcatStatus(ToolkitConfig ignored) { return new TomcatStatus("RUNNING", backend.getAddress().getPort(), "appuser", null); }
+            };
+            PackageUpgradeService service = new PackageUpgradeService(config, temporaryDirectory.resolve("bound-work"), runtime, new FakeInterface(),
+                    new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("bound-records"))), Runnable::run, Instant::now);
+            Path file = zip("login.html", "<html>new loader</html>");
+            PackageUpgradeView.Upload upload = service.beginUpload("FRONTEND", "webapp.zip", Files.size(file));
+            service.appendUpload(upload.getId(), 0L, Files.readAllBytes(file));
+            service.completeUpload(upload.getId());
+            PackageUpgradeView.Job job = service.start("FRONTEND", false, "admin").getActiveJob();
+            assertThat(job.getStatus()).isEqualTo("FAILED");
+            assertThat(job.getMessage()).contains("peccbj");
+            assertThat(new String(Files.readAllBytes(frontend.resolve("login.html")), StandardCharsets.UTF_8)).isEqualTo("old SC login");
+            assertThat(job.getStages()).noneMatch(stage -> "DEPLOY".equals(stage.getKey()));
+        } finally { backend.stop(0); }
+    }
+
+    @Test
     void leavesInterfaceDisabledWhenItsNewConfigurationFailsValidation() throws Exception {
         PackageUpgradeService service=service(temporaryDirectory.resolve("invalid-interface-webapp"));
         assertThatThrownBy(() -> service.saveInterfaceSettings(true,
