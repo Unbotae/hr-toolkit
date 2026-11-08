@@ -109,7 +109,7 @@ public final class FrontendPermissions {
         args.add("hr-toolkit-read-check");
         args.add(target.toAbsolutePath().normalize().toString());
         Process process;
-        try { process = new ProcessBuilder(args).redirectErrorStream(true).start(); }
+        try { process = new ProcessBuilder(args).directory(new java.io.File("/")).redirectErrorStream(true).start(); }
         catch (IOException exception) { throw new IOException("无法以 Nginx 身份校验权限，请检查 setpriv 及运行账号权限", exception); }
         try {
             if (!process.waitFor(10, TimeUnit.SECONDS)) { process.destroyForcibly(); throw new IOException("Nginx 身份读取校验超时"); }
