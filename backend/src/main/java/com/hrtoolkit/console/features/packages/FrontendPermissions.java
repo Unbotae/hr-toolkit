@@ -19,10 +19,21 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
 
 /** The published static tree is public-readable; runtime state and parent directories stay private. */
 public final class FrontendPermissions {
     private FrontendPermissions() { }
+
+    public static void verifyInstalledReadAccess(ToolkitConfig config) throws IOException {
+        String directory = config.getInitialization().getPaths().getFrontendDirectory();
+        if (directory == null || directory.trim().isEmpty()) return;
+        Path root = Paths.get(directory).toAbsolutePath().normalize();
+        String binding = config.getInitialization().getApplicationConfigPath();
+        List<ReaderIdentity> readers = nginxReaders(binding != null && !binding.trim().isEmpty());
+        verifyParent(root, readers);
+        verifyPublished(root, readers);
+    }
 
     public static void prepare(Path staging, Path current) throws IOException {
         if (Files.isSymbolicLink(current)) throw new IOException("前端部署目录不能是符号链接");
@@ -73,6 +84,12 @@ public final class FrontendPermissions {
     }
 
     static void verifyPublished(Path target, List<ReaderIdentity> readers) throws IOException {
+        Files.walkFileTree(target, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                if (!attrs.isRegularFile() || attrs.isSymbolicLink()) throw new IOException("前端目录包含符号链接或特殊文件：" + file);
+                return FileVisitResult.CONTINUE;
+            }
+        });
         for (ReaderIdentity reader : readers) {
             // GNU find evaluates access with the effective credentials, including ACLs and ancestor traversal.
             check(reader, "find \"$1\" \\( -type d \\( ! -readable -o ! -executable \\) -o -type f ! -readable \\) -print -quit", target);

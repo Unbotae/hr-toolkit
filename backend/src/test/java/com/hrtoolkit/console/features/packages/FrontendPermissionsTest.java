@@ -37,4 +37,16 @@ class FrontendPermissionsTest {
         assertThatThrownBy(()->FrontendPermissions.prepare(staging,target)).hasMessageContaining("符号链接");
         assertThat(Files.getPosixFilePermissions(privateFile)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
     }
+
+    @Test void installedAccessCheckLeavesModesAloneAndRejectsSymlinks() throws Exception {
+        Path installed=Files.createDirectory(root.resolve("installed"));
+        Path entry=Files.write(installed.resolve("login.html"),new byte[]{1});
+        Files.setPosixFilePermissions(entry,PosixFilePermissions.fromString("rw-r-----"));
+        com.hrtoolkit.console.platform.config.ToolkitConfig config=com.hrtoolkit.console.platform.config.ToolkitConfig.defaults();
+        config.getInitialization().getPaths().setFrontendDirectory(installed.toString());
+        FrontendPermissions.verifyInstalledReadAccess(config);
+        assertThat(Files.getPosixFilePermissions(entry)).isEqualTo(PosixFilePermissions.fromString("rw-r-----"));
+        Files.createSymbolicLink(installed.resolve("link"),entry);
+        assertThatThrownBy(()->FrontendPermissions.verifyInstalledReadAccess(config)).hasMessageContaining("符号链接");
+    }
 }

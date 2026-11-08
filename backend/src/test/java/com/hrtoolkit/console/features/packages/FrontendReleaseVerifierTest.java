@@ -75,6 +75,41 @@ class FrontendReleaseVerifierTest {
         assertThat(FrontendReleaseVerifier.verify(root,"peccbj")).hasSize(4);
     }
 
+    @Test void acceptsAnExplicitAvailableCustomerImageFallback() throws Exception {
+        write("login.html", "<html>loader</html>");
+        write("CustStyle/peccbj/login.html", "<html><img src='/LoginImg/loginlogo.png' onerror=\"this.onerror=null;this.src='CustStyle/peccbj/images/logo.png'\"></html>");
+        write("CustStyle/peccbj/images/logo.png", "logo");
+        assertThat(FrontendReleaseVerifier.verify(root,"peccbj")).contains(root.resolve("CustStyle/peccbj/images/logo.png"));
+        Files.delete(root.resolve("CustStyle/peccbj/images/logo.png"));
+        assertThatThrownBy(() -> FrontendReleaseVerifier.verify(root,"peccbj")).hasMessageContaining("logo.png");
+    }
+
+    @Test void doesNotRequireUnusedFallbackWhenThePrimaryImageExists() throws Exception {
+        write("login.html", "<html><img src='logo.png' onerror=\"this.src='optional.png'\"></html>");
+        write("logo.png", "logo");
+        assertThat(FrontendReleaseVerifier.verify(root,null)).hasSize(2);
+    }
+
+    @Test void doesNotGuessAConditionalOrOutOfScopeImageFallback() throws Exception {
+        write("login.html", "<html><img src='missing.png' onerror=\"if(offline){this.src='logo.png'}\"></html>");
+        write("logo.png", "logo");
+        assertThatThrownBy(() -> FrontendReleaseVerifier.verify(root,null)).hasMessageContaining("missing.png");
+        write("login.html", "<html><img src='missing.png' onerror=\"this.src='../private.png'\"></html>");
+        assertThatThrownBy(() -> FrontendReleaseVerifier.verify(root,null)).hasMessageContaining("范围");
+    }
+
+    @Test void doesNotAcceptAnImageHandlerWhichChangesItsSourceAgain() throws Exception {
+        write("login.html", "<html><img src='missing.png' onerror=\"this.src='available.png';this.setAttribute('src','missing-again.png')\"></html>");
+        write("available.png", "image");
+        assertThatThrownBy(() -> FrontendReleaseVerifier.verify(root,null)).hasMessageContaining("missing.png");
+    }
+
+    @Test void usesTheFirstHtmlAttributeLikeTheBrowser() throws Exception {
+        write("login.html", "<html><script src='missing.js' src='available.js'></script></html>");
+        write("available.js", "code");
+        assertThatThrownBy(() -> FrontendReleaseVerifier.verify(root,null)).hasMessageContaining("missing.js");
+    }
+
     private void write(String name, String content) throws Exception {
         Path file=root.resolve(name);
         Files.createDirectories(file.getParent());

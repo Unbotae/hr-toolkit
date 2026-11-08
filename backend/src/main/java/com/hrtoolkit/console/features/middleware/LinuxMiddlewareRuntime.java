@@ -80,7 +80,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         lifecycle.verifyRunning();
         listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
         if (!blank(config.getInitialization().getPaths().getFrontendDirectory())) {
-            com.hrtoolkit.console.features.packages.FrontendReleaseVerifier.verifyInstalled(config, tomcatStatus(config).getPort());
+            com.hrtoolkit.console.features.packages.FrontendPermissions.verifyInstalledReadAccess(config);
         }
         verifyFrontend(config, listener);
     }
