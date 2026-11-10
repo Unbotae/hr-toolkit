@@ -18,9 +18,10 @@ public final class RuntimeOptions {
     private final String nodeHost;
     private final int nodePort;
     private final RuntimeEdition edition;
+    private final Path scopeConfigPath;
 
     private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir, RuntimeRole role,
-                           String nodeHost, int nodePort, RuntimeEdition edition) {
+                           String nodeHost, int nodePort, RuntimeEdition edition, Path scopeConfigPath) {
         this.host = host;
         this.port = port;
         this.basePath = basePath;
@@ -30,6 +31,7 @@ public final class RuntimeOptions {
         this.nodeHost = nodeHost;
         this.nodePort = nodePort;
         this.edition = edition;
+        this.scopeConfigPath = scopeConfigPath;
     }
 
     public static RuntimeOptions parse(String[] args, Path applicationDirectory) {
@@ -69,13 +71,16 @@ public final class RuntimeOptions {
         String defaultWork = "work/" + mode + "/" + suffix;
         Path configPath = resolve(base, valueOrDefault(values, "config", defaultConfig));
         Path workDir = resolve(base, valueOrDefault(values, "work-dir", defaultWork));
-        return new RuntimeOptions(host, port, basePath, configPath, workDir, role, nodeHost, nodePort, edition);
+        if (values.containsKey("scope-config") && (role != RuntimeRole.NODE || values.get("scope-config").trim().isEmpty()))
+            throw new IllegalArgumentException("scope-config requires node role and a local configuration path");
+        Path scope = values.containsKey("scope-config") ? resolve(base, values.get("scope-config")) : null;
+        return new RuntimeOptions(host, port, basePath, configPath, workDir, role, nodeHost, nodePort, edition, scope);
     }
 
     private static boolean isSupported(String name) {
         return "host".equals(name) || "port".equals(name) || "base-path".equals(name)
                 || "config".equals(name) || "work-dir".equals(name) || "role".equals(name)
-                || "node-host".equals(name) || "node-port".equals(name) || "edition".equals(name);
+                || "node-host".equals(name) || "node-port".equals(name) || "edition".equals(name) || "scope-config".equals(name);
     }
 
     private static String valueOrDefault(Map<String, String> values, String key, String fallback) {
@@ -135,4 +140,5 @@ public final class RuntimeOptions {
     public String getNodeHost() { return nodeHost; }
     public int getNodePort() { return nodePort; }
     public RuntimeEdition getEdition() { return edition; }
+    public Path getScopeConfigPath() { return scopeConfigPath; }
 }

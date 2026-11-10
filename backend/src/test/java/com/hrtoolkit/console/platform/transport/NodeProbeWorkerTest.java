@@ -96,6 +96,8 @@ class NodeProbeWorkerTest {
             assertThat(result.path("hardware").path("cpuCores").asInt()).isPositive();
             assertThat(result.path("javaRuntime").path("version").asText()).isEqualTo(System.getProperty("java.version"));
             assertThat(result.path("collectedAt").isTextual()).isTrue();
+            assertThat(result.has("commands")).isFalse();
+            assertThat(result.path("javaRuntime").has("inputArguments")).isFalse();
         }
     }
 

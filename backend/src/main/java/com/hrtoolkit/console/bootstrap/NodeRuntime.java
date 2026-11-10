@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.transport.NodeConnector;
 import com.hrtoolkit.console.platform.transport.NodeProbeWorker;
+import com.hrtoolkit.console.platform.transport.NodeReadService;
+import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import com.hrtoolkit.console.platform.transport.TlsIdentity;
 import javax.net.ssl.HttpsURLConnection;
 import java.io.*;
@@ -22,11 +24,18 @@ public final class NodeRuntime implements AutoCloseable {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final NodeConnector connector;
     private NodeProbeWorker probes;
+    private NodeReadService reads;
     private final CountDownLatch closed = new CountDownLatch(1);
 
     private NodeRuntime(NodeConnector connector) { this.connector = connector; }
 
     public static NodeRuntime start(Path config) throws Exception {
+        return start(config, RuntimeEdition.REGULAR, null);
+    }
+
+    public static NodeRuntime start(Path config, RuntimeEdition edition, Path scopeConfig) throws Exception {
+        Objects.requireNonNull(edition, "edition");
+        Map<String, Path> logRoots = NodeReadPolicy.load(scopeConfig);
         Path file = config.toAbsolutePath().normalize();
         if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 16384)
             throw new IOException("A valid node enrollment configuration is required");
@@ -67,7 +76,8 @@ public final class NodeRuntime implements AutoCloseable {
         NodeConnector connector = new NodeConnector(center, node, credential, pin);
         NodeRuntime runtime = new NodeRuntime(connector);
         try {
-            runtime.probes = new NodeProbeWorker(connector, center, node, credential, pin);
+            runtime.reads = new NodeReadService(edition, logRoots);
+            runtime.probes = new NodeProbeWorker(connector, center, node, credential, pin, runtime.reads);
             connector.start(); runtime.probes.start(); return runtime;
         } catch (Exception | Error failure) { runtime.close(); throw failure; }
     }
@@ -137,6 +147,9 @@ public final class NodeRuntime implements AutoCloseable {
     public void awaitClose() throws InterruptedException { closed.await(); }
     @Override public void close() {
         try { if (probes != null) probes.close(); }
-        finally { connector.close(); closed.countDown(); }
+        finally {
+            try { if (reads != null) reads.close(); }
+            finally { connector.close(); closed.countDown(); }
+        }
     }
 }

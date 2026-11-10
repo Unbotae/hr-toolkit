@@ -23,6 +23,7 @@
 - [x] S2a 启动及中心授权准入：默认REGULAR、分开默认配置/工作目录、拒绝LEGACY/重复选项；中心账号创建/授权更新、会话投影及解锁与本地运行模式相交，前端菜单/授权编辑同步。
 - [ ] S2b 节点侧运行模式强制与独立构建：节点本地权限/作用域不能由中心扩大，常规交付物不含维护服务/旧LEGACY入口及三项通用功能依赖；这部分未由S2a测试证明，须随S3/S4及发布构建落实。
 - [ ] S3 主控与节点状态/日志真实协议及UI：从两个真实节点读取，配置日志范围并验证越界拒绝；不能隐式读中心本机。
+  - [x] S3a 节点侧四种只读操作、不可由中心扩大本机日志scope、最小出站元数据；真实111 Linux普通用户、双NodeRuntime TLS和安全文件读取通过。中心HTTP/UI、历史分页和搜索未完成。
 - [ ] S4 持久作用域任务协议：绑定版本、精确目标、授权快照、资源互斥、幂等准入、结果/outbox、文件对象及取消确认。以实际两节点进程验证失联/撤销/重放。
 - [ ] S5 六项维护适配器与现有UI接入：先迁只读SQL调试/关系，再程序包和中间件，数据库升级/备份管理；不得复活通用终端/文件功能。
 - [ ] S6 独立备份执行器：原生调度/固定任务配置、本机凭据、状态/日志/文件管理与互斥；维护包关闭后继续实测执行。
@@ -46,3 +47,15 @@ Files: 新增`platform/security/RuntimeEdition.java`、`RuntimeEditionTest.java`
 接口：`RuntimeEdition.parse(String)`只接受regular/maintenance，提供不可变功能白名单；启动参数`--edition`默认regular，未知值失败，不允许远程改运行模式。先添加解析/禁止终端授权/常规维护请求拒绝的失败测试，再接入中心构造与服务端准入。与账户授权相交，不能用edition替代账号授权；节点也必须本地独立准入。后续S4任务携带可信edition与节点作用域，常规节点永不接收维护任务。
 
 后续任务在开始时按当前已验证代码细化brief；不以文档勾选替代真实可运行交付。
+
+## S3a：节点只读协议与本机日志范围
+
+本批先完成执行端和TLS通道，不宣称整个S3或独立发布包完成。新增固定只读操作枚举、节点本地日志scope配置、资源采样及限定日志读取；扩展临时读取broker支持不同操作并行排队。持久写任务不进入此队列。
+
+节点只接受host.environment、metrics.current、logs.sources、logs.chunk。参数逐项校验；日志使用节点发出的不透明来源ID及有界字节偏移，不接受主控文件路径。日志目录通过Java8 SecureDirectoryStream逐段NOFOLLOW打开并保持锚定，目录替换不能改变读取目标；不支持安全目录句柄的文件系统明确显示不可用，不使用不安全回退。读取片段最多4096字节，Base64传输，保留真实偏移，供后续页面增量解码。节点只导出公开主机字段，不发送JVM参数、命令参考或原始异常。
+
+审查后补充：JDK目录流API不能保证只读open不被FIFO阻塞，读取阶段使用已打包JNA对锚定目录fd执行openat(NONBLOCK/NOFOLLOW/CLOEXEC)，核对实际打开fd的普通文件类型及fileKey，再pread64，finally关闭。不调用shell、不增加目标机必装工具。仅对已核对flags的Linux amd64/x86_64/aarch64 ABI启用；未知ABI、缺JNA native、目录句柄/Java8 provider不可用时该日志root明确不可用，主机与指标继续工作。native filename保留UnixPath原始字节，不强制把本机文件名重编码为UTF8。ARM64仍未实测，不能因allowlist而宣称验收。来源列表限制48000个UTF8序列化字节并标明truncated；完整历史分页/搜索仍属S3后续。
+
+Files: platform/transport/{NodeReadOperation,NodeReadOperations,NodeReadService,ScopedLogReader,NodeProbeBroker,NodeProbeWorker,MachineControlServer}.java，bootstrap/{NodeRuntime,RuntimeOptions,HrToolkitApplication}.java及对应测试。
+
+先验证公开元数据、非法操作/参数、节点不可扩大日志范围、来源ID替换/轮转、片段上限、跨节点领取/结果重放的失败用例，再实现。Windows验证协议及未知指标；安全日志目录的真实读/越界/符号链接与目录替换另在授权111独立实验目录、非root进程验证。中心HTTP/UI和历史搜索/下载仍列为S3后续，不能以此批代替。

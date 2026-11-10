@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.hrtoolkit.console.features.host.HostEnvironmentService;
+import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -48,7 +48,7 @@ public final class NodeProbeWorker implements AutoCloseable {
     private final String nodeId;
     private final String credential;
     private final SSLSocketFactory sockets;
-    private final Probe probe;
+    private final NodeReadOperations reads;
     private final LongSupplier nanoTime;
     private final long pollNanos;
     private final Object lifecycle = new Object();
@@ -73,7 +73,7 @@ public final class NodeProbeWorker implements AutoCloseable {
 
     public NodeProbeWorker(NodeConnector connector, URI center, String nodeId, String credential, String fingerprint)
             throws GeneralSecurityException {
-        this(connector, center, nodeId, credential, fingerprint, productionProbe());
+        this(connector, center, nodeId, credential, fingerprint, productionReads(), DEFAULT_POLL_INTERVAL, System::nanoTime);
     }
 
     public NodeProbeWorker(NodeConnector connector, URI center, String nodeId, String credential, String fingerprint,
@@ -83,6 +83,16 @@ public final class NodeProbeWorker implements AutoCloseable {
 
     NodeProbeWorker(NodeConnector connector, URI center, String nodeId, String credential, String fingerprint,
                     Probe probe, Duration pollInterval, LongSupplier nanoTime) throws GeneralSecurityException {
+        this(connector, center, nodeId, credential, fingerprint, hostOnly(probe), pollInterval, nanoTime);
+    }
+
+    public NodeProbeWorker(NodeConnector connector, URI center, String nodeId, String credential, String fingerprint,
+                           NodeReadOperations reads) throws GeneralSecurityException {
+        this(connector, center, nodeId, credential, fingerprint, reads, DEFAULT_POLL_INTERVAL, System::nanoTime);
+    }
+
+    private NodeProbeWorker(NodeConnector connector, URI center, String nodeId, String credential, String fingerprint,
+                           NodeReadOperations reads, Duration pollInterval, LongSupplier nanoTime) throws GeneralSecurityException {
         this.connector = Objects.requireNonNull(connector, "connector");
         if (center == null || !"https".equalsIgnoreCase(center.getScheme()) || center.getHost() == null
                 || center.getUserInfo() != null || center.getRawQuery() != null || center.getRawFragment() != null
@@ -101,7 +111,7 @@ public final class NodeProbeWorker implements AutoCloseable {
         this.center = center;
         this.nodeId = nodeId;
         this.credential = credential;
-        this.probe = Objects.requireNonNull(probe, "probe");
+        this.reads = Objects.requireNonNull(reads, "reads");
         this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
         sockets = TlsIdentity.pinnedClient(fingerprint).getSocketFactory();
         pollNanos = pollInterval.toNanos();
@@ -113,10 +123,17 @@ public final class NodeProbeWorker implements AutoCloseable {
                 task -> daemon(task, "hr-node-probe-data"), new ThreadPoolExecutor.AbortPolicy());
     }
 
-    private static Probe productionProbe() {
-        HostEnvironmentService service = new HostEnvironmentService();
-        ObjectMapper mapper = new ObjectMapper();
-        return () -> mapper.valueToTree(service.collect());
+    private static NodeReadOperations productionReads() {
+        try { return new NodeReadService(RuntimeEdition.REGULAR, java.util.Collections.emptyMap()); }
+        catch (IOException unavailable) { throw new IllegalStateException("Cannot initialize local read policy"); }
+    }
+
+    private static NodeReadOperations hostOnly(Probe probe) {
+        Objects.requireNonNull(probe, "probe");
+        return (operation, arguments) -> {
+            if (operation != NodeReadOperation.HOST_ENVIRONMENT) throw new SecurityException("Read operation unavailable");
+            return probe.collect();
+        };
     }
 
     public void start() {
@@ -162,14 +179,15 @@ public final class NodeProbeWorker implements AutoCloseable {
             JsonNode request = response.path("request");
             String id = request.path("id").asText();
             if (!UUID.fromString(id).toString().equals(id)
-                    || !"host.environment".equals(request.path("operation").asText())
                     || !work.lease.getCenterSessionId().equals(request.path("centerSessionId").asText())) { return; }
+            NodeReadOperation operation = NodeReadOperation.parse(request.path("operation").asText());
+            JsonNode arguments = operation.arguments(request.has("arguments") ? request.get("arguments") : json.createObjectNode());
             work.jobId = "probe-" + work.lease.getGeneration() + "-" + id;
             connector.gate().register(work.lease, work.jobId, work::cancelAndCheckTermination);
             if (!current(work)) { return; }
             JsonNode sample;
             try {
-                sample = probe.collect();
+                sample = reads.execute(operation, arguments);
                 if (sample == null || !sample.isObject()) { sample = failure(); }
             } catch (Exception collectionFailure) { sample = failure(); }
             if (!current(work)) { return; }

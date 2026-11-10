@@ -145,6 +145,7 @@ public final class MachineControlServer implements AutoCloseable {
                         ObjectNode command = result.putObject("request");
                         command.put("id", probe.get().getId());
                         command.put("operation", probe.get().getOperation());
+                        command.set("arguments", probe.get().getArguments());
                         command.put("centerSessionId", session);
                     }
                 } else {
