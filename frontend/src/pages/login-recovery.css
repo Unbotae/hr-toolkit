@@ -1,0 +1,12 @@
+.login-recovery-error svg{flex-shrink:0;margin-top:2px}
+.login-notice{font-size:13px;color:#138564;margin-top:14px!important;overflow-wrap:anywhere}
+.login-back{background:transparent;border:0;padding:8px 10px;color:#56657c;font-size:14px;min-height:36px}
+.login-back:hover{color:var(--login-blue)}
+.login-recovery h1{font-size:25px}
+.login-recovery-help{font-size:12px;font-weight:400;line-height:1.7;color:var(--login-muted);margin-top:12px!important}
+.login-question{padding:0 0 22px;margin-bottom:22px;border-bottom:1px solid #e9edf3;overflow-wrap:anywhere}
+.login-question span{font-size:12px;color:var(--login-muted)}
+.login-question p{font-size:16px;font-weight:500;line-height:1.6;margin-top:8px}
+.login-confirm-field{margin-top:22px}
+.login-recovery-error{min-height:30px;display:flex;align-items:flex-start;gap:5px;color:var(--login-error);font-size:12px;line-height:1.6;padding-top:5px;overflow-wrap:anywhere}
+.login-recovery-navigation{display:flex;justify-content:center;margin-top:14px;gap:8px;flex-wrap:wrap}

@@ -1,9 +1,19 @@
 package com.hrtoolkit.console.platform.config;
 
+import com.hrtoolkit.console.features.metrics.ResourceMetricPaths;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-public class ToolkitConfig {
+public class ToolkitConfig implements ResourceMetricPaths {
+    @Override public String logDirectory() { return getInitialization().getLogDirectory(); }
+
+    @Override public java.util.List<String> deploymentPaths() {
+        Initialization app = getInitialization();
+        return java.util.Arrays.asList(app.getPaths().getTomcatHome(), app.getPaths().getFrontendDirectory(),
+                app.getApplicationConfigPath());
+    }
+
     private int version = 1;
     private String instanceId;
     private Login login = new Login();

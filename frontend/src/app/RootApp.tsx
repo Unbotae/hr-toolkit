@@ -83,7 +83,7 @@ export function RootApp() {
   }
 
   if (state.bootstrap.runtimeRole === "CENTER") {
-    return <CenterApp bootstrap={state.bootstrap} onRefresh={loadBootstrap} onLoggedOut={loadBootstrap} />;
+    return <CenterApp bootstrap={state.bootstrap} onRefresh={loadBootstrap} onLoggedOut={async () => { clearUnlockToken(); await loadBootstrap(); }} />;
   }
 
   if (state.bootstrap.runtimeRole) {

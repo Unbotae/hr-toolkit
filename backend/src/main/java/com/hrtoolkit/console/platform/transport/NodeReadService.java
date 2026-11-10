@@ -7,7 +7,6 @@ import com.hrtoolkit.console.features.host.HostEnvironmentService;
 import com.hrtoolkit.console.features.metrics.*;
 import com.hrtoolkit.console.features.host.LocalHostProbe;
 import com.hrtoolkit.console.features.notifications.ResourceAlertObserver;
-import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import java.time.Instant;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import java.io.IOException;
@@ -35,11 +34,10 @@ public final class NodeReadService implements NodeReadOperations, AutoCloseable 
         ResourceMetricsService service = null;
         try {
             if (readState != null) {
-                ToolkitConfig config = new ToolkitConfig();
-                if (!logRoots.isEmpty()) config.getInitialization().setLogDirectory(logRoots.values().iterator().next().toString());
+                String logDirectory = logRoots.isEmpty() ? null : logRoots.values().iterator().next().toString();
                 service = new ResourceMetricsService(metrics, new MetricHistoryRepository(readState.resolve("metrics")),
                         new LogUsageHistoryRepository(readState.resolve("log-usage")), new LocalHostProbe(),
-                        config, Instant::now, ResourceAlertObserver.NONE, logs::measureUsage);
+                        () -> logDirectory, Instant::now, ResourceAlertObserver.NONE, logs::measureUsage);
                 service.start();
             }
             resources = service;

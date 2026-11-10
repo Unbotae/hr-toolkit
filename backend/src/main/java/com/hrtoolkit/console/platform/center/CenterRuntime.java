@@ -45,8 +45,9 @@ public final class CenterRuntime implements AutoCloseable {
         CenterRuntime runtime = new CenterRuntime();
         try {
             runtime.database = new ToolkitDatabase(work.resolve("data"));
-            RegisteredTerminals terminals = new RegisteredTerminals();
-            AccountService accounts = new AccountService(new JdbcAccountRepository(runtime.database), new SecretHasher(), terminals);
+            // The control plane has no terminal sessions to disconnect.
+            AccountService accounts = new AccountService(new JdbcAccountRepository(runtime.database),
+                    new SecretHasher(), accountId -> { });
             CenterBootstrap bootstrap = new CenterBootstrap(runtime.database, accounts, work);
             bootstrap.initialize();
             CenterSessionService sessions = CenterSessionService.accountBacked(accounts, Duration.ofMinutes(30), Instant::now);

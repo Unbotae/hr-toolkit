@@ -4,7 +4,6 @@ import com.hrtoolkit.console.features.host.HostProbe;
 import com.hrtoolkit.console.features.host.HostSnapshot;
 import com.hrtoolkit.console.features.notifications.ResourceAlertObservation;
 import com.hrtoolkit.console.features.notifications.ResourceAlertObserver;
-import com.hrtoolkit.console.platform.config.ToolkitConfig;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -29,7 +28,7 @@ public final class ResourceMetricsService implements AutoCloseable {
     private final MetricHistoryRepository history;
     private final LogUsageHistoryRepository logHistory;
     private final HostProbe hostProbe;
-    private final ToolkitConfig config;
+    private final ResourceMetricPaths paths;
     private final Supplier<Instant> clock;
     private final ResourceAlertObserver alertObserver;
     private final Supplier<ResourceMetricsView.LogUsage> localLogUsage;
@@ -41,33 +40,33 @@ public final class ResourceMetricsService implements AutoCloseable {
     private ScheduledExecutorService scheduler;
 
     public ResourceMetricsService(ResourceCollector collector, MetricHistoryRepository history,
-                                  HostProbe hostProbe, ToolkitConfig config, Supplier<Instant> clock) {
-        this(collector, history, null, hostProbe, config, clock, ResourceAlertObserver.NONE);
+                                  HostProbe hostProbe, ResourceMetricPaths paths, Supplier<Instant> clock) {
+        this(collector, history, null, hostProbe, paths, clock, ResourceAlertObserver.NONE);
     }
 
     public ResourceMetricsService(ResourceCollector collector, MetricHistoryRepository history,
                                   LogUsageHistoryRepository logHistory, HostProbe hostProbe,
-                                  ToolkitConfig config, Supplier<Instant> clock) {
-        this(collector, history, logHistory, hostProbe, config, clock, ResourceAlertObserver.NONE);
+                                  ResourceMetricPaths paths, Supplier<Instant> clock) {
+        this(collector, history, logHistory, hostProbe, paths, clock, ResourceAlertObserver.NONE);
     }
 
     public ResourceMetricsService(ResourceCollector collector, MetricHistoryRepository history,
                                   LogUsageHistoryRepository logHistory, HostProbe hostProbe,
-                                  ToolkitConfig config, Supplier<Instant> clock,
+                                  ResourceMetricPaths paths, Supplier<Instant> clock,
                                   ResourceAlertObserver alertObserver) {
-        this(collector, history, logHistory, hostProbe, config, clock, alertObserver, null);
+        this(collector, history, logHistory, hostProbe, paths, clock, alertObserver, null);
     }
 
     public ResourceMetricsService(ResourceCollector collector, MetricHistoryRepository history,
                                   LogUsageHistoryRepository logHistory, HostProbe hostProbe,
-                                  ToolkitConfig config, Supplier<Instant> clock,
+                                  ResourceMetricPaths paths, Supplier<Instant> clock,
                                   ResourceAlertObserver alertObserver,
                                   Supplier<ResourceMetricsView.LogUsage> localLogUsage) {
         this.collector = collector;
         this.history = history;
         this.logHistory = logHistory;
         this.hostProbe = hostProbe;
-        this.config = config;
+        this.paths = paths;
         this.clock = clock;
         this.alertObserver = alertObserver == null ? ResourceAlertObserver.NONE : alertObserver;
         this.localLogUsage = localLogUsage;
@@ -119,7 +118,7 @@ public final class ResourceMetricsService implements AutoCloseable {
             // A supplied scope is authoritative: never fall back to unrestricted path traversal.
             return;
         }
-        String configured = config.getInitialization().getLogDirectory();
+        String configured = paths.logDirectory();
         if (configured == null || configured.trim().isEmpty()) {
             logUsage = new ResourceMetricsView.LogUsage(null, clock.get().toEpochMilli(), "应用日志目录未配置");
             return;
@@ -266,9 +265,7 @@ public final class ResourceMetricsService implements AutoCloseable {
         if (disks.isEmpty()) {
             return null;
         }
-        ToolkitConfig.Initialization app = config.getInitialization();
-        for (String candidate : new String[]{app.getPaths().getTomcatHome(), app.getPaths().getFrontendDirectory(),
-                app.getApplicationConfigPath()}) {
+        for (String candidate : paths.deploymentPaths()) {
             try {
                 if (candidate == null || candidate.trim().isEmpty()) continue;
                 Path path = Paths.get(candidate);
@@ -279,7 +276,7 @@ public final class ResourceMetricsService implements AutoCloseable {
                 // Unknown deployment paths retain the previous log-mount/default behavior.
             }
         }
-        String configured = config.getInitialization().getLogDirectory();
+        String configured = paths.logDirectory();
         ResourceMetricsView.Disk selected = null;
         if (configured != null && !configured.trim().isEmpty()) {
             try {

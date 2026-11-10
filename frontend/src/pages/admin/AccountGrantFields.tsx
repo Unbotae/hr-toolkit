@@ -3,6 +3,7 @@ import { ACCOUNT_FEATURES, ACCOUNT_FEATURE_GROUPS, type AccountFeature, type Acc
 export function grantsError(grants: AccountGrants): string | null {
   if (!grants.nodeIds.length) return "至少选择一个服务器节点";
   if (grants.nodeIds.some(id => !id.trim())) return "服务器节点标识无效，请刷新服务器清单";
+  if (import.meta.env.MODE === "regular") return null;
   const issues: string[] = [];
   if (grants.features.some(key => key === "logs.cleanup.app" || key === "logs.cleanup.tomcat") && !grants.features.includes("logs.read")) {
     issues.push("日志清理需要日志查看");

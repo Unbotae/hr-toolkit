@@ -72,6 +72,8 @@ export function ServerStatusPage({ csrfToken, source, showTabs = true, navigatio
         let result: ResourceMetrics;
         if (source) {
           result = await (manual && source.refresh ? source.refresh(range) : source.load(range));
+        } else if (import.meta.env.MODE === "regular") {
+          throw new Error("未配置节点采集源");
         } else {
           if (manual) {
             await api.refreshResourceMetrics(csrfToken);
@@ -135,7 +137,7 @@ export function ServerStatusPage({ csrfToken, source, showTabs = true, navigatio
       </header>
 
       {navigation}
-      {showTabs && <ServerPageTabs />}
+      {import.meta.env.MODE !== "regular" && showTabs && <ServerPageTabs />}
 
       <div className="resource-toolbar">
         {error && <span className="resource-error" role="alert">{error}</span>}

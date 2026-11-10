@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { Server, Users } from "lucide-react";
 import { createCenterApi } from "../../api/center";
 import type { BootstrapState } from "../../api/client";
 import { AccountsPage } from "../../pages/admin";
-import { LinuxReferencePage } from "../../pages/LinuxReferencePage";
-import { clearUnlockToken } from "../unlockSession";
 import { CenterShell, type CenterNavigationItem } from "./CenterShell";
 import { FirstLoginPage } from "./FirstLoginPage";
 import { CenterNodesPage, emptyNodeCreation, type NodeCreationState } from "./CenterNodesPage";
 import { OperatorWorkspace } from "./OperatorWorkspace";
 import { operatorNavigation } from "./operatorNavigation";
 import { editionFeatures } from "./runtimeEdition";
+
+const LinuxReferencePage = import.meta.env.MODE === "regular" ? null : lazy(() =>
+  import("../../pages/LinuxReferencePage").then(module => ({ default: module.LinuxReferencePage })));
 
 const adminItems: CenterNavigationItem[] = [
   { id: "nodes", label: "服务器", icon: Server, path: "/admin/nodes" },
@@ -59,12 +60,12 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   async function logout() {
     if (logoutPending.current) return;
     logoutPending.current = true; setLoggingOut(true); setLogoutError(null);
-    try { await api.logout(); creationOwner.active = false; clearUnlockToken(); setNodeCreation(emptyNodeCreation()); setNodeSelections(new Map()); await onLoggedOut(); }
+    try { await api.logout(); creationOwner.active = false; setNodeCreation(emptyNodeCreation()); setNodeSelections(new Map()); await onLoggedOut(); }
     catch { setLogoutError("退出失败，请重试"); }
     finally { logoutPending.current = false; setLoggingOut(false); }
   }
   return <CenterShell username={bootstrap.username ?? account?.username ?? ""} groupLabel={onboarding ? "账号安全" : administrator ? "管理后台" : "运维工作区"}
-    groups={groups} reference={valid && !onboarding && !administrator && bootstrap.runtimeEdition === "MAINTENANCE"} onLogout={() => void logout()}
+    groups={groups} reference={!!LinuxReferencePage && valid && !onboarding && !administrator && bootstrap.runtimeEdition === "MAINTENANCE"} onLogout={() => void logout()}
     loggingOut={loggingOut} logoutError={logoutError}>
     {!valid ? <div className="center-error" role="alert">账号授权信息不完整，请刷新登录状态。
       <button className="center-button" type="button" onClick={() => void onRefresh()}>重新读取</button></div>
@@ -78,7 +79,7 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
         {account.features.includes("host.read") && <Route path="/server/environment" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} environment />} />}
         {account.features.includes("metrics.read") && <Route path="/server/status" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="metrics" />} />}
         {account.features.includes("logs.read") && <Route path="/logs" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="logs" />} />}
-        {bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<LinuxReferencePage />} />}
+        {LinuxReferencePage && bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<Suspense fallback={null}><LinuxReferencePage /></Suspense>} />}
         <Route path="*" element={<Navigate to={defaultPath} replace />} />
       </Routes>}
   </CenterShell>;

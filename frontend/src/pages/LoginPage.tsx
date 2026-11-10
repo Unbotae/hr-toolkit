@@ -1,7 +1,10 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { CircleAlert, Eye, EyeOff, LoaderCircle } from "lucide-react";
-import { api, type BootstrapState } from "../api/client";
-import { LoginPasswordRecovery } from "./LoginPasswordRecovery";
+import { login, type BootstrapState } from "../api/client";
+import { lazy, Suspense } from "react";
+
+const LoginPasswordRecovery = import.meta.env.MODE === "regular" ? null : lazy(() =>
+  import("./LoginPasswordRecovery").then(module => ({ default: module.LoginPasswordRecovery })));
 import "./login.css";
 
 const logo = new URL("../assets/login/company-logo.png", import.meta.url).href;
@@ -43,7 +46,7 @@ export function LoginPage({ onAuthenticated, runtimeRole }: {
     }
     pending.current = true; setBusy(true);
     try {
-      const state = await api.login(username.trim(), password);
+      const state = await login(username.trim(), password);
       setPassword(""); setVisible(false);
       onAuthenticated(state);
     } catch (reason) {
@@ -64,10 +67,10 @@ export function LoginPage({ onAuthenticated, runtimeRole }: {
             <p>普通账号忘记登录密码或二级密码，请联系项目经理分别重置。</p>
             <p>Administrator 密码遗失后，需要由维护人员完整清空中控并重新初始化。</p>
             <button className="login-primary" type="button" onClick={() => setRecovering(false)}>返回登录</button>
-          </> : recovering && runtimeRole === "LEGACY" ? <LoginPasswordRecovery initialAccount={username} onBack={(account, completed) => {
+          </> : recovering && runtimeRole === "LEGACY" && LoginPasswordRecovery ? <Suspense fallback={null}><LoginPasswordRecovery initialAccount={username} onBack={(account, completed) => {
             setUsername(account); setPassword(""); setVisible(false); clearError();
             setNotice(completed ? "密码已重置，请登录" : ""); setRecovering(false);
-          }} /> : <>
+          }} /></Suspense> : <>
             <h1 id="login-title">登录工作台</h1>
             <form noValidate onSubmit={submit} aria-busy={busy}>
               <div className="login-field">
@@ -82,7 +85,7 @@ export function LoginPage({ onAuthenticated, runtimeRole }: {
               </div>
               <div className="login-field">
                 <div className="login-label-row"><label htmlFor="login-password">密码</label>
-                  <button className="login-forgot" type="button" disabled={busy || (runtimeRole !== "CENTER" && runtimeRole !== "LEGACY")} onClick={() => {
+                  <button className="login-forgot" type="button" disabled={busy || (runtimeRole !== "CENTER" && !(runtimeRole === "LEGACY" && LoginPasswordRecovery))} onClick={() => {
                     setPassword(""); setVisible(false); clearError(); helpOpened.current = true; setRecovering(true);
                   }}>忘记密码</button></div>
                 <div className="login-password-control">

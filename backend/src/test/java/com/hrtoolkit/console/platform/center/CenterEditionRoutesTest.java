@@ -74,7 +74,10 @@ class CenterEditionRoutesTest {
         assertThat(regular.path("runtimeEdition").asText()).isEqualTo("REGULAR");
         assertThat(regular.path("account").path("features").toString()).isEqualTo("[\"logs.read\"]");
         assertThat(regular.path("availableFeatures").toString()).doesNotContain("db.update");
-        assertThat(call(routes(RuntimeEdition.REGULAR),"POST","/api/security/unlock","{\"windowId\":\"w\",\"password\":\""+SECONDARY+"\"}",actor).status).isEqualTo(403);
+        CenterRoutes regularRoutes = routes(RuntimeEdition.REGULAR);
+        assertThat(call(regularRoutes,"POST","/api/security/unlock","{\"windowId\":\"w\",\"password\":\""+SECONDARY+"\"}",actor).status).isEqualTo(404);
+        assertThat(call(regularRoutes,"GET","/api/security/unlock?windowId=w","",actor).status).isEqualTo(404);
+        assertThat(call(regularRoutes,"POST","/api/security/lock","{\"windowId\":\"w\"}",actor).status).isEqualTo(404);
         JsonNode maintenance=call(routes(RuntimeEdition.MAINTENANCE),"GET","/api/bootstrap","",actor).body;
         assertThat(maintenance.path("runtimeEdition").asText()).isEqualTo("MAINTENANCE");
         assertThat(maintenance.path("account").path("features").toString()).contains("db.update");

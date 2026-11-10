@@ -48,9 +48,6 @@ import com.hrtoolkit.console.platform.usage.UsageJournal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.net.URI;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 
@@ -61,33 +58,13 @@ public final class HrToolkitApplication {
     }
 
     public static void main(String[] args) throws Exception {
-        RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory());
+        RuntimeOptions options = RuntimeOptions.parse(args, RuntimeBootstrap.applicationDirectory());
+        if (options.getRole() != RuntimeRole.LEGACY) {
+            RuntimeBootstrap.run(options);
+            return;
+        }
         RuntimeInstanceLock instanceLock = RuntimeInstanceLock.acquire(options.getWorkDir());
         try {
-        if (options.getRole() == RuntimeRole.NODE) {
-            try (NodeRuntime node = NodeRuntime.start(options.getConfigPath(), options.getEdition(), options.getScopeConfigPath(), options.getWorkDir())) {
-                Runtime.getRuntime().addShutdownHook(new Thread(node::close, "hr-toolkit-node-shutdown"));
-                LOG.info("Node control channel started; execution remains gated by authenticated center lease");
-                node.awaitClose();
-            }
-            return;
-        }
-        if (options.getRole() == RuntimeRole.CENTER) {
-            try (com.hrtoolkit.console.platform.center.CenterRuntime center =
-                         com.hrtoolkit.console.platform.center.CenterRuntime.start(options.getWorkDir(),
-                                 new java.net.InetSocketAddress(options.getHost(), options.getPort()),
-                                 new java.net.InetSocketAddress(options.getNodeHost(), options.getNodePort()), options.getBasePath(),options.getEdition())) {
-                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                    try { center.close(); }
-                    catch (Exception failure) { LOG.warn("Center shutdown did not fully complete"); }
-                }, "hr-toolkit-center-shutdown"));
-                LOG.info("Center browser listener started at http://{}:{}{}", options.getHost(), center.browserPort(), options.getBasePath());
-                LOG.info("Machine channel TLS SHA-256 fingerprint: {}", center.machineFingerprint());
-                LOG.info("Initial administrator credentials, if not yet changed: {}", options.getWorkDir().resolve("bootstrap-admin.txt"));
-                center.awaitClose();
-            }
-            return;
-        }
         RuntimeLayout layout = new RuntimeLayout(options.getConfigPath(), options.getWorkDir());
         layout.initialize();
 
@@ -193,18 +170,5 @@ public final class HrToolkitApplication {
         } finally {
             instanceLock.close();
         }
-    }
-
-    private static Path applicationDirectory() {
-        try {
-            URI location = HrToolkitApplication.class.getProtectionDomain().getCodeSource().getLocation().toURI();
-            Path path = Paths.get(location).toAbsolutePath().normalize();
-            if (Files.isRegularFile(path)) {
-                return path.getParent();
-            }
-        } catch (Exception ignored) {
-            // Fall back to the working directory for IDE and unusual class loaders.
-        }
-        return Paths.get(".").toAbsolutePath().normalize();
     }
 }

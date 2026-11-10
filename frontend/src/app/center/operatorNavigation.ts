@@ -7,7 +7,7 @@ const information: Module[] = [
   { id: "status", label: "服务器状态", icon: Gauge, features: ["host.read", "metrics.read"] },
   { id: "logs", label: "日志中心", icon: ScrollText, features: ["logs.read"] },
 ];
-const operations: Module[] = [
+const operations: Module[] = import.meta.env.MODE === "regular" ? [] : [
   { id: "database-upgrade", label: "数据库升级", icon: FileUp, features: ["db.update"] },
   { id: "packages", label: "程序包升级", icon: Package, features: ["package.frontend", "package.war", "package.interface", "package.inject"] },
   { id: "backup", label: "数据库备份", icon: Database, features: ["db.backup.mode", "db.backup.schedule", "db.backup.table", "db.restore.table"] },
@@ -27,6 +27,6 @@ export function operatorNavigation(features: readonly AccountFeature[]): CenterN
       : { id, label, icon, disabledReason: "节点执行通道尚未接入" });
   return [
     { id: "information", label: "信息查看", items: items(information) },
-    { id: "operations", label: "运维操作", items: items(operations) },
+    ...(import.meta.env.MODE === "regular" ? [] : [{ id: "operations", label: "运维操作", items: items(operations) }]),
   ].filter(group => group.items.length > 0);
 }

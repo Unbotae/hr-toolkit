@@ -598,7 +598,7 @@ export function terminalWebSocketUrl(ticket: string, columns: number, rows: numb
   return url.toString();
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit, notifySessionExpired = true): Promise<T> {
   const response = await fetch(apiUrl(path), {
     credentials: "same-origin",
     ...init,
@@ -613,7 +613,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let code: string | undefined;
     try {
       const body = await response.json() as ApiErrorBody;
-      notifyExpiredSession(response.status, body);
+      if (notifySessionExpired) notifyExpiredSession(response.status, body);
       message = body.error?.message || message;
       code = body.error?.code;
     } catch {
@@ -656,8 +656,14 @@ function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: s
   return settingsMode ? riskHeaders(csrfToken, windowId ?? "", unlockToken ?? "") : { "X-CSRF-Token": csrfToken };
 }
 
+export const fetchBootstrap = (notifySessionExpired = true) => request<BootstrapState>("api/bootstrap", undefined, notifySessionExpired);
+export const login = (username: string, password: string) => request<BootstrapState>("api/auth/login", {
+  method: "POST",
+  body: JSON.stringify({ username, password }),
+});
+
 export const api = {
-  bootstrap: () => request<BootstrapState>("api/bootstrap"),
+  bootstrap: fetchBootstrap,
   logout: (csrfToken: string) => request<void>("api/auth/logout", { method: "POST",
     headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({}) }),
   capabilities: () => request<CapabilitySnapshot>("api/capabilities"),
@@ -927,10 +933,7 @@ export const api = {
     headers: { "X-CSRF-Token": csrfToken },
     body: JSON.stringify({}),
   }),
-  login: (username: string, password: string) => request<BootstrapState>("api/auth/login", {
-    method: "POST",
-    body: JSON.stringify({ username, password }),
-  }),
+  login,
   loginRecoveryQuestion: (username: string) => request<{ question: string }>("api/auth/recovery/question", {
     method: "POST",
     body: JSON.stringify({ username }),

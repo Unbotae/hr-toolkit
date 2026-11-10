@@ -7,5 +7,6 @@ const maintenance: readonly AccountFeature[] = [...regular, "db.debug", "db.rela
 
 /** UI projection only. The server independently enforces the local startup edition. */
 export function editionFeatures(edition: unknown): readonly AccountFeature[] {
-  return edition === "MAINTENANCE" ? maintenance : edition === "REGULAR" || edition === undefined ? regular : [];
+  if (import.meta.env.MODE !== "regular" && edition === "MAINTENANCE") return maintenance;
+  return edition === "REGULAR" || edition === undefined ? regular : [];
 }

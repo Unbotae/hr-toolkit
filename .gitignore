@@ -1,5 +1,6 @@
 /frontend/node_modules/
 /frontend/dist/
+/frontend/dist-regular/
 /frontend/*.tsbuildinfo
 /frontend/vite.config.js
 /frontend/vite.config.d.ts
@@ -41,3 +42,5 @@
 Thumbs.db
 # Local linked worktrees used for isolated implementation sessions.
 .worktrees/
+/frontend/regularBuild.js
+/frontend/regularBuild.d.ts

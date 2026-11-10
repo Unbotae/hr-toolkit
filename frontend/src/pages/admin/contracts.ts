@@ -1,7 +1,9 @@
-export const ACCOUNT_FEATURES = [
+const READ_FEATURES = [
   { id: "host.read", label: "服务器信息" },
   { id: "metrics.read", label: "使用情况" },
   { id: "logs.read", label: "日志查看" },
+] as const;
+const MAINTENANCE_FEATURES = [
   { id: "logs.cleanup.app", label: "应用日志清理" },
   { id: "logs.cleanup.tomcat", label: "Tomcat 日志清理" },
   { id: "tomcat.control", label: "Tomcat 控制" },
@@ -24,15 +26,18 @@ export const ACCOUNT_FEATURES = [
   { id: "shell.open", label: "命令行终端" },
 ] as const;
 
-export type AccountFeature = typeof ACCOUNT_FEATURES[number]["id"];
+export type AccountFeature = (typeof READ_FEATURES[number] | typeof MAINTENANCE_FEATURES[number])["id"];
+export const ACCOUNT_FEATURES = import.meta.env.MODE === "regular" ? READ_FEATURES : [...READ_FEATURES, ...MAINTENANCE_FEATURES];
 export const ACCOUNT_FEATURE_GROUPS: ReadonlyArray<{ label: string; features: readonly AccountFeature[] }> = [
   { label: "服务器信息", features: ["host.read", "metrics.read"] },
-  { label: "日志", features: ["logs.read", "logs.cleanup.app", "logs.cleanup.tomcat"] },
+  { label: "日志", features: import.meta.env.MODE === "regular" ? ["logs.read"] : ["logs.read", "logs.cleanup.app", "logs.cleanup.tomcat"] },
+  ...(import.meta.env.MODE === "regular" ? [] : [
   { label: "数据库工具", features: ["db.update", "db.terminal", "db.debug", "db.relations"] },
   { label: "数据库备份", features: ["db.backup.mode", "db.backup.schedule", "db.backup.table", "db.restore.table"] },
   { label: "程序包", features: ["package.frontend", "package.war", "package.interface", "package.inject"] },
   { label: "中间件", features: ["tomcat.control", "redis.flushdb", "redis.restart"] },
   { label: "文件与终端", features: ["file.browse", "file.write", "shell.open"] },
+  ] satisfies ReadonlyArray<{ label: string; features: readonly AccountFeature[] }>),
 ];
 export type AccountState = "ACTIVE" | "PENDING_DISABLE" | "DISABLED" | "PENDING_DELETE" | "DELETED";
 export type AccountNode = { id: string; name: string };

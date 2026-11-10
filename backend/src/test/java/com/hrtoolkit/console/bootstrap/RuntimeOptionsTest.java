@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.bootstrap;
 
+import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Paths;
@@ -35,6 +36,29 @@ class RuntimeOptionsTest {
                 .isEqualTo(RuntimeRole.CENTER);
         assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=unknown"}, Paths.get(".")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("role");
+    }
+
+    @Test
+    void regularDistributionDefaultsToLoopbackAndAcceptsExplicitMachineBind() {
+        RuntimeOptions center = RuntimeOptions.parseRegular(new String[0], Paths.get("."));
+        assertThat(center.getEdition()).isEqualTo(RuntimeEdition.REGULAR);
+        assertThat(center.getRole()).isEqualTo(RuntimeRole.CENTER);
+        assertThat(center.getHost()).isEqualTo("127.0.0.1");
+        assertThat(center.getNodeHost()).isEqualTo("127.0.0.1");
+        assertThat(RuntimeOptions.parseRegular(new String[]{"--node-host=0.0.0.0"}, Paths.get(".")).getNodeHost())
+                .isEqualTo("0.0.0.0");
+        assertThat(RuntimeOptions.parse(new String[0], Paths.get(".")).getNodeHost()).isEqualTo("0.0.0.0");
+    }
+
+    @Test
+    void regularDistributionAcceptsNodeRoleAndRejectsOtherEditionsAndLegacy() {
+        RuntimeOptions node = RuntimeOptions.parseRegular(new String[]{"--role=node", "--edition=regular"}, Paths.get("."));
+        assertThat(node.getRole()).isEqualTo(RuntimeRole.NODE);
+        assertThat(node.getEdition()).isEqualTo(RuntimeEdition.REGULAR);
+        assertThatThrownBy(() -> RuntimeOptions.parseRegular(new String[]{"--edition=maintenance"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("only the regular edition");
+        assertThatThrownBy(() -> RuntimeOptions.parseRegular(new String[]{"--role=legacy"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("legacy");
     }
 
     @Test

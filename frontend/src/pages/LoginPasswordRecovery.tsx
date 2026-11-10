@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { CircleAlert, Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { api } from "../api/client";
+import "./login-recovery.css";
 
 export function LoginPasswordRecovery({ initialAccount, onBack }: {
   initialAccount: string;

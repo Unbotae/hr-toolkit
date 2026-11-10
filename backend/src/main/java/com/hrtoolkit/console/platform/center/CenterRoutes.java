@@ -249,12 +249,13 @@ public final class CenterRoutes {
     }
 
     private String allowedMethod(String path) {
-        if (path.equals("/api/admin/accounts") || path.equals("/api/security/unlock")) return "GET, POST";
+        if (path.equals("/api/security/unlock")) return edition == RuntimeEdition.MAINTENANCE ? "GET, POST" : null;
+        if (path.equals("/api/security/lock")) return edition == RuntimeEdition.MAINTENANCE ? "POST" : null;
+        if (path.equals("/api/admin/accounts")) return "GET, POST";
         if (path.equals("/api/bootstrap") || path.equals("/api/admin/nodes") || path.equals("/api/nodes"))
             return "GET";
         if (path.equals("/api/auth/login") || path.equals("/api/auth/logout")
                 || path.equals("/api/account/change-password") || path.equals("/api/account/setup-secondary")
-                || path.equals("/api/security/lock")
                 || admin.isMutation(path) || nodeRoutes.isMutation(path)) return "POST";
         return null;
     }
