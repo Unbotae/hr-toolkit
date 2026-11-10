@@ -4,6 +4,9 @@ import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.AccountState;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.EntryTarget;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.registration.Invitation;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
@@ -64,7 +67,7 @@ class MaintenanceTaskStoreTest {
     @Test void revokedStaleAndUnvalidatedTargetsCannotQueue() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
-            addRevision(db, f.nodeId, 2);
+            assertThat(f.targets.publishEntry(f.nodeId, 1, Collections.emptyList())).isEqualTo(2);
             assertThatThrownBy(() -> f.store.admit(f.login, request(f.nodeId, "primary", 1, "request-a")))
                     .isInstanceOf(IllegalStateException.class).hasMessage("TARGET_UNAVAILABLE");
             assertThatThrownBy(() -> f.store.admit(f.login, request(f.nodeId, "missing", 2, "request-a")))
@@ -108,7 +111,8 @@ class MaintenanceTaskStoreTest {
             MaintenanceTaskStore other = new MaintenanceTaskStore(accounts, repository);
             Invitation secondNode = f.registration.createInvitation("another entry", Duration.ofMinutes(5));
             f.registration.pair(secondNode.getNodeId(), secondNode.getCode());
-            addRevision(db, secondNode.getNodeId(), 1);
+            f.targets.publishEntry(secondNode.getNodeId(), 0, Collections.singletonList(
+                    entry("alias", f.nodeId, 1, "primary")));
             f.accounts.replaceGrants(f.admin, f.login.getAccountId(),
                     new HashSet<>(Arrays.asList(f.nodeId, secondNode.getNodeId())), Collections.singleton("db.relations"));
             AccountService.SessionAuthorization otherLogin = accounts.authenticateForSession("operator", LOGIN);
@@ -169,8 +173,8 @@ class MaintenanceTaskStoreTest {
             nodeId = f.nodeId;
             db.transaction(c -> {
                 try (Statement s = c.createStatement()) {
-                    s.executeUpdate("DELETE FROM schema_migrations WHERE version=3");
-                    s.executeUpdate("UPDATE migration_journal SET migration_state='STARTED' WHERE version=3");
+                    s.executeUpdate("DELETE FROM schema_migrations WHERE version=4");
+                    s.executeUpdate("UPDATE migration_journal SET migration_state='STARTED' WHERE version=4");
                 }
                 return null;
             });
@@ -178,7 +182,7 @@ class MaintenanceTaskStoreTest {
         assertThatThrownBy(() -> MaintenanceDatabase.open(directory)).isInstanceOf(SQLException.class)
                 .hasMessageContaining("explicit recovery required");
         try (ToolkitDatabase db = MaintenanceDatabase.recover(directory)) {
-            assertThat(db.schemaVersion()).isEqualTo(3);
+            assertThat(db.schemaVersion()).isEqualTo(4);
             JdbcAccountRepository repository = new JdbcAccountRepository(db);
             AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
             AccountService.SessionAuthorization login = accounts.authenticateForSession("operator", LOGIN);
@@ -187,6 +191,69 @@ class MaintenanceTaskStoreTest {
                     request(nodeId, "primary", 1, "request-a")).isNewlyQueued()).isTrue();
             assertRecords(db, 1);
         }
+    }
+
+    @Test void entryGrantAllowsOnlyTheConfiguredExecutorTargetAndPersistsBothRevisions() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String executor = pairedNode(f.registration);
+            f.targets.publishExecution(executor, 0, Collections.singletonList(execution("db", "primary-db")));
+            f.targets.publishEntry(executor, 0, Collections.singletonList(entry("db", executor, 1, "db")));
+            f.targets.publishEntry(f.nodeId, 1, Collections.singletonList(entry("business-db", executor, 1, "db")));
+
+            assertThatThrownBy(() -> f.store.admit(f.login, request(executor, "db", 1, "direct")))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> f.store.admit(f.login, request(f.nodeId, "db", 2, "unlisted")))
+                    .hasMessage("TARGET_UNAVAILABLE");
+            String taskId = f.store.admit(f.login, request(f.nodeId, "business-db", 2, "associated")).getTaskId();
+            f.targets.publishEntry(f.nodeId, 2,
+                    Collections.singletonList(entry("business-db", f.nodeId, 1, "primary")));
+            try (Connection c = db.openConnection(); PreparedStatement s = c.prepareStatement(
+                    "SELECT t.node_id,t.settings_revision,b.executor_node_id,b.executor_revision,b.executor_target_id "
+                    + "FROM maintenance_tasks t JOIN maintenance_task_bindings b ON b.task_id=t.task_id "
+                    + "WHERE t.task_id=?")) {
+                s.setString(1, taskId);
+                try (ResultSet r = s.executeQuery()) {
+                    assertThat(r.next()).isTrue();
+                    assertThat(r.getString(1)).isEqualTo(f.nodeId);
+                    assertThat(r.getLong(2)).isEqualTo(2);
+                    assertThat(r.getString(3)).isEqualTo(executor);
+                    assertThat(r.getLong(4)).isEqualTo(1);
+                    assertThat(r.getString(5)).isEqualTo("db");
+                }
+            }
+            assertRecords(db, 1);
+        }
+    }
+
+    @Test void staleOrRevokedExecutorBlocksAdmissionAndPartialPublicationRollsBack() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String executor = pairedNode(f.registration);
+            f.targets.publishExecution(executor, 0, Collections.singletonList(execution("db", "primary-db")));
+            assertThatThrownBy(() -> f.targets.publishEntry(f.nodeId, 1, Arrays.asList(
+                    entry("valid", executor, 1, "db"), entry("invalid", executor, 1, "missing"))))
+                    .hasMessage("TARGET_UNAVAILABLE");
+            assertThat(f.targets.publishEntry(f.nodeId, 1,
+                    Collections.singletonList(entry("db", executor, 1, "db")))).isEqualTo(2);
+            assertThatThrownBy(() -> f.targets.publishExecution(executor, 0, Collections.emptyList()))
+                    .hasMessage("REVISION_CONFLICT");
+
+            f.targets.publishExecution(executor, 1, Collections.singletonList(execution("db", "primary-db")));
+            assertThatThrownBy(() -> f.store.admit(f.login, request(f.nodeId, "db", 2, "old")))
+                    .hasMessage("TARGET_UNAVAILABLE");
+            f.targets.publishEntry(f.nodeId, 2, Collections.singletonList(entry("db", executor, 2, "db")));
+            f.registration.revoke(executor);
+            assertThatThrownBy(() -> f.store.admit(f.login, request(f.nodeId, "db", 3, "revoked")))
+                    .hasMessage("NODE_UNAVAILABLE");
+            assertRecords(db, 0);
+        }
+    }
+
+    private static String pairedNode(NodeRegistrationService registration) throws Exception {
+        Invitation invitation = registration.createInvitation("executor", Duration.ofMinutes(5));
+        registration.pair(invitation.getNodeId(), invitation.getCode());
+        return invitation.getNodeId();
     }
 
     private static String admitAfter(CountDownLatch start, MaintenanceTaskStore store,
@@ -203,7 +270,7 @@ class MaintenanceTaskStoreTest {
     private static void assertRecords(ToolkitDatabase db, int expected) throws Exception {
         try (Connection c = db.openConnection(); Statement s = c.createStatement()) {
             for (String table : new String[] { "tasks", "task_events", "audit_events", "account_active_tasks",
-                    "maintenance_tasks", "maintenance_resource_locks", "maintenance_task_outbox" }) {
+                    "maintenance_tasks", "maintenance_resource_locks", "maintenance_task_bindings", "maintenance_task_outbox" }) {
                 try (ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + table)) {
                     assertThat(r.next()).isTrue();
                     assertThat(r.getInt(1)).as(table).isEqualTo(expected);
@@ -212,27 +279,12 @@ class MaintenanceTaskStoreTest {
         }
     }
 
-    private static void addRevision(ToolkitDatabase db, String node, long revision) throws Exception {
-        db.transaction(c -> {
-            try (PreparedStatement s = c.prepareStatement("INSERT INTO node_settings "
-                    + "(node_id,revision,settings_json,validated_at) VALUES (?,?,'{}',CURRENT_TIMESTAMP)")) {
-                s.setString(1, node);
-                s.setLong(2, revision);
-                s.executeUpdate();
-            }
-            try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_targets "
-                    + "(node_id,settings_revision,target_id,operation_id,resource_id) VALUES (?,?,?,?,?)")) {
-                for (String target : new String[] { "primary", "alias", "other" }) {
-                    s.setString(1, node);
-                    s.setLong(2, revision);
-                    s.setString(3, target);
-                    s.setString(4, "RELATIONS_OVERVIEW");
-                    s.setString(5, target.equals("other") ? "other-db" : "primary-db");
-                    s.executeUpdate();
-                }
-            }
-            return null;
-        });
+    private static ExecutionTarget execution(String target, String resource) {
+        return new ExecutionTarget(target, Operation.RELATIONS_OVERVIEW, resource);
+    }
+
+    private static EntryTarget entry(String target, String executor, long revision, String localTarget) {
+        return new EntryTarget(target, Operation.RELATIONS_OVERVIEW, executor, revision, localTarget);
     }
 
     private static final class Fixture {
@@ -242,13 +294,18 @@ class MaintenanceTaskStoreTest {
         final String admin;
         final AccountService.SessionAuthorization login;
         final MaintenanceTaskStore store;
+        final MaintenanceTargets targets;
 
         Fixture(ToolkitDatabase db) throws Exception {
             registration = new NodeRegistrationService(db);
             Invitation invitation = registration.createInvitation("fixture", Duration.ofMinutes(5));
             nodeId = invitation.getNodeId();
             registration.pair(nodeId, invitation.getCode());
-            addRevision(db, nodeId, 1);
+            targets = new MaintenanceTargets(db);
+            targets.publishExecution(nodeId, 0, Arrays.asList(execution("primary", "primary-db"),
+                    execution("other", "other-db")));
+            targets.publishEntry(nodeId, 0, Arrays.asList(entry("primary", nodeId, 1, "primary"),
+                    entry("alias", nodeId, 1, "primary"), entry("other", nodeId, 1, "other")));
             JdbcAccountRepository repository = new JdbcAccountRepository(db);
             accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
             admin = accounts.initializeAdministrator("administrator", INITIAL).getId();

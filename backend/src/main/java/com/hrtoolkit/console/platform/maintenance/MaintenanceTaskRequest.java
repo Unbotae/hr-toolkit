@@ -43,7 +43,7 @@ public final class MaintenanceTaskRequest {
         }
     }
 
-    private static String identifier(String value) {
+    static String identifier(String value) {
         if (value == null || !IDENTIFIER.matcher(value).matches()) {
             throw new IllegalArgumentException("Invalid maintenance identifier");
         }

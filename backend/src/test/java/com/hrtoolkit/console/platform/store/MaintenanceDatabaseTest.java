@@ -1,0 +1,56 @@
+package com.hrtoolkit.console.platform.store;
+
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class MaintenanceDatabaseTest {
+    @TempDir Path directory;
+
+    @Test void upgradesActualVersionThreeWithoutInventingAnExecutorForLegacyTasks() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory, MaintenanceDatabase.migrations().subList(0, 3))) {
+            assertThat(db.schemaVersion()).isEqualTo(3);
+            db.transaction(c -> {
+                try (Statement s = c.createStatement()) {
+                    s.executeUpdate("INSERT INTO nodes(id,display_name) VALUES ('a','Legacy entry')");
+                    s.executeUpdate("INSERT INTO accounts(id,username) VALUES ('operator-id','operator')");
+                    s.executeUpdate("INSERT INTO node_settings (node_id,revision,settings_json,validated_at) "
+                            + "VALUES ('a',1,'{}',CURRENT_TIMESTAMP)");
+                    s.executeUpdate("INSERT INTO maintenance_targets "
+                            + "(node_id,settings_revision,target_id,operation_id,resource_id) "
+                            + "VALUES ('a',1,'db','RELATIONS_OVERVIEW','db-resource')");
+                    s.executeUpdate("INSERT INTO tasks (id,node_id,account_id,feature_id,task_state) "
+                            + "VALUES ('legacy-task','a','operator-id','db.relations','QUEUED')");
+                    s.executeUpdate("INSERT INTO maintenance_tasks (task_id,account_id,node_id,settings_revision,"
+                            + "target_id,operation_id,resource_id,request_key,request_hash,login_revision) "
+                            + "VALUES ('legacy-task','operator-id','a',1,'db','RELATIONS_OVERVIEW','db-resource',"
+                            + "'legacy-key',X'0000000000000000000000000000000000000000000000000000000000000000',1)");
+                    s.executeUpdate("INSERT INTO account_active_tasks VALUES ('operator-id','legacy-task')");
+                    s.executeUpdate("INSERT INTO maintenance_resource_locks VALUES ('a','db-resource','legacy-task')");
+                    s.executeUpdate("INSERT INTO maintenance_task_outbox(task_id) VALUES ('legacy-task')");
+                }
+                return null;
+            });
+        }
+
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
+             Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            assertThat(db.schemaVersion()).isEqualTo(4);
+            try (ResultSet rows = s.executeQuery("SELECT t.task_state FROM tasks t "
+                    + "JOIN maintenance_task_outbox o ON o.task_id=t.id "
+                    + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
+                    + "JOIN account_active_tasks a ON a.task_id=t.id WHERE t.id='legacy-task'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("QUEUED");
+            }
+            try (ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_task_bindings")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isZero();
+            }
+        }
+    }
+}

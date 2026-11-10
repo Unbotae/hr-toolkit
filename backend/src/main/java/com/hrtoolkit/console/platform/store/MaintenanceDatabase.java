@@ -20,7 +20,7 @@ public final class MaintenanceDatabase {
         return new ToolkitDatabase(directory, migrations(), true);
     }
 
-    private static List<SchemaMigration> migrations() {
+    static List<SchemaMigration> migrations() {
         List<SchemaMigration> migrations = new ArrayList<>(StoreSchema.migrations());
         migrations.add(new SchemaMigration(3, "maintenance task admission", Arrays.asList(
                 "CREATE TABLE IF NOT EXISTS maintenance_targets ("
@@ -45,6 +45,36 @@ public final class MaintenanceDatabase {
                 "CREATE TABLE IF NOT EXISTS maintenance_task_outbox ("
                         + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_tasks(task_id), "
                         + "queued_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
+        ), c -> { }));
+        migrations.add(new SchemaMigration(4, "maintenance execution target catalog", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_execution_revisions ("
+                        + "node_id VARCHAR(128) NOT NULL REFERENCES nodes(id), revision BIGINT NOT NULL CHECK(revision > 0), "
+                        + "PRIMARY KEY (node_id, revision))",
+                "CREATE TABLE IF NOT EXISTS maintenance_execution_targets ("
+                        + "node_id VARCHAR(128) NOT NULL, revision BIGINT NOT NULL, target_id VARCHAR(128) NOT NULL, "
+                        + "operation_id VARCHAR(64) NOT NULL, resource_id VARCHAR(128) NOT NULL, "
+                        + "PRIMARY KEY (node_id, revision, target_id, operation_id), "
+                        + "UNIQUE (node_id, revision, target_id, operation_id, resource_id), "
+                        + "FOREIGN KEY (node_id, revision) REFERENCES maintenance_execution_revisions(node_id, revision))",
+                "CREATE TABLE IF NOT EXISTS maintenance_target_bindings ("
+                        + "node_id VARCHAR(128) NOT NULL, settings_revision BIGINT NOT NULL, target_id VARCHAR(128) NOT NULL, "
+                        + "operation_id VARCHAR(64) NOT NULL, resource_id VARCHAR(128) NOT NULL, "
+                        + "executor_node_id VARCHAR(128) NOT NULL, executor_revision BIGINT NOT NULL, "
+                        + "executor_target_id VARCHAR(128) NOT NULL, "
+                        + "PRIMARY KEY (node_id, settings_revision, target_id, operation_id), "
+                        + "FOREIGN KEY (node_id, settings_revision, target_id, operation_id, resource_id) "
+                        + "REFERENCES maintenance_targets(node_id, settings_revision, target_id, operation_id, resource_id), "
+                        + "FOREIGN KEY (executor_node_id, executor_revision, executor_target_id, operation_id, resource_id) "
+                        + "REFERENCES maintenance_execution_targets(node_id, revision, target_id, operation_id, resource_id))",
+                "CREATE TABLE IF NOT EXISTS maintenance_task_bindings ("
+                        + "task_id VARCHAR(128) PRIMARY KEY, node_id VARCHAR(128) NOT NULL, "
+                        + "resource_id VARCHAR(128) NOT NULL, operation_id VARCHAR(64) NOT NULL, "
+                        + "executor_node_id VARCHAR(128) NOT NULL, executor_revision BIGINT NOT NULL, "
+                        + "executor_target_id VARCHAR(128) NOT NULL, "
+                        + "FOREIGN KEY (task_id, node_id, resource_id) "
+                        + "REFERENCES maintenance_tasks(task_id, node_id, resource_id), "
+                        + "FOREIGN KEY (executor_node_id, executor_revision, executor_target_id, operation_id, resource_id) "
+                        + "REFERENCES maintenance_execution_targets(node_id, revision, target_id, operation_id, resource_id))"
         ), c -> { }));
         return migrations;
     }

@@ -1,0 +1,218 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.identifier;
+
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * Publishes complete target inventories for the trusted internal provisioner.
+ * The provisioner validates execution targets locally and assigns one canonical opaque ID to each
+ * actual resource across all nodes and operations.
+ */
+public final class MaintenanceTargets {
+    private static final int MAX_TARGETS = 256;
+
+    private final ToolkitDatabase database;
+
+    public MaintenanceTargets(ToolkitDatabase database) {
+        this.database = Objects.requireNonNull(database, "database");
+    }
+
+    public long publishExecution(String nodeId, long expectedRevision, List<ExecutionTarget> targets)
+            throws SQLException {
+        identifier(nodeId);
+        requireExpectedRevision(expectedRevision);
+        List<ExecutionTarget> inventory = copyInventory(targets);
+        Set<String> keys = new HashSet<>();
+        for (ExecutionTarget target : inventory) {
+            requireUnique(keys, target.targetId, target.operation);
+        }
+        return database.transaction(c -> {
+            requirePaired(c, nodeId);
+            long revision = nextRevision(c, "SELECT COALESCE(MAX(revision), 0) "
+                    + "FROM maintenance_execution_revisions WHERE node_id=?", nodeId, expectedRevision);
+            try (PreparedStatement s = c.prepareStatement(
+                    "INSERT INTO maintenance_execution_revisions (node_id,revision) VALUES (?,?)")) {
+                s.setString(1, nodeId);
+                s.setLong(2, revision);
+                s.executeUpdate();
+            }
+            try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_execution_targets "
+                    + "(node_id,revision,target_id,operation_id,resource_id) VALUES (?,?,?,?,?)")) {
+                for (ExecutionTarget target : inventory) {
+                    bindTarget(s, nodeId, revision, target.targetId, target.operation, target.resourceId);
+                    s.addBatch();
+                }
+                s.executeBatch();
+            }
+            return revision;
+        });
+    }
+
+    public long publishEntry(String entryNodeId, long expectedRevision, List<EntryTarget> targets)
+            throws SQLException {
+        identifier(entryNodeId);
+        requireExpectedRevision(expectedRevision);
+        List<EntryTarget> inventory = copyInventory(targets);
+        Set<String> keys = new HashSet<>();
+        Set<String> nodes = new TreeSet<>();
+        nodes.add(entryNodeId);
+        for (EntryTarget target : inventory) {
+            requireUnique(keys, target.targetId, target.operation);
+            nodes.add(target.executorNodeId);
+        }
+        return database.transaction(c -> {
+            // Admission acquires the same enrollment rows in the same order.
+            for (String nodeId : nodes) requirePaired(c, nodeId);
+            long revision = nextRevision(c, "SELECT COALESCE(MAX(revision), 0) "
+                    + "FROM node_settings WHERE node_id=?", entryNodeId, expectedRevision);
+            try (PreparedStatement s = c.prepareStatement("INSERT INTO node_settings "
+                    + "(node_id,revision,settings_json,validated_at) VALUES (?,?,'{}',CURRENT_TIMESTAMP)")) {
+                s.setString(1, entryNodeId);
+                s.setLong(2, revision);
+                s.executeUpdate();
+            }
+            writeEntryTargets(c, entryNodeId, revision, inventory);
+            return revision;
+        });
+    }
+
+    private static void writeEntryTargets(Connection c, String nodeId, long revision, List<EntryTarget> inventory)
+            throws SQLException {
+        try (PreparedStatement findTarget = c.prepareStatement("SELECT resource_id FROM maintenance_execution_targets "
+                     + "WHERE node_id=? AND revision=? AND target_id=? AND operation_id=? "
+                     + "AND revision=(SELECT MAX(revision) FROM maintenance_execution_revisions WHERE node_id=?)");
+             PreparedStatement insertTarget = c.prepareStatement("INSERT INTO maintenance_targets "
+                     + "(node_id,settings_revision,target_id,operation_id,resource_id) VALUES (?,?,?,?,?)");
+             PreparedStatement insertBinding = c.prepareStatement("INSERT INTO maintenance_target_bindings "
+                     + "(node_id,settings_revision,target_id,operation_id,resource_id,executor_node_id,"
+                     + "executor_revision,executor_target_id) VALUES (?,?,?,?,?,?,?,?)")) {
+            for (EntryTarget target : inventory) {
+                String resourceId = currentExecutionResource(findTarget, target);
+                bindTarget(insertTarget, nodeId, revision, target.targetId, target.operation, resourceId);
+                insertTarget.addBatch();
+                bindTarget(insertBinding, nodeId, revision, target.targetId, target.operation, resourceId);
+                insertBinding.setString(6, target.executorNodeId);
+                insertBinding.setLong(7, target.executorRevision);
+                insertBinding.setString(8, target.executorTargetId);
+                insertBinding.addBatch();
+            }
+            insertTarget.executeBatch();
+            insertBinding.executeBatch();
+        }
+    }
+
+    private static String currentExecutionResource(PreparedStatement s, EntryTarget target) throws SQLException {
+        s.setString(1, target.executorNodeId);
+        s.setLong(2, target.executorRevision);
+        s.setString(3, target.executorTargetId);
+        s.setString(4, target.operation.name());
+        s.setString(5, target.executorNodeId);
+        try (ResultSet r = s.executeQuery()) {
+            if (!r.next()) throw new IllegalStateException("TARGET_UNAVAILABLE");
+            return r.getString(1);
+        }
+    }
+
+    private static void bindTarget(PreparedStatement s, String nodeId, long revision, String targetId,
+                                   Operation operation, String resourceId) throws SQLException {
+        s.setString(1, nodeId);
+        s.setLong(2, revision);
+        s.setString(3, targetId);
+        s.setString(4, operation.name());
+        s.setString(5, resourceId);
+    }
+
+    static void requirePaired(Connection c, String nodeId) throws SQLException {
+        // Keep the enrollment row locked through commit, serializing with revocation.
+        try (PreparedStatement s = c.prepareStatement(
+                "SELECT enrollment_state FROM node_enrollments WHERE node_id=? FOR UPDATE")) {
+            s.setString(1, nodeId);
+            try (ResultSet r = s.executeQuery()) {
+                if (!r.next() || !"PAIRED".equals(r.getString(1))) throw new IllegalStateException("NODE_UNAVAILABLE");
+            }
+        }
+    }
+
+    private static long nextRevision(Connection c, String sql, String nodeId, long expectedRevision)
+            throws SQLException {
+        try (PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1, nodeId);
+            try (ResultSet r = s.executeQuery()) {
+                r.next();
+                long revision = r.getLong(1);
+                if (revision != expectedRevision || revision == Long.MAX_VALUE) {
+                    throw new IllegalStateException("REVISION_CONFLICT");
+                }
+                return revision + 1;
+            }
+        }
+    }
+
+    private static void requireExpectedRevision(long expectedRevision) {
+        if (expectedRevision < 0) throw new IllegalArgumentException("Invalid expected revision");
+    }
+
+    private static <T> List<T> copyInventory(List<T> targets) {
+        if (targets == null || targets.size() > MAX_TARGETS) {
+            throw new IllegalArgumentException("Invalid maintenance target inventory");
+        }
+        List<T> inventory = new ArrayList<>(targets);
+        if (inventory.size() > MAX_TARGETS || inventory.contains(null)) {
+            throw new IllegalArgumentException("Invalid maintenance target inventory");
+        }
+        return inventory;
+    }
+
+    private static void requireUnique(Set<String> keys, String targetId, Operation operation) {
+        if (!keys.add(targetId + ":" + operation.name())) {
+            throw new IllegalArgumentException("Duplicate maintenance target");
+        }
+    }
+
+    private static Operation requireOperation(Operation operation) {
+        if (operation == null) throw new IllegalArgumentException("Missing maintenance operation");
+        return operation;
+    }
+
+    public static final class ExecutionTarget {
+        private final String targetId;
+        private final Operation operation;
+        private final String resourceId;
+
+        public ExecutionTarget(String targetId, Operation operation, String resourceId) {
+            this.targetId = identifier(targetId);
+            this.operation = requireOperation(operation);
+            this.resourceId = identifier(resourceId);
+        }
+    }
+
+    public static final class EntryTarget {
+        private final String targetId;
+        private final Operation operation;
+        private final String executorNodeId;
+        private final long executorRevision;
+        private final String executorTargetId;
+
+        public EntryTarget(String targetId, Operation operation, String executorNodeId, long executorRevision,
+                           String executorTargetId) {
+            this.targetId = identifier(targetId);
+            this.operation = requireOperation(operation);
+            this.executorNodeId = identifier(executorNodeId);
+            if (executorRevision < 1) throw new IllegalArgumentException("Invalid executor revision");
+            this.executorRevision = executorRevision;
+            this.executorTargetId = identifier(executorTargetId);
+        }
+    }
+}

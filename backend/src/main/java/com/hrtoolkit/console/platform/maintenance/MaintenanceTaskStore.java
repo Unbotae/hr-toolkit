@@ -37,11 +37,11 @@ public final class MaintenanceTaskStore {
     private static Admission admit(Connection c, SessionAuthorization login, MaintenanceTaskRequest request,
                                    byte[] digest, Consumer<String> register) throws SQLException {
         String accountId = login.getAccountId();
-        requirePaired(c, request.nodeId);
         String existing = findRetry(c, accountId, request, digest);
         if (existing != null) return new Admission(existing, false);
 
-        String resourceId = currentTarget(c, request);
+        TargetBinding binding = currentTarget(c, request);
+        String resourceId = binding.resourceId;
         requireAvailable(c, resourceId);
         String taskId = UUID.randomUUID().toString();
         register.accept(taskId);
@@ -75,23 +75,24 @@ public final class MaintenanceTaskStore {
             s.setString(3, taskId);
             s.executeUpdate();
         }
-        recordAdmission(c, accountId, request, taskId);
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_task_bindings "
+                + "(task_id,node_id,resource_id,operation_id,executor_node_id,executor_revision,executor_target_id) "
+                + "VALUES (?,?,?,?,?,?,?)")) {
+            s.setString(1, taskId);
+            s.setString(2, request.nodeId);
+            s.setString(3, resourceId);
+            s.setString(4, request.operation.name());
+            s.setString(5, binding.executorNodeId);
+            s.setLong(6, binding.executorRevision);
+            s.setString(7, binding.executorTargetId);
+            s.executeUpdate();
+        }
+        recordAdmission(c, accountId, request, binding, taskId);
         try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_task_outbox(task_id) VALUES (?)")) {
             s.setString(1, taskId);
             s.executeUpdate();
         }
         return new Admission(taskId, true);
-    }
-
-    private static void requirePaired(Connection c, String nodeId) throws SQLException {
-        // Same row lock as enrollment revocation. Hold it through admission commit.
-        try (PreparedStatement s = c.prepareStatement(
-                "SELECT enrollment_state FROM node_enrollments WHERE node_id=? FOR UPDATE")) {
-            s.setString(1, nodeId);
-            try (ResultSet r = s.executeQuery()) {
-                if (!r.next() || !"PAIRED".equals(r.getString(1))) throw new IllegalStateException("NODE_UNAVAILABLE");
-            }
-        }
     }
 
     private static String findRetry(Connection c, String accountId, MaintenanceTaskRequest request,
@@ -103,25 +104,71 @@ public final class MaintenanceTaskStore {
             s.setString(3, request.requestKey);
             try (ResultSet r = s.executeQuery()) {
                 if (!r.next()) return null;
+                MaintenanceTargets.requirePaired(c, request.nodeId);
                 if (!MessageDigest.isEqual(digest, r.getBytes(2))) throw new IllegalStateException("IDEMPOTENCY_CONFLICT");
                 return r.getString(1);
             }
         }
     }
 
-    private static String currentTarget(Connection c, MaintenanceTaskRequest request) throws SQLException {
-        try (PreparedStatement s = c.prepareStatement("SELECT resource_id FROM maintenance_targets "
-                + "WHERE node_id=? AND settings_revision=? AND target_id=? AND operation_id=? "
-                + "AND settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=?)")) {
+    private static TargetBinding currentTarget(Connection c, MaintenanceTaskRequest request) throws SQLException {
+        TargetBinding binding = findBinding(c, request);
+        // Published bindings are append-only. Discover the executor first, then lock both
+        // enrollment rows in the same order as publication before checking current revisions.
+        if (binding == null) {
+            MaintenanceTargets.requirePaired(c, request.nodeId);
+            throw new IllegalStateException("TARGET_UNAVAILABLE");
+        }
+        if (request.nodeId.compareTo(binding.executorNodeId) <= 0) {
+            MaintenanceTargets.requirePaired(c, request.nodeId);
+            if (!request.nodeId.equals(binding.executorNodeId)) {
+                MaintenanceTargets.requirePaired(c, binding.executorNodeId);
+            }
+        } else {
+            MaintenanceTargets.requirePaired(c, binding.executorNodeId);
+            MaintenanceTargets.requirePaired(c, request.nodeId);
+        }
+        try (PreparedStatement s = c.prepareStatement("SELECT "
+                + "(SELECT MAX(revision) FROM node_settings WHERE node_id=?),"
+                + "(SELECT MAX(revision) FROM maintenance_execution_revisions WHERE node_id=?)")) {
+            s.setString(1, request.nodeId);
+            s.setString(2, binding.executorNodeId);
+            try (ResultSet r = s.executeQuery()) {
+                if (!r.next() || r.getLong(1) != request.settingsRevision
+                        || r.getLong(2) != binding.executorRevision) {
+                    throw new IllegalStateException("TARGET_UNAVAILABLE");
+                }
+            }
+        }
+        return binding;
+    }
+
+    private static TargetBinding findBinding(Connection c, MaintenanceTaskRequest request) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement(
+                "SELECT resource_id,executor_node_id,executor_revision,executor_target_id "
+                + "FROM maintenance_target_bindings WHERE node_id=? AND settings_revision=? "
+                + "AND target_id=? AND operation_id=?")) {
             s.setString(1, request.nodeId);
             s.setLong(2, request.settingsRevision);
             s.setString(3, request.targetId);
             s.setString(4, request.operation.name());
-            s.setString(5, request.nodeId);
             try (ResultSet r = s.executeQuery()) {
-                if (!r.next()) throw new IllegalStateException("TARGET_UNAVAILABLE");
-                return r.getString(1);
+                return r.next() ? new TargetBinding(r.getString(1), r.getString(2), r.getLong(3), r.getString(4)) : null;
             }
+        }
+    }
+
+    private static final class TargetBinding {
+        final String resourceId;
+        final String executorNodeId;
+        final long executorRevision;
+        final String executorTargetId;
+
+        TargetBinding(String resourceId, String executorNodeId, long executorRevision, String executorTargetId) {
+            this.resourceId = resourceId;
+            this.executorNodeId = executorNodeId;
+            this.executorRevision = executorRevision;
+            this.executorTargetId = executorTargetId;
         }
     }
 
@@ -136,12 +183,15 @@ public final class MaintenanceTaskStore {
     }
 
     private static void recordAdmission(Connection c, String accountId, MaintenanceTaskRequest request,
-                                        String taskId) throws SQLException {
+                                        TargetBinding binding, String taskId) throws SQLException {
         String details = JsonNodeFactory.instance.objectNode()
                 .put("taskId", taskId)
                 .put("operation", request.operation.name())
                 .put("targetId", request.targetId)
                 .put("settingsRevision", request.settingsRevision)
+                .put("executorNodeId", binding.executorNodeId)
+                .put("executorRevision", binding.executorRevision)
+                .put("executorTargetId", binding.executorTargetId)
                 .toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,1,'QUEUED',?)")) {
