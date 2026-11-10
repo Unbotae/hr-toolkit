@@ -7,6 +7,7 @@ import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.registration.NodeInventoryEntry;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.transport.NodeProbeBroker;
+import com.hrtoolkit.console.platform.transport.NodeReadOperation;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.Objects;
@@ -45,23 +46,38 @@ public final class CenterHostProbes {
 
     /** Browser callers must supply an issuer-bound login snapshot, never a request actor ID. */
     public CompletableFuture<JsonNode> request(AccountService.SessionAuthorization authorization, String nodeId) {
-        requireAuthorized(authorization, nodeId);
+        return request(authorization, nodeId, NodeReadOperation.HOST_ENVIRONMENT, JSON.createObjectNode());
+    }
+
+    public CompletableFuture<JsonNode> request(AccountService.SessionAuthorization authorization, String nodeId,
+                                               NodeReadOperation operation, JsonNode arguments) {
+        JsonNode args = operation.arguments(arguments);
+        requireAuthorized(authorization, nodeId, operation);
         requireOnline(nodeId);
-        return broker.request(nodeId).getResult().thenApply(result -> {
-            requireAuthorized(authorization, nodeId);
+        return broker.request(nodeId, operation, args).getResult().thenApply(result -> {
+            requireAuthorized(authorization, nodeId, operation);
             requireOnline(nodeId);
-            return publicSample(nodeId, result);
+            return operation == NodeReadOperation.HOST_ENVIRONMENT ? publicSample(nodeId, result)
+                    : NodeReadProjection.project(nodeId, operation, args, result);
         });
     }
 
     private void requireAuthorized(AccountService.SessionAuthorization authorization, String nodeId) {
-        if (!accounts.canPerformBusiness(authorization, nodeId, "host.read"))
+        requireAuthorized(authorization, nodeId, NodeReadOperation.HOST_ENVIRONMENT);
+    }
+
+    private void requireAuthorized(AccountService.SessionAuthorization authorization, String nodeId, NodeReadOperation operation) {
+        if (!accounts.canPerformBusiness(authorization, nodeId, operation.feature()))
             throw new SecurityException("Server metadata read denied");
     }
 
     /** Rechecked by the browser response worker after asynchronous collection has completed. */
     void requireCurrent(AccountService.SessionAuthorization authorization, String nodeId) {
-        requireAuthorized(authorization, nodeId);
+        requireCurrent(authorization, nodeId, NodeReadOperation.HOST_ENVIRONMENT);
+    }
+
+    void requireCurrent(AccountService.SessionAuthorization authorization, String nodeId, NodeReadOperation operation) {
+        requireAuthorized(authorization, nodeId, operation);
         requireOnline(nodeId);
     }
 

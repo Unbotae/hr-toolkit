@@ -24,6 +24,7 @@
 - [ ] S2b 节点侧运行模式强制与独立构建：节点本地权限/作用域不能由中心扩大，常规交付物不含维护服务/旧LEGACY入口及三项通用功能依赖；这部分未由S2a测试证明，须随S3/S4及发布构建落实。
 - [ ] S3 主控与节点状态/日志真实协议及UI：从两个真实节点读取，配置日志范围并验证越界拒绝；不能隐式读中心本机。
   - [x] S3a 节点侧四种只读操作、不可由中心扩大本机日志scope、最小出站元数据；真实111 Linux普通用户、双NodeRuntime TLS和安全文件读取通过。中心HTTP/UI、历史分页和搜索未完成。
+  - [x] S3b1 主控metrics/logs固定只读HTTP、独立feature/交付复核、公开schema和前端API/DTO；105项前端定向/类型检查、35项HTTP/schema回归及Windows/111普通用户真实center+双节点子进程完整链路通过。页面接入、指标完整历史/磁盘/日志统计、历史日志分页/搜索仍待完成。
 - [ ] S4 持久作用域任务协议：绑定版本、精确目标、授权快照、资源互斥、幂等准入、结果/outbox、文件对象及取消确认。以实际两节点进程验证失联/撤销/重放。
 - [ ] S5 六项维护适配器与现有UI接入：先迁只读SQL调试/关系，再程序包和中间件，数据库升级/备份管理；不得复活通用终端/文件功能。
 - [ ] S6 独立备份执行器：原生调度/固定任务配置、本机凭据、状态/日志/文件管理与互斥；维护包关闭后继续实测执行。
@@ -59,3 +60,9 @@ Files: 新增`platform/security/RuntimeEdition.java`、`RuntimeEditionTest.java`
 Files: platform/transport/{NodeReadOperation,NodeReadOperations,NodeReadService,ScopedLogReader,NodeProbeBroker,NodeProbeWorker,MachineControlServer}.java，bootstrap/{NodeRuntime,RuntimeOptions,HrToolkitApplication}.java及对应测试。
 
 先验证公开元数据、非法操作/参数、节点不可扩大日志范围、来源ID替换/轮转、片段上限、跨节点领取/结果重放的失败用例，再实现。Windows验证协议及未知指标；安全日志目录的真实读/越界/符号链接与目录替换另在授权111独立实验目录、非root进程验证。中心HTTP/UI和历史搜索/下载仍列为S3后续，不能以此批代替。
+
+## S3b：主控授权接口与页面数据源
+
+先接GET /api/nodes/{id}/metrics/current、/logs/sources及/logs/{sourceId}/chunk?offset=&limit=到已验证读取队列；默认末尾4096字节，拒绝未知/重复查询参数、GET body及目标覆盖。每项以各自metrics.read/logs.read登录快照及当前账号/节点范围授权，实际交付前再查会话/节点；不额外强加host.read依赖。中心按公开schema投影并校验指标范围、来源归属、片段ID/字节偏移/大小，忽略未知字段，不透传节点原始异常。
+
+Files: CenterHostProbes.java（兼容既有host API、扩展typed reads）、CenterReadTarget.java、NodeReadProjection.java、CenterRoutes.java及CenterNodeRoutesHttpTest/投影测试。先通过新HTTP拒绝/查询用例观察404等预期失败，再接入实现，验证在途注销/禁用/节点撤销、登录快照、错误结果及scope隔离。前端随后按既有ServerStatusPage/LogsPage组件注入节点数据源，保持服务器选择器、范围/加载/错误/空状态与统一视觉；不因本批只有current而删掉最终指标历史、磁盘、历史日志搜索等要求。页面完成后真实双节点及三尺寸浏览器取证。

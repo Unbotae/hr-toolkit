@@ -45,9 +45,14 @@ class CenterNodeRuntimeHttpTest {
                 assertThat(download.disposition).isEqualTo("attachment; filename=\"node-enrollment.json\"");
                 assertThat(download.cacheControl).isEqualTo("no-store");
                 Path config = root.resolve("node-" + i + ".json"); Files.write(config, download.body);
+                Path logs = Files.createDirectory(root.resolve("logs-" + i));
+                Files.write(logs.resolve("运行.log"), ("NODE_"+i+" 112233 人员\n").getBytes(StandardCharsets.UTF_8));
+                Path scope = root.resolve("scope-" + i + ".json");
+                ObjectNode readPolicy = JSON.createObjectNode(); readPolicy.putObject("logRoots").put("application", logs.toString());
+                Files.write(scope, JSON.writeValueAsBytes(readPolicy));
                 Path log = root.resolve("node-" + i + ".log");
                 Process child = new ProcessBuilder(javaExecutable(), "-Duser.name=R3A_NODE_" + i,
-                        "-cp", System.getProperty("java.class.path"), NodeRuntimeChild.class.getName(), config.toString())
+                        "-cp", System.getProperty("java.class.path"), NodeRuntimeChild.class.getName(), config.toString(), scope.toString())
                         .redirectErrorStream(true).redirectOutput(log.toFile()).start();
                 children.add(child);
             }
@@ -78,12 +83,13 @@ class CenterNodeRuntimeHttpTest {
             assertThatThrownBy(() -> com.hrtoolkit.console.bootstrap.NodeRuntime.start(badPin)).isInstanceOf(IOException.class);
             Reply created = call(origin, "POST", "/api/admin/accounts", JSON.createObjectNode().put("username", "reader")
                     .put("initialPassword", "fixture-initial").set("nodeIds", JSON.valueToTree(ids)), manager,
-                    "host.read");
+                    "host.read", "metrics.read", "logs.read");
             assertThat(created.status).isEqualTo(201);
             Reply reader = readyOperator(origin, "reader");
             JsonNode inventory = call(origin, "GET", "/api/nodes", null, reader).json;
             assertThat(inventory.size()).isEqualTo(2);
             assertThat(inventory.toString()).doesNotContain("fingerprint", "code", "credential", "initialized");
+            List<String> logSourceIds = new ArrayList<>();
             for (int i = 0; i < 2; i++) {
                 Reply sample = call(origin, "GET", "/api/nodes/" + ids.get(i) + "/host-environment", null, reader);
                 assertThat(sample.status).isEqualTo(200);
@@ -91,7 +97,28 @@ class CenterNodeRuntimeHttpTest {
                 assertThat(sample.json.path("system").path("currentUser").asText()).isEqualTo("R3A_NODE_" + i);
                 assertThat(sample.json.toString()).doesNotContain("inputArguments", "credential", "commands");
                 assertThat(call(origin, "GET", "/api/nodes/" + ids.get(i) + "/host-environment", null, manager).status).isEqualTo(403);
+                Reply metrics = call(origin, "GET", "/api/nodes/" + ids.get(i) + "/metrics/current", null, reader);
+                assertThat(metrics.status).isEqualTo(200);
+                assertThat(metrics.json.path("nodeId").asText()).isEqualTo(ids.get(i));
+                assertThat(metrics.json.path("timestamp").asLong()).isPositive();
+                Reply catalog = call(origin, "GET", "/api/nodes/" + ids.get(i) + "/logs/sources", null, reader);
+                assertThat(catalog.status).isEqualTo(200);
+                assertThat(catalog.json.path("nodeId").asText()).isEqualTo(ids.get(i));
+                if (System.getProperty("os.name").equals("Linux")) {
+                    assertThat(catalog.json.path("sources").size()).isEqualTo(1);
+                    String source = catalog.json.path("sources").get(0).path("id").asText(); logSourceIds.add(source);
+                    Reply chunk = call(origin, "GET", "/api/nodes/" + ids.get(i) + "/logs/"+source+"/chunk", null, reader);
+                    assertThat(chunk.status).isEqualTo(200);
+                    assertThat(new String(Base64.getDecoder().decode(chunk.json.path("dataBase64").asText()), StandardCharsets.UTF_8))
+                            .isEqualTo("NODE_"+i+" 112233 人员\n");
+                    assertThat(chunk.json.toString()).doesNotContain(root.toString());
+                } else {
+                    assertThat(catalog.json.path("sources").size()).isZero();
+                    assertThat(catalog.json.path("roots").get(0).path("available").asBoolean()).isFalse();
+                }
             }
+            if (logSourceIds.size() == 2)
+                assertThat(call(origin, "GET", "/api/nodes/"+ids.get(1)+"/logs/"+logSourceIds.get(0)+"/chunk", null, reader).status).isEqualTo(503);
             Reply revoked = call(origin, "POST", "/api/admin/nodes/" + ids.get(0) + "/revoke", JSON.createObjectNode(), manager);
             assertThat(revoked.status).isEqualTo(204);
             assertThat(call(origin, "POST", "/api/admin/nodes/" + ids.get(0) + "/revoke", JSON.createObjectNode(), manager).status).isEqualTo(204);

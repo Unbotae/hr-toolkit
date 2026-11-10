@@ -60,6 +60,71 @@ class CenterNodeRoutesHttpTest {
         if (database != null) database.close();
     }
 
+    @Test void typedReadsRequireTheirOwnFeatureAndRejectManagerOrOtherNode() throws Exception {
+        for (String suffix : new String[]{"/metrics/current", "/logs/sources"}) {
+            assertThat(call(origin, "GET", "/api/nodes/"+node+suffix, null, reader).status).isEqualTo(403);
+            assertThat(call(origin, "GET", "/api/nodes/"+node+suffix, null, manager).status).isEqualTo(403);
+        }
+        ready("metricreader", Collections.singleton(node), Collections.singleton("metrics.read"));
+        Reply metrics = login(origin, "metricreader", PASSWORD);
+        assertThat(call(origin, "GET", "/api/nodes/"+other+"/metrics/current", null, metrics).status).isEqualTo(403);
+        assertThat(broker.poll(node)).isEmpty(); assertThat(broker.poll(other)).isEmpty();
+    }
+
+    @Test void typedReadQueryCannotOverrideTargetOrSupplyDuplicateOrUnboundedInputs() throws Exception {
+        ready("logreader", Collections.singleton(node), Collections.singleton("logs.read"));
+        Reply logs = login(origin, "logreader", PASSWORD);
+        String source = "11111111-1111-4111-8111-111111111111";
+        for (String suffix : new String[]{"/logs/sources?path=/etc", "/logs/"+source+"/chunk?offset=0&offset=1",
+                "/logs/"+source+"/chunk?limit=4097", "/logs/"+source+"/chunk?offset=-2",
+                "/logs/"+source+"/chunk?offset=0.5", "/logs/"+source+"/chunk?nodeId="+other}) {
+            Reply reply = call(origin, "GET", "/api/nodes/"+node+suffix, null, logs);
+            assertThat(reply.status).as(suffix).isEqualTo(400);
+        }
+        assertThat(broker.poll(node)).isEmpty();
+    }
+
+    @Test void metricsOnlyReaderReceivesTypedProjectedSampleWithoutHostGrant() throws Exception {
+        ready("metricreader", Collections.singleton(node), Collections.singleton("metrics.read"));
+        Reply metrics = login(origin, "metricreader", PASSWORD);
+        CompletableFuture<Reply> future = typedRead(metrics, "/api/nodes/"+node+"/metrics/current");
+        NodeProbeBroker.Request request = awaitClaim(node);
+        assertThat(request.getOperation()).isEqualTo("metrics.current");
+        broker.complete(node, request.getId(), JSON.createObjectNode().put("timestamp", 1000).put("cpuPercent", 25)
+                .put("memoryPercent", 50).put("memoryUsedBytes", 100).put("memoryTotalBytes", 200)
+                .put("cpuError", "PRIVATE_EXCEPTION").putNull("memoryError").put("credential", "PRIVATE_TOKEN"));
+        Reply reply = future.get(5, TimeUnit.SECONDS);
+        assertThat(reply.status).isEqualTo(200); assertThat(reply.json.path("nodeId").asText()).isEqualTo(node);
+        assertThat(reply.json.path("cpuPercent").asInt()).isEqualTo(25);
+        assertThat(reply.json.toString()).doesNotContain("PRIVATE");
+    }
+
+    @Test void logFragmentBindsSourceAndOffsetsAndRechecksSessionBeforeDelivery() throws Exception {
+        String actor = ready("logreader", Collections.singleton(node), Collections.singleton("logs.read"));
+        Reply logs = login(origin, "logreader", PASSWORD);
+        String source = "11111111-1111-4111-8111-111111111111";
+        String route = "/api/nodes/"+node+"/logs/"+source+"/chunk?offset=0&limit=4";
+        CompletableFuture<Reply> future = typedRead(logs, route);
+        NodeProbeBroker.Request request = awaitClaim(node);
+        assertThat(request.getOperation()).isEqualTo("logs.chunk");
+        assertThat(request.getArguments().path("sourceId").asText()).isEqualTo(source);
+        ObjectNode chunk = JSON.createObjectNode().put("sourceId", source).put("startOffset", 0).put("nextOffset", 4)
+                .put("size", 4).put("eof", true).put("truncated", false).put("dataBase64", "YWJjZA==");
+        broker.complete(node, request.getId(), chunk);
+        Reply result = future.get(5, TimeUnit.SECONDS); assertThat(result.status).isEqualTo(200);
+        assertThat(result.json.path("dataBase64").asText()).isEqualTo("YWJjZA==");
+        CompletableFuture<Reply> late = typedRead(logs, route); request = awaitClaim(node);
+        accounts.disable(admin, actor); broker.complete(node, request.getId(), chunk);
+        assertThat(late.get(5, TimeUnit.SECONDS).status).isEqualTo(401);
+    }
+
+    CompletableFuture<Reply> typedRead(Reply session, String path) {
+        return CompletableFuture.supplyAsync(() -> {
+            try { return call(origin, "GET", path, null, session); }
+            catch (Exception failure) { throw new CompletionException(failure); }
+        }, clients);
+    }
+
     @Test void trustedSnapshotRetainsFeatureButCurrentNodeScopeAndOperatorRoleApply() throws Exception {
         accounts.replaceGrants(admin, operator, Collections.singleton(node), Collections.emptySet());
         CompletableFuture<Reply> result = sample(reader, node);

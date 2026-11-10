@@ -92,7 +92,7 @@ public final class CenterRoutes {
         this.operationalNodes = management != null && registration != null;
     }
 
-    /** Only host sampling is asynchronous. Validation completes while the request is still retained. */
+    /** Remote reads are asynchronous. Input validation completes while the request is still retained. */
     CompletableFuture<FullHttpResponse> handleAsync(FullHttpRequest request, java.util.concurrent.Executor completion) {
         String path;
         try { path = safePath(request.uri()); }
@@ -101,32 +101,33 @@ public final class CenterRoutes {
             if (!path.startsWith(basePath + "/")) return CompletableFuture.completedFuture(handle(request));
             path = path.substring(basePath.length());
         }
-        if (!path.matches("/api/nodes/[A-Za-z0-9_-]{1,128}/host-environment"))
+        if (!CenterReadTarget.matches(path))
             return CompletableFuture.completedFuture(handle(request));
         try {
             checkOrigin(request);
             if (!HttpMethod.GET.equals(request.method())) return CompletableFuture.completedFuture(methodNotAllowed("GET"));
-            if (new URI(request.uri()).getRawQuery() != null || request.content().isReadable())
+            if (request.content().isReadable())
                 throw failure(400, "INVALID_PROBE_INPUT", "服务器信息读取不接受目标覆盖参数");
+            CenterReadTarget target = CenterReadTarget.parse(path, request.uri());
+            if (!edition.allows(target.operation.feature())) throw new SecurityException("Read unavailable in this edition");
             CenterSessionService.Session session = session(request);
             requireSession(session);
             if (hostProbes == null) throw failure(503, "NODE_SERVICE_UNAVAILABLE", "节点采集服务暂不可用");
-            String nodeId = path.split("/")[3];
-            return probeResponse(session, nodeId, completion);
+            return probeResponse(session, target, completion);
         } catch (Exception failure) { return CompletableFuture.completedFuture(probeFailure(failure)); }
     }
 
-    private CompletableFuture<FullHttpResponse> probeResponse(CenterSessionService.Session session, String nodeId,
+    private CompletableFuture<FullHttpResponse> probeResponse(CenterSessionService.Session session, CenterReadTarget target,
                                                               java.util.concurrent.Executor completion) {
         if (!pendingProbeResponses.tryAcquire())
             throw failure(503, "NODE_PROBE_BUSY", "节点采集请求较多，请稍后重试");
         try {
-            return hostProbes.request(session.getAuthorization(), nodeId).handleAsync((result, failure) -> {
+            return hostProbes.request(session.getAuthorization(), target.nodeId, target.operation, target.arguments).handleAsync((result, failure) -> {
                 try {
                     // Revalidate cookie/idle/logout as well as domain policy at actual delivery time.
                     if (!sessions.find(session.getToken()).filter(current -> current == session).isPresent())
                         return expiredSession(session);
-                    hostProbes.requireCurrent(session.getAuthorization(), nodeId);
+                    hostProbes.requireCurrent(session.getAuthorization(), target.nodeId, target.operation);
                     if (failure != null) return probeFailure(failure);
                     return json(200, result);
                 } catch (RuntimeException denied) { return probeFailure(denied); }
@@ -139,7 +140,7 @@ public final class CenterRoutes {
         if (failure instanceof ApiFailure) {
             ApiFailure denied = (ApiFailure) failure; return error(denied.status, denied.code, denied.getMessage());
         }
-        if (failure instanceof SecurityException) return error(403, "ACCESS_DENIED", "服务器信息读取未获授权");
+        if (failure instanceof SecurityException) return error(403, "ACCESS_DENIED", "服务器读取未获授权");
         if (failure instanceof TimeoutException) return error(504, "NODE_PROBE_TIMEOUT", "节点采集超时，请检查节点连接后重试");
         return error(503, "NODE_PROBE_UNAVAILABLE", "服务器未连接或采集不可用，请稍后重试");
     }

@@ -1,7 +1,10 @@
 import { request } from "./client";
 import type { AccountsApi, Account, AccountNode } from "../pages/admin/contracts";
 import { nodeHostEnvironment, type NodeHostEnvironment } from "./nodeHostEnvironment";
+import { nodeMetricsCurrent, nodeLogSources, nodeLogChunk, validateNodeLogChunkRequest,
+  type NodeMetricsCurrent, type NodeLogSources, type NodeLogChunk } from "./nodeReads";
 export type { NodeHostEnvironment } from "./nodeHostEnvironment";
+export type { NodeMetricsCurrent, NodeLogSources, NodeLogChunk } from "./nodeReads";
 
 export type CenterNode = AccountNode & { lifecycle: "PENDING" | "PAIRED" | "REVOKED"; lastSeenAt: string | null; online: boolean; configurationStatus?: "UNVERIFIED" };
 export type NodeInvitation = { nodeId: string; code: string; expiresAt: string; fingerprint: string };
@@ -18,6 +21,9 @@ export type CenterApi = {
   nodes: NodeManagementApi;
   operatorNodes: () => Promise<CenterNode[]>;
   hostEnvironment: (nodeId: string) => Promise<NodeHostEnvironment>;
+  metricsCurrent: (nodeId: string) => Promise<NodeMetricsCurrent>;
+  logSources: (nodeId: string) => Promise<NodeLogSources>;
+  logChunk: (nodeId: string, sourceId: string, offset?: number, limit?: number) => Promise<NodeLogChunk>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   setupSecondary: (loginPassword: string, secondaryPassword: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -49,6 +55,13 @@ export function createCenterApi(csrfToken: string): CenterApi {
     },
     operatorNodes: () => request<CenterNode[]>("api/nodes"),
     hostEnvironment: async id => nodeHostEnvironment(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/host-environment`), id),
+    metricsCurrent: async id => nodeMetricsCurrent(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/metrics/current`), id),
+    logSources: async id => nodeLogSources(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/logs/sources`), id),
+    logChunk: async (id, sourceId, offset = -1, limit = 4096) => {
+      validateNodeLogChunkRequest(sourceId, offset, limit);
+      return nodeLogChunk(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/logs/${encodeURIComponent(sourceId)}/chunk?offset=${offset}&limit=${limit}`),
+        id, sourceId, offset, limit);
+    },
     changePassword: (currentPassword, newPassword) => post("api/account/change-password", { currentPassword, newPassword }),
     setupSecondary: (loginPassword, secondaryPassword) => post("api/account/setup-secondary", { loginPassword, secondaryPassword }),
     logout: () => post("api/auth/logout"),
