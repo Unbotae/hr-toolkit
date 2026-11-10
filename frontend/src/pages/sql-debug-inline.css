@@ -1,0 +1,81 @@
+.sql-debug-table-scroll { flex:1; min-height:0; overflow:auto; border:1px solid var(--color-border); border-radius:5px; background:var(--color-surface); overscroll-behavior:contain; }
+.sql-debug-records { width:100%; table-layout:fixed; border-spacing:0; text-align:left; }
+.sql-debug-records col.index { width:46px; }
+.sql-debug-records col.time { width:155px; }
+.sql-debug-records col.match { width:100px; }
+.sql-debug-records col.duration { width:92px; }
+.sql-debug-records th { position:sticky; top:0; z-index:2; height:31px; padding:0 12px; background:var(--color-surface-subtle); border-bottom:1px solid var(--color-border); color:var(--color-text-secondary); font-size:12px; font-weight:400; }
+.sql-debug-records td { height:37px; padding:0 12px; border-bottom:1px solid var(--color-border); font-size:12px; font-variant-numeric:tabular-nums; }
+.sql-debug-records td:first-child { padding:0 7px; }
+.sql-debug-record button { border:0; background:transparent; padding:0; }
+.sql-debug-record td:first-child button { display:flex; align-items:center; gap:4px; min-height:32px; color:var(--color-text-secondary); }
+.sql-debug-record td time { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sql-debug-record .sql-debug-summary { overflow:hidden; }
+.sql-debug-summary button { display:block; width:100%; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:13px/1.7 "Cascadia Mono",Consolas,monospace; }
+.sql-debug-record:hover > td { background:var(--color-surface-hover); }
+.sql-debug-record.selected > td, .sql-debug-record.selected:hover > td { background:#e6effc; border-bottom-color:#bfcee3; }
+.sql-debug-hit { color:var(--color-primary); font-size:11px!important; overflow-wrap:anywhere; }
+.sql-debug-duration, .sql-debug-records th:last-child { text-align:right; white-space:nowrap; }
+.sql-debug-records .sql-debug-expanded > td { padding:8px 12px 12px; background:#edf2f8; border-bottom-color:#d4deeb; }
+.sql-debug-inline { height:clamp(260px,44vh,410px); display:flex; flex-direction:column; min-width:0; overflow:hidden; border:1px solid #b7c7dd; border-radius:5px; background:var(--color-surface); }
+.sql-debug-inline-heading { display:flex; align-items:center; gap:10px; min-height:39px; padding:5px 13px; background:#eff4fb; border-bottom:1px solid #d6e0ed; flex-shrink:0; }
+.sql-debug-inline-heading strong { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:13px; max-width:35%; }
+.sql-debug-inline-heading > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:12px/1.6 "Cascadia Mono",Consolas,monospace; color:var(--color-text-secondary); }
+.sql-debug-inline-heading button { flex-shrink:0; margin-left:auto; border:1px solid var(--color-border-strong); border-radius:4px; background:var(--color-surface); padding:4px 8px; font-size:11px; }
+.sql-debug-tabs { display:flex; flex-shrink:0; gap:20px; min-height:34px; padding:0 13px; border-bottom:1px solid var(--color-border); }
+.sql-debug-tabs button { display:flex; align-items:center; gap:5px; min-height:34px; padding:0; border:0; border-bottom:2px solid transparent; background:transparent; font-size:12px; color:var(--color-text-secondary); }
+.sql-debug-tabs button[aria-selected=true] { color:var(--color-primary); border-bottom-color:var(--color-primary); font-weight:600; }
+.sql-debug-tabs button > span { border-radius:3px; padding:0 4px; font-size:10px; background:var(--color-surface-hover); color:var(--color-text-secondary); }
+.sql-debug-tabs button > .warning { color:#945b11; background:var(--color-warning-soft); }
+.sql-debug-inline-main { flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column; }
+.sql-debug-editor-grid { flex:1; min-height:0; display:grid; grid-template-columns:minmax(0,1fr); overflow:hidden; }
+.sql-debug-editor-grid.with-parameters { grid-template-columns:minmax(0,1.4fr) minmax(245px,.8fr); }
+.sql-debug-editor, .sql-debug-parameters { min-width:0; min-height:0; display:flex; flex-direction:column; overflow:hidden; }
+.sql-debug-editor-toolbar { display:flex; flex-shrink:0; align-items:center; gap:8px; min-height:32px; padding:0 12px; border-bottom:1px solid var(--color-border); font-size:12px; }
+.sql-debug-editor-toolbar strong { font-size:12px; white-space:nowrap; }
+.sql-debug-editor-toolbar select { min-width:0; max-width:180px; border:1px solid var(--color-border); border-radius:3px; color:var(--color-text-secondary); font:inherit; background:var(--color-surface); }
+.sql-debug-editor-actions { display:flex; align-items:center; gap:11px; margin-left:auto; flex-shrink:0; }
+.sql-debug-editor-actions label { display:flex; align-items:center; gap:4px; white-space:nowrap; }
+.sql-debug-editor-actions input { accent-color:var(--color-primary); margin:0; }
+.sql-debug-editor-toolbar button { display:flex; align-items:center; gap:5px; padding:2px 0; border:0; background:transparent; font-size:12px; color:var(--color-text-secondary); white-space:nowrap; }
+.sql-debug-sql-scroll { flex:1; min-height:0; overflow:auto; background:#fcfdff; overscroll-behavior:contain; }
+.sql-debug-sql-scroll pre { min-width:100%; width:max-content; margin:0; padding:10px 14px 16px 0; font:13px/1.85 "Cascadia Mono",Consolas,monospace; counter-reset:sql-line; }
+.sql-debug-sql-scroll pre.wrap { width:100%; white-space:pre-wrap; overflow-wrap:anywhere; }
+.sql-debug-code-line { display:inline-grid; grid-template-columns:42px minmax(0,1fr); width:100%; vertical-align:top; counter-increment:sql-line; }
+.sql-debug-code-line::before { content:counter(sql-line); padding-right:12px; text-align:right; font-size:10px; color:#6a7b93; user-select:none; }
+.sql-debug-code-line code { color:#243854; font:inherit; }
+.sql-debug-sql-scroll pre { white-space:pre; }
+.sql-debug-parameters { border-left:1px solid var(--color-border); }
+.sql-debug-parameters .sql-debug-editor-toolbar { justify-content:space-between; }
+.sql-debug-parameters > p { flex-shrink:0; margin:0; padding:7px 12px; border-bottom:1px solid var(--color-border); color:var(--color-text-secondary); font-size:11px; }
+.sql-debug-parameters > pre { flex:1; min-height:0; overflow:auto; margin:0; padding:10px 12px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.85; }
+.sql-debug-chain-layout { display:grid; grid-template-columns:minmax(240px,1.1fr) minmax(240px,1fr); min-height:0; flex:1; overflow:auto; }
+.sql-debug-chain-layout .sql-debug-detail-content { min-height:0; }
+.sql-debug-chain-layout .sql-debug-calls { border-left:0; }
+.sql-debug-inspector-scroll { flex:1; min-height:0; overflow:auto; padding:12px 15px; }
+.sql-debug-raw { margin:0; display:grid; grid-template-columns:100px minmax(0,1fr); gap:10px 16px; font-size:12px; }
+.sql-debug-raw dt { color:var(--color-text-secondary); }
+.sql-debug-raw dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.sql-debug-exception-notice { color:#945b11; background:var(--color-warning-soft); padding:8px 10px; margin:0 0 10px; font-size:12px; }
+.sql-debug-exception { margin:0; padding:10px 0; border-bottom:1px solid var(--color-border); white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; line-height:1.8; }
+.sql-debug-copy-status { flex-shrink:0; min-height:22px; padding:2px 12px; font-size:11px; color:var(--color-text-secondary); border-top:1px solid var(--color-border); }
+@media (max-width:1200px) {
+  .sql-debug-records col.time { width:113px; }
+  .sql-debug-records col.match { width:82px; }
+  .sql-debug-records col.duration { width:82px; }
+  .sql-debug-records td, .sql-debug-records th { padding-right:9px; padding-left:9px; }
+}
+@media (max-width:1090px) {
+  .sql-debug-records .sql-debug-expanded > td { padding:8px 8px 10px; }
+  .sql-debug-editor-grid.with-parameters { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(80px,1fr) minmax(75px,.85fr); }
+  .sql-debug-parameters { border-left:0; border-top:1px solid var(--color-border); }
+  .sql-debug-parameters > p { display:none; }
+  .sql-debug-editor-toolbar select { max-width:115px; }
+  .sql-debug-editor-actions, .sql-debug-editor-toolbar { gap:6px; }
+  .sql-debug-editor-toolbar button, .sql-debug-editor-actions label { font-size:11px; }
+}
+@media (max-width:760px) {
+  .sql-debug-records { min-width:540px; }
+  .sql-debug-chain-layout { display:flex; flex-direction:column; }
+  .sql-debug-chain-layout .sql-debug-calls, .sql-debug-chain-layout .sql-debug-detail { flex:0 0 240px; }
+}

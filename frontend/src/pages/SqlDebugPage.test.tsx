@@ -27,7 +27,7 @@ it.each([
  const target=kind==="ENTRY"?entry:node("target","entry","native_name",1,{kind});
  vi.spyOn(api,"sqlDebug").mockResolvedValue({...captured(),rows:[{...captured().rows[0],nodes:kind==="ENTRY"?[entry]:[entry,target]}]});
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
- fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));
+ fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  const tree=screen.getByRole("tree");
  expect(within(tree).getByText(label)).toBeInTheDocument();
  fireEvent.click(within(tree).getByText(target.name));
@@ -36,14 +36,14 @@ it.each([
  expect(within(detail).getByRole("heading",{name:parametersLabel})).toBeInTheDocument();
  expect(within(detail).queryByText(kind)).not.toBeInTheDocument();
  fireEvent.change(screen.getByLabelText("搜索SQL或参数"),{target:{value:label}});
- expect(within(screen.getByRole("region",{name:"入口请求"})).getByRole("button",{name:/call payroll/})).toBeInTheDocument();
+ expect(within(screen.getByRole("table",{name:"SQL 采集记录"})).getByRole("button",{name:/call payroll/})).toBeInTheDocument();
  expect(within(screen.getByRole("tree")).getByText(label).tagName).toBe("MARK");
 });
 
 it("shows two tree levels by default and expands real children with native aggregate metrics",async()=>{
  vi.spyOn(api,"sqlDebug").mockResolvedValue(captured());
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
- fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));
+ fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  const tree=screen.getByRole("tree",{name:"调用树"});
  expect(within(tree).getByText("payroll")).toBeInTheDocument();
  expect(within(tree).getByText("calculate")).toBeInTheDocument();
@@ -56,7 +56,7 @@ it("shows two tree levels by default and expands real children with native aggre
  expect(within(detail).getByText("12.34 ms")).toBeInTheDocument();
  expect(within(detail).getByText("DM-2222 native failure")).toBeInTheDocument();
  expect(within(detail).getAllByText("未采集")).toHaveLength(3);
- expect(screen.queryByRole("table")).not.toBeInTheDocument();
+ expect(screen.getByRole("table",{name:"SQL 采集记录"})).toBeInTheDocument();
  fireEvent.click(screen.getByRole("button",{name:"收起 calculate"}));
  expect(within(tree).queryByText("employee_lookup")).not.toBeInTheDocument();
 });
@@ -67,7 +67,7 @@ it.each(["employee_lookup","DM-2222","customer-2222"])("searches child text %s, 
  await screen.findByText("select legacy");
  fireEvent.change(screen.getByLabelText("搜索SQL或参数"),{target:{value:query}});
  expect(screen.queryByText("select legacy")).not.toBeInTheDocument();
- fireEvent.click(screen.getByRole("button",{name:/call payroll/}));
+ fireEvent.click(screen.getByRole("button",{name:/call payroll/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  const tree=screen.getByRole("tree",{name:"调用树"});
  expect(within(tree).getByText("payroll")).toBeInTheDocument();
  expect(within(tree).getByText("calculate")).toBeInTheDocument();
@@ -84,7 +84,7 @@ it.each(["employee_lookup","DM-2222","customer-2222"])("searches child text %s, 
 it("falls back to the legacy request without inventing nested calls, outputs, counts or commit status",async()=>{
  vi.spyOn(api,"sqlDebug").mockResolvedValue(captured());
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
- fireEvent.click(await screen.findByRole("button",{name:/select legacy/}));
+ fireEvent.click(await screen.findByRole("button",{name:/select legacy/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  expect(screen.getAllByRole("treeitem")).toHaveLength(1);
  const detail=screen.getByRole("region",{name:"节点详情"});
  expect(within(detail).getByRole("heading",{name:"入口参数原文"})).toBeInTheDocument();
@@ -96,7 +96,7 @@ it("falls back to the legacy request without inventing nested calls, outputs, co
 it("restores manual expansion after clearing search and supports expand/collapse all",async()=>{
  vi.spyOn(api,"sqlDebug").mockResolvedValue(captured());
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
- fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));
+ fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  fireEvent.click(screen.getByRole("button",{name:"收起 payroll"}));
  const tree=screen.getByRole("tree",{name:"调用树"});
  expect(within(tree).queryByText("calculate")).not.toBeInTheDocument();
@@ -115,7 +115,7 @@ it("displays observed output values, zero affected rows, coverage and native zer
  data.rows[0].nodes![0]={...data.rows[0].nodes![0],returnValue:"observed-return",outputParameters:"out-code=0",affectedRows:"0",count:0,durationMs:0};
  vi.spyOn(api,"sqlDebug").mockResolvedValue(data);
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
- fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));
+ fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  const detail=screen.getByRole("region",{name:"节点详情"});
  expect(within(detail).getByText("observed-return")).toBeInTheDocument();
  expect(within(detail).getByText("out-code=0")).toBeInTheDocument();
@@ -133,7 +133,7 @@ it("shows global coverage, searchable root exceptions and uncertain native paren
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
  await screen.findByText("监控覆盖不完整");
  fireEvent.change(screen.getByLabelText("搜索SQL或参数"),{target:{value:"native-handled-444"}});
- fireEvent.click(screen.getByRole("button",{name:/call payroll/}));
+ fireEvent.click(screen.getByRole("button",{name:/call payroll/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  expect(screen.getByRole("region",{name:"入口异常记录"})).toHaveTextContent("native-handled-444");
  expect(screen.getByText("异常记录不代表最终失败；提交状态未采集。")).toBeInTheDocument();
  fireEvent.click(screen.getByRole("button",{name:"清空搜索"}));
@@ -154,7 +154,7 @@ it("reports backend capture failure separately from native SQL exceptions",async
 it("supports arrow-key tree selection, expansion and return to the parent",async()=>{
  vi.spyOn(api,"sqlDebug").mockResolvedValue(captured());
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
- fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));
+ fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));fireEvent.click(screen.getByRole("tab",{name:/调用链/}));
  const tree=screen.getByRole("tree");
  const selectRoot=within(tree).getByRole("button",{name:/payroll PROCEDURE/});
  selectRoot.focus();
@@ -172,7 +172,7 @@ it("searches literal parameters and keeps uncertain execution results explicit",
  vi.spyOn(api,"sqlDebug").mockResolvedValue({running:false,database:"TEST",username:"TEST",startedAt:null,message:null,total:2,rows:[{id:"1",time:"now",session:"1",sql:"call calc('2222')",nestedSql:[],durationMs:2,result:"已结束（成败、提交状态未采集）",parameters:"占位符未还原"},{id:"2",time:"now",session:"2",sql:"select 3333",nestedSql:[],durationMs:1,result:"执行中",parameters:"未采集"}]});
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
  await screen.findByText("call calc('2222')");fireEvent.change(screen.getByLabelText("搜索SQL或参数"),{target:{value:"2222"}});
- expect(screen.queryByText("select 3333")).not.toBeInTheDocument();fireEvent.click(screen.getByRole("button",{name:/call calc/}));expect(screen.getByText("占位符未还原")).toBeInTheDocument();
+ expect(screen.queryByText("select 3333")).not.toBeInTheDocument();fireEvent.click(screen.getByRole("button",{name:/call calc/}));expect(screen.queryByRole("region",{name:"采集到的参数"})).not.toBeInTheDocument();fireEvent.click(screen.getByRole("tab",{name:"原始信息"}));expect(screen.getByText("占位符未还原")).toBeInTheDocument();
  fireEvent.change(screen.getByLabelText("搜索SQL或参数"),{target:{value:"2.*"}});expect(screen.getByText(/未匹配到已采集文本/)).toBeInTheDocument();
 });
 it("reports start failures without pretending observation has started",async()=>{
@@ -189,4 +189,38 @@ it("does not let a late initial poll overwrite an explicit start",async()=>{
  const empty={running:false,database:"TEST",username:"TEST",startedAt:null,message:null,total:0,rows:[]};
  vi.spyOn(api,"sqlDebug").mockImplementation((_csrf,_window,_unlock,action)=>action?Promise.resolve({...empty,running:true}):new Promise(done=>{resolve=done;}));
  render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);fireEvent.click(screen.getByText("开始观察"));await screen.findByText("观察中");resolve(empty);await waitFor(()=>expect(screen.getByText("观察中")).toBeInTheDocument());expect(screen.getByText("开始观察")).toBeDisabled();
+});
+
+it("opens a bounded inline inspector with SQL first and auxiliary details on demand",async()=>{
+ vi.spyOn(api,"sqlDebug").mockResolvedValue(captured());
+ render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
+ fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));
+ expect(screen.getByRole("tab",{name:/SQL/})).toHaveAttribute("aria-selected","true");
+ expect(screen.queryByRole("tree")).not.toBeInTheDocument();
+ expect(screen.queryByRole("region",{name:"节点详情"})).not.toBeInTheDocument();
+ expect(screen.getByRole("region",{name:"SQL 详情"})).toBeInTheDocument();
+ fireEvent.click(screen.getByRole("button",{name:"收起详情"}));
+ expect(screen.queryByRole("region",{name:"SQL 详情"})).not.toBeInTheDocument();
+});
+it("keeps the full WITH SQL and shows only captured parameters without placeholder panels",async()=>{
+ const sql="WITH tmpCount AS (SELECT 'where,from' AS TEXT FROM DUAL) SELECT COUNT(1) FROM tmpCount";
+ vi.spyOn(api,"sqlDebug").mockResolvedValue({...captured(),rows:[{...captured().rows[1],sql,parameters:""}]});
+ render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
+ fireEvent.click(await screen.findByRole("button",{name:/WITH tmpCount/}));
+ expect(screen.getByRole("region",{name:"SQL 原文"})).toHaveTextContent(sql);
+ expect(screen.queryByRole("region",{name:"采集到的参数"})).not.toBeInTheDocument();
+ expect(screen.queryByText("影响行数")).not.toBeInTheDocument();
+});
+
+it("preserves captured entry outputs and zero affected rows in on-demand raw information",async()=>{
+ const data=captured();const row=data.rows[0];
+ row.nodes=[node("entry",null,"native entry",0,{kind:"ENTRY",sql:row.sql,parameters:row.parameters,returnValue:"native-return",outputParameters:"out=0",affectedRows:"0",count:0})];
+ vi.spyOn(api,"sqlDebug").mockResolvedValue(data);
+ render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="t"/>);
+ fireEvent.click(await screen.findByRole("button",{name:/call payroll/}));
+ fireEvent.click(screen.getByRole("tab",{name:"原始信息"}));
+ expect(screen.getByText("native-return")).toBeInTheDocument();
+ expect(screen.getByText("out=0")).toBeInTheDocument();
+ const pane=screen.getByRole("tabpanel");
+ expect(pane.querySelector("dt:nth-last-of-type(1) + dd")).toHaveTextContent("0");
 });

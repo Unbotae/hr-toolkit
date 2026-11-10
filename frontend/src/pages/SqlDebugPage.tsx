@@ -1,7 +1,9 @@
-import {useEffect, useMemo, useRef, useState, type ReactNode, type KeyboardEvent} from "react";
+import {useEffect, useMemo, useRef, useState, Fragment, type ReactNode, type KeyboardEvent} from "react";
 import {Play, Square, Search, Database, ChevronRight, ChevronDown, ChevronsDownUp, ChevronsUpDown, CircleAlert, X} from "lucide-react";
 import {api, type SqlDebugNode, type SqlDebugRow, type SqlDebugView} from "../api/client";
 import "./sql-debug.css";
+import "./sql-debug-inline.css";
+import {SqlDebugInspector, capturedErrors} from "./SqlDebugInspector";
 
 type DisplayNode = Omit<SqlDebugNode, "count"> & {count: number | null};
 const observed = (value: string) => value.trim() ? value : "未采集";
@@ -216,22 +218,28 @@ export function SqlDebugPage({csrfToken, windowId, unlockToken}: {csrfToken: str
     </div>
     {error && <div role="alert" className="sql-debug-error">{error}</div>}
     {view?.message && <div className={view.failed ? "sql-debug-error" : "sql-debug-notice"} role={view.failed ? "alert" : undefined}>{view.message}</div>}
-    <div className="sql-debug-body">
-      <section className="sql-debug-requests" aria-label="入口请求">
-        <div className="sql-debug-panel-heading"><h2>入口请求</h2><span>{rows.length} 条</span></div>
-        <div className="sql-debug-request-list">
-          {rows.map(row => <button key={row.id} className={`sql-debug-request ${selected?.id === row.id ? "selected" : ""}`}
-            aria-pressed={selected?.id === row.id} onClick={() => setSelectedId(row.id)}>
-            <span className="sql-debug-request-meta"><time>{highlight(row.time, needle)}</time><span>{row.durationMs.toFixed(2)} ms</span></span>
-            <code>{highlight(row.sql, needle)}</code><span className="sql-debug-request-meta">会话 {highlight(row.session, needle)}</span>
-            <span className="sql-debug-request-result">{highlight(row.result, needle)}</span>
-            {!!row.errors?.length && <span className="sql-debug-node-errors"><CircleAlert size={12}/>{row.errors.length} 条异常记录</span>}
-            {needle && row.nodes?.some(node => nodeText(node).includes(needle)) && <span className="sql-debug-match">子调用匹配</span>}
-          </button>)}
-          {!rows.length && <div className="sql-debug-empty">{!view && !error ? "正在加载观察记录" : needle ? "未匹配到已采集文本；未采集或占位参数中的值无法搜索。" : view?.running ? "等待符合条件的 SQL" : "暂无观察记录"}</div>}
-        </div>
-      </section>
-      {selected ? <RequestDetail key={selected.id} row={selected} query={needle}/> : <div className="sql-debug-unselected">{rows.length ? "选择一条请求查看调用树与节点详情" : "暂无调用详情"}</div>}
+    <div className="sql-debug-table-scroll">
+      <table className="sql-debug-records" aria-label="SQL 采集记录">
+        <colgroup><col className="index"/><col className="time"/><col/><col className="match"/><col className="duration"/></colgroup>
+        <thead><tr><th>#</th><th>采集时间</th><th>SQL 摘要</th><th>{needle ? "命中位置" : "异常"}</th><th>耗时</th></tr></thead>
+        <tbody>{rows.map((row,index) => <Fragment key={row.id}>
+          <tr className={"sql-debug-record" + (selected?.id === row.id ? " selected" : "")}>
+            <td><button aria-label={(selected?.id === row.id ? "收起" : "展开") + "记录 " + (index+1)} aria-expanded={selected?.id === row.id}
+              onClick={() => setSelectedId(selected?.id === row.id ? null : row.id)}>{selected?.id === row.id ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}<span>{index+1}</span></button></td>
+            <td><time title={row.time}>{row.time.replace(/^\d{4}-\d{2}-\d{2}[T ]/,"")}</time></td>
+            <td className="sql-debug-summary"><button aria-expanded={selected?.id === row.id} title={row.sql}
+              onClick={() => setSelectedId(selected?.id === row.id ? null : row.id)}>{highlight(row.sql.replace(/\s+/g," "),needle)}</button></td>
+            <td className="sql-debug-hit">{needle ? [row.sql.toLowerCase().includes(needle) && "SQL",row.parameters.toLowerCase().includes(needle) && "参数",
+              row.nodes?.some(node => nodeText(node).includes(needle)) && "子调用",capturedErrors(row).some(text => text.toLowerCase().includes(needle)) && "异常"].filter(Boolean).join("、") || "原始信息" :
+              capturedErrors(row).length ? capturedErrors(row).length + " 条" : "—"}</td>
+            <td className="sql-debug-duration">{row.durationMs.toFixed(2)} ms</td>
+          </tr>
+          {selected?.id === row.id && <tr className="sql-debug-expanded"><td colSpan={5}>
+            <SqlDebugInspector row={row} query={needle} onClose={() => setSelectedId(null)}><RequestDetail row={row} query={needle}/></SqlDebugInspector>
+          </td></tr>}
+        </Fragment>)}</tbody>
+      </table>
+      {!rows.length && <div className="sql-debug-empty">{view?.failed ? "未能读取观察记录" : needle ? "未匹配到已采集文本；未采集或占位参数中的值无法搜索。" : view?.running ? "等待符合条件的 SQL" : "暂无观察记录"}</div>}
     </div>
     {!!view?.coverage?.length && <details className="sql-debug-coverage"><summary>采集范围 · {view.coverage.length} 项</summary>
       {view.coverage.map((text, i) => <p key={i}>{highlight(text, needle)}</p>)}
