@@ -132,6 +132,64 @@ class ScopedLogReaderTest {
         }
     }
 
+    @Test void nativeReadFlagsUseTheLinuxArchitectureAbi() {
+        assertThat(LinuxAnchoredLogFile.openFlags("amd64")).isEqualTo(0xA0800);
+        assertThat(LinuxAnchoredLogFile.openFlags("aarch64")).isEqualTo(0x88800);
+        assertThatThrownBy(() -> LinuxAnchoredLogFile.openFlags("arm")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void historyPinsVersionAndReopenUsesTheOriginalParent() throws Exception {
+        secureFilesystem();
+        Path logs = Files.createDirectory(directory.resolve("history"));
+        Path nested = Files.createDirectory(logs.resolve("nested"));
+        Path file = nested.resolve("app.log");
+        byte[] original = new byte[32769];
+        Arrays.fill(original, (byte) 97);
+        Files.write(file, original);
+        try (ScopedLogReader reader = new ScopedLogReader(Collections.singletonMap("app", logs))) {
+            String id = reader.catalog(null).path("sources").get(0).path("id").asText();
+            JsonNode first = reader.history(id, 0, 32768, null);
+            String version = first.path("version").asText();
+            assertThat(version).matches("[0-9a-f]{64}");
+            assertThat(first.path("nextOffset").asLong()).isEqualTo(32768);
+            assertThat(first.path("eof").asBoolean()).isFalse();
+            JsonNode last = reader.history(id, 32768, 32768, version);
+            assertThat(last.path("eof").asBoolean()).isTrue();
+            assertThat(Base64.getDecoder().decode(last.path("dataBase64").asText())).containsExactly((byte) 97);
+            assertThat(reader.history(id, 32770, 1, version).path("code").asText()).isEqualTo("LOG_HISTORY_CHANGED");
+            assertThat(reader.history(id, 1, 1, null).path("code").asText()).isEqualTo("LOG_HISTORY_CHANGED");
+            java.nio.file.attribute.FileTime originalTime = Files.getLastModifiedTime(file);
+            original[0] = 98;
+            Files.write(file, original);
+            Files.setLastModifiedTime(file, originalTime);
+            assertThat(reader.history(id, 32768, 1, version).path("code").asText()).isEqualTo("LOG_HISTORY_CHANGED");
+            assertThatThrownBy(() -> reader.reopen(id)).isInstanceOf(java.io.IOException.class);
+
+            Files.move(file, nested.resolve("app.log.1"));
+            assertThatThrownBy(() -> reader.read(id, 0, 1)).isInstanceOf(ScopedLogReader.SourceChangedException.class);
+            assertThat(reader.history(id, 0, 1, null).path("code").asText()).isEqualTo("LOG_HISTORY_CHANGED");
+            JsonNode pending = reader.reopen(id);
+            assertThat(pending.size()).isEqualTo(2);
+            assertThat(pending.path("failed").asBoolean()).isTrue();
+            assertThat(pending.path("code").asText()).isEqualTo("LOG_SOURCE_PENDING");
+            Files.write(file, new byte[]{99});
+            assertThatThrownBy(() -> reader.read(id, 0, 1)).isInstanceOf(ScopedLogReader.SourceChangedException.class);
+            assertThat(reader.history(id, 0, 1, null).path("code").asText()).isEqualTo("LOG_HISTORY_CHANGED");
+            JsonNode reopened = reader.reopen(id);
+            String newId = reopened.path("source").path("id").asText();
+            assertThat(newId).isNotEqualTo(id);
+            assertThat(reopened.path("previousSourceId").asText()).isEqualTo(id);
+            assertThat(reader.reopen(id).path("source").path("id").asText()).isEqualTo(newId);
+            assertThat(Base64.getDecoder().decode(reader.history(newId, 0, 1, null).path("dataBase64").asText()))
+                    .containsExactly((byte) 99);
+
+            Files.move(nested, logs.resolve("moved"));
+            Files.createDirectory(nested);
+            Files.write(file, new byte[]{100});
+            assertThatThrownBy(() -> reader.reopen(newId)).isInstanceOf(java.io.IOException.class);
+        }
+    }
+
     private void secureFilesystem() throws Exception {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
             assumeTrue(stream instanceof SecureDirectoryStream, "Requires Java secure directory handles (validated on Linux separately)");

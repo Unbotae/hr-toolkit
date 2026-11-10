@@ -9,6 +9,8 @@ export type NodeMetricsCurrent = {
 export type NodeLogRoot = { id: string; available: boolean; message?: string };
 export type NodeLogSource = { id: string; rootId: string; name: string; size: number; modifiedAt: number };
 export type NodeLogSources = { nodeId: string; roots: NodeLogRoot[]; sources: NodeLogSource[]; truncated: boolean };
+export type NodeLogHistory = { nodeId: string; sourceId: string; startOffset: number; nextOffset: number; size: number; eof: boolean; dataBase64: string; version: string };
+export type NodeLogReopen = { nodeId: string; previousSourceId: string; source: NodeLogSource };
 export type NodeLogCatalog = NodeLogSources & { nextCursor: string | null };
 export type NodeLogChunk = {
   nodeId: string; sourceId: string; startOffset: number; nextOffset: number; size: number;
@@ -161,12 +163,12 @@ export function validateNodeLogChunkRequest(sourceId: string, offset: number, li
 }
 
 /** Feed the returned bytes to a persistent TextDecoder with { stream: true }. */
-export function decodeNodeLogBytes(dataBase64: string): Uint8Array {
-  if (typeof dataBase64 !== "string" || dataBase64.length > 5464
+export function decodeNodeLogBytes(dataBase64: string, maxBytes = 4096): Uint8Array {
+  if (typeof dataBase64 !== "string" || dataBase64.length > Math.ceil(maxBytes / 3) * 4
     || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(dataBase64)) throw invalid();
   let binary: string;
   try { binary = atob(dataBase64); } catch { throw invalid(); }
-  if (binary.length > 4096 || btoa(binary) !== dataBase64) throw invalid();
+  if (binary.length > maxBytes || btoa(binary) !== dataBase64) throw invalid();
   return Uint8Array.from(binary, character => character.charCodeAt(0));
 }
 
@@ -181,4 +183,37 @@ export function nodeLogChunk(value: unknown, expectedNodeId: string, expectedSou
   if (truncated !== (offset > size) || bytes.length > limit || startOffset !== expectedStart || nextOffset - startOffset !== bytes.length
     || nextOffset > size || eof !== (nextOffset >= size)) throw invalid();
   return { nodeId: expectedNodeId, sourceId: expectedSourceId, startOffset, nextOffset, size, eof, truncated, dataBase64 };
+}
+
+export const NODE_LOG_HISTORY_PAGE_BYTES = 32768;
+const historyVersion = /^[0-9a-f]{64}$/;
+
+export function validateNodeLogHistoryRequest(sourceId: string, offset: number, limit: number, version?: string): void {
+  sourceIdentity(sourceId);
+  safeInteger(offset);
+  if (safeInteger(limit, 1) > NODE_LOG_HISTORY_PAGE_BYTES || (version === undefined ? offset !== 0 : typeof version !== "string" || !historyVersion.test(version))) throw invalid();
+}
+
+export function nodeLogHistory(value: unknown, nodeId: string, sourceId: string, offset: number, limit: number, expectedVersion?: string): NodeLogHistory {
+  validateNodeLogHistoryRequest(sourceId, offset, limit, expectedVersion);
+  const root = nodeObject(value, nodeId);
+  if (root.sourceId !== sourceId) throw mismatch();
+  const startOffset = safeInteger(root.startOffset), nextOffset = safeInteger(root.nextOffset), size = safeInteger(root.size);
+  const eof = boolean(root.eof), dataBase64 = text(root.dataBase64), version = text(root.version);
+  const bytes = decodeNodeLogBytes(dataBase64, limit);
+  if (!historyVersion.test(version) || (expectedVersion !== undefined && version !== expectedVersion)
+    || startOffset !== offset || offset > size || nextOffset - startOffset !== bytes.length
+    || bytes.length !== Math.min(limit, size - offset) || eof !== (nextOffset === size)) throw invalid();
+  return { nodeId, sourceId, startOffset, nextOffset, size, eof, dataBase64, version };
+}
+
+export function nodeLogReopen(value: unknown, nodeId: string, previousSourceId: string): NodeLogReopen {
+  const root = nodeObject(value, nodeId);
+  if (root.previousSourceId !== previousSourceId) throw mismatch();
+  const entry = object(root.source);
+  const { sources: [source] } = logSources({
+    roots: [{ id: entry.rootId, available: true }], sources: [entry], truncated: false,
+  }, nodeId, 1);
+  if (source.id === previousSourceId) throw invalid();
+  return { nodeId, previousSourceId, source };
 }

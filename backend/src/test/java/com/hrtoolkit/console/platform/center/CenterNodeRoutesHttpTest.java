@@ -118,6 +118,60 @@ class CenterNodeRoutesHttpTest {
         assertThat(reply.json.toString()).doesNotContain("PRIVATE");
     }
 
+    @Test void historyRequiresAuthorizedNodeAndVersionedBoundedRanges() throws Exception {
+        ready("logreader", Collections.singleton(node), Collections.singleton("logs.read"));
+        Reply logs = login(origin, "logreader", PASSWORD);
+        String id = UUID.randomUUID().toString(), version = repeat('a', 64);
+        String path = "/api/nodes/"+node+"/logs/"+id+"/history";
+        assertThat(call(origin, "GET", path, null, manager).status).isEqualTo(403);
+        assertThat(call(origin, "GET", "/api/nodes/"+other+"/logs/"+id+"/history", null, logs).status).isEqualTo(403);
+        for (String query : new String[]{"offset=1", "offset=-1", "limit=32769", "version=bad", "version="+version+"&version="+version, "path=/etc"})
+            assertThat(call(origin, "GET", path+"?"+query, null, logs).status).as(query).isEqualTo(400);
+        assertThat(broker.poll(node)).isEmpty();
+        CompletableFuture<Reply> future = typedRead(logs, path+"?offset=1&limit=3&version="+version);
+        NodeProbeBroker.Request request = awaitClaim(node);
+        assertThat(request.getOperation()).isEqualTo("logs.history");
+        assertThat(request.getArguments().path("version").asText()).isEqualTo(version);
+        ObjectNode fragment = JSON.createObjectNode().put("sourceId", id).put("startOffset", 1).put("nextOffset", 4)
+                .put("size", 4).put("eof", true).put("version", version).put("dataBase64", "YWJj").put("detail", "PRIVATE");
+        broker.complete(node, request.getId(), fragment);
+        Reply reply = future.get(5, TimeUnit.SECONDS);
+        assertThat(reply.status).isEqualTo(200);
+        assertThat(reply.json.path("version").asText()).isEqualTo(version);
+        assertThat(reply.json.toString()).doesNotContain("PRIVATE");
+        future = typedRead(logs, path+"?offset=1&limit=3&version="+version); request = awaitClaim(node);
+        broker.complete(node, request.getId(), fragment.put("version", repeat('b', 64)));
+        assertThat(future.get(5, TimeUnit.SECONDS).status).isEqualTo(503);
+        future = typedRead(logs, path); request = awaitClaim(node);
+        broker.complete(node, request.getId(), JSON.createObjectNode().put("failed", true).put("code", "LOG_HISTORY_CHANGED"));
+        assertThat(future.get(5, TimeUnit.SECONDS).json.path("error").path("code").asText()).isEqualTo("NODE_LOG_HISTORY_CHANGED");
+    }
+
+    @Test void reopenBindsTheReplacementToTheRequestedSource() throws Exception {
+        ready("logreader", Collections.singleton(node), Collections.singleton("logs.read"));
+        Reply logs = login(origin, "logreader", PASSWORD);
+        String id = UUID.randomUUID().toString(), replacement = UUID.randomUUID().toString();
+        String path = "/api/nodes/"+node+"/logs/"+id+"/reopen";
+        assertThat(call(origin, "GET", path+"?path=/etc", null, logs).status).isEqualTo(400);
+        assertThat(call(origin, "GET", path, null, reader).status).isEqualTo(403);
+        CompletableFuture<Reply> future = typedRead(logs, path);
+        NodeProbeBroker.Request request = awaitClaim(node);
+        assertThat(request.getOperation()).isEqualTo("logs.reopen");
+        ObjectNode response = JSON.createObjectNode().put("previousSourceId", id);
+        response.putObject("source").put("id", replacement).put("rootId", "app").put("name", "catalina.out")
+                .put("size", 12).put("modifiedAt", 1).put("path", "/PRIVATE");
+        broker.complete(node, request.getId(), response);
+        Reply reply = future.get(5, TimeUnit.SECONDS);
+        assertThat(reply.status).isEqualTo(200);
+        assertThat(reply.json.path("source").path("id").asText()).isEqualTo(replacement);
+        assertThat(reply.json.toString()).doesNotContain("PRIVATE");
+        future = typedRead(logs, path); request = awaitClaim(node);
+        broker.complete(node, request.getId(), JSON.createObjectNode().put("failed", true).put("code", "LOG_SOURCE_PENDING"));
+        Reply pending = future.get(5, TimeUnit.SECONDS);
+        assertThat(pending.status).isEqualTo(409);
+        assertThat(pending.json.path("error").path("code").asText()).isEqualTo("NODE_LOG_SOURCE_PENDING");
+    }
+
     @Test void fullMetricsRejectsUnknownOrDuplicateRangeBeforeQueuing() throws Exception {
         ready("metricreader", Collections.singleton(node), Collections.singleton("metrics.read"));
         Reply metrics = login(origin, "metricreader", PASSWORD);

@@ -65,7 +65,15 @@ public final class NodeReadService implements NodeReadOperations, AutoCloseable 
                 return view;
             case LOG_SOURCES: return logs.list();
             case LOG_CATALOG: return logs.catalog(args.path("cursor").textValue());
-            case LOG_CHUNK: return logs.read(args.path("sourceId").textValue(), args.path("offset").longValue(), args.path("limit").intValue());
+            case LOG_CHUNK:
+                try { return logs.read(args.path("sourceId").textValue(), args.path("offset").longValue(), args.path("limit").intValue()); }
+                catch (ScopedLogReader.SourceChangedException changed) {
+                    return json.createObjectNode().put("failed", true).put("code", "LOG_SOURCE_CHANGED");
+                }
+            case LOG_HISTORY:
+                return logs.history(args.path("sourceId").textValue(), args.path("offset").longValue(),
+                        args.path("limit").intValue(), args.path("version").textValue());
+            case LOG_REOPEN: return logs.reopen(args.path("sourceId").textValue());
             default: throw new SecurityException("Read operation denied");
         }
     }

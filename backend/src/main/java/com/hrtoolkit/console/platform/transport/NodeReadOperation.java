@@ -12,9 +12,12 @@ public enum NodeReadOperation {
     METRICS_VIEW("metrics.view", "metrics.read"),
     LOG_SOURCES("logs.sources", "logs.read"),
     LOG_CATALOG("logs.catalog", "logs.read"),
-    LOG_CHUNK("logs.chunk", "logs.read");
+    LOG_CHUNK("logs.chunk", "logs.read"),
+    LOG_HISTORY("logs.history", "logs.read"),
+    LOG_REOPEN("logs.reopen", "logs.read");
 
     public static final int MAX_LOG_BYTES = 4096;
+    public static final int MAX_LOG_HISTORY_BYTES = 32768;
     public static final int MAX_LOG_CATALOG_SOURCES = 64;
     private final String wireName;
     private final String feature;
@@ -40,20 +43,41 @@ public enum NodeReadOperation {
             if (value.size() != 1 || !canonicalUuid(cursor)) throw new IllegalArgumentException("Invalid catalog cursor");
             return JsonNodeFactory.instance.objectNode().put("cursor", cursor);
         }
-        if (this != LOG_CHUNK) {
+        if (this == LOG_REOPEN) {
+            String id = value.path("sourceId").textValue();
+            if (value.size() != 1 || !canonicalUuid(id)) throw new IllegalArgumentException("Invalid log source identity");
+            return JsonNodeFactory.instance.objectNode().put("sourceId", id);
+        }
+        if (this != LOG_CHUNK && this != LOG_HISTORY) {
             if (value.size() != 0) throw new IllegalArgumentException("This read accepts no arguments");
             return JsonNodeFactory.instance.objectNode();
         }
-        if (value.size() != 3 || !value.path("sourceId").isTextual()
+        boolean history = this == LOG_HISTORY;
+        boolean pinned = history && value.has("version");
+        if (value.size() != (pinned ? 4 : 3) || !value.path("sourceId").isTextual()
                 || !value.path("offset").isIntegralNumber() || !value.path("offset").canConvertToLong()
-                || value.path("offset").longValue() < -1
+                || value.path("offset").longValue() < (history ? 0 : -1)
+                || (history && !ScopedLogCatalogSourceContract.validUnsignedInteger(value.path("offset").longValue()))
                 || !value.path("limit").isIntegralNumber() || !value.path("limit").canConvertToInt()
-                || value.path("limit").intValue() < 1 || value.path("limit").intValue() > MAX_LOG_BYTES)
+                || value.path("limit").intValue() < 1
+                || value.path("limit").intValue() > (history ? MAX_LOG_HISTORY_BYTES : MAX_LOG_BYTES))
             throw new IllegalArgumentException("Invalid log fragment arguments");
         String id = value.path("sourceId").textValue();
         if (!canonicalUuid(id)) throw new IllegalArgumentException("Invalid log source identity");
-        return JsonNodeFactory.instance.objectNode().put("sourceId", id)
+        ObjectNode result = JsonNodeFactory.instance.objectNode().put("sourceId", id)
                 .put("offset", value.path("offset").longValue()).put("limit", value.path("limit").intValue());
+        if (pinned) {
+            String version = value.path("version").textValue();
+            if (!validLogVersion(version)) throw new IllegalArgumentException("Invalid log version");
+            result.put("version", version);
+        } else if (history && result.path("offset").longValue() != 0) {
+            throw new IllegalArgumentException("History continuation requires a version");
+        }
+        return result;
+    }
+
+    public static boolean validLogVersion(String value) {
+        return value != null && value.matches("[0-9a-f]{64}");
     }
 
     private static boolean canonicalUuid(String value) {

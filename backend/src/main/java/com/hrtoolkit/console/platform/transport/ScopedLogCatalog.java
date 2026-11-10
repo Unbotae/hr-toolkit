@@ -130,23 +130,42 @@ final class ScopedLogCatalog implements AutoCloseable {
     }
 
     private Source sourceFor(Candidate candidate) {
-        Map<Path, Source> locations = byPath.get(candidate.frame.root);
-        Source prior = locations == null ? null : locations.get(candidate.path);
-        Object fileKey = candidate.attrs.fileKey();
-        if (prior != null && prior.fileKey.equals(fileKey) && prior.ancestors.equals(candidate.ancestors)) return prior;
-        return new Source(candidate.frame.root, candidate.path, fileKey, candidate.ancestors);
+        return sourceFor(candidate.frame.root, candidate.path, candidate.attrs.fileKey(), candidate.ancestors);
+    }
+
+    private Source sourceFor(Root root, Path path, Object fileKey, List<Object> ancestors) {
+        Map<Path, Source> locations = byPath.get(root);
+        Source prior = locations == null ? null : locations.get(path);
+        if (prior != null && prior.fileKey.equals(fileKey) && prior.ancestors.equals(ancestors)) return prior;
+        return new Source(root, path, fileKey, ancestors);
+    }
+
+    synchronized ObjectNode replacement(Source previous, BasicFileAttributes attrs) throws IOException {
+        String name = previous.relative.toString();
+        if (!ScopedLogCatalogSourceContract.validDisplayName(name)
+                || !ScopedLogCatalogSourceContract.validUnsignedInteger(attrs.size())
+                || !ScopedLogCatalogSourceContract.validUnsignedInteger(attrs.lastModifiedTime().toMillis()))
+            throw new IOException("Replacement log source is unavailable");
+        Source current = sourceFor(previous.root, previous.relative, attrs.fileKey(), previous.ancestors);
+        remember(current);
+        return view(current, name, attrs);
     }
 
     private void remember(Source source) {
         Map<Path, Source> locations = byPath.computeIfAbsent(source.root, root -> new HashMap<>());
-        Source displaced = locations.put(source.relative, source);
-        if (displaced != null && displaced != source) byId.remove(displaced.id);
+        locations.put(source.relative, source);
+        // Prior opaque IDs remain usable for rotation recovery until ordinary LRU eviction.
         byId.put(source.id, source);
         if (byId.size() <= MAX_SOURCES) return;
         Iterator<Source> oldest = byId.values().iterator();
         Source evicted = oldest.next();
         oldest.remove();
-        byPath.get(evicted.root).remove(evicted.relative);
+        byPath.get(evicted.root).remove(evicted.relative, evicted);
+    }
+
+    private static ObjectNode view(Source source, String label, BasicFileAttributes attrs) {
+        return JsonNodeFactory.instance.objectNode().put("id", source.id).put("rootId", source.root.id)
+                .put("name", label).put("size", attrs.size()).put("modifiedAt", attrs.lastModifiedTime().toMillis());
     }
 
     @Override public synchronized void close() {
@@ -343,8 +362,7 @@ final class ScopedLogCatalog implements AutoCloseable {
         }
 
         ObjectNode view(Source source) {
-            return JsonNodeFactory.instance.objectNode().put("id", source.id).put("rootId", frame.root.id)
-                    .put("name", label).put("size", attrs.size()).put("modifiedAt", attrs.lastModifiedTime().toMillis());
+            return ScopedLogCatalog.view(source, label, attrs);
         }
     }
 }

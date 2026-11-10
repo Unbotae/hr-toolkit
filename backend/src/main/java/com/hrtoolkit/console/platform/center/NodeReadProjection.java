@@ -15,6 +15,15 @@ final class NodeReadProjection {
         if (operation == NodeReadOperation.LOG_CATALOG && sample != null && sample.path("failed").isBoolean()
                 && sample.path("failed").booleanValue() && "LOG_CATALOG_CURSOR_EXPIRED".equals(sample.path("code").textValue()))
             throw new CatalogCursorExpired();
+        if (sample != null && sample.path("failed").isBoolean() && sample.path("failed").booleanValue()) {
+            String code = sample.path("code").textValue();
+            if (operation == NodeReadOperation.LOG_HISTORY && "LOG_HISTORY_CHANGED".equals(code))
+                throw new HistoryChanged();
+            if (operation == NodeReadOperation.LOG_CHUNK && "LOG_SOURCE_CHANGED".equals(code))
+                throw new LogSourceChanged();
+            if (operation == NodeReadOperation.LOG_REOPEN && "LOG_SOURCE_PENDING".equals(code))
+                throw new LogSourcePending();
+        }
         if (sample == null || !sample.isObject() || sample.path("failed").asBoolean()) throw unavailable();
         ObjectNode result = JsonNodeFactory.instance.objectNode().put("nodeId", nodeId);
         try {
@@ -62,6 +71,21 @@ final class NodeReadProjection {
                         }
                     }
                     break;
+                case LOG_HISTORY:
+                    return history(result, args, sample);
+                case LOG_REOPEN:
+                    String previous = uuid(sample, "previousSourceId");
+                    JsonNode replacement = sample.path("source");
+                    String replacementId = uuid(replacement, "id");
+                    String rootId = text(replacement, "rootId", 40);
+                    String name = text(replacement, "name", 4096);
+                    if (!previous.equals(args.path("sourceId").textValue()) || previous.equals(replacementId)
+                            || !rootId.matches("[A-Za-z0-9_-]{1,40}")
+                            || !ScopedLogCatalogSourceContract.validDisplayName(name)) throw unavailable();
+                    result.put("previousSourceId", previous).putObject("source").put("id", replacementId)
+                            .put("rootId", rootId).put("name", name).put("size", integer(replacement, "size", false))
+                            .put("modifiedAt", integer(replacement, "modifiedAt", false));
+                    break;
                 case LOG_CHUNK:
                     String sourceId = uuid(sample, "sourceId");
                     if (!sourceId.equals(args.path("sourceId").textValue())) throw unavailable();
@@ -81,6 +105,26 @@ final class NodeReadProjection {
             }
             return result;
         } catch (IllegalArgumentException malformed) { throw unavailable(); }
+    }
+
+    private static ObjectNode history(ObjectNode result, JsonNode args, JsonNode sample) {
+        String sourceId = uuid(sample, "sourceId");
+        String version = sample.path("version").textValue(), expectedVersion = args.path("version").textValue();
+        if (!sourceId.equals(args.path("sourceId").textValue()) || !NodeReadOperation.validLogVersion(version)
+                || expectedVersion != null && !expectedVersion.equals(version)) throw unavailable();
+        long start = integer(sample, "startOffset", false);
+        long next = integer(sample, "nextOffset", false);
+        long size = integer(sample, "size", false);
+        boolean eof = bool(sample, "eof");
+        int limit = args.path("limit").intValue();
+        String encoded = sample.path("dataBase64").textValue();
+        if (start != args.path("offset").longValue() || start > size || next < start || next > size
+                || next - start != Math.min(size - start, limit) || eof != (next == size)
+                || encoded == null || encoded.length() > ((limit + 2) / 3) * 4) throw unavailable();
+        byte[] bytes = Base64.getDecoder().decode(encoded);
+        if (bytes.length != next - start || !Base64.getEncoder().encodeToString(bytes).equals(encoded)) throw unavailable();
+        return result.put("sourceId", sourceId).put("version", version).put("startOffset", start).put("nextOffset", next)
+                .put("size", size).put("eof", eof).put("dataBase64", encoded);
     }
 
     static void percent(JsonNode source, ObjectNode target, String field) {
@@ -116,4 +160,7 @@ final class NodeReadProjection {
     }
     static CenterHostProbes.Unavailable unavailable() { return new CenterHostProbes.Unavailable("节点采集结果格式无效或读取不可用"); }
     static final class CatalogCursorExpired extends RuntimeException { }
+    static final class HistoryChanged extends RuntimeException { }
+    static final class LogSourceChanged extends RuntimeException { }
+    static final class LogSourcePending extends RuntimeException { }
 }

@@ -13,7 +13,7 @@ const chunk = (nodeId: string, sourceId: string, start: number, data: Uint8Array
   nodeId, sourceId, startOffset: start, nextOffset: start + data.length, size, eof: start + data.length >= size, truncated,
   dataBase64: btoa(String.fromCharCode(...data)),
 });
-function api() { return { logCatalog: vi.fn().mockResolvedValue(catalog()), logChunk: vi.fn().mockResolvedValue(chunk("a", first, 0, bytes("hello"))) }; }
+function api() { return { logHistory: vi.fn(), logReopen: vi.fn(), logCatalog: vi.fn().mockResolvedValue(catalog()), logChunk: vi.fn().mockResolvedValue(chunk("a", first, 0, bytes("hello"))) }; }
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("node scoped log panel", () => {
@@ -269,6 +269,143 @@ describe("refreshing a later-page selection", () => {
       expect(source.logChunk).toHaveBeenCalledTimes(2);
       await userEvent.selectOptions(picker, first);
       expect(await screen.findByText("FIRST")).toBeInTheDocument();
+    }
+  });
+});
+
+describe("pinned node log history", () => {
+  const version = "1".repeat(64);
+  const open = async () => userEvent.click(await screen.findByRole("button", { name: "历史日志" }));
+
+  it.each([
+    { encoding: "utf-8", parts: [[0xe4, 0xb8], [0xad]] },
+    { encoding: "gb18030", parts: [[0xd6], [0xd0]] },
+  ])("decodes split $encoding characters and finds a literal term across pages", async ({ encoding, parts }) => {
+    const source = api();
+    const pageSize = 32768;
+    const file = new Uint8Array(pageSize + parts[1].length + 3).fill(32);
+    file.set([91, ...parts[0]], pageSize - parts[0].length - 1);
+    file.set([...parts[1], 93, 46, 42], pageSize);
+    source.logHistory.mockImplementation(async (_node: string, id: string, offset: number, limit: number) => ({
+      ...chunk("a", id, offset, file.slice(offset, offset + limit), file.length), version,
+    }));
+    render(<NodeLogsPanel api={source} nodeId="a" />);
+    await screen.findByText("hello");
+    await open();
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "文本编码" }), encoding);
+    await userEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("中].*")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "[中].*" } });
+    await userEvent.click(screen.getByRole("button", { name: "查找" }));
+    expect(await screen.findByText("[中].*", { selector: "mark" })).toBeInTheDocument();
+    expect(source.logHistory).toHaveBeenCalledWith("a", first, pageSize, pageSize, version, expect.any(AbortSignal));
+  });
+
+  it("cancels pending history when returning to live and ignores late bytes", async () => {
+    const source = api();
+    let finish!: (result: unknown) => void;
+    source.logHistory.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    render(<NodeLogsPanel api={source} nodeId="a" />);
+    await screen.findByText("hello");
+    await open();
+    const signal = source.logHistory.mock.calls[0][5] as AbortSignal;
+    await userEvent.click(screen.getByRole("button", { name: "实时日志" }));
+    expect(signal.aborted).toBe(true);
+    await act(async () => finish({ ...chunk("a", first, 0, bytes("late-history")), version }));
+    expect(screen.queryByText("late-history")).not.toBeInTheDocument();
+  });
+
+  it("retries a pending replacement after a rename gap", async () => {
+    const source = api();
+    source.logChunk.mockResolvedValueOnce(chunk("a", first, 0, bytes("old")))
+      .mockRejectedValueOnce({ code: "NODE_LOG_SOURCE_CHANGED" })
+      .mockResolvedValueOnce(chunk("a", second, 0, bytes("replacement")));
+    source.logReopen.mockRejectedValueOnce({ code: "NODE_LOG_SOURCE_PENDING" })
+      .mockResolvedValueOnce({ nodeId: "a", previousSourceId: first, source: { ...catalog().sources[0], id: second } });
+    render(<NodeLogsPanel api={source} nodeId="a" />);
+    await screen.findByText("old");
+    fireEvent.click(screen.getByRole("button", { name: "读取新内容" }));
+    expect(await screen.findByText("replacement")).toBeInTheDocument();
+    expect(source.logReopen).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("cancels rename-gap retries when switching to history mode", async () => {
+    const source = api();
+    source.logChunk.mockResolvedValueOnce(chunk("a", first, 0, bytes("old")))
+      .mockRejectedValue({ code: "NODE_LOG_SOURCE_CHANGED" });
+    source.logReopen.mockRejectedValue({ code: "NODE_LOG_SOURCE_PENDING" });
+    source.logHistory.mockResolvedValue({ ...chunk("a", first, 0, bytes("history")), version });
+    render(<NodeLogsPanel api={source} nodeId="a" />);
+    await screen.findByText("old");
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "读取新内容" })); });
+    expect(source.logReopen).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "历史日志" })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4500); });
+    expect(source.logReopen).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("region", { name: "历史日志内容" })).toHaveTextContent("history");
+  });
+  it("reopens a rotated live file with a clean stream and reports the replacement", async () => {
+    const source = api();
+    source.logChunk.mockResolvedValueOnce(chunk("a", first, 0, bytes("old")))
+      .mockRejectedValueOnce({ code: "NODE_LOG_SOURCE_CHANGED" })
+      .mockResolvedValueOnce(chunk("a", second, 0, bytes("replacement")));
+    source.logReopen.mockResolvedValue({ nodeId: "a", previousSourceId: first,
+      source: { ...catalog().sources[0], id: second } });
+    render(<NodeLogsPanel api={source} nodeId="a" />);
+    await screen.findByText("old");
+    await userEvent.click(screen.getByRole("button", { name: "读取新内容" }));
+    expect(await screen.findByText("replacement")).toBeInTheDocument();
+    expect(screen.queryByText("old")).not.toBeInTheDocument();
+    expect(screen.getByText(/日志已轮转/)).toBeInTheDocument();
+    expect(source.logChunk).toHaveBeenLastCalledWith("a", second, 0, 4096);
+  });
+
+  it("checks at most 1 MiB per search action and resumes at the pinned cursor", async () => {
+    const source = api();
+    const size = 1024 * 1024 + 3;
+    source.logHistory.mockImplementation(async (_node: string, id: string, offset: number, limit: number) => ({
+      ...chunk("a", id, offset, offset < 1024 * 1024 ? new Uint8Array(limit).fill(32) : bytes("end"), size), version,
+    }));
+    render(<NodeLogsPanel api={source} nodeId="a" />);
+    await screen.findByText("hello");
+    await open();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "end" } });
+    await userEvent.click(screen.getByRole("button", { name: "查找" }));
+    await screen.findByText(/本次已查找 1 MiB/);
+    expect(source.logHistory).toHaveBeenCalledTimes(33);
+    expect(source.logHistory.mock.calls.slice(1).every(call => call[4] === version)).toBe(true);
+    await userEvent.click(screen.getByRole("button", { name: "继续查找" }));
+    expect(await screen.findByText("end", { selector: "mark" })).toBeInTheDocument();
+    expect(source.logHistory).toHaveBeenLastCalledWith("a", first, 1024 * 1024, 32768, version, expect.any(AbortSignal));
+  });
+
+  it("only saves the full pinned original bytes after EOF", async () => {
+    const source = api();
+    const original = new Uint8Array(32769).fill(0xff);
+    source.logHistory.mockImplementation(async (_node: string, id: string, offset: number, limit: number) => ({
+      ...chunk("a", id, offset, original.slice(offset, offset + limit), original.length), version,
+    }));
+    const blobUrl = vi.fn().mockReturnValue("blob:download");
+    const revoke = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = blobUrl;
+    URL.revokeObjectURL = revoke;
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      render(<NodeLogsPanel api={source} nodeId="a" />);
+      await screen.findByText("hello");
+      await open();
+      await userEvent.click(screen.getByRole("button", { name: "下载完整文件" }));
+      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+      expect(blobUrl.mock.calls[0][0].size).toBe(original.length);
+      expect(source.logHistory.mock.calls.map(call => [call[2], call[4]])).toEqual([[0, undefined], [0, version], [32768, version]]);
+      await waitFor(() => expect(revoke).toHaveBeenCalledWith("blob:download"));
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
     }
   });
 });

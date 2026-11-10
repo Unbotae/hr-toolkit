@@ -11,7 +11,7 @@ import java.util.regex.*;
 
 /** Browser read routes select an operation, never a remote command or a filesystem path. */
 final class CenterReadTarget {
-    private static final Pattern PATH = Pattern.compile("/api/nodes/([A-Za-z0-9_-]{1,128})/(host-environment|metrics|metrics/current|logs/sources|logs/catalog|logs/[A-Za-z0-9_-]{1,128}/chunk)");
+    private static final Pattern PATH = Pattern.compile("/api/nodes/([A-Za-z0-9_-]{1,128})/(host-environment|metrics|metrics/current|logs/sources|logs/catalog|logs/[A-Za-z0-9_-]{1,128}/(?:chunk|history|reopen))");
     final String nodeId;
     final NodeReadOperation operation;
     final JsonNode arguments;
@@ -28,10 +28,13 @@ final class CenterReadTarget {
                     : suffix.equals("metrics") ? NodeReadOperation.METRICS_VIEW
                     : suffix.equals("metrics/current") ? NodeReadOperation.METRICS_CURRENT
                     : suffix.equals("logs/sources") ? NodeReadOperation.LOG_SOURCES
-                    : suffix.equals("logs/catalog") ? NodeReadOperation.LOG_CATALOG : NodeReadOperation.LOG_CHUNK;
+                    : suffix.equals("logs/catalog") ? NodeReadOperation.LOG_CATALOG
+                    : suffix.endsWith("/history") ? NodeReadOperation.LOG_HISTORY
+                    : suffix.endsWith("/reopen") ? NodeReadOperation.LOG_REOPEN : NodeReadOperation.LOG_CHUNK;
+            boolean history = operation == NodeReadOperation.LOG_HISTORY;
             String rawQuery = new URI(uri).getRawQuery();
             if (rawQuery != null && ((operation != NodeReadOperation.LOG_CHUNK && operation != NodeReadOperation.METRICS_VIEW
-                    && operation != NodeReadOperation.LOG_CATALOG) || rawQuery.length() > 512))
+                    && operation != NodeReadOperation.LOG_CATALOG && !history) || rawQuery.length() > 512))
                 throw new IllegalArgumentException();
             ObjectNode args = JsonNodeFactory.instance.objectNode();
             if (operation == NodeReadOperation.METRICS_VIEW) {
@@ -40,14 +43,18 @@ final class CenterReadTarget {
                     if (!entry.getKey().equals("range") || entry.getValue().size() != 1) throw new IllegalArgumentException();
                 args.put("range", query.containsKey("range") ? query.get("range").get(0) : "60s");
             }
-            if (operation == NodeReadOperation.LOG_CHUNK) {
+            if (operation == NodeReadOperation.LOG_CHUNK || history) {
                 Map<String, List<String>> query = new QueryStringDecoder(uri).parameters();
                 for (Map.Entry<String,List<String>> entry : query.entrySet())
-                    if (!(entry.getKey().equals("offset") || entry.getKey().equals("limit")) || entry.getValue().size() != 1)
+                    if (!(entry.getKey().equals("offset") || entry.getKey().equals("limit")
+                            || history && entry.getKey().equals("version")) || entry.getValue().size() != 1)
                         throw new IllegalArgumentException();
-                long offset = number(query, "offset", -1), limit = number(query, "limit", NodeReadOperation.MAX_LOG_BYTES);
+                long offset = number(query, "offset", history ? 0 : -1);
+                long limit = number(query, "limit", history ? NodeReadOperation.MAX_LOG_HISTORY_BYTES : NodeReadOperation.MAX_LOG_BYTES);
                 args.put("sourceId", suffix.split("/")[1]).put("offset", offset).put("limit", limit);
+                if (history && query.containsKey("version")) args.put("version", query.get("version").get(0));
             }
+            if (operation == NodeReadOperation.LOG_REOPEN) args.put("sourceId", suffix.split("/")[1]);
             if (operation == NodeReadOperation.LOG_CATALOG) {
                 Map<String, List<String>> query = new QueryStringDecoder(uri).parameters();
                 for (Map.Entry<String, List<String>> entry : query.entrySet()) {

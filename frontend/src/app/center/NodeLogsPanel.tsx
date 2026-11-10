@@ -2,14 +2,29 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, CirclePause, CirclePlay, RefreshCw } from "lucide-react";
 import type { CenterApi, NodeLogChunk, NodeLogCatalog } from "../../api/center";
 import { decodeNodeLogBytes } from "../../api/nodeReads";
+import { NodeLogHistoryView } from "./NodeLogHistoryView";
 import "./node-logs.css";
 
-type LogApi = Pick<CenterApi, "logCatalog" | "logChunk">;
+type LogApi = Pick<CenterApi, "logCatalog" | "logChunk" | "logHistory" | "logReopen">;
 type CatalogView = NodeLogCatalog & {
   awaitingSource?: NodeLogCatalog["sources"][number];
   requireSelection?: boolean;
 };
 const MAX_TEXT = 262_144;
+const REOPEN_RETRY_DELAYS = [500, 1000, 2000];
+
+function waitForReplacement(delay: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    if (signal.aborted) { resolve(); return; }
+    function finish() {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+    const timer = window.setTimeout(finish, delay);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
 // Four bytes per displayed character covers both supported encodings, plus a partial character.
 const MAX_BYTES = MAX_TEXT * 4 + 4;
 function boundedText(text: string): string {
@@ -21,8 +36,9 @@ function boundedText(text: string): string {
 }
 function logError(reason: unknown): string {
   const code = (reason as { code?: string })?.code;
-  if (code === "SESSION_EXPIRED") return "登录已失效，请重新登录";
+  if (code === "SESSION_EXPIRED" || code === "AUTH_REQUIRED") return "登录已失效，请重新登录";
   if (code === "ACCESS_DENIED") return "日志读取未获授权，请刷新服务器清单";
+  if (code === "NODE_LOG_SOURCE_PENDING") return "日志已轮转，新文件仍未出现，请稍后刷新来源";
   if (code === "NODE_PROBE_TIMEOUT") return "节点读取超时，请刷新来源后重试";
   if (code === "NODE_IDENTITY_MISMATCH") return "日志结果与当前服务器或来源不一致，请重新读取";
   if (code === "INVALID_NODE_READ") return "日志数据格式无效，请检查节点版本";
@@ -48,11 +64,14 @@ function NodeLogSession({ nodeId, api }: { nodeId: string; api: LogApi }) {
   const interrupted = useRef(false);
   const stream = useRef({ revision: 0, offset: -1, busy: false, decoder: new TextDecoder(), text: "", raw: new Uint8Array(), fromHead: false });
   const output = useRef<HTMLDivElement>(null);
+  const [history, setHistory] = useState(false), [rotation, setRotation] = useState(false);
+  const historyMode = useRef(false);
+  const reopen = useRef<AbortController>();
 
-  const read = useCallback(async (id: string, offset: number) => {
-    if (!id || stream.current.busy || catalogRef.current?.awaitingSource?.id === id) return;
+  const read = useCallback(async function readChunk(id: string, offset: number, allowReopen = true) {
+    if (!id || historyMode.current || stream.current.busy || catalogRef.current?.awaitingSource?.id === id) return;
     const owner = life.current, ticket = stream.current.revision;
-    const current = () => owner === life.current && ticket === stream.current.revision && id === selectedId.current;
+    const current = () => !historyMode.current && owner === life.current && ticket === stream.current.revision && id === selectedId.current;
     stream.current.busy = true; interrupted.current = false; setReading(true); setError(null);
     try {
       const result = await api.logChunk(nodeId, id, offset, 4096);
@@ -75,7 +94,64 @@ function NodeLogSession({ nodeId, api }: { nodeId: string; api: LogApi }) {
       stream.current.text = boundedText(combined); stream.current.offset = result.nextOffset;
       setText(stream.current.text); setSnapshot(result);
     } catch (reason) {
-      if (current()) { interrupted.current = true; setError(logError(reason)); setPaused(true); }
+      if (!current()) return;
+      if (allowReopen && (reason as { code?: string })?.code === "NODE_LOG_SOURCE_CHANGED") {
+        const controller = new AbortController();
+        reopen.current = controller;
+        try {
+          const active = catalogRef.current;
+          const old = active?.sources.find(file => file.id === id);
+          if (!active || !old) throw reason;
+          let attempt = 0;
+          let replacement;
+          while (current() && !controller.signal.aborted) {
+            try {
+              replacement = await api.logReopen(nodeId, id, controller.signal);
+              break;
+            } catch (pending) {
+              const delay = REOPEN_RETRY_DELAYS[attempt++];
+              if ((pending as { code?: string })?.code !== "NODE_LOG_SOURCE_PENDING" || delay === undefined) throw pending;
+              if (!current() || controller.signal.aborted) return;
+              await waitForReplacement(delay, controller.signal);
+            }
+          }
+          if (!replacement) return;
+          if (!current()) return;
+          const file = replacement.source;
+          if (replacement.nodeId !== nodeId || replacement.previousSourceId !== id || file.id === id
+            || file.rootId !== old.rootId || file.name !== old.name)
+            throw Object.assign(new Error(), { code: "NODE_IDENTITY_MISMATCH" });
+          const latest = catalogRef.current;
+          if (!latest) throw reason;
+          const next = { ...latest, sources: latest.sources.filter(entry => entry.id !== file.id).map(entry => entry.id === id ? file : entry) };
+          catalogRef.current = next;
+          setCatalog(next);
+          selectedId.current = file.id;
+          setSelected(file.id);
+          ++stream.current.revision;
+          stream.current.busy = false;
+          stream.current.offset = 0;
+          stream.current.decoder = new TextDecoder(encodingRef.current);
+          stream.current.raw = new Uint8Array();
+          stream.current.text = "";
+          stream.current.fromHead = false;
+          setText("");
+          setSnapshot(null);
+          setTrimmed(false);
+          setWasTruncated(false);
+          setRotation(true);
+          void readChunk(file.id, 0, false);
+          return;
+        } catch (reopenError) {
+          if (!current()) return;
+          reason = reopenError;
+        } finally {
+          if (reopen.current === controller) reopen.current = undefined;
+        }
+      }
+      interrupted.current = true;
+      setError(logError(reason));
+      setPaused(true);
     } finally {
       if (current()) { stream.current.busy = false; setReading(false); }
     }
@@ -83,6 +159,8 @@ function NodeLogSession({ nodeId, api }: { nodeId: string; api: LogApi }) {
 
   const reset = useCallback((id: string, offset = -1) => {
     if (id === selectedId.current && stream.current.busy) return;
+    reopen.current?.abort();
+    setRotation(false);
     stream.current.revision++; stream.current.busy = false; stream.current.offset = offset;
     stream.current.decoder = new TextDecoder(encodingRef.current); stream.current.text = ""; stream.current.raw = new Uint8Array(); stream.current.fromHead = offset >= 0;
     selectedId.current = id; setSelected(id); setText(""); setSnapshot(null); setError(null); setReading(false);
@@ -122,6 +200,7 @@ function NodeLogSession({ nodeId, api }: { nodeId: string; api: LogApi }) {
       if (old && !confirmed && page.nextCursor && page.roots.some(root => root.id === old.rootId && root.available)) {
         page.awaitingSource = old;
         // Invalidate an in-flight read without dropping the already displayed bytes.
+        reopen.current?.abort();
         stream.current.revision++;
         stream.current.busy = false;
         setReading(false);
@@ -152,18 +231,28 @@ function NodeLogSession({ nodeId, api }: { nodeId: string; api: LogApi }) {
   useEffect(() => {
     ++life.current; selectedId.current = ""; catalogBusy.current = false; seenCursors.current.clear();
     catalogRef.current = null; setCatalog(null); reset(""); void loadSources();
-    return () => { ++life.current; ++stream.current.revision; stream.current.busy = false; };
+    return () => { reopen.current?.abort(); ++life.current; ++stream.current.revision; stream.current.busy = false; };
   }, [loadSources, reset]);
   useEffect(() => {
-    if (paused) return;
+    if (paused || history) return;
     const timer = window.setInterval(() => { if (selectedId.current) void read(selectedId.current, stream.current.offset); }, 2000);
     return () => window.clearInterval(timer);
-  }, [paused, read]);
+  }, [paused, history, read]);
   useEffect(() => { if (follow && output.current) output.current.scrollTop = output.current.scrollHeight; }, [text, follow]);
 
   const rootName = (id: string) => id === "application" || id === "app" ? "应用日志" : id === "tomcat" ? "Tomcat 日志" : id;
   const awaitingSource = catalog?.awaitingSource?.id === selected ? catalog.awaitingSource : undefined;
   const canRead = !!selected && !awaitingSource;
+  const source = canRead ? catalog?.sources.find(file => file.id === selected) : undefined;
+  function changeMode(next: boolean) {
+    historyMode.current = next;
+    reopen.current?.abort();
+    ++stream.current.revision;
+    stream.current.busy = false;
+    setReading(false);
+    setHistory(next);
+    if (!next && selectedId.current) void read(selectedId.current, stream.current.offset);
+  }
   const chooseFile = catalog?.requireSelection && !selected;
   let empty = "暂无可读日志文件";
   if (loading && !catalog) empty = "正在读取日志来源";
@@ -182,13 +271,15 @@ function NodeLogSession({ nodeId, api }: { nodeId: string; api: LogApi }) {
         {awaitingSource && <option value={awaitingSource.id}>{awaitingSource.name}（待确认）</option>}
         {catalog?.roots.map(root => <optgroup key={root.id} label={rootName(root.id)}>{catalog.sources.filter(file => file.rootId === root.id).map(file => <option key={file.id} value={file.id}>{file.name}</option>)}</optgroup>)}
       </select></label>{catalog?.nextCursor && <button className="center-button" type="button" disabled={loading} onClick={() => void loadSources(true)}>加载更多日志文件</button>}
-      <button className="center-button" type="button" disabled={!canRead || reading} onClick={() => { setPaused(true); reset(selectedId.current, 0); }}>从头读取</button>
-      <button className="center-button" type="button" disabled={!canRead || reading} onClick={() => reset(selectedId.current)}>返回末尾</button></div>
-      <div className="node-log-toolbar"><button className="center-button" type="button" disabled={!canRead || (reading && paused && stream.current.fromHead)} onClick={() => {
+      <button className="center-button" type="button" aria-pressed={!history} onClick={() => changeMode(false)} disabled={!history}>实时日志</button>
+      <button className="center-button" type="button" aria-pressed={history} onClick={() => changeMode(true)} disabled={!source || history}>历史日志</button>
+      {!history && <><button className="center-button" type="button" disabled={!canRead || reading} onClick={() => { setPaused(true); reset(selectedId.current, 0); }}>从头读取</button>
+      <button className="center-button" type="button" disabled={!canRead || reading} onClick={() => reset(selectedId.current)}>返回末尾</button></>}</div>
+      <div className="node-log-toolbar">{!history && <><button className="center-button" type="button" disabled={!canRead || (reading && paused && stream.current.fromHead)} onClick={() => {
         if (paused && stream.current.fromHead) reset(selectedId.current);
         setPaused(!paused);
       }}>{paused ? <CirclePlay size={15} /> : <CirclePause size={15} />}{paused ? "开始跟踪" : "暂停跟踪"}</button>
-        <button className="icon-button" type="button" aria-label="读取新内容" title="读取新内容" disabled={!canRead || reading} onClick={() => void read(selectedId.current, stream.current.offset)}><RefreshCw size={16} className={reading ? "is-spinning" : ""} /></button>
+        <button className="icon-button" type="button" aria-label="读取新内容" title="读取新内容" disabled={!canRead || reading} onClick={() => void read(selectedId.current, stream.current.offset)}><RefreshCw size={16} className={reading ? "is-spinning" : ""} /></button></>}
         <label className="node-log-encoding">文本编码<select aria-label="文本编码" value={encoding} disabled={!canRead || reading} onChange={event => {
           if (stream.current.busy) return;
           encodingRef.current = event.target.value; setEncoding(event.target.value);
@@ -198,16 +289,18 @@ function NodeLogSession({ nodeId, api }: { nodeId: string; api: LogApi }) {
           stream.current.text = boundedText(decoded); setText(stream.current.text);
         }}><option value="utf-8">UTF-8</option><option value="gb18030">GB18030 / GBK</option></select></label>
         <label><input type="checkbox" checked={wrap} onChange={event => setWrap(event.target.checked)} />自动换行</label>
-        <label><input type="checkbox" checked={follow} onChange={event => setFollow(event.target.checked)} />跟随滚动</label>
-        <button className="icon-button node-log-bottom" type="button" aria-label="滚动到末尾" title="滚动到末尾" disabled={!selected} onClick={() => { if (output.current) output.current.scrollTop = output.current.scrollHeight; }}><ArrowDownToLine size={16} /></button>
+        {!history && <><label><input type="checkbox" checked={follow} onChange={event => setFollow(event.target.checked)} />跟随滚动</label>
+        <button className="icon-button node-log-bottom" type="button" aria-label="滚动到末尾" title="滚动到末尾" disabled={!selected} onClick={() => { if (output.current) output.current.scrollTop = output.current.scrollHeight; }}><ArrowDownToLine size={16} /></button></>}
       </div>
-      {(catalogError || error) && <p className="center-error" role="alert">{catalogError || error}<button className="center-button" type="button" disabled={loading} onClick={() => void loadSources()}>刷新来源</button></p>}
+      {(catalogError || (!history && error)) && <p className="center-error" role="alert">{catalogError || (!history && error)}<button className="center-button" type="button" disabled={loading} onClick={() => void loadSources()}>刷新来源</button></p>}
     </div>
+    {history ? (source ? <NodeLogHistoryView key={source.id + ":" + encoding} nodeId={nodeId} source={source} api={api} encoding={encoding} wrap={wrap} errorMessage={logError} />
+      : <div className="node-log-output node-log-empty" role="status">请选择已确认的日志文件</div>) : <>
     <div className="node-log-output" ref={output} role="region" aria-label="日志内容" tabIndex={0}>{text ? <pre className={wrap ? "node-log-wrap" : undefined}>{text}</pre> : <p className="node-log-empty" role="status">{empty}</p>}</div>
     <footer className="node-log-footer"><span>{awaitingSource ? "请继续加载，确认原日志文件" : error ? "读取已中断" : selected ? paused ? "已暂停" : "正在跟踪" : "等待日志来源"}</span>
       {snapshot && <span>读取至 {snapshot.nextOffset.toLocaleString()} B / 文件 {snapshot.size.toLocaleString()} B</span>}
-      {wasTruncated && <span>日志已截断，已从头读取</span>}{trimmed && <span>仅保留最近 {MAX_TEXT.toLocaleString()} 个字符</span>}
+      {rotation && <span role="status">日志已轮转，正在读取新文件</span>}{wasTruncated && <span>日志已截断，已从头读取</span>}{trimmed && <span>仅保留最近 {MAX_TEXT.toLocaleString()} 个字符</span>}
       {catalog?.truncated && <span>仅显示部分日志来源</span>}
-    </footer>
+    </footer></>}
   </section>;
 }

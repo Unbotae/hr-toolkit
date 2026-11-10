@@ -16,7 +16,8 @@ import static com.hrtoolkit.console.platform.center.CenterNodeRuntimeHttpTest.*;
 public final class CenterUiLinuxMain {
     public static void main(String[] args) throws Exception {
         boolean catalog = args.length == 2 && "--catalog".equals(args[1]);
-        if ((args.length != 1 && !catalog) || System.getProperty("user.name").equals("root"))
+        boolean history = args.length == 2 && "--history".equals(args[1]);
+        if ((args.length != 1 && !catalog && !history) || System.getProperty("user.name").equals("root"))
             throw new IllegalArgumentException("Use the private non-root QA directory");
         Path work = Paths.get(args[0]).toRealPath();
         List<NodeRuntime> nodes = new ArrayList<>();
@@ -52,6 +53,14 @@ public final class CenterUiLinuxMain {
                                 StandardOpenOption.CREATE_NEW);
                     }
                 }
+                if (history && "A".equals(label)) {
+                    StringBuilder archive = new StringBuilder();
+                    for (int index = 0; index < 1800; index++)
+                        archive.append("归档日志 ").append(index).append(" [INFO] 历史验证数据\n");
+                    archive.append("历史专用关键字 完整下载末尾\n");
+                    Files.write(directory.resolve("历史验证.log"), archive.toString().getBytes(StandardCharsets.UTF_8),
+                            StandardOpenOption.CREATE_NEW);
+                }
                 Reply invitation = call(origin, "POST", "/api/admin/nodes/invitations", JSON.createObjectNode().put("name", "读取验证 "+label), manager);
                 String id = invitation.json.path("nodeId").asText(); ids.add(id);
                 Reply enrollment = call(origin, "POST", "/api/admin/nodes/"+id+"/enrollment", JSON.createObjectNode()
@@ -66,6 +75,7 @@ public final class CenterUiLinuxMain {
                     .set("nodeIds", JSON.valueToTree(ids)), manager, "host.read", "metrics.read", "logs.read");
             readyOperator(origin, "reader");
             producer.scheduleWithFixedDelay(() -> {
+                if (history) rotateFixture(work, logs.get(0), producer);
                 for (int i=0;i<logs.size();i++) try {
                     Files.write(logs.get(i), (Instant.now()+" INFO [read-lab] 节点 "+(i==0?"A":"B")+" 追加读取验证\n").getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
                 } catch (Exception ignored) { }
@@ -77,5 +87,18 @@ public final class CenterUiLinuxMain {
             System.out.println("PRIVATE_QA_UI_READY");
             new CountDownLatch(1).await();
         } finally { close.run(); }
+    }
+
+    private static void rotateFixture(Path work, Path live, ScheduledExecutorService producer) {
+        try {
+            if (!Files.deleteIfExists(work.resolve("rotate-a.request"))) return;
+            Path replacement = live.resolveSibling(".qa-replacement");
+            Files.write(replacement, "节点 A 轮转后\n".getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW);
+            Files.move(live, live.resolveSibling("运行-旧.log"));
+            producer.schedule(() -> {
+                try { Files.move(replacement, live); }
+                catch (Exception failure) { System.err.println("QA fixture replacement failed"); }
+            }, 2500, TimeUnit.MILLISECONDS);
+        } catch (Exception failure) { System.err.println("QA fixture rotation failed"); }
     }
 }
