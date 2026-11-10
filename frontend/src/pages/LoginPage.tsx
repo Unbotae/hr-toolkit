@@ -5,7 +5,7 @@ import { LoginPasswordRecovery } from "./LoginPasswordRecovery";
 import "./login.css";
 
 const logo = new URL("../assets/login/company-logo.png", import.meta.url).href;
-const workbench = new URL("../assets/login/workbench-square.png", import.meta.url).href;
+const workbench = new URL("../assets/login/workbench-square.webp", import.meta.url).href;
 
 export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: BootstrapState) => void }) {
   const [username, setUsername] = useState("");
@@ -47,7 +47,7 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: Bootst
     <div className="login-root"><div className="login-layout">
       <header className="login-brand-header"><div className="login-brand"><img src={logo} alt="新人力" /><span>实施工具箱</span></div></header>
       <main className="login-shell">
-        <div className="login-visual" aria-hidden="true"><img className="login-workbench" src={workbench} alt="" /></div>
+        <div className="login-visual" aria-hidden="true"><img className="login-workbench" src={workbench} alt="" decoding="sync" /></div>
         <section className="login-entry" aria-labelledby="login-title"><div className="login-entry-inner">
           {recovering ? <LoginPasswordRecovery initialAccount={username} onBack={(account, completed) => {
             setUsername(account); setPassword(""); setVisible(false); clearError();
