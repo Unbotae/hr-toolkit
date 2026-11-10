@@ -15,7 +15,9 @@ import static com.hrtoolkit.console.platform.center.CenterNodeRuntimeHttpTest.*;
 /** Explicit private QA fixture. Never included in a product build or exposed on a public listener. */
 public final class CenterUiLinuxMain {
     public static void main(String[] args) throws Exception {
-        if (args.length != 1 || System.getProperty("user.name").equals("root")) throw new IllegalArgumentException("Use the private non-root QA directory");
+        boolean catalog = args.length == 2 && "--catalog".equals(args[1]);
+        if ((args.length != 1 && !catalog) || System.getProperty("user.name").equals("root"))
+            throw new IllegalArgumentException("Use the private non-root QA directory");
         Path work = Paths.get(args[0]).toRealPath();
         List<NodeRuntime> nodes = new ArrayList<>();
         List<String> ids = new ArrayList<>(); List<Path> logs = new ArrayList<>();
@@ -42,6 +44,14 @@ public final class CenterUiLinuxMain {
                 StringBuilder text = new StringBuilder();
                 for (int i=1; i<=35; i++) text.append(Instant.now()).append(" INFO [read-lab] 节点 ").append(label).append(" 测试日志 ").append(i).append(" · 中文与原始文本验证\n");
                 Files.write(log, text.toString().getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW);
+                if (catalog && "A".equals(label)) {
+                    Path archive = Files.createDirectories(directory.resolve("archive/2026/11/10/rotation"));
+                    for (int index = 0; index < 277; index++) {
+                        Path file = archive.resolve(String.format(Locale.ROOT, "历史-%03d.log", index));
+                        Files.write(file, ("ARCHIVE A 历史日志 " + index + "\n").getBytes(StandardCharsets.UTF_8),
+                                StandardOpenOption.CREATE_NEW);
+                    }
+                }
                 Reply invitation = call(origin, "POST", "/api/admin/nodes/invitations", JSON.createObjectNode().put("name", "读取验证 "+label), manager);
                 String id = invitation.json.path("nodeId").asText(); ids.add(id);
                 Reply enrollment = call(origin, "POST", "/api/admin/nodes/"+id+"/enrollment", JSON.createObjectNode()

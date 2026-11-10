@@ -15,6 +15,7 @@ import java.util.*;
 public final class ScopedLogReader implements AutoCloseable {
     private static final int MAX_FILES = 256, MAX_ENTRIES = 2048, MAX_DEPTH = 3;
     private final Map<String, Root> roots = new LinkedHashMap<>();
+    private final ScopedLogCatalog catalog = new ScopedLogCatalog(roots.values());
     private Map<String, Source> sources = new LinkedHashMap<>();
     private boolean closed;
 
@@ -60,6 +61,11 @@ public final class ScopedLogReader implements AutoCloseable {
         }
         sources = next;
         return result;
+    }
+
+    public synchronized ObjectNode catalog(String cursor) {
+        requireOpen();
+        return catalog.page(cursor);
     }
 
     /** Complete union of locally configured roots; a failed/bounded scan never publishes a subtotal. */
@@ -156,6 +162,7 @@ public final class ScopedLogReader implements AutoCloseable {
         if (offset < -1 || limit < 1 || limit > NodeReadOperation.MAX_LOG_BYTES)
             throw new IllegalArgumentException("Invalid fragment bounds");
         Source source = sources.get(sourceId);
+        if (source == null) source = catalog.source(sourceId);
         if (source == null) throw new SecurityException("Unknown log source");
         return read(source, source.root.anchor, 0, offset, limit);
     }
@@ -165,6 +172,8 @@ public final class ScopedLogReader implements AutoCloseable {
         Path name = source.relative.getName(index);
         if (index < source.relative.getNameCount() - 1) {
             try (SecureDirectoryStream<Path> nested = directory.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
+                if (source.ancestors != null && !source.ancestors.get(index).equals(directoryKey(nested)))
+                    throw new IOException("Log source changed; refresh sources");
                 return read(source, nested, index + 1, offset, limit);
             }
         }
@@ -173,7 +182,11 @@ public final class ScopedLogReader implements AutoCloseable {
         return LinuxAnchoredLogFile.read(directory, name, source.fileKey, offset, limit).put("sourceId", source.id);
     }
 
-    private static BasicFileAttributes attributes(SecureDirectoryStream<Path> directory, Path name) throws IOException {
+    static Object directoryKey(SecureDirectoryStream<Path> directory) throws IOException {
+        return directory.getFileAttributeView(BasicFileAttributeView.class).readAttributes().fileKey();
+    }
+
+    static BasicFileAttributes attributes(SecureDirectoryStream<Path> directory, Path name) throws IOException {
         return directory.getFileAttributeView(name, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS).readAttributes();
     }
 
@@ -195,15 +208,20 @@ public final class ScopedLogReader implements AutoCloseable {
     private void requireOpen() { if (closed) throw new IllegalStateException("Log reader is closed"); }
     @Override public synchronized void close() {
         if (closed) return; closed = true; sources.clear();
+        catalog.close();
         for (Root root : roots.values()) if (root.anchor != null) try { root.anchor.close(); } catch (IOException ignored) { }
         roots.clear();
     }
-    private static final class Root {
+    static final class Root {
         final String id; final SecureDirectoryStream<Path> anchor;
         Root(String id, SecureDirectoryStream<Path> anchor) { this.id = id; this.anchor = anchor; }
     }
-    private static final class Source {
+    static final class Source {
         final String id = UUID.randomUUID().toString(); final Root root; final Path relative; final Object fileKey;
-        Source(Root root, Path relative, Object fileKey) { this.root = root; this.relative = relative; this.fileKey = fileKey; }
+        final List<Object> ancestors;
+        Source(Root root, Path relative, Object fileKey) { this(root, relative, fileKey, null); }
+        Source(Root root, Path relative, Object fileKey, List<Object> ancestors) {
+            this.root = root; this.relative = relative; this.fileKey = fileKey; this.ancestors = ancestors;
+        }
     }
 }

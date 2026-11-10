@@ -12,6 +12,7 @@ public final class MetricsReadsLinuxMain {
         List<String> passed = new ArrayList<>();
         for (String name : new String[]{
                 "com.hrtoolkit.console.platform.transport.ScopedLogReaderTest",
+                "com.hrtoolkit.console.platform.transport.ScopedLogCatalogTest",
                 "com.hrtoolkit.console.platform.transport.LinuxAnchoredLogFileTest",
                 "com.hrtoolkit.console.platform.transport.NodeMetricsViewTest",
                 "com.hrtoolkit.console.features.metrics.ResourceMetricsServiceTest",

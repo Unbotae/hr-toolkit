@@ -61,7 +61,7 @@ class CenterNodeRoutesHttpTest {
     }
 
     @Test void typedReadsRequireTheirOwnFeatureAndRejectManagerOrOtherNode() throws Exception {
-        for (String suffix : new String[]{"/metrics/current", "/logs/sources"}) {
+        for (String suffix : new String[]{"/metrics/current", "/logs/sources", "/logs/catalog"}) {
             assertThat(call(origin, "GET", "/api/nodes/"+node+suffix, null, reader).status).isEqualTo(403);
             assertThat(call(origin, "GET", "/api/nodes/"+node+suffix, null, manager).status).isEqualTo(403);
         }
@@ -69,6 +69,53 @@ class CenterNodeRoutesHttpTest {
         Reply metrics = login(origin, "metricreader", PASSWORD);
         assertThat(call(origin, "GET", "/api/nodes/"+other+"/metrics/current", null, metrics).status).isEqualTo(403);
         assertThat(broker.poll(node)).isEmpty(); assertThat(broker.poll(other)).isEmpty();
+    }
+
+    @Test void catalogAcceptsOnlyOpaqueCursorAndProjectsOneAuthorizedPage() throws Exception {
+        ready("logreader", Collections.singleton(node), Collections.singleton("logs.read"));
+        Reply logs = login(origin, "logreader", PASSWORD);
+        String path = "/api/nodes/"+node+"/logs/catalog";
+        String cursor = UUID.randomUUID().toString(), next = UUID.randomUUID().toString();
+        for (String query : new String[]{"cursor=", "cursor=bad", "cursor="+cursor+"&cursor="+next,
+                "path=/etc", "cursor="+cursor+"&nodeId="+other})
+            assertThat(call(origin, "GET", path+"?"+query, null, logs).status).as(query).isEqualTo(400);
+        assertThat(call(origin, "GET", "/api/nodes/"+other+"/logs/catalog", null, logs).status).isEqualTo(403);
+        assertThat(broker.poll(node)).isEmpty(); assertThat(broker.poll(other)).isEmpty();
+        CompletableFuture<Reply> future = typedRead(logs, path+"?cursor="+cursor);
+        NodeProbeBroker.Request request = awaitClaim(node);
+        assertThat(request.getOperation()).isEqualTo("logs.catalog");
+        assertThat(request.getArguments().toString()).isEqualTo("{\"cursor\":\""+cursor+"\"}");
+        ObjectNode page = JSON.createObjectNode().put("truncated", false).put("nextCursor", next).put("private", "PRIVATE");
+        page.putArray("roots").addObject().put("id", "app").put("available", true);
+        page.putArray("sources").addObject().put("id", UUID.randomUUID().toString()).put("rootId", "app")
+                .put("name", "archive/运行.log").put("size", 50).put("modifiedAt", 100).put("path", "/PRIVATE");
+        broker.complete(node, request.getId(), page);
+        Reply reply = future.get(5, TimeUnit.SECONDS);
+        assertThat(reply.status).isEqualTo(200);
+        assertThat(reply.json.path("nodeId").asText()).isEqualTo(node);
+        assertThat(reply.json.path("nextCursor").asText()).isEqualTo(next);
+        assertThat(reply.json.path("sources").get(0).path("name").asText()).isEqualTo("archive/运行.log");
+        assertThat(reply.json.toString()).doesNotContain("PRIVATE");
+    }
+
+    @Test void catalogRejectsCursorLoopsAndMapsOnlyTheFixedExpiry() throws Exception {
+        ready("logreader", Collections.singleton(node), Collections.singleton("logs.read"));
+        Reply logs = login(origin, "logreader", PASSWORD);
+        String cursor = UUID.randomUUID().toString();
+        String path = "/api/nodes/"+node+"/logs/catalog?cursor="+cursor;
+        ObjectNode page = JSON.createObjectNode().put("truncated", false).put("nextCursor", cursor);
+        page.putArray("roots"); page.putArray("sources");
+        CompletableFuture<Reply> future = typedRead(logs, path);
+        NodeProbeBroker.Request request = awaitClaim(node);
+        broker.complete(node, request.getId(), page);
+        assertThat(future.get(5, TimeUnit.SECONDS).status).isEqualTo(503);
+        future = typedRead(logs, path); request = awaitClaim(node);
+        broker.complete(node, request.getId(), JSON.createObjectNode().put("failed", true)
+                .put("code", "LOG_CATALOG_CURSOR_EXPIRED").put("detail", "PRIVATE"));
+        Reply reply = future.get(5, TimeUnit.SECONDS);
+        assertThat(reply.status).isEqualTo(409);
+        assertThat(reply.json.path("error").path("code").asText()).isEqualTo("NODE_LOG_CATALOG_CURSOR_EXPIRED");
+        assertThat(reply.json.toString()).doesNotContain("PRIVATE");
     }
 
     @Test void fullMetricsRejectsUnknownOrDuplicateRangeBeforeQueuing() throws Exception {

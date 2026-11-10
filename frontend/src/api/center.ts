@@ -1,10 +1,10 @@
 import { request, type ResourceMetrics } from "./client";
 import type { AccountsApi, Account, AccountNode } from "../pages/admin/contracts";
 import { nodeHostEnvironment, type NodeHostEnvironment } from "./nodeHostEnvironment";
-import { nodeMetricsCurrent, nodeResourceMetrics, validateNodeMetricsRange, nodeLogSources, nodeLogChunk, validateNodeLogChunkRequest,
-  type NodeResourceMetrics, type NodeMetricsCurrent, type NodeLogSources, type NodeLogChunk } from "./nodeReads";
+import { nodeMetricsCurrent, nodeResourceMetrics, validateNodeMetricsRange, nodeLogSources, nodeLogCatalog, validateNodeLogCatalogCursor, nodeLogChunk, validateNodeLogChunkRequest,
+  type NodeResourceMetrics, type NodeMetricsCurrent, type NodeLogSources, type NodeLogCatalog, type NodeLogChunk } from "./nodeReads";
 export type { NodeHostEnvironment } from "./nodeHostEnvironment";
-export type { NodeResourceMetrics, NodeMetricsCurrent, NodeLogSources, NodeLogChunk } from "./nodeReads";
+export type { NodeResourceMetrics, NodeMetricsCurrent, NodeLogSources, NodeLogCatalog, NodeLogChunk } from "./nodeReads";
 
 export type CenterNode = AccountNode & { lifecycle: "PENDING" | "PAIRED" | "REVOKED"; lastSeenAt: string | null; online: boolean; configurationStatus?: "UNVERIFIED" };
 export type NodeInvitation = { nodeId: string; code: string; expiresAt: string; fingerprint: string };
@@ -24,6 +24,7 @@ export type CenterApi = {
   metricsCurrent: (nodeId: string) => Promise<NodeMetricsCurrent>;
   metricsView: (nodeId: string, range: ResourceMetrics["range"]) => Promise<NodeResourceMetrics>;
   logSources: (nodeId: string) => Promise<NodeLogSources>;
+  logCatalog: (nodeId: string, cursor?: string) => Promise<NodeLogCatalog>;
   logChunk: (nodeId: string, sourceId: string, offset?: number, limit?: number) => Promise<NodeLogChunk>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   setupSecondary: (loginPassword: string, secondaryPassword: string) => Promise<void>;
@@ -62,6 +63,11 @@ export function createCenterApi(csrfToken: string): CenterApi {
       return nodeResourceMetrics(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/metrics?range=${encodeURIComponent(range)}`), id, range);
     },
     logSources: async id => nodeLogSources(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/logs/sources`), id),
+    logCatalog: async (id, cursor) => {
+      if (cursor !== undefined) validateNodeLogCatalogCursor(cursor);
+      const query = cursor === undefined ? "" : "?cursor=" + encodeURIComponent(cursor);
+      return nodeLogCatalog(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/logs/catalog${query}`), id, cursor);
+    },
     logChunk: async (id, sourceId, offset = -1, limit = 4096) => {
       validateNodeLogChunkRequest(sourceId, offset, limit);
       return nodeLogChunk(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/logs/${encodeURIComponent(sourceId)}/chunk?offset=${offset}&limit=${limit}`),

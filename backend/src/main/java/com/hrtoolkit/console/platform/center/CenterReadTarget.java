@@ -11,7 +11,7 @@ import java.util.regex.*;
 
 /** Browser read routes select an operation, never a remote command or a filesystem path. */
 final class CenterReadTarget {
-    private static final Pattern PATH = Pattern.compile("/api/nodes/([A-Za-z0-9_-]{1,128})/(host-environment|metrics|metrics/current|logs/sources|logs/[A-Za-z0-9_-]{1,128}/chunk)");
+    private static final Pattern PATH = Pattern.compile("/api/nodes/([A-Za-z0-9_-]{1,128})/(host-environment|metrics|metrics/current|logs/sources|logs/catalog|logs/[A-Za-z0-9_-]{1,128}/chunk)");
     final String nodeId;
     final NodeReadOperation operation;
     final JsonNode arguments;
@@ -27,9 +27,11 @@ final class CenterReadTarget {
             NodeReadOperation operation = suffix.equals("host-environment") ? NodeReadOperation.HOST_ENVIRONMENT
                     : suffix.equals("metrics") ? NodeReadOperation.METRICS_VIEW
                     : suffix.equals("metrics/current") ? NodeReadOperation.METRICS_CURRENT
-                    : suffix.equals("logs/sources") ? NodeReadOperation.LOG_SOURCES : NodeReadOperation.LOG_CHUNK;
+                    : suffix.equals("logs/sources") ? NodeReadOperation.LOG_SOURCES
+                    : suffix.equals("logs/catalog") ? NodeReadOperation.LOG_CATALOG : NodeReadOperation.LOG_CHUNK;
             String rawQuery = new URI(uri).getRawQuery();
-            if (rawQuery != null && ((operation != NodeReadOperation.LOG_CHUNK && operation != NodeReadOperation.METRICS_VIEW) || rawQuery.length() > 512))
+            if (rawQuery != null && ((operation != NodeReadOperation.LOG_CHUNK && operation != NodeReadOperation.METRICS_VIEW
+                    && operation != NodeReadOperation.LOG_CATALOG) || rawQuery.length() > 512))
                 throw new IllegalArgumentException();
             ObjectNode args = JsonNodeFactory.instance.objectNode();
             if (operation == NodeReadOperation.METRICS_VIEW) {
@@ -45,6 +47,13 @@ final class CenterReadTarget {
                         throw new IllegalArgumentException();
                 long offset = number(query, "offset", -1), limit = number(query, "limit", NodeReadOperation.MAX_LOG_BYTES);
                 args.put("sourceId", suffix.split("/")[1]).put("offset", offset).put("limit", limit);
+            }
+            if (operation == NodeReadOperation.LOG_CATALOG) {
+                Map<String, List<String>> query = new QueryStringDecoder(uri).parameters();
+                for (Map.Entry<String, List<String>> entry : query.entrySet()) {
+                    if (!entry.getKey().equals("cursor") || entry.getValue().size() != 1) throw new IllegalArgumentException();
+                    args.put("cursor", entry.getValue().get(0));
+                }
             }
             return new CenterReadTarget(match.group(1), operation, operation.arguments(args));
         } catch (Exception invalid) {

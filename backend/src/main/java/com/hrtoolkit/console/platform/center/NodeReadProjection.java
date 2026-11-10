@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.center;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import com.hrtoolkit.console.platform.transport.NodeReadOperation;
+import com.hrtoolkit.console.platform.transport.ScopedLogCatalogSourceContract;
 import java.util.*;
 
 /** Public, bounded read results. Machine credentials and arbitrary error fields never reach the browser. */
@@ -11,6 +12,9 @@ final class NodeReadProjection {
     private NodeReadProjection() { }
     static JsonNode project(String nodeId, NodeReadOperation operation, JsonNode args, JsonNode sample) {
         if (operation == NodeReadOperation.METRICS_VIEW) return NodeMetricsProjection.project(nodeId, args, sample);
+        if (operation == NodeReadOperation.LOG_CATALOG && sample != null && sample.path("failed").isBoolean()
+                && sample.path("failed").booleanValue() && "LOG_CATALOG_CURSOR_EXPIRED".equals(sample.path("code").textValue()))
+            throw new CatalogCursorExpired();
         if (sample == null || !sample.isObject() || sample.path("failed").asBoolean()) throw unavailable();
         ObjectNode result = JsonNodeFactory.instance.objectNode().put("nodeId", nodeId);
         try {
@@ -25,9 +29,12 @@ final class NodeReadProjection {
                     safeError(sample, result, "cpuError"); safeError(sample, result, "memoryError");
                     break;
                 case LOG_SOURCES:
+                case LOG_CATALOG:
                     boolean truncated = bool(sample, "truncated");
+                    boolean paged = operation == NodeReadOperation.LOG_CATALOG;
+                    int limitSources = paged ? NodeReadOperation.MAX_LOG_CATALOG_SOURCES : 256;
                     if (!sample.path("roots").isArray() || sample.path("roots").size() > 8
-                            || !sample.path("sources").isArray() || sample.path("sources").size() > 256) throw unavailable();
+                            || !sample.path("sources").isArray() || sample.path("sources").size() > limitSources) throw unavailable();
                     ArrayNode roots = result.putArray("roots"), sources = result.putArray("sources");
                     Set<String> rootIds = new HashSet<>(), sourceIds = new HashSet<>();
                     for (JsonNode root : sample.path("roots")) {
@@ -40,11 +47,21 @@ final class NodeReadProjection {
                     for (JsonNode source : sample.path("sources")) {
                         String id = uuid(source, "id"), root = text(source, "rootId", 40), name = text(source, "name", 4096);
                         if (!sourceIds.add(id) || !rootIds.contains(root) || name.startsWith("/")) throw unavailable();
-                        for (String part : name.split("/")) if (part.equals(".") || part.equals("..") || part.isEmpty()) throw unavailable();
+                        if (paged && !ScopedLogCatalogSourceContract.validDisplayName(name)) throw unavailable();
+                        for (String part : name.split("/", -1)) if (part.equals(".") || part.equals("..") || part.isEmpty()) throw unavailable();
                         sources.addObject().put("id", id).put("rootId", root).put("name", name)
                                 .put("size", integer(source, "size", false)).put("modifiedAt", integer(source, "modifiedAt", false));
                     }
-                    result.put("truncated", truncated); break;
+                    result.put("truncated", truncated);
+                    if (paged) {
+                        if (sample.path("nextCursor").isNull()) result.putNull("nextCursor");
+                        else {
+                            String cursor = uuid(sample, "nextCursor");
+                            if (cursor.equals(args.path("cursor").textValue())) throw unavailable();
+                            result.put("nextCursor", cursor);
+                        }
+                    }
+                    break;
                 case LOG_CHUNK:
                     String sourceId = uuid(sample, "sourceId");
                     if (!sourceId.equals(args.path("sourceId").textValue())) throw unavailable();
@@ -98,4 +115,5 @@ final class NodeReadProjection {
         if (!UUID.fromString(value).toString().equals(value)) throw unavailable(); return value;
     }
     static CenterHostProbes.Unavailable unavailable() { return new CenterHostProbes.Unavailable("节点采集结果格式无效或读取不可用"); }
+    static final class CatalogCursorExpired extends RuntimeException { }
 }

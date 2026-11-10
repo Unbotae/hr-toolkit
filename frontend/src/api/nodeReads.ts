@@ -9,6 +9,7 @@ export type NodeMetricsCurrent = {
 export type NodeLogRoot = { id: string; available: boolean; message?: string };
 export type NodeLogSource = { id: string; rootId: string; name: string; size: number; modifiedAt: number };
 export type NodeLogSources = { nodeId: string; roots: NodeLogRoot[]; sources: NodeLogSource[]; truncated: boolean };
+export type NodeLogCatalog = NodeLogSources & { nextCursor: string | null };
 export type NodeLogChunk = {
   nodeId: string; sourceId: string; startOffset: number; nextOffset: number; size: number;
   eof: boolean; truncated: boolean; dataBase64: string;
@@ -51,7 +52,7 @@ function list(value: unknown, maximum: number): unknown[] {
   return value;
 }
 function sourceIdentity(value: unknown): string {
-  if (typeof value !== "string" || !uuid.test(value)) throw invalid();
+  if (typeof value !== "string" || value.length !== 36 || !uuid.test(value)) throw invalid();
   return value;
 }
 
@@ -115,8 +116,7 @@ export function nodeResourceMetrics(value: unknown, expectedNodeId: string, expe
   };
 }
 
-export function nodeLogSources(value: unknown, expectedNodeId: string): NodeLogSources {
-  const root = nodeObject(value, expectedNodeId);
+function logSources(root: Record<string, unknown>, expectedNodeId: string, maxSources: number): NodeLogSources {
   const rootIds = new Set<string>();
   const roots = list(root.roots, 8).map(value => {
     const entry = object(value), id = text(entry.id);
@@ -127,7 +127,7 @@ export function nodeLogSources(value: unknown, expectedNodeId: string): NodeLogS
     return result;
   });
   const sourceIds = new Set<string>();
-  const sources = list(root.sources, 256).map(value => {
+  const sources = list(root.sources, maxSources).map(value => {
     const entry = object(value), id = sourceIdentity(entry.id), rootId = text(entry.rootId), name = text(entry.name);
     // This is a relative display label, never an input to filesystem access.
     if (!rootIds.has(rootId) || sourceIds.has(id) || !name.trim() || name.length > 4096
@@ -137,6 +137,21 @@ export function nodeLogSources(value: unknown, expectedNodeId: string): NodeLogS
     return { id, rootId, name, size: safeInteger(entry.size), modifiedAt: safeInteger(entry.modifiedAt) };
   });
   return { nodeId: expectedNodeId, roots, sources, truncated: boolean(root.truncated) };
+}
+
+export function nodeLogSources(value: unknown, expectedNodeId: string): NodeLogSources {
+  return logSources(nodeObject(value, expectedNodeId), expectedNodeId, 256);
+}
+
+export function validateNodeLogCatalogCursor(cursor: unknown): void {
+  sourceIdentity(cursor);
+}
+
+export function nodeLogCatalog(value: unknown, expectedNodeId: string, previousCursor?: string): NodeLogCatalog {
+  const root = nodeObject(value, expectedNodeId);
+  const nextCursor = root.nextCursor === null ? null : sourceIdentity(root.nextCursor);
+  if (nextCursor !== null && nextCursor === previousCursor) throw invalid();
+  return { ...logSources(root, expectedNodeId, 64), nextCursor };
 }
 
 export function validateNodeLogChunkRequest(sourceId: string, offset: number, limit: number): void {

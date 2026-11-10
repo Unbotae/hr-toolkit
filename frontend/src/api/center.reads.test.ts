@@ -171,3 +171,43 @@ describe("log chunk DTO", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+describe("paged log catalog", () => {
+  const cursor = "87654321-1234-1234-1234-123456789abc";
+  it("requests an initial page and continuation, projecting only public fields", async () => {
+    const first = { ...sources(), nextCursor: cursor };
+    const second = { ...sources(), sources: [], nextCursor: null };
+    const fetch = vi.spyOn(window, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ...first, path: "/private" })))
+      .mockResolvedValueOnce(new Response(JSON.stringify(second)));
+    const api = createCenterApi("csrf");
+    expect(await api.logCatalog(nodeId)).toEqual(first);
+    expect(await api.logCatalog(nodeId, cursor)).toEqual(second);
+    expect(fetch.mock.calls.map(([url]) => new URL(String(url)).pathname + new URL(String(url)).search)).toEqual([
+      "/api/nodes/node-a/logs/catalog", "/api/nodes/node-a/logs/catalog?cursor=" + cursor,
+    ]);
+  });
+  it.each([
+    [{ nextCursor: undefined }, undefined],
+    [{ nextCursor: "invalid" }, undefined],
+    [{ nextCursor: cursor }, cursor],
+    [{ nextCursor: null, sources: Array.from({ length: 65 }, (_, i) => ({ ...sources().sources[0], id: sourceId.slice(0, -4) + i.toString(16).padStart(4, "0") })) }, undefined],
+    [{ nextCursor: null, sources: [{ ...sources().sources[0], id: "../path" }] }, undefined],
+  ] as const)("rejects malformed pages %#", async (fields, previous) => {
+    reply({ ...sources(), ...fields });
+    await expect(createCenterApi("csrf").logCatalog(nodeId, previous)).rejects.toMatchObject({ code: "INVALID_NODE_READ" });
+  });
+  it("rejects another node's catalog", async () => {
+    reply({ ...sources(), nodeId: "node-b", nextCursor: null });
+    await expect(createCenterApi("csrf").logCatalog(nodeId)).rejects.toMatchObject({ code: "NODE_IDENTITY_MISMATCH" });
+  });
+  it("rejects a malformed request cursor before issuing a GET", async () => {
+    const fetch = reply({});
+    await expect(createCenterApi("csrf").logCatalog(nodeId, "invalid")).rejects.toMatchObject({ code: "INVALID_NODE_READ" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("propagates expired cursors without falling back to legacy sources", async () => {
+    const fetch = vi.spyOn(window, "fetch").mockResolvedValue(new Response(JSON.stringify({ error: { code: "NODE_LOG_CATALOG_CURSOR_EXPIRED", message: "expired" } }), { status: 409 }));
+    await expect(createCenterApi("csrf").logCatalog(nodeId, cursor)).rejects.toMatchObject({ code: "NODE_LOG_CATALOG_CURSOR_EXPIRED", status: 409 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

@@ -11,9 +11,11 @@ public enum NodeReadOperation {
     METRICS_CURRENT("metrics.current", "metrics.read"),
     METRICS_VIEW("metrics.view", "metrics.read"),
     LOG_SOURCES("logs.sources", "logs.read"),
+    LOG_CATALOG("logs.catalog", "logs.read"),
     LOG_CHUNK("logs.chunk", "logs.read");
 
     public static final int MAX_LOG_BYTES = 4096;
+    public static final int MAX_LOG_CATALOG_SOURCES = 64;
     private final String wireName;
     private final String feature;
     NodeReadOperation(String wireName, String feature) { this.wireName = wireName; this.feature = feature; }
@@ -32,6 +34,12 @@ public enum NodeReadOperation {
                 throw new IllegalArgumentException("Invalid metrics range arguments");
             return JsonNodeFactory.instance.objectNode().put("range", range);
         }
+        if (this == LOG_CATALOG) {
+            if (value.size() == 0) return JsonNodeFactory.instance.objectNode();
+            String cursor = value.path("cursor").textValue();
+            if (value.size() != 1 || !canonicalUuid(cursor)) throw new IllegalArgumentException("Invalid catalog cursor");
+            return JsonNodeFactory.instance.objectNode().put("cursor", cursor);
+        }
         if (this != LOG_CHUNK) {
             if (value.size() != 0) throw new IllegalArgumentException("This read accepts no arguments");
             return JsonNodeFactory.instance.objectNode();
@@ -43,8 +51,14 @@ public enum NodeReadOperation {
                 || value.path("limit").intValue() < 1 || value.path("limit").intValue() > MAX_LOG_BYTES)
             throw new IllegalArgumentException("Invalid log fragment arguments");
         String id = value.path("sourceId").textValue();
-        if (!UUID.fromString(id).toString().equals(id)) throw new IllegalArgumentException("Invalid log source identity");
+        if (!canonicalUuid(id)) throw new IllegalArgumentException("Invalid log source identity");
         return JsonNodeFactory.instance.objectNode().put("sourceId", id)
                 .put("offset", value.path("offset").longValue()).put("limit", value.path("limit").intValue());
+    }
+
+    private static boolean canonicalUuid(String value) {
+        if (value == null || value.length() != 36) return false;
+        try { return UUID.fromString(value).toString().equals(value); }
+        catch (IllegalArgumentException invalid) { return false; }
     }
 }

@@ -12,7 +12,7 @@ function mockReads() {
     const url = new URL(String(input)), parts = url.pathname.split("/"), id = parts[3] as "a" | "b";
     let data: unknown;
     if (url.pathname === "/api/nodes") data = ["a", "b"].map(id => ({ id, name: `服务器${id.toUpperCase()}`, lifecycle: "PAIRED", online: true, lastSeenAt: null }));
-    else if (url.pathname.endsWith("/logs/sources")) data = { nodeId: id, roots: [{ id: "application", available: true }], sources: [{ id: ids[id], rootId: "application", name: `${id}.log`, size: 5, modifiedAt: 1000 }], truncated: false };
+    else if (url.pathname.endsWith("/logs/catalog")) data = { nodeId: id, roots: [{ id: "application", available: true }], sources: [{ id: ids[id], rootId: "application", name: `${id}.log`, size: 5, modifiedAt: 1000 }], truncated: false, nextCursor: null };
     else if (url.pathname.includes("/logs/")) data = { nodeId: id, sourceId: ids[id], startOffset: 0, nextOffset: 5, size: 5, eof: true, truncated: false, dataBase64: btoa(`LOG_${id.toUpperCase()}`) };
     else if (url.pathname.endsWith("/metrics")) data = { nodeId: id, range: url.searchParams.get("range"), startAt: 0, endAt: 60000, gapThresholdMillis: 15000, cpuCores: 2,
       current: { timestamp: 1000, cpuPercent: 20, memoryPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, cpuError: null, memoryError: "未采集" },

@@ -64,6 +64,7 @@ public final class NodeReadService implements NodeReadOperations, AutoCloseable 
                     return json.createObjectNode().put("failed", true).put("code", "METRICS_VIEW_TOO_LARGE");
                 return view;
             case LOG_SOURCES: return logs.list();
+            case LOG_CATALOG: return logs.catalog(args.path("cursor").textValue());
             case LOG_CHUNK: return logs.read(args.path("sourceId").textValue(), args.path("offset").longValue(), args.path("limit").intValue());
             default: throw new SecurityException("Read operation denied");
         }

@@ -1,19 +1,19 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { NodeLogChunk, NodeLogSources } from "../../api/center";
+import type { NodeLogChunk, NodeLogCatalog } from "../../api/center";
 import { NodeLogsPanel } from "./NodeLogsPanel";
 import { StrictMode } from "react";
 
 const first = "11111111-1111-4111-8111-111111111111", second = "22222222-2222-4222-8222-222222222222";
 const bytes = (text: string) => new TextEncoder().encode(text);
-const catalog = (nodeId = "a", ids = [first]): NodeLogSources => ({ nodeId, roots: [{ id: "application", available: true }],
-  sources: ids.map((id, index) => ({ id, rootId: "application", name: `文件${index}.log`, size: 6, modifiedAt: 1000 })), truncated: false });
+const catalog = (nodeId = "a", ids = [first]): NodeLogCatalog => ({ nodeId, roots: [{ id: "application", available: true }],
+  sources: ids.map((id, index) => ({ id, rootId: "application", name: `文件${index}.log`, size: 6, modifiedAt: 1000 })), truncated: false, nextCursor: null });
 const chunk = (nodeId: string, sourceId: string, start: number, data: Uint8Array, size = start + data.length, truncated = false): NodeLogChunk => ({
   nodeId, sourceId, startOffset: start, nextOffset: start + data.length, size, eof: start + data.length >= size, truncated,
   dataBase64: btoa(String.fromCharCode(...data)),
 });
-function api() { return { logSources: vi.fn().mockResolvedValue(catalog()), logChunk: vi.fn().mockResolvedValue(chunk("a", first, 0, bytes("hello"))) }; }
+function api() { return { logCatalog: vi.fn().mockResolvedValue(catalog()), logChunk: vi.fn().mockResolvedValue(chunk("a", first, 0, bytes("hello"))) }; }
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("node scoped log panel", () => {
@@ -40,7 +40,7 @@ describe("node scoped log panel", () => {
 
   it("discards late content from a previous node", async () => {
     let finish!: (value: NodeLogChunk) => void;
-    const source = api(); source.logSources.mockImplementation(async (id: string) => catalog(id, id === "a" ? [first] : [second]));
+    const source = api(); source.logCatalog.mockImplementation(async (id: string) => catalog(id, id === "a" ? [first] : [second]));
     source.logChunk.mockImplementation((id: string) => id === "a" ? new Promise<NodeLogChunk>(resolve => { finish = resolve; })
       : Promise.resolve(chunk("b", second, 0, bytes("NODE_B"))));
     const view = render(<NodeLogsPanel api={source} nodeId="a" />);
@@ -54,7 +54,7 @@ describe("node scoped log panel", () => {
 
   it("discards a previous source response even on the same node", async () => {
     let finish!: (value: NodeLogChunk) => void;
-    const source = api(); source.logSources.mockResolvedValue(catalog("a", [first, second]));
+    const source = api(); source.logCatalog.mockResolvedValue(catalog("a", [first, second]));
     source.logChunk.mockImplementation((_node: string, id: string) => id === first ? new Promise<NodeLogChunk>(resolve => { finish = resolve; })
       : Promise.resolve(chunk("a", second, 0, bytes("SECOND"))));
     render(<NodeLogsPanel api={source} nodeId="a" />);
@@ -75,10 +75,10 @@ describe("node scoped log panel", () => {
   });
 
   it("distinguishes no configured roots from an unavailable root", async () => {
-    const source = api(); source.logSources.mockResolvedValue({ nodeId: "a", roots: [], sources: [], truncated: false });
+    const source = api(); source.logCatalog.mockResolvedValue({ nodeId: "a", roots: [], sources: [], truncated: false, nextCursor: null });
     const view = render(<NodeLogsPanel api={source} nodeId="a" />);
     expect(await screen.findByText("节点尚未配置日志目录")).toBeInTheDocument();
-    source.logSources.mockResolvedValue({ nodeId: "b", roots: [{ id: "application", available: false, message: "日志目录不可用" }], sources: [], truncated: false });
+    source.logCatalog.mockResolvedValue({ nodeId: "b", roots: [{ id: "application", available: false, message: "日志目录不可用" }], sources: [], truncated: false, nextCursor: null });
     view.rerender(<NodeLogsPanel api={source} nodeId="b" />);
     expect(await screen.findByText(/日志目录不可用/)).toBeInTheDocument();
   });
@@ -171,5 +171,104 @@ describe("node scoped log panel", () => {
     await userEvent.click(screen.getByRole("button", { name: "刷新来源" }));
     expect(await screen.findByText("recovered")).toBeInTheDocument();
     expect(source.logChunk).toHaveBeenCalledTimes(2);
+  });
+});
+describe("catalog pagination", () => {
+  const cursor = "33333333-3333-4333-8333-333333333333", next = "44444444-4444-4444-8444-444444444444";
+  it("appends deduplicated options after a sparse page and preserves the displayed log", async () => {
+    const source = api();
+    const logCatalog = vi.fn()
+      .mockResolvedValueOnce({ ...catalog(), nextCursor: cursor })
+      .mockResolvedValueOnce({ ...catalog("a", []), nextCursor: next })
+      .mockResolvedValueOnce({ ...catalog("a", [first, second]), nextCursor: null });
+    render(<NodeLogsPanel api={{ ...source, logCatalog }} nodeId="a" />);
+    await screen.findByText("hello");
+    await userEvent.click(screen.getByRole("button", { name: "加载更多日志文件" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "加载更多日志文件" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "加载更多日志文件" }));
+    expect(await screen.findByRole("option", { name: "文件1.log" })).toHaveValue(second);
+    expect(screen.getAllByRole("option", { name: "文件0.log" })).toHaveLength(1);
+    expect(screen.getByRole("combobox", { name: "日志文件" })).toHaveValue(first);
+    expect(screen.getByText("hello")).toBeInTheDocument();
+    expect(screen.queryByText("仅显示部分日志来源")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "加载更多日志文件" })).not.toBeInTheDocument();
+    expect(logCatalog.mock.calls).toEqual([["a"], ["a", cursor], ["a", next]]);
+  });
+  it("shows an expired cursor and starts a fresh catalog only on explicit refresh", async () => {
+    const source = api();
+    const logCatalog = vi.fn()
+      .mockResolvedValueOnce({ ...catalog(), nextCursor: cursor })
+      .mockRejectedValueOnce(Object.assign(new Error(), { code: "NODE_LOG_CATALOG_CURSOR_EXPIRED" }))
+      .mockResolvedValueOnce({ ...catalog(), nextCursor: next });
+    render(<NodeLogsPanel api={{ ...source, logCatalog }} nodeId="a" />);
+    await userEvent.click(await screen.findByRole("button", { name: "加载更多日志文件" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("目录已失效");
+    expect(screen.getByText("hello")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "加载更多日志文件" })).not.toBeInTheDocument();
+    expect(logCatalog.mock.calls).toEqual([["a"], ["a", cursor]]);
+    await userEvent.click(screen.getByRole("button", { name: "刷新来源" }));
+    expect(await screen.findByRole("button", { name: "加载更多日志文件" })).toBeEnabled();
+    expect(logCatalog.mock.calls).toEqual([["a"], ["a", cursor], ["a"]]);
+  });
+  it("discards a late catalog continuation after a node switch", async () => {
+    const source = api();
+    let finish!: (page: NodeLogCatalog) => void;
+    const logCatalog = vi.fn().mockImplementation((id: string, after?: string) =>
+      after ? new Promise(resolve => { finish = resolve; }) : Promise.resolve({ ...catalog(id, id === "a" ? [first] : []), nextCursor: id === "a" ? cursor : null }));
+    const logApi = { ...source, logCatalog };
+    const view = render(<NodeLogsPanel api={logApi} nodeId="a" />);
+    await userEvent.click(await screen.findByRole("button", { name: "加载更多日志文件" }));
+    expect(screen.getByRole("button", { name: "加载更多日志文件" })).toBeDisabled();
+    view.rerender(<NodeLogsPanel api={logApi} nodeId="b" />);
+    await act(async () => finish({ ...catalog("a", [first, second]), nextCursor: next }));
+    expect(screen.queryByRole("option", { name: "文件1.log" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "加载更多日志文件" })).not.toBeInTheDocument();
+    expect(logCatalog.mock.calls).toEqual([["a"], ["a", cursor], ["b"]]);
+  });
+});
+describe("refreshing a later-page selection", () => {
+  const cursor = "33333333-3333-4333-8333-333333333333";
+  const fresh = "44444444-4444-4444-8444-444444444444";
+  const replacement = "55555555-5555-4555-8555-555555555555";
+  it.each(["same file", "replacement", "missing"] as const)("handles a selected source after an expired catalog: %s", async (outcome) => {
+    const source = api();
+    const finalPage = catalog("a", outcome === "missing" ? [] : [first, outcome === "same file" ? second : replacement]);
+    source.logCatalog
+      .mockResolvedValueOnce({ ...catalog(), nextCursor: cursor })
+      .mockResolvedValueOnce({ ...catalog("a", [first, second]), nextCursor: fresh })
+      .mockRejectedValueOnce(Object.assign(new Error(), { code: "NODE_LOG_CATALOG_CURSOR_EXPIRED" }))
+      .mockResolvedValueOnce({ ...catalog(), nextCursor: cursor })
+      .mockResolvedValueOnce(finalPage);
+    source.logChunk.mockImplementation(async (id: string, file: string) => chunk(id, file, 0, bytes(file === first ? "FIRST" : file === second ? "SECOND" : "REPLACEMENT")));
+    render(<NodeLogsPanel api={source} nodeId="a" />);
+    await screen.findByText("FIRST");
+    await userEvent.click(screen.getByRole("button", { name: "暂停跟踪" }));
+    const picker = screen.getByRole("combobox", { name: "日志文件" });
+    await userEvent.click(screen.getByRole("button", { name: "加载更多日志文件" }));
+    await userEvent.selectOptions(picker, second);
+    await screen.findByText("SECOND");
+    await userEvent.click(screen.getByRole("button", { name: "加载更多日志文件" }));
+    await screen.findByText(/日志目录已失效/);
+    await userEvent.click(screen.getByRole("button", { name: "刷新来源" }));
+    expect(picker).toHaveValue(second);
+    expect(screen.getByText("SECOND")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "读取新内容" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "加载更多日志文件" }));
+    if (outcome === "same file") {
+      expect(picker).toHaveValue(second);
+      expect(screen.getByText("SECOND")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "读取新内容" })).toBeEnabled();
+      expect(source.logChunk).toHaveBeenCalledTimes(2);
+    } else if (outcome === "replacement") {
+      expect(picker).toHaveValue(replacement);
+      expect(await screen.findByText("REPLACEMENT")).toBeInTheDocument();
+      expect(source.logChunk).toHaveBeenCalledTimes(3);
+    } else {
+      expect(picker).toHaveValue("");
+      expect(await screen.findByText("原日志文件未找到，请重新选择日志文件")).toBeInTheDocument();
+      expect(source.logChunk).toHaveBeenCalledTimes(2);
+      await userEvent.selectOptions(picker, first);
+      expect(await screen.findByText("FIRST")).toBeInTheDocument();
+    }
   });
 });
