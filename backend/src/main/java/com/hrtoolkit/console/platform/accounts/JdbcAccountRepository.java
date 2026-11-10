@@ -28,7 +28,7 @@ public final class JdbcAccountRepository implements AccountRepository {
                      ResultSet row = lock.executeQuery()) {
                     if (!row.next()) throw new IllegalStateException("Account registry lock missing");
                 }
-                JdbcSession session = new JdbcSession(c);
+                JdbcSession session = new JdbcSession(this, c);
                 try { return work.apply(session); }
                 finally { session.open = false; }
             });
@@ -37,15 +37,33 @@ public final class JdbcAccountRepository implements AccountRepository {
         } finally { IN_TRANSACTION.remove(); }
     }
 
+    /**
+     * Runs trusted internal DML on this account transaction's connection. Bind all values.
+     * The callback must not retain or close the connection, commit, change auto-commit or execute DDL.
+     */
+    public <T> T withConnection(AccountRepository.Session session, ToolkitDatabase.SqlWork<T> work) {
+        Objects.requireNonNull(work, "work");
+        if (!(session instanceof JdbcSession) || ((JdbcSession) session).owner != this)
+            throw new IllegalStateException("Foreign account transaction session");
+        JdbcSession jdbc = (JdbcSession) session;
+        return jdbc.sql(() -> work.execute(jdbc.connection));
+    }
+
     private static IllegalStateException persistenceFailure(SQLException failure) {
         // Do not echo JDBC messages or bound credential values into API errors/logs.
         return new IllegalStateException("Account persistence transaction failed (SQLState " + failure.getSQLState() + ")");
     }
 
     private static final class JdbcSession implements Session {
+        private final JdbcAccountRepository owner;
         private final Connection connection;
+        private final Thread thread = Thread.currentThread();
         private boolean open = true;
-        JdbcSession(Connection connection) { this.connection = connection; }
+
+        JdbcSession(JdbcAccountRepository owner, Connection connection) {
+            this.owner = owner;
+            this.connection = connection;
+        }
 
         @Override public Account findById(String id) { return find("id", id); }
         @Override public Account findByUsername(String username) { return find("username", username); }
@@ -215,7 +233,7 @@ public final class JdbcAccountRepository implements AccountRepository {
         }
 
         private <T> T sql(SqlCall<T> work) {
-            if (!open) throw new IllegalStateException("Account transaction session closed");
+            if (Thread.currentThread() != thread || !open) throw new IllegalStateException("Account transaction session closed");
             try { return work.run(); }
             catch (SQLException failure) { throw persistenceFailure(failure); }
         }

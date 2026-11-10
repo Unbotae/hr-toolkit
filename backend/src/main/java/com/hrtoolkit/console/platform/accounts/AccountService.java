@@ -2,6 +2,8 @@ package com.hrtoolkit.console.platform.accounts;
 
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import java.util.*;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 /** Domain foundation only: callers supply authenticated identities, never browser actor IDs. */
 public final class AccountService {
@@ -255,27 +257,53 @@ public final class AccountService {
         repository.transact(tx -> {
             Account account = require(tx, accountId);
             if (!permitted(account, nodeId, feature)) throw new SecurityException("Business action denied");
-            if (!account.activeTasks.add(taskId)) throw new IllegalArgumentException("Task already registered");
-            tx.save(account);
+            registerTask(tx, account, taskId);
+            return null;
+        });
+    }
+
+    /** Atomically authorizes and registers non-terminal task membership for this login. */
+    public void admitTask(SessionAuthorization authorization, String nodeId, String feature, String taskId) {
+        requireIdentifier(taskId);
+        withTaskAdmission(authorization, nodeId, feature, (tx, register) -> {
+            register.accept(taskId);
             return null;
         });
     }
 
     /**
-     * Atomically checks this login's features and CURRENT account/node/credential policy, then
-     * registers NON-terminal membership. Caller validates session/idle/CSRF first. Central task,
-     * outbox, dispatch and crash recovery require a separate orchestrator integration.
+     * Runs trusted admission work after checking the login proof and live account policy.
+     * Callers validate session, idle timeout and CSRF first. Registration is optional for
+     * idempotent lookups. Use the session and registration only in this callback on this thread.
      */
-    public void admitTask(SessionAuthorization authorization, String nodeId, String feature, String taskId) {
-        requireIdentifier(taskId);
-        if (!issuedHere(authorization)) throw new SecurityException("Business action denied");
-        repository.transact(tx -> {
+    public <T> T withTaskAdmission(SessionAuthorization authorization, String nodeId, String feature,
+                                   BiFunction<AccountRepository.Session, Consumer<String>, T> work) {
+        Objects.requireNonNull(work, "work");
+        return repository.transact(tx -> {
+            if (!issuedHere(authorization)) throw new SecurityException("Business action denied");
             Account account = tx.findById(authorization.accountId);
             if (!permitted(account, authorization, nodeId, feature)) throw new SecurityException("Business action denied");
-            if (!account.activeTasks.add(taskId)) throw new IllegalArgumentException("Task already registered");
-            tx.save(account);
-            return null;
+
+            Thread owner = Thread.currentThread();
+            class Registration implements Consumer<String> {
+                private boolean open = true;
+
+                @Override public void accept(String taskId) {
+                    if (Thread.currentThread() != owner || !open)
+                        throw new IllegalStateException("Task admission registration closed");
+                    requireIdentifier(taskId);
+                    registerTask(tx, account, taskId);
+                }
+            }
+            Registration registration = new Registration();
+            try { return work.apply(tx, registration); }
+            finally { registration.open = false; }
         });
+    }
+
+    private static void registerTask(AccountRepository.Session tx, Account account, String taskId) {
+        if (!account.activeTasks.add(taskId)) throw new IllegalArgumentException("Task already registered");
+        tx.save(account);
     }
 
     /** Trusted task-completion callback, not a user command. Duplicate/unknown completions are harmless. */

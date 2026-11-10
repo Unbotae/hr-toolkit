@@ -10,6 +10,8 @@ import java.sql.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import static org.assertj.core.api.Assertions.*;
 
 class JdbcAccountRepositoryTest {
@@ -127,6 +129,89 @@ class JdbcAccountRepositoryTest {
             AccountRepository.Session escaped = repository.transact(tx -> tx);
             assertThatThrownBy(escaped::hasAdministrator).isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> repository.transact(tx -> repository.transact(inner -> null))).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test void taskRegistrationAndTrustedSqlRollBackTogether() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory)) {
+            seedNode(db, "node-a");
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            AccountService service = new AccountService(repository, new SecretHasher(), ignored -> { });
+            AccountService.SessionAuthorization authorization = readyOperator(service);
+            AtomicReference<Consumer<String>> escapedRegistration = new AtomicReference<>();
+
+            assertThatThrownBy(() -> service.withTaskAdmission(authorization, "node-a", "logs.read", (tx, register) -> {
+                escapedRegistration.set(register);
+                register.accept("task-1");
+                return repository.withConnection(tx, c -> {
+                    try (PreparedStatement s = c.prepareStatement("INSERT INTO audit_events(account_id,event_type) VALUES (?,?)")) {
+                        s.setString(1, authorization.getAccountId());
+                        s.setString(2, "fixture-admission");
+                        s.executeUpdate();
+                    }
+                    throw new SQLException("fixture-private-details", "22000");
+                });
+            })).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Account persistence transaction failed (SQLState 22000)");
+            assertThatThrownBy(() -> escapedRegistration.get().accept("late-task")).isInstanceOf(IllegalStateException.class);
+
+            int activeTaskCount = repository.transact(tx -> tx.findById(authorization.getAccountId()).activeTasks.size());
+            assertThat(activeTaskCount).isZero();
+            try (Connection c = db.openConnection(); Statement s = c.createStatement();
+                 ResultSet r = s.executeQuery("SELECT COUNT(*) FROM audit_events WHERE event_type='fixture-admission'")) {
+                assertThat(r.next()).isTrue();
+                assertThat(r.getInt(1)).isZero();
+            }
+            service.admitTask(authorization, "node-a", "logs.read", "task-1");
+            assertThatThrownBy(() -> service.admitTask(authorization, "node-a", "logs.read", "task-1"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage("Task already registered");
+        }
+    }
+
+    @Test void admissionCallbackMayReturnWithoutRegisteringAndCannotRegisterLater() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory)) {
+            seedNode(db, "node-a");
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            AccountService service = new AccountService(repository, new SecretHasher(), ignored -> { });
+            AccountService.SessionAuthorization authorization = readyOperator(service);
+
+            Consumer<String> escapedRegistration = service.withTaskAdmission(
+                    authorization, "node-a", "logs.read", (tx, register) -> register);
+
+            assertThatThrownBy(() -> escapedRegistration.accept("late-task")).isInstanceOf(IllegalStateException.class);
+            int activeTaskCount = repository.transact(tx -> tx.findById(authorization.getAccountId()).activeTasks.size());
+            assertThat(activeTaskCount).isZero();
+        }
+    }
+
+    @Test void connectionBridgeRejectsForeignAndExpiredSessions() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory)) {
+            JdbcAccountRepository owner = new JdbcAccountRepository(db);
+            JdbcAccountRepository other = new JdbcAccountRepository(db);
+            AccountRepository.Session expired = owner.transact(tx -> {
+                assertThatThrownBy(() -> other.withConnection(tx, c -> { throw new AssertionError("foreign session ran"); }))
+                        .isInstanceOf(IllegalStateException.class);
+                return tx;
+            });
+
+            assertThatThrownBy(() -> owner.withConnection(expired, c -> { throw new AssertionError("expired session ran"); }))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test void liveConnectionBridgeRejectsUseOnAnotherThread() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory)) {
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                repository.transact(tx -> {
+                    Future<?> result = pool.submit(() -> repository.withConnection(tx,
+                            c -> { throw new AssertionError("foreign thread ran"); }));
+                    assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
+                            .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(IllegalStateException.class);
+                    return null;
+                });
+            } finally { pool.shutdownNow(); }
         }
     }
 
@@ -309,5 +394,13 @@ class JdbcAccountRepositoryTest {
             return null;
         });
     }
+    private static AccountService.SessionAuthorization readyOperator(AccountService service) {
+        String admin = initialize(service);
+        String operator = service.createOperator(admin, "alice", INITIAL, set("node-a"), set("logs.read")).getId();
+        service.changeLoginPassword(operator, INITIAL, CHANGED);
+        service.setSecondaryPassword(operator, CHANGED, SECONDARY);
+        return service.authenticateForSession("alice", CHANGED);
+    }
+
     private static Set<String> set(String... values) { return new HashSet<>(Arrays.asList(values)); }
 }
