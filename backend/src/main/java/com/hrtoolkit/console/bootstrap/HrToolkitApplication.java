@@ -65,7 +65,7 @@ public final class HrToolkitApplication {
         RuntimeInstanceLock instanceLock = RuntimeInstanceLock.acquire(options.getWorkDir());
         try {
         if (options.getRole() == RuntimeRole.NODE) {
-            try (NodeRuntime node = NodeRuntime.start(options.getConfigPath(), options.getEdition(), options.getScopeConfigPath())) {
+            try (NodeRuntime node = NodeRuntime.start(options.getConfigPath(), options.getEdition(), options.getScopeConfigPath(), options.getWorkDir())) {
                 Runtime.getRuntime().addShutdownHook(new Thread(node::close, "hr-toolkit-node-shutdown"));
                 LOG.info("Node control channel started; execution remains gated by authenticated center lease");
                 node.awaitClose();

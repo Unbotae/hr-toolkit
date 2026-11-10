@@ -22,16 +22,16 @@ describe("CenterApp", () => {
   beforeEach(() => { vi.spyOn(window, "fetch").mockImplementation(() => response(["assigned", "n", "first", "second"].map(id => ({ id, name: id, lifecycle: "PAIRED", online: true, lastSeenAt: null })))); });
   afterEach(() => vi.restoreAllMocks());
 
-  it("shows only granted operator functions, disabled until a node execution route exists", async () => {
+  it("opens granted logs while keeping pending maintenance functions disabled", async () => {
     const fetchMock = vi.spyOn(window, "fetch");
     const account: Account = { ...administrator, id: "alice", username: "alice", role: "OPERATOR", nodeIds: ["assigned"], features: ["logs.read", "db.debug"] };
     mount(bootstrap(account), "/database/terminal");
-    expect(await screen.findByRole("heading", { name: "运维工作区", level: 1 })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "日志中心" })).toBeDisabled();
+    expect(await screen.findByRole("heading", { name: "日志中心", level: 1 })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "日志中心" })).toHaveAttribute("href", "/logs");
     expect(screen.getByRole("button", { name: "SQL 调试" })).toHaveAttribute("title", "节点执行通道尚未接入");
     expect(screen.queryByRole("button", { name: "日志清理" })).not.toBeInTheDocument();
     expect(screen.queryByText("数据库终端", { exact: true })).not.toBeInTheDocument();
-    expect(fetchMock.mock.calls.every(([url]) => new URL(String(url)).pathname === "/api/nodes")).toBe(true);
+    expect(fetchMock.mock.calls.every(([url]) => new URL(String(url)).pathname.startsWith("/api/nodes"))).toBe(true);
   });
 
   it("groups operator permissions into module menus in the approved order without sub-action menus", async () => {
@@ -41,29 +41,30 @@ describe("CenterApp", () => {
       "db.backup.mode", "db.backup.schedule", "db.backup.table", "db.restore.table", "tomcat.control", "redis.flushdb", "redis.restart", "db.terminal", "db.debug", "db.relations", "shell.open", "file.browse", "file.write",
     ] };
     mount(bootstrap(account));
-    await screen.findByRole("heading", { name: "运维工作区", level: 1 });
+    await screen.findByRole("heading", { name: "资源使用", level: 1 });
     const menu = within(screen.getByRole("navigation", { name: "主导航" }));
     const modules = menu.getAllByRole("button").filter(button => button.getAttribute("title") === "节点执行通道尚未接入");
     expect(modules.map(button => button.textContent)).toEqual([
-      "日志中心", "数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系",
+      "数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系",
     ]);
     expect(modules.every(button => (button as HTMLButtonElement).disabled)).toBe(true);
     expect(menu.queryByRole("button", { name: "应用日志清理" })).not.toBeInTheDocument();
     expect(menu.queryByRole("button", { name: "自动备份" })).not.toBeInTheDocument();
     expect(menu.queryByRole("button", { name: "单表还原" })).not.toBeInTheDocument();
     expect(menu.queryByRole("button", { name: "WAR 升级" })).not.toBeInTheDocument();
-    expect(menu.getByRole("link", { name: "服务器状态" })).toHaveAttribute("href", "/server/environment");
-    expect(fetchMock.mock.calls.every(([url]) => new URL(String(url)).pathname === "/api/nodes")).toBe(true);
+    expect(menu.getByRole("link", { name: "服务器状态" })).toHaveAttribute("href", "/server/status");
+    expect(menu.getByRole("link", { name: "日志中心" })).toHaveAttribute("href", "/logs");
+    expect(fetchMock.mock.calls.every(([url]) => new URL(String(url)).pathname.startsWith("/api/nodes"))).toBe(true);
   });
 
   it("keeps the selected assigned server across reference navigation", async () => {
     const user = userEvent.setup();
-    const account: Account = { ...administrator, id: "alice", role: "OPERATOR", nodeIds: ["first", "second"] };
+    const account: Account = { ...administrator, id: "alice", role: "OPERATOR", nodeIds: ["first", "second"], features: ["host.read"] };
     mount(bootstrap(account));
     await screen.findByRole("option", { name: /second/ });
     await user.selectOptions(screen.getByRole("combobox", { name: "服务器" }), "second");
     await user.click(screen.getByRole("link", { name: "Linux 语句速查" }));
-    await user.click(screen.getByRole("link", { name: "运维工作区" }));
+    await user.click(screen.getByRole("link", { name: "服务器状态" }));
     expect(await screen.findByRole("combobox", { name: "服务器" })).toHaveValue("second");
   });
 

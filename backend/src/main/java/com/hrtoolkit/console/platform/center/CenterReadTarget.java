@@ -11,7 +11,7 @@ import java.util.regex.*;
 
 /** Browser read routes select an operation, never a remote command or a filesystem path. */
 final class CenterReadTarget {
-    private static final Pattern PATH = Pattern.compile("/api/nodes/([A-Za-z0-9_-]{1,128})/(host-environment|metrics/current|logs/sources|logs/[A-Za-z0-9_-]{1,128}/chunk)");
+    private static final Pattern PATH = Pattern.compile("/api/nodes/([A-Za-z0-9_-]{1,128})/(host-environment|metrics|metrics/current|logs/sources|logs/[A-Za-z0-9_-]{1,128}/chunk)");
     final String nodeId;
     final NodeReadOperation operation;
     final JsonNode arguments;
@@ -25,12 +25,19 @@ final class CenterReadTarget {
             if (!match.matches()) throw new IllegalArgumentException();
             String suffix = match.group(2);
             NodeReadOperation operation = suffix.equals("host-environment") ? NodeReadOperation.HOST_ENVIRONMENT
+                    : suffix.equals("metrics") ? NodeReadOperation.METRICS_VIEW
                     : suffix.equals("metrics/current") ? NodeReadOperation.METRICS_CURRENT
                     : suffix.equals("logs/sources") ? NodeReadOperation.LOG_SOURCES : NodeReadOperation.LOG_CHUNK;
             String rawQuery = new URI(uri).getRawQuery();
-            if (rawQuery != null && (operation != NodeReadOperation.LOG_CHUNK || rawQuery.length() > 512))
+            if (rawQuery != null && ((operation != NodeReadOperation.LOG_CHUNK && operation != NodeReadOperation.METRICS_VIEW) || rawQuery.length() > 512))
                 throw new IllegalArgumentException();
             ObjectNode args = JsonNodeFactory.instance.objectNode();
+            if (operation == NodeReadOperation.METRICS_VIEW) {
+                Map<String, List<String>> query = new QueryStringDecoder(uri).parameters();
+                for (Map.Entry<String,List<String>> entry : query.entrySet())
+                    if (!entry.getKey().equals("range") || entry.getValue().size() != 1) throw new IllegalArgumentException();
+                args.put("range", query.containsKey("range") ? query.get("range").get(0) : "60s");
+            }
             if (operation == NodeReadOperation.LOG_CHUNK) {
                 Map<String, List<String>> query = new QueryStringDecoder(uri).parameters();
                 for (Map.Entry<String,List<String>> entry : query.entrySet())

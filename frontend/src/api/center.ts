@@ -1,10 +1,10 @@
-import { request } from "./client";
+import { request, type ResourceMetrics } from "./client";
 import type { AccountsApi, Account, AccountNode } from "../pages/admin/contracts";
 import { nodeHostEnvironment, type NodeHostEnvironment } from "./nodeHostEnvironment";
-import { nodeMetricsCurrent, nodeLogSources, nodeLogChunk, validateNodeLogChunkRequest,
-  type NodeMetricsCurrent, type NodeLogSources, type NodeLogChunk } from "./nodeReads";
+import { nodeMetricsCurrent, nodeResourceMetrics, validateNodeMetricsRange, nodeLogSources, nodeLogChunk, validateNodeLogChunkRequest,
+  type NodeResourceMetrics, type NodeMetricsCurrent, type NodeLogSources, type NodeLogChunk } from "./nodeReads";
 export type { NodeHostEnvironment } from "./nodeHostEnvironment";
-export type { NodeMetricsCurrent, NodeLogSources, NodeLogChunk } from "./nodeReads";
+export type { NodeResourceMetrics, NodeMetricsCurrent, NodeLogSources, NodeLogChunk } from "./nodeReads";
 
 export type CenterNode = AccountNode & { lifecycle: "PENDING" | "PAIRED" | "REVOKED"; lastSeenAt: string | null; online: boolean; configurationStatus?: "UNVERIFIED" };
 export type NodeInvitation = { nodeId: string; code: string; expiresAt: string; fingerprint: string };
@@ -22,6 +22,7 @@ export type CenterApi = {
   operatorNodes: () => Promise<CenterNode[]>;
   hostEnvironment: (nodeId: string) => Promise<NodeHostEnvironment>;
   metricsCurrent: (nodeId: string) => Promise<NodeMetricsCurrent>;
+  metricsView: (nodeId: string, range: ResourceMetrics["range"]) => Promise<NodeResourceMetrics>;
   logSources: (nodeId: string) => Promise<NodeLogSources>;
   logChunk: (nodeId: string, sourceId: string, offset?: number, limit?: number) => Promise<NodeLogChunk>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
@@ -56,6 +57,10 @@ export function createCenterApi(csrfToken: string): CenterApi {
     operatorNodes: () => request<CenterNode[]>("api/nodes"),
     hostEnvironment: async id => nodeHostEnvironment(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/host-environment`), id),
     metricsCurrent: async id => nodeMetricsCurrent(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/metrics/current`), id),
+    metricsView: async (id, range) => {
+      validateNodeMetricsRange(range);
+      return nodeResourceMetrics(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/metrics?range=${encodeURIComponent(range)}`), id, range);
+    },
     logSources: async id => nodeLogSources(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/logs/sources`), id),
     logChunk: async (id, sourceId, offset = -1, limit = 4096) => {
       validateNodeLogChunkRequest(sourceId, offset, limit);

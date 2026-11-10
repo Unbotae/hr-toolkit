@@ -10,6 +10,7 @@ final class NodeReadProjection {
     private static final long MAX_SAFE_INTEGER = 9007199254740991L;
     private NodeReadProjection() { }
     static JsonNode project(String nodeId, NodeReadOperation operation, JsonNode args, JsonNode sample) {
+        if (operation == NodeReadOperation.METRICS_VIEW) return NodeMetricsProjection.project(nodeId, args, sample);
         if (sample == null || !sample.isObject() || sample.path("failed").asBoolean()) throw unavailable();
         ObjectNode result = JsonNodeFactory.instance.objectNode().put("nodeId", nodeId);
         try {
@@ -65,29 +66,29 @@ final class NodeReadProjection {
         } catch (IllegalArgumentException malformed) { throw unavailable(); }
     }
 
-    private static void percent(JsonNode source, ObjectNode target, String field) {
+    static void percent(JsonNode source, ObjectNode target, String field) {
         JsonNode value = source.get(field);
         if (value == null || value.isNull()) { target.putNull(field); return; }
         if (!value.isNumber() || !Double.isFinite(value.doubleValue()) || value.doubleValue() < 0 || value.doubleValue() > 100) throw unavailable();
         target.set(field, value.deepCopy());
     }
-    private static void safeError(JsonNode source, ObjectNode target, String field) {
+    static void safeError(JsonNode source, ObjectNode target, String field) {
         JsonNode error = source.get(field);
         if (error == null || error.isNull()) target.putNull(field);
         else if (error.isTextual()) target.put(field, "节点未能读取此项信息");
         else throw unavailable();
     }
-    private static Long nullableInteger(JsonNode source, String field) {
+    static Long nullableInteger(JsonNode source, String field) {
         return !source.hasNonNull(field) ? null : integer(source, field, false);
     }
-    private static long integer(JsonNode source, String field, boolean positive) {
+    static long integer(JsonNode source, String field, boolean positive) {
         JsonNode value = source.path(field);
         if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < (positive ? 1 : 0)
                 || value.longValue() > MAX_SAFE_INTEGER) throw unavailable();
         return value.longValue();
     }
     private static boolean bool(JsonNode source, String field) { if (!source.path(field).isBoolean()) throw unavailable(); return source.get(field).booleanValue(); }
-    private static String text(JsonNode source, String field, int limit) {
+    static String text(JsonNode source, String field, int limit) {
         JsonNode value = source.path(field);
         if (!value.isTextual() || value.textValue().isEmpty() || value.textValue().length() > limit) throw unavailable();
         return value.textValue();
@@ -96,5 +97,5 @@ final class NodeReadProjection {
         String value = text(source, field, 36);
         if (!UUID.fromString(value).toString().equals(value)) throw unavailable(); return value;
     }
-    private static CenterHostProbes.Unavailable unavailable() { return new CenterHostProbes.Unavailable("节点采集结果格式无效或读取不可用"); }
+    static CenterHostProbes.Unavailable unavailable() { return new CenterHostProbes.Unavailable("节点采集结果格式无效或读取不可用"); }
 }

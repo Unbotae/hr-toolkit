@@ -1,5 +1,5 @@
 import { Check, Clipboard, Coffee, Copy, Cpu, HardDrive, RefreshCw, Server } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../api/client";
 import { ServerPageTabs } from "../components/ServerPageTabs";
 import "./host-environment.css";
@@ -70,7 +70,7 @@ function SectionError({ message }: { message: string }) {
 
 export type HostEnvironmentView = import("../api/nodeHostEnvironment").HostDisplayEnvironment;
 export type HostEnvironmentSource = { load: () => Promise<HostEnvironmentView>; refresh: () => Promise<HostEnvironmentView> };
-export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJvmArguments = true }: { csrfToken: string; source?: HostEnvironmentSource; showTabs?: boolean; showJvmArguments?: boolean }) {
+export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJvmArguments = true, navigation }: { csrfToken: string; source?: HostEnvironmentSource; showTabs?: boolean; showJvmArguments?: boolean; navigation?: ReactNode }) {
   const [data, setData] = useState<HostEnvironmentView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -129,7 +129,7 @@ export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJv
   return (
     <div className="host-environment-page">
       <header className="page-heading"><div><h1>主机环境</h1></div></header>
-      {showTabs && <ServerPageTabs />}
+      {navigation ?? (showTabs && <ServerPageTabs />)}
       <div className="environment-toolbar">
         {data && <span>上次采集时间 <time dateTime={data.collectedAt}>{formatTime(data.collectedAt)}</time></span>}
         {copyError && <span className="environment-copy-error" role="alert">复制失败，请重试</span>}

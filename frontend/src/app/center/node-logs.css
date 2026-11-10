@@ -1,0 +1,21 @@
+.node-logs-panel { height: calc(100dvh - var(--topbar-height) - 142px); min-height: 340px; min-width: 0; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: 12px; }
+.node-logs-panel .page-heading { margin: 0; }
+.node-log-controls { display: grid; gap: 10px; min-width: 0; }
+.node-log-source-row, .node-log-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; }
+.node-log-source-row > label { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 180px; font-size: 13px; }
+.node-log-controls select { height: 34px; min-width: 0; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); padding: 4px 8px; background: var(--color-surface); color: var(--color-text); }
+.node-log-source-row select { flex: 1; width: 100%; }
+.node-log-controls select:hover { border-color: var(--color-primary); }
+.node-log-controls select:disabled { opacity: .6; }
+.node-log-toolbar .center-button { display: inline-flex; align-items: center; gap: 6px; }
+.node-log-toolbar > label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-text-secondary); }
+.node-log-toolbar input { width: 14px; height: 14px; margin: 0; accent-color: var(--color-primary); }
+.node-log-encoding select { max-width: 155px; font-size: 12px; }
+.node-log-bottom { margin-left: auto; }
+.node-log-controls .center-error { display: flex; align-items: center; gap: 10px; margin: 0; }
+.node-log-output { min-height: 0; min-width: 0; overflow: auto; background: var(--color-surface-subtle); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.node-log-output pre { margin: 0; padding: 14px 16px; font-family: var(--font-mono, monospace); font-size: 12px; line-height: 1.7; color: var(--color-text); white-space: pre; overflow-wrap: normal; }
+.node-log-output pre.node-log-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.node-log-empty { margin: 0; padding: 22px 16px; color: var(--color-text-secondary); font-size: 13px; }
+.node-log-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 18px; color: var(--color-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (max-width: 767px) { .node-logs-panel { height: calc(100dvh - var(--topbar-height) - 150px); min-height: 320px; } .node-log-source-row > label { flex-basis: 100%; } .node-log-toolbar { gap: 8px; } }

@@ -3,6 +3,10 @@ import { RefreshCw } from "lucide-react";
 import type { CenterApi, CenterNode } from "../../api/center";
 import { HostEnvironmentPage } from "../../pages/HostEnvironmentPage";
 import { nodeState } from "./CenterNodesPage";
+import type { AccountFeature } from "../../pages/admin/contracts";
+import { NodeLogsPanel } from "./NodeLogsPanel";
+import { NodeMetricsPanel } from "./NodeMetricsPanel";
+import { NodeServerTabs } from "./NodeServerTabs";
 
 function hostError(reason: unknown): Error {
   const code = (reason as { code?: string })?.code;
@@ -10,7 +14,7 @@ function hostError(reason: unknown): Error {
   if (code === "INVALID_NODE_METADATA") return new Error("节点采集结果格式无效，请检查节点版本后重试");
   return new Error(code === "NODE_PROBE_TIMEOUT" ? "采集超时，请重试" : code === "NODE_PROBE_BUSY" ? "采集繁忙，请稍后重试" : code === "ACCESS_DENIED" ? "服务器授权已变更，请刷新服务器清单" : code === "SESSION_EXPIRED" ? "登录已失效，请重新登录" : "服务器未连接或采集不可用，请稍后重试");
 }
-function NodeEnvironment({ nodeId, api }: { nodeId: string; api: CenterApi }) {
+function NodeEnvironment({ nodeId, api, features }: { nodeId: string; api: CenterApi; features: readonly AccountFeature[] }) {
   const source = useMemo(() => {
     const read = async () => {
       let result;
@@ -20,10 +24,10 @@ function NodeEnvironment({ nodeId, api }: { nodeId: string; api: CenterApi }) {
     };
     return { load: read, refresh: read };
   }, [api, nodeId]);
-  return <HostEnvironmentPage csrfToken="" source={source} showTabs={false} showJvmArguments={false} />;
+  return <HostEnvironmentPage csrfToken="" source={source} showTabs={false} showJvmArguments={false} navigation={<NodeServerTabs features={features} />} />;
 }
-export function OperatorWorkspace({ api, selectedNode, onSelectNode, environment = false, hasFeatures }: {
-  api: CenterApi; selectedNode: string; onSelectNode: (nodeId: string) => void; environment?: boolean; hasFeatures: boolean;
+export function OperatorWorkspace({ api, selectedNode, onSelectNode, environment = false, view, hasFeatures, features = [] }: {
+  api: CenterApi; selectedNode: string; onSelectNode: (nodeId: string) => void; environment?: boolean; view?: "metrics" | "logs"; hasFeatures: boolean; features?: readonly AccountFeature[];
 }) {
   const [nodes, setNodes] = useState<CenterNode[] | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState(false);
   const generation = useRef(0);
@@ -37,17 +41,20 @@ export function OperatorWorkspace({ api, selectedNode, onSelectNode, environment
   useEffect(() => { void load(); return () => { ++generation.current; }; }, [load]);
   const selected = nodes?.find(node => node.id === selectedNode) ?? nodes?.[0];
   useEffect(() => { if (nodes && selectedNode !== (selected?.id ?? "")) onSelectNode(selected?.id ?? ""); }, [nodes, selected, selectedNode, onSelectNode]);
-  return <section className="center-operator" aria-label={environment ? "服务器环境工作区" : "运维工作区"}>
-    {!environment && <header className="center-page-header"><h1>运维工作区</h1></header>}
+  const reading = environment || !!view;
+  return <section className="center-operator" aria-label={environment ? "服务器环境工作区" : view === "logs" ? "节点日志工作区" : view === "metrics" ? "节点资源工作区" : "运维工作区"}>
+    {!reading && <header className="center-page-header"><h1>运维工作区</h1></header>}
     <div className="center-operator-target"><label className="center-node-select">服务器<select aria-label="服务器" value={selected?.id ?? ""} disabled={!nodes?.length || loading} onChange={event => onSelectNode(event.target.value)}>
       {!nodes?.length && <option value="">暂无获授权服务器</option>}{nodes?.map(node => <option value={node.id} key={node.id}>{node.name} · {nodeState(node)}</option>)}
     </select></label><button className="icon-button" type="button" aria-label="刷新服务器" title="刷新服务器" disabled={loading} onClick={() => void load()}><RefreshCw size={16} /></button></div>
     {loading && <p role="status">正在读取服务器清单</p>}
     {error && <p className="center-error" role="alert">服务器清单读取失败。{nodes && "清单未更新。"}<button className="center-button" onClick={() => void load()}>重试</button></p>}
     {!loading && !error && !nodes?.length && <p className="center-empty">暂无获授权服务器</p>}
-    {environment ? !loading && !error && selected && (selected.lifecycle === "PAIRED" && selected.online
-      ? <NodeEnvironment key={selected.id} nodeId={selected.id} api={api} />
-      : <p className="center-empty" role="status">{selected.name} · {nodeState(selected)}，暂不能采集主机环境。请刷新服务器状态。</p>)
+    {reading ? !loading && !error && selected && (selected.lifecycle === "PAIRED" && selected.online
+      ? environment ? <NodeEnvironment key={selected.id} nodeId={selected.id} api={api} features={features} />
+        : view === "logs" ? <NodeLogsPanel key={selected.id} nodeId={selected.id} api={api} />
+          : <NodeMetricsPanel key={selected.id} nodeId={selected.id} api={api} navigation={<NodeServerTabs features={features} />} />
+      : <p className="center-empty" role="status">{selected.name} · {nodeState(selected)}，暂不能读取节点数据。请刷新服务器状态。</p>)
       : <p className="center-empty">{hasFeatures ? "请从左侧选择已开放功能" : "无可用业务功能"}</p>}
   </section>;
 }

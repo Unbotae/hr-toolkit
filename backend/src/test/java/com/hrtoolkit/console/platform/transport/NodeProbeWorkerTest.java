@@ -55,6 +55,22 @@ class NodeProbeWorkerTest {
         }
     }
 
+    @Test void startedWorkerDrainsQueuedReadsWithoutOneSecondPerReadOrIdlePollStorm() throws Exception {
+        try (Fixture fixture = new Fixture(); NodeProbeWorker worker = new NodeProbeWorker(fixture.connector,
+                fixture.origin, NODE, TOKEN, identity.fingerprint(), (operation, arguments) -> JSON.createObjectNode().put("ok", true))) {
+            assertThat(fixture.connector.heartbeatOnce()).isTrue();
+            java.util.List<CompletableFuture<JsonNode>> reads = new java.util.ArrayList<>();
+            for (int i = 0; i < 4; i++) reads.add(fixture.broker.request(NODE, NodeReadOperation.LOG_CHUNK,
+                    JSON.createObjectNode().put("sourceId", java.util.UUID.randomUUID().toString()).put("offset", 0).put("limit", 1)).getResult());
+            worker.start();
+            CompletableFuture.allOf(reads.toArray(new CompletableFuture<?>[0])).get(2500, TimeUnit.MILLISECONDS);
+            for (CompletableFuture<JsonNode> read : reads) assertThat(read.get().path("ok").asBoolean()).isTrue();
+            int requests = fixture.requests.get();
+            Thread.sleep(150);
+            assertThat(fixture.requests.get()).isLessThanOrEqualTo(requests + 2);
+        }
+    }
+
     @Test
     void realTlsRegisteredNodeReturnsTargetSampleNotCenterAndRecordsHeartbeat() throws Exception {
         AtomicLong now = new AtomicLong();

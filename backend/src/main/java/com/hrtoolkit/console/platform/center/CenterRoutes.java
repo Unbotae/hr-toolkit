@@ -141,6 +141,7 @@ public final class CenterRoutes {
             ApiFailure denied = (ApiFailure) failure; return error(denied.status, denied.code, denied.getMessage());
         }
         if (failure instanceof SecurityException) return error(403, "ACCESS_DENIED", "服务器读取未获授权");
+        if (failure instanceof NodeMetricsProjection.TooLarge) return error(503, "NODE_METRICS_VIEW_TOO_LARGE", "节点资源数据量过大，当前无法读取，请联系管理员检查采集范围");
         if (failure instanceof TimeoutException) return error(504, "NODE_PROBE_TIMEOUT", "节点采集超时，请检查节点连接后重试");
         return error(503, "NODE_PROBE_UNAVAILABLE", "服务器未连接或采集不可用，请稍后重试");
     }

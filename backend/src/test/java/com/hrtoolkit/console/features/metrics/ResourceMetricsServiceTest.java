@@ -21,6 +21,38 @@ class ResourceMetricsServiceTest {
     @TempDir
     Path temporaryDirectory;
 
+    @Test void scopedSupplierIsAuthoritativeAndPersistsOnlySuccessfulMeasurements() throws Exception {
+        Path logs = Files.createDirectories(temporaryDirectory.resolve("supplier-logs"));
+        Files.write(logs.resolve("must-not-fallback.log"), new byte[4096]);
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().setLogDirectory(logs.toString());
+        long now = System.currentTimeMillis();
+        LogUsageHistoryRepository logHistory = new LogUsageHistoryRepository(temporaryDirectory.resolve("supplier-history"));
+        java.util.concurrent.atomic.AtomicReference<Supplier<ResourceMetricsView.LogUsage>> provider =
+                new java.util.concurrent.atomic.AtomicReference<>(() -> new ResourceMetricsView.LogUsage(123L, now, null));
+        ResourceMetricsService service = new ResourceMetricsService(() -> sample(now, 1, 2),
+                new MetricHistoryRepository(temporaryDirectory.resolve("supplier-metrics")), logHistory,
+                emptyHost(), config, () -> Instant.ofEpochMilli(now),
+                com.hrtoolkit.console.features.notifications.ResourceAlertObserver.NONE, () -> provider.get().get());
+        service.refreshLogUsage();
+        assertThat(service.view(MetricRange.SIXTY_SECONDS).getLogUsage().getBytes()).isEqualTo(123L);
+        assertThat(logHistory.query()).hasSize(1);
+        provider.set(() -> { throw new IllegalStateException("secret filesystem path"); });
+        service.refreshLogUsage();
+        ResourceMetricsView.LogUsage failed = service.view(MetricRange.SIXTY_SECONDS).getLogUsage();
+        assertThat(failed.getBytes()).isNull();
+        assertThat(failed.getError()).isNotEmpty().doesNotContain("secret");
+        assertThat(logHistory.query().get(0).getBytes()).isEqualTo(123L);
+        provider.set(() -> new ResourceMetricsView.LogUsage(null, now, "统计未完成"));
+        service.refreshLogUsage();
+        assertThat(service.view(MetricRange.SIXTY_SECONDS).getLogUsage().getBytes()).isNull();
+        assertThat(logHistory.query().get(0).getBytes()).isEqualTo(123L);
+        provider.set(() -> new ResourceMetricsView.LogUsage(null, null, null));
+        service.refreshLogUsage();
+        assertThat(service.view(MetricRange.SIXTY_SECONDS).getLogUsage().getError()).isNotEmpty();
+        service.close();
+    }
+
     @Test
     void returnsStrictRangeCurrentValuesDisksAndTheLogMount() throws Exception {
         long now = Instant.parse("2026-09-24T10:00:00Z").toEpochMilli();

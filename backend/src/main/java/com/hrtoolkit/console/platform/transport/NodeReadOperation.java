@@ -9,6 +9,7 @@ import java.util.UUID;
 public enum NodeReadOperation {
     HOST_ENVIRONMENT("host.environment", "host.read"),
     METRICS_CURRENT("metrics.current", "metrics.read"),
+    METRICS_VIEW("metrics.view", "metrics.read"),
     LOG_SOURCES("logs.sources", "logs.read"),
     LOG_CHUNK("logs.chunk", "logs.read");
 
@@ -25,6 +26,12 @@ public enum NodeReadOperation {
 
     public ObjectNode arguments(JsonNode value) {
         if (value == null || !value.isObject()) throw new IllegalArgumentException("Read arguments must be an object");
+        if (this == METRICS_VIEW) {
+            String range = value.path("range").isTextual() ? value.path("range").textValue() : null;
+            if (value.size() != 1 || !("60s".equals(range) || "1h".equals(range) || "24h".equals(range)))
+                throw new IllegalArgumentException("Invalid metrics range arguments");
+            return JsonNodeFactory.instance.objectNode().put("range", range);
+        }
         if (this != LOG_CHUNK) {
             if (value.size() != 0) throw new IllegalArgumentException("This read accepts no arguments");
             return JsonNodeFactory.instance.objectNode();

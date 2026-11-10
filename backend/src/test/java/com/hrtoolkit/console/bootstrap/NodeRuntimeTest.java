@@ -33,10 +33,27 @@ class NodeRuntimeTest {
                 input.put("pairingCode", invitation.getCode());
                 yaml.writeValue(file.toFile(), input);
                 try (NodeRuntime node = NodeRuntime.start(file)) { awaitLease(node); }
+                Path firstHistory = root.resolve("read-state").resolve(invitation.getNodeId()).resolve("metrics");
+                assertThat(firstHistory).isDirectory();
+                Invitation second = registration.createInvitation("第二节点", Duration.ofMinutes(5));
+                input.put("nodeId", second.getNodeId()); input.put("pairingCode", second.getCode());
+                Path secondFile = root.resolve("second-node.yml");
+                yaml.writeValue(secondFile.toFile(), input);
+                try (NodeRuntime node = NodeRuntime.start(secondFile)) { awaitLease(node); }
+                Path secondHistory = root.resolve("read-state").resolve(second.getNodeId()).resolve("metrics");
+                assertThat(secondHistory).isDirectory().isNotEqualTo(firstHistory);
+                try (java.util.stream.Stream<Path> files = Files.list(firstHistory)) {
+                    Path sampleFile = files.filter(p -> p.getFileName().toString().startsWith("metrics-")).findFirst().get();
+                    assertThat(Files.readAllLines(sampleFile)).hasSize(1);
+                }
                 Map<?, ?> saved = yaml.readValue(file.toFile(), Map.class);
                 assertThat(saved.containsKey("pairingCode")).isFalse();
                 assertThat(registration.authenticate(invitation.getNodeId(), (String) saved.get("credential"))).isTrue();
                 try (NodeRuntime node = NodeRuntime.start(file)) { awaitLease(node); }
+                Path explicitWork = root.resolve("explicit-work");
+                try (NodeRuntime node = NodeRuntime.start(file, com.hrtoolkit.console.platform.security.RuntimeEdition.REGULAR,
+                        null, explicitWork)) { awaitLease(node); }
+                assertThat(explicitWork.resolve("read-state").resolve(invitation.getNodeId()).resolve("metrics")).isDirectory();
             }
         }
     }

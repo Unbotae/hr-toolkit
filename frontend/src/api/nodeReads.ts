@@ -1,3 +1,7 @@
+import type { ResourceMetrics } from "./client";
+
+export type NodeResourceMetrics = ResourceMetrics & { nodeId: string };
+
 export type NodeMetricsCurrent = {
   nodeId: string; timestamp: number; cpuPercent: number | null; memoryPercent: number | null;
   memoryUsedBytes: number | null; memoryTotalBytes: number | null; cpuError: string | null; memoryError: string | null;
@@ -54,12 +58,60 @@ function sourceIdentity(value: unknown): string {
 /** Only validated, explicitly allowed fields cross the node-to-page boundary. */
 export function nodeMetricsCurrent(value: unknown, expectedNodeId: string): NodeMetricsCurrent {
   const root = nodeObject(value, expectedNodeId);
+  const memoryUsedBytes = nullable(root.memoryUsedBytes, safeInteger);
+  const memoryTotalBytes = nullable(root.memoryTotalBytes, value => safeInteger(value, 1));
+  if (memoryUsedBytes !== null && memoryTotalBytes !== null && memoryUsedBytes > memoryTotalBytes) throw invalid();
   return {
     nodeId: expectedNodeId, timestamp: safeInteger(root.timestamp),
     cpuPercent: nullable(root.cpuPercent, percentage), memoryPercent: nullable(root.memoryPercent, percentage),
-    memoryUsedBytes: nullable(root.memoryUsedBytes, safeInteger),
-    memoryTotalBytes: nullable(root.memoryTotalBytes, value => safeInteger(value, 1)),
+    memoryUsedBytes, memoryTotalBytes,
     cpuError: nullable(root.cpuError, text), memoryError: nullable(root.memoryError, text),
+  };
+}
+
+export function validateNodeMetricsRange(value: unknown): asserts value is ResourceMetrics["range"] {
+  if (value !== "60s" && value !== "1h" && value !== "24h") throw invalid();
+}
+
+export function nodeResourceMetrics(value: unknown, expectedNodeId: string, expectedRange: ResourceMetrics["range"]): NodeResourceMetrics {
+  validateNodeMetricsRange(expectedRange);
+  const root = nodeObject(value, expectedNodeId);
+  if (root.range !== expectedRange) throw mismatch();
+  const startAt = safeInteger(root.startAt), endAt = safeInteger(root.endAt);
+  if (startAt > endAt) throw invalid();
+  const current = nodeMetricsCurrent({ ...object(root.current), nodeId: expectedNodeId }, expectedNodeId);
+  const diskIds = new Set<string>();
+  const boundedText = (value: unknown, maximum: number) => {
+    const result = text(value);
+    if (!result.length || result.length > maximum) throw invalid();
+    return result;
+  };
+  const disks = list(root.disks, 512).map(value => {
+    const entry = object(value), id = boundedText(entry.id, 8193);
+    if (diskIds.has(id)) throw invalid();
+    diskIds.add(id);
+    const totalBytes = safeInteger(entry.totalBytes, 1), usedBytes = safeInteger(entry.usedBytes), usableBytes = safeInteger(entry.usableBytes);
+    if (usedBytes + usableBytes !== totalBytes) throw invalid();
+    return { id, device: boundedText(entry.device, 4096), mountPoint: boundedText(entry.mountPoint, 4096),
+      totalBytes, usedBytes, usableBytes, usedPercent: percentage(entry.usedPercent) };
+  });
+  const selectedDiskId = nullable(root.selectedDiskId, value => boundedText(value, 8193));
+  if (selectedDiskId !== null && !diskIds.has(selectedDiskId)) throw invalid();
+  const series = (value: unknown, validate: (value: unknown) => number) => list(value, 512).map(value => {
+    const entry = object(value);
+    return { timestamp: safeInteger(entry.timestamp), value: validate(entry.value) };
+  });
+  const logUsage = object(root.logUsage);
+  return {
+    nodeId: expectedNodeId, range: expectedRange, startAt, endAt,
+    gapThresholdMillis: safeInteger(root.gapThresholdMillis, 1), cpuCores: safeInteger(root.cpuCores, 1),
+    current: { timestamp: current.timestamp, cpuPercent: current.cpuPercent, memoryPercent: current.memoryPercent,
+      memoryUsedBytes: current.memoryUsedBytes, memoryTotalBytes: current.memoryTotalBytes,
+      cpuError: current.cpuError, memoryError: current.memoryError },
+    cpuSeries: series(root.cpuSeries, percentage), memorySeries: series(root.memorySeries, percentage),
+    disks, selectedDiskId, diskError: nullable(root.diskError, text),
+    logUsage: { bytes: nullable(logUsage.bytes, safeInteger), sampledAt: nullable(logUsage.sampledAt, safeInteger), error: nullable(logUsage.error, text) },
+    logSeries: series(root.logSeries, safeInteger), historyError: nullable(root.historyError, text),
   };
 }
 

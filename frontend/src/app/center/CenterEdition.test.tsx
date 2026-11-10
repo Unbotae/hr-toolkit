@@ -23,7 +23,7 @@ describe("center edition interface", () => {
     mount("REGULAR", operator);
     await screen.findByRole("combobox", { name: "服务器" });
     expect(screen.getByRole("link", { name: "服务器状态" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "日志中心" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "日志中心" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Linux 语句速查" })).not.toBeInTheDocument();
     for (const label of ["数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系", "数据库终端", "命令行终端", "文件传输"])
       expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();

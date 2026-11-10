@@ -32,6 +32,7 @@ public final class ResourceMetricsService implements AutoCloseable {
     private final ToolkitConfig config;
     private final Supplier<Instant> clock;
     private final ResourceAlertObserver alertObserver;
+    private final Supplier<ResourceMetricsView.LogUsage> localLogUsage;
     private volatile ResourceSample current;
     private volatile HostSnapshot host;
     private volatile String diskError;
@@ -54,6 +55,14 @@ public final class ResourceMetricsService implements AutoCloseable {
                                   LogUsageHistoryRepository logHistory, HostProbe hostProbe,
                                   ToolkitConfig config, Supplier<Instant> clock,
                                   ResourceAlertObserver alertObserver) {
+        this(collector, history, logHistory, hostProbe, config, clock, alertObserver, null);
+    }
+
+    public ResourceMetricsService(ResourceCollector collector, MetricHistoryRepository history,
+                                  LogUsageHistoryRepository logHistory, HostProbe hostProbe,
+                                  ToolkitConfig config, Supplier<Instant> clock,
+                                  ResourceAlertObserver alertObserver,
+                                  Supplier<ResourceMetricsView.LogUsage> localLogUsage) {
         this.collector = collector;
         this.history = history;
         this.logHistory = logHistory;
@@ -61,6 +70,7 @@ public final class ResourceMetricsService implements AutoCloseable {
         this.config = config;
         this.clock = clock;
         this.alertObserver = alertObserver == null ? ResourceAlertObserver.NONE : alertObserver;
+        this.localLogUsage = localLogUsage;
     }
 
     public synchronized void start() {
@@ -94,6 +104,21 @@ public final class ResourceMetricsService implements AutoCloseable {
     }
 
     public void refreshLogUsage() {
+        if (localLogUsage != null) {
+            try {
+                ResourceMetricsView.LogUsage measured = localLogUsage.get();
+                if (measured == null || measured.getSampledAt() == null || measured.getSampledAt() < 0
+                        || (measured.getBytes() == null && (measured.getError() == null || measured.getError().trim().isEmpty()))
+                        || (measured.getBytes() != null && (measured.getBytes() < 0 || measured.getError() != null)))
+                    throw new IllegalStateException("Invalid local log measurement");
+                logUsage = measured;
+                if (measured.getBytes() != null) saveLogUsage(measured.getSampledAt(), measured.getBytes());
+            } catch (RuntimeException failure) {
+                logUsage = new ResourceMetricsView.LogUsage(null, clock.get().toEpochMilli(), "限定日志目录统计失败");
+            }
+            // A supplied scope is authoritative: never fall back to unrestricted path traversal.
+            return;
+        }
         String configured = config.getInitialization().getLogDirectory();
         if (configured == null || configured.trim().isEmpty()) {
             logUsage = new ResourceMetricsView.LogUsage(null, clock.get().toEpochMilli(), "应用日志目录未配置");
@@ -123,16 +148,16 @@ public final class ResourceMetricsService implements AutoCloseable {
             }
             long sampledAt = clock.get().toEpochMilli();
             logUsage = new ResourceMetricsView.LogUsage(total, sampledAt, null);
-            if (logHistory != null) {
-                try {
-                    logHistory.save(sampledAt, total);
-                    logHistory.cleanup(sampledAt);
-                } catch (IOException ignored) {
-                    // Persistence failure must not hide the successfully collected current size.
-                }
-            }
+            saveLogUsage(sampledAt, total);
         } catch (IOException exception) {
             logUsage = new ResourceMetricsView.LogUsage(null, clock.get().toEpochMilli(), "应用日志目录统计失败");
+        }
+    }
+
+    private void saveLogUsage(long sampledAt, long total) {
+        if (logHistory != null) {
+            try { logHistory.save(sampledAt, total); logHistory.cleanup(sampledAt); }
+            catch (IOException ignored) { /* Keep a successful current measurement when persistence fails. */ }
         }
     }
 

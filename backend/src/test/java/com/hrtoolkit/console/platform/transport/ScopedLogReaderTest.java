@@ -12,6 +12,58 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class ScopedLogReaderTest {
     @TempDir Path directory;
 
+    @Test void usageWithNoRootsOrAnyUnavailableRootIsUnknownRatherThanZero() throws Exception {
+        for (Map<String, Path> roots : Arrays.asList(Collections.<String, Path>emptyMap(),
+                Collections.singletonMap("missing", directory.resolve("absent")))) {
+            try (ScopedLogReader reader = new ScopedLogReader(roots)) {
+                com.hrtoolkit.console.features.metrics.ResourceMetricsView.LogUsage usage = usage(reader);
+                assertThat(usage.getBytes()).isNull();
+                assertThat(usage.getError()).isNotEmpty();
+                assertThat(usage.getSampledAt()).isPositive();
+            }
+        }
+    }
+
+    @Test void usageDeduplicatesOverlappingRootsAndHardLinksAndIgnoresSymlinks() throws Exception {
+        secureFilesystem();
+        Path logs = Files.createDirectory(directory.resolve("usage"));
+        Path nested = Files.createDirectory(logs.resolve("child"));
+        Files.write(nested.resolve("a.log"), new byte[17]);
+        Files.createLink(logs.resolve("hard.log"), nested.resolve("a.log"));
+        Files.write(directory.resolve("outside"), new byte[999]);
+        Files.createSymbolicLink(logs.resolve("symlink.log"), directory.resolve("outside"));
+        Map<String, Path> roots = new LinkedHashMap<>(); roots.put("app", logs); roots.put("child", nested);
+        try (ScopedLogReader reader = new ScopedLogReader(roots)) {
+            assertThat(usage(reader).getBytes()).isEqualTo(17L);
+            Files.move(logs, directory.resolve("old-usage"));
+            Files.createSymbolicLink(logs, directory);
+            assertThat(usage(reader).getBytes()).isEqualTo(17L);
+        }
+        roots.put("missing", directory.resolve("does-not-exist"));
+        try (ScopedLogReader reader = new ScopedLogReader(roots)) {
+            assertThat(usage(reader).getBytes()).isNull();
+        }
+    }
+
+    @Test void interruptedOrTooDeepUsageNeverPublishesPartialTotals() throws Exception {
+        secureFilesystem();
+        Path logs = Files.createDirectory(directory.resolve("bounded"));
+        Files.write(logs.resolve("partial.log"), new byte[17]);
+        Path leaf = logs;
+        for (int i = 0; i < 33; i++) leaf = Files.createDirectory(leaf.resolve("d"));
+        Files.write(leaf.resolve("hidden.log"), new byte[3]);
+        try (ScopedLogReader reader = new ScopedLogReader(Collections.singletonMap("app", logs))) {
+            assertThat(usage(reader).getBytes()).isNull();
+            Thread.currentThread().interrupt();
+            try { assertThat(usage(reader).getBytes()).isNull(); assertThat(Thread.currentThread().isInterrupted()).isTrue(); }
+            finally { Thread.interrupted(); }
+        }
+    }
+
+    private com.hrtoolkit.console.features.metrics.ResourceMetricsView.LogUsage usage(ScopedLogReader reader) throws Exception {
+        return reader.measureUsage();
+    }
+
     @Test void absentRootsAreUnavailableAndNeverFallBackToWorkingDirectory() throws Exception {
         try (ScopedLogReader reader = new ScopedLogReader(Collections.singletonMap("app", directory.resolve("absent")))) {
             JsonNode result = reader.list();

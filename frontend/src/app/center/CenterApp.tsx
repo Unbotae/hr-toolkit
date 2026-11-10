@@ -50,6 +50,8 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }] : operatorNavigation(account.features);
   const previousNode = account ? nodeSelections.get(account.id) : undefined;
   const selectedNode = previousNode ?? "";
+  const defaultPath = account?.features.includes("metrics.read") ? "/server/status" : account?.features.includes("host.read") ? "/server/environment"
+    : account?.features.includes("logs.read") ? "/logs" : "/workspace";
   function selectNode(nodeId: string) {
     if (!account) return;
     setNodeSelections(previous => new Map(previous).set(account.id, nodeId));
@@ -72,10 +74,12 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
         <Route path="/admin/nodes" element={<CenterNodesPage api={api.nodes} creation={nodeCreation} onCreationChange={updateNodeCreation} />} />
         <Route path="*" element={<Navigate to="/admin/accounts" replace />} />
       </Routes> : <Routes>
-        <Route path="/workspace" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures={!!account.features.length} />} />
-        {account.features.includes("host.read") && <Route path="/server/environment" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures environment />} />}
+        <Route path="/workspace" element={defaultPath !== "/workspace" ? <Navigate to={defaultPath} replace /> : <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures={!!account.features.length} />} />
+        {account.features.includes("host.read") && <Route path="/server/environment" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} environment />} />}
+        {account.features.includes("metrics.read") && <Route path="/server/status" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="metrics" />} />}
+        {account.features.includes("logs.read") && <Route path="/logs" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="logs" />} />}
         {bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<LinuxReferencePage />} />}
-        <Route path="*" element={<Navigate to="/workspace" replace />} />
+        <Route path="*" element={<Navigate to={defaultPath} replace />} />
       </Routes>}
   </CenterShell>;
 }

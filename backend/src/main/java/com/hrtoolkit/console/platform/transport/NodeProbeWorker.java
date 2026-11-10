@@ -25,7 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -59,7 +59,7 @@ public final class NodeProbeWorker implements AutoCloseable {
     private final ScheduledThreadPoolExecutor poller;
     private final ThreadPoolExecutor data;
     private volatile boolean closed;
-    private boolean started;
+    private volatile boolean started;
 
     public NodeProbeWorker(URI center, String nodeId, String credential, String fingerprint, NodeConnector connector)
             throws GeneralSecurityException {
@@ -119,7 +119,7 @@ public final class NodeProbeWorker implements AutoCloseable {
         poller.setRemoveOnCancelPolicy(true);
         poller.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         poller.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
-        data = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new SynchronousQueue<Runnable>(),
+        data = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(1),
                 task -> daemon(task, "hr-node-probe-data"), new ThreadPoolExecutor.AbortPolicy());
     }
 
@@ -309,9 +309,14 @@ public final class NodeProbeWorker implements AutoCloseable {
         }
 
         private void finish(boolean accepted) {
-            finished.set(true);
+            if (!finished.compareAndSet(false, true)) return;
             active.compareAndSet(this, null);
             result.complete(accepted);
+            // Drain already-admitted reads promptly. An empty poll keeps the ordinary idle interval.
+            if (accepted && NodeProbeWorker.this.started && !closed) {
+                try { poller.execute(NodeProbeWorker.this::pollOnce); }
+                catch (RejectedExecutionException shuttingDown) { /* The runtime owns shutdown. */ }
+            }
         }
     }
 

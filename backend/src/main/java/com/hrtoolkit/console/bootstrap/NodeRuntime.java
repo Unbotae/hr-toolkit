@@ -34,6 +34,10 @@ public final class NodeRuntime implements AutoCloseable {
     }
 
     public static NodeRuntime start(Path config, RuntimeEdition edition, Path scopeConfig) throws Exception {
+        return start(config, edition, scopeConfig, null);
+    }
+
+    public static NodeRuntime start(Path config, RuntimeEdition edition, Path scopeConfig, Path workDir) throws Exception {
         Objects.requireNonNull(edition, "edition");
         Map<String, Path> logRoots = NodeReadPolicy.load(scopeConfig);
         Path file = config.toAbsolutePath().normalize();
@@ -76,7 +80,9 @@ public final class NodeRuntime implements AutoCloseable {
         NodeConnector connector = new NodeConnector(center, node, credential, pin);
         NodeRuntime runtime = new NodeRuntime(connector);
         try {
-            runtime.reads = new NodeReadService(edition, logRoots);
+            Path base = workDir == null ? file.getParent() : workDir.toAbsolutePath().normalize();
+            Path readState = base.resolve("read-state").resolve(node);
+            runtime.reads = new NodeReadService(edition, logRoots, readState);
             runtime.probes = new NodeProbeWorker(connector, center, node, credential, pin, runtime.reads);
             connector.start(); runtime.probes.start(); return runtime;
         } catch (Exception | Error failure) { runtime.close(); throw failure; }

@@ -1,4 +1,4 @@
-import { Database, FileUp, Folder, Gauge, Network, Package, ScrollText, Server, Shield, Terminal, type LucideIcon } from "lucide-react";
+import { Database, FileUp, Folder, Gauge, Network, Package, ScrollText, Shield, Terminal, type LucideIcon } from "lucide-react";
 import type { AccountFeature } from "../../pages/admin/contracts";
 import type { CenterNavigationGroup } from "./CenterShell";
 
@@ -21,11 +21,11 @@ const operations: Module[] = [
 
 export function operatorNavigation(features: readonly AccountFeature[]): CenterNavigationGroup[] {
   const items = (modules: Module[]) => modules.filter(module => module.features.some(feature => features.includes(feature)))
-    .map(({ id, label, icon }) => id === "status" && features.includes("host.read")
-      ? { id, label, icon, path: "/server/environment" }
+    .map(({ id, label, icon }) => id === "status"
+      ? { id, label, icon, path: features.includes("metrics.read") ? "/server/status" : "/server/environment" }
+      : id === "logs" ? { id, label, icon, path: "/logs" }
       : { id, label, icon, disabledReason: "节点执行通道尚未接入" });
   return [
-    { id: "workspace", label: "工作区", items: [{ id: "workspace", label: "运维工作区", icon: Server, path: "/workspace" }] },
     { id: "information", label: "信息查看", items: items(information) },
     { id: "operations", label: "运维操作", items: items(operations) },
   ].filter(group => group.items.length > 0);

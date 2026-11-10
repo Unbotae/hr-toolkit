@@ -25,6 +25,8 @@
 - [ ] S3 主控与节点状态/日志真实协议及UI：从两个真实节点读取，配置日志范围并验证越界拒绝；不能隐式读中心本机。
   - [x] S3a 节点侧四种只读操作、不可由中心扩大本机日志scope、最小出站元数据；真实111 Linux普通用户、双NodeRuntime TLS和安全文件读取通过。中心HTTP/UI、历史分页和搜索未完成。
   - [x] S3b1 主控metrics/logs固定只读HTTP、独立feature/交付复核、公开schema和前端API/DTO；105项前端定向/类型检查、35项HTTP/schema回归及Windows/111普通用户真实center+双节点子进程完整链路通过。页面接入、指标完整历史/磁盘/日志统计、历史日志分页/搜索仍待完成。
+  - [x] S3b2 完整资源视图与常规页面：主控/节点metrics.view、节点私有历史及锚定日志占用；实际节点资源/日志UI、持续字节解码、切换隔离和调度吞吐。前端641项全量、编码修正后107项定向、类型/构建、后端74项回归及111普通用户26项Linux检查通过；真实HTTP双子进程和三尺寸浏览器通过。详见technical-validation/2026-11-11-node-read-pages.md，S3整体仍未完成。
+  - [ ] S3c 日志来源完整分页、历史读取/搜索/限定下载与轮转恢复；不能以当前有界来源目录和从头读取替代完整历史能力。
 - [ ] S4 持久作用域任务协议：绑定版本、精确目标、授权快照、资源互斥、幂等准入、结果/outbox、文件对象及取消确认。以实际两节点进程验证失联/撤销/重放。
 - [ ] S5 六项维护适配器与现有UI接入：先迁只读SQL调试/关系，再程序包和中间件，数据库升级/备份管理；不得复活通用终端/文件功能。
 - [ ] S6 独立备份执行器：原生调度/固定任务配置、本机凭据、状态/日志/文件管理与互斥；维护包关闭后继续实测执行。
@@ -66,3 +68,13 @@ Files: platform/transport/{NodeReadOperation,NodeReadOperations,NodeReadService,
 先接GET /api/nodes/{id}/metrics/current、/logs/sources及/logs/{sourceId}/chunk?offset=&limit=到已验证读取队列；默认末尾4096字节，拒绝未知/重复查询参数、GET body及目标覆盖。每项以各自metrics.read/logs.read登录快照及当前账号/节点范围授权，实际交付前再查会话/节点；不额外强加host.read依赖。中心按公开schema投影并校验指标范围、来源归属、片段ID/字节偏移/大小，忽略未知字段，不透传节点原始异常。
 
 Files: CenterHostProbes.java（兼容既有host API、扩展typed reads）、CenterReadTarget.java、NodeReadProjection.java、CenterRoutes.java及CenterNodeRoutesHttpTest/投影测试。先通过新HTTP拒绝/查询用例观察404等预期失败，再接入实现，验证在途注销/禁用/节点撤销、登录快照、错误结果及scope隔离。前端随后按既有ServerStatusPage/LogsPage组件注入节点数据源，保持服务器选择器、范围/加载/错误/空状态与统一视觉；不因本批只有current而删掉最终指标历史、磁盘、历史日志搜索等要求。页面完成后真实双节点及三尺寸浏览器取证。
+
+## S3b2：节点完整资源视图与常规页面
+
+新增只读metrics.view（参数仅range=60s/1h/24h），复用ResourceMetricsService及本机资源/日志占用历史仓库。节点私有工作目录持久采样，历史按已有保留/聚合规则，当前指标、CPU/内存趋势、实际磁盘、限定日志占用与历史均返回既有ResourceMetricsView形状。NodeRuntime主入口传本机work-dir；兼容直接start(config)时按实际nodeId分开私有read-state，不能两个节点写同一份历史。默认worker无工作目录时仍支持既有current，不借机创建中心/业务目录。
+
+日志占用必须经既有ScopedLogReader的锚定目录句柄统计，不沿用无scope的Files.walk。支持去重的配置根并集，统计有文件数/深度/时间预算；有不可用根、预算中断或读取失败时bytes为null且有安全提示，不发布部分总量或0。通过ResourceMetricsService的可选本地logUsage supplier接入，旧单机构造保持行为。节点不读取application.yml/DB/SSH凭据，默认磁盘不可标为已经验证的应用磁盘。未知/不支持项保留原语义。
+
+主控扩展GET /api/nodes/{id}/metrics?range=...，仍按metrics.read与交付复核，公开schema匹配range且数值/集合有界。前端复用ServerStatusPage，通过注入source和有限tab列表连接节点，不从legacy API回退。日志新节点面板连接现有logSources/logChunk，原始文本持续解码，自动/手动读取均防止重复请求；节点/来源切换卸载旧请求状态，晚响应不得污染新目标。默认只显示实际已接通的功能，完整历史分页/搜索仍单独列为未完成任务。
+
+本批先落地节点资源服务和独立日志面板，再做主控/完整资源DTO/外框集成及真实浏览器1440/1280/1024。读取调度需能及时清空同节点的并发只读请求，不能固定每秒只处理一项导致普通小团队相互阻塞；仍保持单执行器、有界队列、空队列轮询及租约/超时取消约束。新调度先补吞吐/无空轮询风暴的失败用例再改。

@@ -71,6 +71,33 @@ class CenterNodeRoutesHttpTest {
         assertThat(broker.poll(node)).isEmpty(); assertThat(broker.poll(other)).isEmpty();
     }
 
+    @Test void fullMetricsRejectsUnknownOrDuplicateRangeBeforeQueuing() throws Exception {
+        ready("metricreader", Collections.singleton(node), Collections.singleton("metrics.read"));
+        Reply metrics = login(origin, "metricreader", PASSWORD);
+        for (String query : new String[]{"range=7d", "range=1h&range=24h", "range=", "path=/etc", "range=1h&nodeId="+other})
+            assertThat(call(origin, "GET", "/api/nodes/"+node+"/metrics?"+query, null, metrics).status).as(query).isEqualTo(400);
+        assertThat(broker.poll(node)).isEmpty();
+    }
+
+    @Test void fullMetricsKeepsHistoryAndMapsOnlyTheFixedOversizeFailure() throws Exception {
+        ready("metricreader", Collections.singleton(node), Collections.singleton("metrics.read"));
+        Reply metrics = login(origin, "metricreader", PASSWORD);
+        String path = "/api/nodes/"+node+"/metrics?range=24h";
+        CompletableFuture<Reply> future = typedRead(metrics, path); NodeProbeBroker.Request request = awaitClaim(node);
+        assertThat(request.getOperation()).isEqualTo("metrics.view");
+        assertThat(request.getArguments().path("range").asText()).isEqualTo("24h");
+        ObjectNode view = NodeMetricsProjectionTest.view("24h");
+        broker.complete(node, request.getId(), view);
+        Reply reply = future.get(5, TimeUnit.SECONDS); assertThat(reply.status).isEqualTo(200);
+        assertThat(reply.json.path("nodeId").asText()).isEqualTo(node);
+        assertThat(reply.json.path("cpuSeries").size()).isEqualTo(289);
+        assertThat(reply.json.path("disks").get(0).path("mountPoint").asText()).isEqualTo("/");
+        future = typedRead(metrics, path); request = awaitClaim(node);
+        broker.complete(node, request.getId(), JSON.createObjectNode().put("failed", true).put("code", "METRICS_VIEW_TOO_LARGE"));
+        Reply oversized = future.get(5, TimeUnit.SECONDS);
+        assertThat(oversized.status).isEqualTo(503); assertThat(oversized.json.path("error").path("code").asText()).isEqualTo("NODE_METRICS_VIEW_TOO_LARGE");
+    }
+
     @Test void typedReadQueryCannotOverrideTargetOrSupplyDuplicateOrUnboundedInputs() throws Exception {
         ready("logreader", Collections.singleton(node), Collections.singleton("logs.read"));
         Reply logs = login(origin, "logreader", PASSWORD);

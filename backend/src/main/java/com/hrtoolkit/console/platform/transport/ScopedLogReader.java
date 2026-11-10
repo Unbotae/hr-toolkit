@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.platform.transport;
 
+import com.hrtoolkit.console.features.metrics.ResourceMetricsView;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -59,6 +60,67 @@ public final class ScopedLogReader implements AutoCloseable {
         }
         sources = next;
         return result;
+    }
+
+    /** Complete union of locally configured roots; a failed/bounded scan never publishes a subtotal. */
+    public synchronized ResourceMetricsView.LogUsage measureUsage() {
+        requireOpen();
+        long sampledAt = System.currentTimeMillis();
+        if (roots.isEmpty()) return new ResourceMetricsView.LogUsage(null, sampledAt, "节点未配置日志统计范围");
+        UsageBudget budget = new UsageBudget();
+        try {
+            for (Root root : roots.values()) {
+                budget.check();
+                if (root.anchor == null) throw new IOException("Unavailable scoped root");
+                try (SecureDirectoryStream<Path> scan = root.anchor.newDirectoryStream(Paths.get("."), LinkOption.NOFOLLOW_LINKS)) {
+                    measureDirectory(scan, 0, budget);
+                }
+            }
+            budget.check();
+            return new ResourceMetricsView.LogUsage(budget.bytes, sampledAt, null);
+        } catch (IOException | RuntimeException incomplete) {
+            return new ResourceMetricsView.LogUsage(null, sampledAt, "限定日志目录统计未完成或不支持安全读取");
+        }
+    }
+
+    private void measureDirectory(SecureDirectoryStream<Path> directory, int depth, UsageBudget budget) throws IOException {
+        budget.check();
+        BasicFileAttributes self = directory.getFileAttributeView(BasicFileAttributeView.class).readAttributes();
+        if (self.fileKey() == null || !self.isDirectory()) throw new IOException("Unknown directory identity");
+        if (!budget.directories.add(self.fileKey())) return;
+        for (Path entry : directory) {
+            budget.entry();
+            Path name = entry.getFileName();
+            BasicFileAttributes attrs = attributes(directory, name);
+            if (attrs.isSymbolicLink()) continue;
+            if (attrs.isDirectory()) {
+                if (depth >= 32 || attrs.fileKey() == null) throw new IOException("Scoped usage depth exceeded");
+                try (SecureDirectoryStream<Path> nested = directory.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
+                    Object opened = nested.getFileAttributeView(BasicFileAttributeView.class).readAttributes().fileKey();
+                    if (!attrs.fileKey().equals(opened)) throw new IOException("Directory changed during measurement");
+                    measureDirectory(nested, depth + 1, budget);
+                }
+            } else if (attrs.isRegularFile()) {
+                if (attrs.fileKey() == null || attrs.size() < 0) throw new IOException("Unknown file identity");
+                if (budget.files.add(attrs.fileKey())) budget.bytes = Math.addExact(budget.bytes, attrs.size());
+            }
+        }
+        budget.check();
+    }
+
+    private static final class UsageBudget {
+        final long began = System.nanoTime();
+        final Set<Object> files = new HashSet<>(), directories = new HashSet<>();
+        int entries;
+        long bytes;
+        void check() throws IOException {
+            if (Thread.currentThread().isInterrupted() || System.nanoTime() - began >= 2_000_000_000L)
+                throw new IOException("Scoped usage interrupted or deadline exceeded");
+        }
+        void entry() throws IOException {
+            check();
+            if (++entries > 100000) throw new IOException("Scoped usage entry limit exceeded");
+        }
     }
 
     private void scan(Root root, SecureDirectoryStream<Path> directory, Path relative, int depth, int[] budget,

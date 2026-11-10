@@ -190,7 +190,7 @@ describe("real center server flow", () => {
     let online = false;
     const fetch = vi.spyOn(window, "fetch").mockImplementation(input => String(input).endsWith("api/nodes") ? response([node("A", "应用甲", "PAIRED", online)]) : response({ error: { code: "NODE_PROBE_BUSY", message: "raw" } }, 503));
     const user = userEvent.setup(); mount(operator(), "/server/environment");
-    expect(await screen.findByText(/暂不能采集主机环境/)).toHaveTextContent("离线");
+    expect(await screen.findByText(/暂不能读取节点数据/)).toHaveTextContent("离线");
     expect(fetch.mock.calls).toHaveLength(1);
     online = true; await user.click(screen.getByRole("button", { name: "刷新服务器" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("采集繁忙");
@@ -198,12 +198,12 @@ describe("real center server flow", () => {
     expect(fetch.mock.calls.every(([url]) => !String(url).includes("api/host/environment"))).toBe(true);
   });
 
-  it("keeps metrics-only status unavailable and does not read host data", async () => {
+  it("opens metrics-only status without reading host environment data", async () => {
     const fetch = vi.spyOn(window, "fetch").mockImplementation(() => response([node("A")]));
     mount(operator(["metrics.read"]), "/server/environment");
-    expect(await screen.findByRole("heading", { name: "运维工作区" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "服务器状态" })).toBeDisabled();
-    expect(fetch.mock.calls.every(([url]) => new URL(String(url)).pathname === "/api/nodes")).toBe(true);
+    expect(await screen.findByRole("heading", { name: "资源使用" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "服务器状态" })).toHaveAttribute("href", "/server/status");
+    expect(fetch.mock.calls.every(([url]) => new URL(String(url)).pathname === "/api/nodes" || new URL(String(url)).pathname === "/api/nodes/A/metrics")).toBe(true);
   });
 
   it("does not restore an invitation from a late creation response after successful logout", async () => {

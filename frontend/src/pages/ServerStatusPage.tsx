@@ -1,5 +1,5 @@
 import { Clock3, Cpu, DatabaseZap, HardDrive, MemoryStick, RefreshCw } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type ResourceMetrics } from "../api/client";
 import { TrendChart } from "../components/TrendChart";
 import { ServerPageTabs } from "../components/ServerPageTabs";
@@ -40,54 +40,74 @@ function mountLabel(mountPoint: string) {
   return `挂载目录 ${mountPoint}`;
 }
 
-export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
+export type ResourceMetricsSource = {
+  load: (range: ResourceMetrics["range"]) => Promise<ResourceMetrics>;
+  refresh?: (range: ResourceMetrics["range"]) => Promise<ResourceMetrics>;
+};
+
+export function ServerStatusPage({ csrfToken, source, showTabs = true, navigation,
+  diskContextLabel = "应用所在磁盘", logScopeLabel = "应用日志", pollIntervalMs = 0 }: {
+  csrfToken: string; source?: ResourceMetricsSource; showTabs?: boolean; navigation?: ReactNode;
+  diskContextLabel?: string; logScopeLabel?: string; pollIntervalMs?: number;
+}) {
   const [range, setRange] = useState<ResourceMetrics["range"]>("60s");
   const [data, setData] = useState<ResourceMetrics | null>(null);
   const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const requestSequence = useRef(0);
-
-  const load = async (requestedRange: ResourceMetrics["range"]) => {
-    const sequence = ++requestSequence.current;
-    setError(null);
-    try {
-      const result = await api.resourceMetrics(requestedRange);
-      if (sequence !== requestSequence.current) return;
-      setData(result);
-      setSelectedDiskId((current) => result.disks.some((disk) => disk.id === current)
-        ? current : null);
-    } catch (reason) {
-      if (sequence === requestSequence.current) setError(reason instanceof Error ? reason.message : "资源数据读取失败");
-    } finally {
-      if (sequence === requestSequence.current) setLoading(false);
-    }
-  };
+  const activeRefresh = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
+    // Each source/range owns its in-flight guard. A new target can load immediately
+    // while completion of any retired target is ignored, including after unmount.
+    let active = true;
+    let busy = false;
+    const load = async (manual = false) => {
+      if (!active || busy) return;
+      busy = true;
+      setError(null);
+      if (manual) setRefreshing(true);
+      try {
+        let result: ResourceMetrics;
+        if (source) {
+          result = await (manual && source.refresh ? source.refresh(range) : source.load(range));
+        } else {
+          if (manual) {
+            await api.refreshResourceMetrics(csrfToken);
+            if (!active) return;
+          }
+          result = await api.resourceMetrics(range);
+        }
+        if (!active) return;
+        setData(result);
+        setSelectedDiskId(current => result.disks.some(disk => disk.id === current) ? current : null);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : manual ? "资源刷新失败" : "资源数据读取失败");
+      } finally {
+        busy = false;
+        if (active) { setLoading(false); setRefreshing(false); }
+      }
+    };
+    const refresh = () => load(true);
+    activeRefresh.current = refresh;
+    setData(null);
+    setSelectedDiskId(null);
+    setRefreshing(false);
     setLoading(true);
-    void load(range);
-  }, [range]);
-
-  const refresh = async () => {
-    if (refreshing) return;
-    setRefreshing(true);
-    setError(null);
-    try {
-      await api.refreshResourceMetrics(csrfToken);
-      await load(range);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "资源刷新失败");
-    } finally {
-      setRefreshing(false);
-    }
-  };
+    void load();
+    const timer = pollIntervalMs > 0 ? window.setInterval(() => void load(), pollIntervalMs) : null;
+    return () => {
+      active = false;
+      if (timer !== null) window.clearInterval(timer);
+      if (activeRefresh.current === refresh) activeRefresh.current = null;
+    };
+  }, [range, source, csrfToken, pollIntervalMs]);
 
   const selectedDisk = data?.disks.find((disk) => disk.id === selectedDiskId)
     ?? data?.disks.find((disk) => disk.id === data.selectedDiskId) ?? data?.disks[0] ?? null;
   const selectedDiskStatus = selectedDisk ? diskStatus(selectedDisk.usedPercent) : null;
-  const isApplicationDisk = selectedDisk != null && selectedDisk.id === data?.selectedDiskId;
+  const isPreferredDisk = selectedDisk != null && selectedDisk.id === data?.selectedDiskId;
   const logChart = useMemo(() => {
     const points = [...(data?.logSeries ?? [])].sort((left, right) => left.timestamp - right.timestamp);
     if (points.length < 2) return null;
@@ -109,12 +129,13 @@ export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
     <div className="resource-page">
       <header className="page-heading">
         <div><h1>资源使用</h1>{data && <span className="sample-time"><Clock3 size={14} />最近采集 {formatSampleTime(data.current.timestamp)}</span>}</div>
-        <button className="icon-button refresh-button" type="button" aria-label="刷新资源数据" title="刷新" disabled={refreshing} onClick={() => void refresh()}>
+        <button className="icon-button refresh-button" type="button" aria-label="刷新资源数据" title="刷新" disabled={loading || refreshing} onClick={() => void activeRefresh.current?.()}>
           <RefreshCw size={18} className={refreshing ? "is-spinning" : ""} />
         </button>
       </header>
 
-      <ServerPageTabs />
+      {navigation}
+      {showTabs && <ServerPageTabs />}
 
       <div className="resource-toolbar">
         {error && <span className="resource-error" role="alert">{error}</span>}
@@ -143,11 +164,11 @@ export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
         </div>
 
         <section className="storage-panel" aria-labelledby="resource-disk-title">
-          <header><div className="metric-title"><HardDrive size={18} /><h2 id="resource-disk-title">{isApplicationDisk ? "应用所在磁盘" : "磁盘空间"}</h2></div>{selectedDiskStatus && <span className={selectedDiskStatus.className}><span />{selectedDiskStatus.label}</span>}</header>
+          <header><div className="metric-title"><HardDrive size={18} /><h2 id="resource-disk-title">{isPreferredDisk ? diskContextLabel : "磁盘空间"}</h2></div>{selectedDiskStatus && <span className={selectedDiskStatus.className}><span />{selectedDiskStatus.label}</span>}</header>
           {selectedDisk ? <>
             <div className="disk-selector"><label htmlFor="resource-disk">查看磁盘</label>
               <select id="resource-disk" value={selectedDisk.id} onChange={(event) => setSelectedDiskId(event.target.value)}>
-                {data.disks.map((disk) => <option key={disk.id} value={disk.id}>{mountLabel(disk.mountPoint)}{disk.id === data.selectedDiskId ? " · 应用所在磁盘" : ""} · {disk.device}</option>)}
+                {data.disks.map((disk) => <option key={disk.id} value={disk.id}>{mountLabel(disk.mountPoint)}{disk.id === data.selectedDiskId ? ` · ${diskContextLabel}` : ""} · {disk.device}</option>)}
               </select>
             </div>
             <div className="storage-summary">
@@ -164,8 +185,8 @@ export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
             <dl className="disk-metadata"><div><dt>位置</dt><dd>{mountLabel(selectedDisk.mountPoint)}</dd></div><div><dt>设备</dt><dd>{selectedDisk.device}</dd></div></dl>
           </> : <div className="metric-empty metric-empty--disk">{data.diskError ?? "未发现可用磁盘"}</div>}
         </section>
-        <section className={`log-growth${logChart ? " log-growth--history" : ""}`} aria-label="应用日志占用">
-          <header className="log-growth__heading"><h2><DatabaseZap size={16} />应用日志占用</h2><strong aria-label={`当前占用 ${formatBytes(data.logUsage.bytes)}`} title="当前占用">{formatBytes(data.logUsage.bytes)}</strong></header>
+        <section className={`log-growth${logChart ? " log-growth--history" : ""}`} aria-label={`${logScopeLabel}占用`}>
+          <header className="log-growth__heading"><h2><DatabaseZap size={16} />{logScopeLabel}占用</h2><strong aria-label={`当前占用 ${formatBytes(data.logUsage.bytes)}`} title="当前占用">{formatBytes(data.logUsage.bytes)}</strong></header>
           {data.logUsage.error ? <div className="metric-empty metric-empty--error" role="alert">{data.logUsage.error}</div> : logChart
             ? <TrendChart points={logChart.points} startAt={logChart.startAt} endAt={logChart.endAt} gapThresholdMillis={129_600_000} range="days" maxValue={logChart.maxValue} color="var(--chart-log-size, var(--color-success))" unit={logChart.unit} />
             : <div className="log-no-history">暂无历史数据</div>}
