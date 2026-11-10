@@ -30,7 +30,7 @@ async function verifyAnswer() {
 
 test("real login supports Enter, password visibility and authoritative bootstrap without preview links", async () => {
   const onAuthenticated = vi.fn();
-  render(<LoginPage onAuthenticated={onAuthenticated} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={onAuthenticated} />);
   expect(screen.queryByText(/初始化预览|模拟|示例|体验答案/)).not.toBeInTheDocument();
   submit();
   expect(await screen.findByRole("alert")).toHaveTextContent("请输入用户名");
@@ -50,7 +50,7 @@ test("real login supports Enter, password visibility and authoritative bootstrap
 
 test("recovery sends three exact POST contracts and only returns to login after 204", async () => {
   const onAuthenticated = vi.fn();
-  render(<LoginPage onAuthenticated={onAuthenticated} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={onAuthenticated} />);
   await openRecovery();
   expect(screen.queryByLabelText("新密码")).not.toBeInTheDocument();
   await verifyAnswer();
@@ -80,7 +80,7 @@ test("recovery sends three exact POST contracts and only returns to login after 
 });
 
 test.each(["尚未初始化，未设置安全问题", "请求过于频繁，请稍后重试"]) ("displays server question errors: %s", async message => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   await openRecovery();
   fetchMock.mockResolvedValueOnce(response({ error: { message } }, 429));
   click("下一步");
@@ -90,7 +90,7 @@ test.each(["尚未初始化，未设置安全问题", "请求过于频繁，请�
 });
 
 test("failed verification cannot advance and clears the answer", async () => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   await openRecovery();
   fetchMock.mockResolvedValueOnce(response({ question: "实际安全问题" }));
   click("下一步");
@@ -106,7 +106,7 @@ test("failed verification cannot advance and clears the answer", async () => {
 });
 
 test("validates minimum password and confirmation, preserves server rejection without false success", async () => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   await openRecovery();
   await verifyAnswer();
   change("新密码", "123"); change("确认新密码", "123"); submit();
@@ -122,7 +122,7 @@ test("validates minimum password and confirmation, preserves server rejection wi
 });
 
 test("returning and switching accounts discards token and all sensitive inputs", async () => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   change("密码", "old-secret");
   await openRecovery();
   await verifyAnswer();
@@ -140,7 +140,7 @@ test("returning and switching accounts discards token and all sensitive inputs",
 });
 
 test("busy login blocks duplicate submissions, disables fields and shows server errors", async () => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   change("用户名", "账号"); change("密码", "password");
   let finish!: (value: Response) => void;
   fetchMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
@@ -154,7 +154,7 @@ test("busy login blocks duplicate submissions, disables fields and shows server 
 });
 
 test.each(["question", "verify"]) ("return during pending %s discards the late response", async stage => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   await openRecovery();
   if (stage === "verify") {
     fetchMock.mockResolvedValueOnce(response({ question: "实际问题" }));
@@ -175,7 +175,7 @@ test.each(["question", "verify"]) ("return during pending %s discards the late r
 });
 
 test("missing question or reset token cannot unlock password reset", async () => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   await openRecovery();
   fetchMock.mockResolvedValueOnce(response({ question: "" })); click("下一步");
   expect(await screen.findByRole("alert")).toHaveTextContent("未设置安全问题");
@@ -187,7 +187,7 @@ test("missing question or reset token cannot unlock password reset", async () =>
 });
 
 test("changing accounts from reset discards token, clears fields and reacquires question", async () => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   await openRecovery(); await verifyAnswer();
   change("新密码", "discard-password"); click("更换账号");
   change("用户名", "new-account");
@@ -200,7 +200,7 @@ test("changing accounts from reset discards token, clears fields and reacquires 
 });
 
 test("reset submission blocks navigation until the server reports its outcome", async () => {
-  render(<LoginPage onAuthenticated={vi.fn()} />);
+  render(<LoginPage runtimeRole="LEGACY" onAuthenticated={vi.fn()} />);
   await openRecovery(); await verifyAnswer();
   change("新密码", "replacement-password"); change("确认新密码", "replacement-password");
   let finish!: (value: Response) => void;
@@ -212,4 +212,30 @@ test("reset submission blocks navigation until the server reports its outcome", 
   expect(screen.getByRole("heading", { name: "设置新密码" })).toBeInTheDocument();
   finish(response(null, 204));
   expect(await screen.findByRole("status")).toHaveTextContent("密码已重置");
+});
+
+test("center password help never requests safety questions and returns to the existing login inputs", async () => {
+  render(<LoginPage runtimeRole="CENTER" onAuthenticated={vi.fn()} />);
+  change("用户名", "alice"); change("密码", "discard-password");
+  click("忘记密码");
+  expect(await screen.findByRole("heading", { name: "密码帮助" })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "密码帮助" })).toHaveFocus();
+  expect(screen.getByText(/普通账号.*项目经理/)).toBeInTheDocument();
+  expect(screen.getByText(/Administrator.*完整.*中控.*初始化/)).toBeInTheDocument();
+  expect(screen.queryByLabelText("安全问题答案")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "下一步" })).not.toBeInTheDocument();
+  expect(fetchMock).not.toHaveBeenCalled();
+  click("返回登录");
+  expect(screen.getByLabelText("用户名")).toHaveValue("alice");
+  expect(screen.getByLabelText("密码")).toHaveValue("");
+  expect(screen.getByLabelText("用户名")).toHaveFocus();
+});
+
+test.each([undefined, "NODE"] as const)("unknown or non-browser runtime %s cannot open legacy recovery", async runtimeRole => {
+  render(<LoginPage runtimeRole={runtimeRole} onAuthenticated={vi.fn()} />);
+  expect(screen.getByRole("button", { name: "忘记密码" })).toBeDisabled();
+  click("忘记密码");
+  expect(screen.queryByRole("button", { name: "下一步" })).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("安全问题答案")).not.toBeInTheDocument();
+  expect(fetchMock).not.toHaveBeenCalled();
 });

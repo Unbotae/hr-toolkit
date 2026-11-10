@@ -1,0 +1,56 @@
+import { request } from "./client";
+import type { AccountsApi, Account, AccountNode } from "../pages/admin/contracts";
+import { nodeHostEnvironment, type NodeHostEnvironment } from "./nodeHostEnvironment";
+export type { NodeHostEnvironment } from "./nodeHostEnvironment";
+
+export type CenterNode = AccountNode & { lifecycle: "PENDING" | "PAIRED" | "REVOKED"; lastSeenAt: string | null; online: boolean; configurationStatus?: "UNVERIFIED" };
+export type NodeInvitation = { nodeId: string; code: string; expiresAt: string; fingerprint: string };
+export type NodeEnrollment = { centerUrl: string; centerFingerprint: string; nodeId: string; pairingCode: string };
+export type NodeManagementApi = {
+  list: () => Promise<CenterNode[]>;
+  invite: (name: string) => Promise<NodeInvitation>;
+  enrollment: (nodeId: string, centerUrl: string, code: string) => Promise<NodeEnrollment>;
+  revoke: (nodeId: string) => Promise<void>;
+};
+
+export type CenterApi = {
+  accounts: AccountsApi;
+  nodes: NodeManagementApi;
+  operatorNodes: () => Promise<CenterNode[]>;
+  hostEnvironment: (nodeId: string) => Promise<NodeHostEnvironment>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  setupSecondary: (loginPassword: string, secondaryPassword: string) => Promise<void>;
+  logout: () => Promise<void>;
+};
+
+export function createCenterApi(csrfToken: string): CenterApi {
+  const postJson = <T,>(path: string, body: unknown): Promise<T> => request<T>(path, { method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify(body) });
+  const post = async (path: string, body: unknown = {}): Promise<void> => {
+    await request<unknown>(path, { method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify(body) });
+  };
+  const accountAction = (id: string, action: string, body?: unknown) => post(`api/admin/accounts/${encodeURIComponent(id)}/${action}`, body);
+  return {
+    accounts: {
+      listAccounts: () => request<Account[]>("api/admin/accounts"),
+      listNodes: async () => (await request<Array<AccountNode & { lifecycle?: string }>>("api/admin/nodes")).filter(node => node.lifecycle !== "REVOKED"),
+      createAccount: input => post("api/admin/accounts", input),
+      updateGrants: (id, grants) => accountAction(id, "grants", grants),
+      resetLoginPassword: (id, initialPassword) => accountAction(id, "reset-login-password", { initialPassword }),
+      resetSecondaryPassword: id => accountAction(id, "reset-secondary-password"),
+      disableAccount: id => accountAction(id, "disable"),
+      enableAccount: id => accountAction(id, "enable"),
+      deleteAccount: id => accountAction(id, "delete"),
+    },
+    nodes: {
+      list: () => request<CenterNode[]>("api/admin/nodes"),
+      invite: name => postJson<NodeInvitation>("api/admin/nodes/invitations", { name }),
+      enrollment: (id, centerUrl, code) => postJson<NodeEnrollment>(`api/admin/nodes/${encodeURIComponent(id)}/enrollment`, { centerUrl, code }),
+      revoke: id => post(`api/admin/nodes/${encodeURIComponent(id)}/revoke`),
+    },
+    operatorNodes: () => request<CenterNode[]>("api/nodes"),
+    hostEnvironment: async id => nodeHostEnvironment(await request<unknown>(`api/nodes/${encodeURIComponent(id)}/host-environment`), id),
+    changePassword: (currentPassword, newPassword) => post("api/account/change-password", { currentPassword, newPassword }),
+    setupSecondary: (loginPassword, secondaryPassword) => post("api/account/setup-secondary", { loginPassword, secondaryPassword }),
+    logout: () => post("api/auth/logout"),
+  };
+}

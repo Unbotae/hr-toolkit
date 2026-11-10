@@ -9,10 +9,39 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RuntimeOptionsTest {
     @Test
+    void separatesBrowserAndMachineListenerOptions() {
+        RuntimeOptions center = RuntimeOptions.parse(new String[]{"--role=center", "--node-port=18443", "--node-host=127.0.0.1"}, Paths.get("."));
+        assertThat(center.getNodePort()).isEqualTo(18443);
+        assertThat(center.getNodeHost()).isEqualTo("127.0.0.1");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=center", "--node-port=18080"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("port");
+    }
+    @Test
+    void separatesCenterAndNodeStorageByRole() {
+        RuntimeOptions center = RuntimeOptions.parse(new String[]{"--role=center"}, Paths.get("C:/toolkit"));
+        RuntimeOptions node = RuntimeOptions.parse(new String[]{"--role=node"}, Paths.get("C:/toolkit"));
+        assertThat(center.getRole()).isEqualTo(RuntimeRole.CENTER);
+        assertThat(node.getRole()).isEqualTo(RuntimeRole.NODE);
+        assertThat(center.getWorkDir()).isNotEqualTo(node.getWorkDir());
+        assertThat(center.getConfigPath()).isNotEqualTo(node.getConfigPath());
+        assertThat(node.getWorkDir().getFileName().toString()).isEqualTo("node");
+    }
+
+    @Test
+    void defaultsToCenterAndLegacyIsNoLongerAProductionEntry() {
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=legacy"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(RuntimeOptions.parse(new String[0], Paths.get(".")).getRole())
+                .isEqualTo(RuntimeRole.CENTER);
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=unknown"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("role");
+    }
+
+    @Test
     void parsesExplicitRuntimeOptionsAndNormalizesBasePath() {
         RuntimeOptions options = RuntimeOptions.parse(new String[]{
-                "--host=0.0.0.0",
-                "--port=18081",
+                "--role=center", "--host=0.0.0.0",
+                "--port=18081", "--node-port=18082",
                 "--base-path=hr-toolkit/",
                 "--config=C:/toolkit/custom.yml",
                 "--work-dir=C:/toolkit/work"
@@ -32,8 +61,8 @@ class RuntimeOptionsTest {
         assertThat(options.getHost()).isEqualTo("127.0.0.1");
         assertThat(options.getPort()).isEqualTo(18080);
         assertThat(options.getBasePath()).isEmpty();
-        assertThat(options.getConfigPath().getFileName().toString()).isEqualTo("hr-toolkit.yml");
-        assertThat(options.getWorkDir().getFileName().toString()).isEqualTo("work");
+        assertThat(options.getConfigPath().getFileName().toString()).isEqualTo("hr-toolkit-regular-center.yml");
+        assertThat(options.getWorkDir().getFileName().toString()).isEqualTo("center");
     }
 
     @Test

@@ -1,8 +1,17 @@
+import type { Account } from "../pages/admin/contracts";
+
 export type BootstrapState = {
   authenticated: boolean;
   initializationState: string;
   username?: string;
   csrfToken?: string;
+  runtimeRole?: "CENTER" | "NODE";
+  runtimeEdition?: "REGULAR" | "MAINTENANCE";
+  availableFeatures?: string[];
+  role?: Account["role"];
+  account?: Account;
+  loginResetRequired?: boolean;
+  secondaryResetRequired?: boolean;
 };
 
 export type HostDisk = {
@@ -573,7 +582,7 @@ type ApiErrorBody = { error?: { code?: string; message?: string } };
 export const SESSION_EXPIRED_EVENT = "hr-toolkit:session-expired";
 
 function notifyExpiredSession(status: number, body: ApiErrorBody) {
-  if (status === 401 && body.error?.code === "AUTH_REQUIRED") window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+  if (status === 401 && (body.error?.code === "AUTH_REQUIRED" || body.error?.code === "SESSION_EXPIRED")) window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
 }
 
 function apiUrl(path: string) {
@@ -589,7 +598,7 @@ export function terminalWebSocketUrl(ticket: string, columns: number, rows: numb
   return url.toString();
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiUrl(path), {
     credentials: "same-origin",
     ...init,

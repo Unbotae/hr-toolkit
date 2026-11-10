@@ -1,0 +1,53 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CenterApp } from "./CenterApp";
+import type { BootstrapState } from "../../api/client";
+import { ACCOUNT_FEATURES, type Account } from "../../pages/admin/contracts";
+
+const admin: Account = { id: "admin", username: "manager", displayName: "管理员", role: "ADMINISTRATOR", state: "ACTIVE",
+  nodeIds: [], features: [], loginResetRequired: false, secondaryResetRequired: false };
+function mount(edition: string, account: Account) {
+  const state = { runtimeRole: "CENTER", runtimeEdition: edition, authenticated: true, initializationState: "READY", csrfToken: "csrf",
+    username: account.username, role: account.role, account, availableFeatures: ACCOUNT_FEATURES.map(x => x.id) } as BootstrapState;
+  return render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><CenterApp bootstrap={state}
+    onRefresh={vi.fn().mockResolvedValue(undefined)} onLoggedOut={vi.fn().mockResolvedValue(undefined)} /></MemoryRouter>);
+}
+describe("center edition interface", () => {
+  beforeEach(() => { vi.spyOn(window, "fetch").mockImplementation(async url => new Response(JSON.stringify(
+    String(url).endsWith("/api/admin/accounts") ? [admin] : [{ id: "node-a", name: "Server A", lifecycle: "PAIRED", online: true }]), { status: 200 })); });
+  afterEach(() => vi.restoreAllMocks());
+  const operator: Account = { ...admin, id: "operator", username: "operator", role: "OPERATOR", nodeIds: ["node-a"], features: ACCOUNT_FEATURES.map(x => x.id) };
+  it("regular only displays status and logs even if a stale grant or advertised feature claims maintenance", async () => {
+    mount("REGULAR", operator);
+    await screen.findByRole("combobox", { name: "服务器" });
+    expect(screen.getByRole("link", { name: "服务器状态" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "日志中心" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Linux 语句速查" })).not.toBeInTheDocument();
+    for (const label of ["数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系", "数据库终端", "命令行终端", "文件传输"])
+      expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+  });
+  it("maintenance retains the six intended modules and never renders removed generic functions", async () => {
+    mount("MAINTENANCE", operator);
+    await screen.findByRole("combobox", { name: "服务器" });
+    for (const label of ["数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系"])
+      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    for (const label of ["数据库终端", "命令行终端", "文件传输"])
+      expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+  });
+  it("regular account editor cannot offer maintenance or removed permissions", async () => {
+    mount("REGULAR", admin);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "新建账号" }));
+    expect(await screen.findByRole("checkbox", { name: "服务器信息" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "日志查看" })).toBeInTheDocument();
+    for (const label of ["数据库升级", "WAR 升级", "SQL 调试", "应用日志清理", "数据库终端", "命令行终端", "文件写入"])
+      expect(screen.queryByRole("checkbox", { name: label })).not.toBeInTheDocument();
+  });
+  it("unknown edition does not fall back to maintenance permissions", async () => {
+    mount("UNKNOWN", operator);
+    await screen.findByRole("combobox", { name: "服务器" });
+    expect(screen.queryByRole("button", { name: "数据库升级" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "命令行终端" })).not.toBeInTheDocument();
+  });
+});

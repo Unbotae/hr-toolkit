@@ -1,4 +1,4 @@
-import { FormEvent, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { CircleAlert, Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { api, type BootstrapState } from "../api/client";
 import { LoginPasswordRecovery } from "./LoginPasswordRecovery";
@@ -7,7 +7,9 @@ import "./login.css";
 const logo = new URL("../assets/login/company-logo.png", import.meta.url).href;
 const workbench = new URL("../assets/login/workbench-square.png", import.meta.url).href;
 
-export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: BootstrapState) => void }) {
+export function LoginPage({ onAuthenticated, runtimeRole }: {
+  onAuthenticated: (state: BootstrapState) => void; runtimeRole?: BootstrapState["runtimeRole"] | "LEGACY";
+}) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -19,6 +21,14 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: Bootst
   const [notice, setNotice] = useState("");
   const accountRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const helpHeadingRef = useRef<HTMLHeadingElement>(null);
+  const helpOpened = useRef(false);
+  useEffect(() => {
+    if (!recovering && helpOpened.current) accountRef.current?.focus();
+  }, [recovering]);
+  useEffect(() => {
+    if (recovering && runtimeRole === "CENTER") helpHeadingRef.current?.focus();
+  }, [recovering, runtimeRole]);
   const clearError = () => { setError(""); setInvalid(null); setNotice(""); };
 
   const submit = async (event: FormEvent) => {
@@ -49,7 +59,12 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: Bootst
       <main className="login-shell">
         <div className="login-visual" aria-hidden="true"><img className="login-workbench" src={workbench} alt="" /></div>
         <section className="login-entry" aria-labelledby="login-title"><div className="login-entry-inner">
-          {recovering ? <LoginPasswordRecovery initialAccount={username} onBack={(account, completed) => {
+          {recovering && runtimeRole === "CENTER" ? <>
+            <h1 ref={helpHeadingRef} id="login-title" tabIndex={-1}>密码帮助</h1>
+            <p>普通账号忘记登录密码或二级密码，请联系项目经理分别重置。</p>
+            <p>Administrator 密码遗失后，需要由维护人员完整清空中控并重新初始化。</p>
+            <button className="login-primary" type="button" onClick={() => setRecovering(false)}>返回登录</button>
+          </> : recovering && runtimeRole === "LEGACY" ? <LoginPasswordRecovery initialAccount={username} onBack={(account, completed) => {
             setUsername(account); setPassword(""); setVisible(false); clearError();
             setNotice(completed ? "密码已重置，请登录" : ""); setRecovering(false);
           }} /> : <>
@@ -67,8 +82,8 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: Bootst
               </div>
               <div className="login-field">
                 <div className="login-label-row"><label htmlFor="login-password">密码</label>
-                  <button className="login-forgot" type="button" disabled={busy} onClick={() => {
-                    setPassword(""); setVisible(false); clearError(); setRecovering(true);
+                  <button className="login-forgot" type="button" disabled={busy || (runtimeRole !== "CENTER" && runtimeRole !== "LEGACY")} onClick={() => {
+                    setPassword(""); setVisible(false); clearError(); helpOpened.current = true; setRecovering(true);
                   }}>忘记密码</button></div>
                 <div className="login-password-control">
                   <input ref={passwordRef} id="login-password" name="password" required type={visible ? "text" : "password"}

@@ -1,11 +1,11 @@
 import { Check, Clipboard, Coffee, Copy, Cpu, HardDrive, RefreshCw, Server } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type HostEnvironment } from "../api/client";
+import { api } from "../api/client";
 import { ServerPageTabs } from "../components/ServerPageTabs";
 import "./host-environment.css";
 
-function formatBytes(value: number) {
-  if (!Number.isFinite(value) || value < 0) return "-";
+function formatBytes(value: number | null) {
+  if (value === null || !Number.isFinite(value) || value < 0) return "-";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let size = value;
   let unit = 0;
@@ -68,22 +68,25 @@ function SectionError({ message }: { message: string }) {
   return <div className="environment-section-error" role="alert">{message}</div>;
 }
 
-export function HostEnvironmentPage({ csrfToken }: { csrfToken: string }) {
-  const [data, setData] = useState<HostEnvironment | null>(null);
+export type HostEnvironmentView = import("../api/nodeHostEnvironment").HostDisplayEnvironment;
+export type HostEnvironmentSource = { load: () => Promise<HostEnvironmentView>; refresh: () => Promise<HostEnvironmentView> };
+export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJvmArguments = true }: { csrfToken: string; source?: HostEnvironmentSource; showTabs?: boolean; showJvmArguments?: boolean }) {
+  const [data, setData] = useState<HostEnvironmentView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [copyError, setCopyError] = useState(false);
-  const active = useRef(true);
+  const generation = useRef(0);
 
   useEffect(() => {
-    active.current = true;
-    void api.hostEnvironment()
-      .then((result) => { if (active.current) setData(result); })
-      .catch((reason) => { if (active.current) setError(reason instanceof Error ? reason.message : "主机环境读取失败"); })
-      .finally(() => { if (active.current) setLoading(false); });
-    return () => { active.current = false; };
-  }, []);
+    const current = ++generation.current;
+    setData(null); setError(null); setLoading(true);
+    void (source ? source.load() : api.hostEnvironment())
+      .then((result) => { if (current === generation.current) setData(result); })
+      .catch((reason) => { if (current === generation.current) setError(reason instanceof Error ? reason.message : "主机环境读取失败"); })
+      .finally(() => { if (current === generation.current) setLoading(false); });
+    return () => { ++generation.current; };
+  }, [source]);
 
   const summary = useMemo(() => data ? [
     `主机名: ${valueOrDash(data.system.hostname)}`,
@@ -100,16 +103,17 @@ export function HostEnvironmentPage({ csrfToken }: { csrfToken: string }) {
   ].join("\n") : "", [data]);
 
   const refresh = async () => {
+    const current = ++generation.current;
     setData(null);
     setError(null);
     setLoading(true);
     try {
-      const result = await api.refreshHostEnvironment(csrfToken);
-      if (active.current) setData(result);
+      const result = await (source ? source.refresh() : api.refreshHostEnvironment(csrfToken));
+      if (current === generation.current) setData(result);
     } catch (reason) {
-      if (active.current) setError(reason instanceof Error ? reason.message : "重新识别失败");
+      if (current === generation.current) setError(reason instanceof Error ? reason.message : "重新识别失败");
     } finally {
-      if (active.current) setLoading(false);
+      if (current === generation.current) setLoading(false);
     }
   };
 
@@ -125,7 +129,7 @@ export function HostEnvironmentPage({ csrfToken }: { csrfToken: string }) {
   return (
     <div className="host-environment-page">
       <header className="page-heading"><div><h1>主机环境</h1></div></header>
-      <ServerPageTabs />
+      {showTabs && <ServerPageTabs />}
       <div className="environment-toolbar">
         {data && <span>上次采集时间 <time dateTime={data.collectedAt}>{formatTime(data.collectedAt)}</time></span>}
         {copyError && <span className="environment-copy-error" role="alert">复制失败，请重试</span>}
@@ -171,7 +175,7 @@ export function HostEnvironmentPage({ csrfToken }: { csrfToken: string }) {
                       <th scope="row">{disk.mountPoint === "/" ? "系统根目录 /" : disk.mountPoint === "/data" ? "数据目录 /data" : `挂载目录 ${disk.mountPoint}`}</th>
                       <td>{disk.device}</td><td>{formatBytes(disk.totalBytes)}</td><td>{formatBytes(disk.usableBytes)}</td>
                     </tr>)}
-                  </tbody></table> : <span className="environment-empty">未发现可用磁盘</span>}
+                  </tbody></table> : <span className="environment-empty">未采集到磁盘信息</span>}
                 </div>}
               </section>
 
@@ -182,7 +186,7 @@ export function HostEnvironmentPage({ csrfToken }: { csrfToken: string }) {
                   <Fact label="供应商" value={valueOrDash(data.javaRuntime.vendor)} />
                   <Fact label="Java Home" value={valueOrDash(data.javaRuntime.home)} />
                   <Fact label="JVM" value={valueOrDash(data.javaRuntime.virtualMachine)} />
-                  <Fact label="启动参数" value={valueOrDash(data.javaRuntime.inputArguments)} />
+                  {showJvmArguments && <Fact label="启动参数" value={valueOrDash(data.javaRuntime.inputArguments)} />}
                 </dl>}
               </section>
             </div>

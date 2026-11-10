@@ -1,0 +1,81 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
+import { Server, Users } from "lucide-react";
+import { createCenterApi } from "../../api/center";
+import type { BootstrapState } from "../../api/client";
+import { AccountsPage } from "../../pages/admin";
+import { LinuxReferencePage } from "../../pages/LinuxReferencePage";
+import { clearUnlockToken } from "../unlockSession";
+import { CenterShell, type CenterNavigationItem } from "./CenterShell";
+import { FirstLoginPage } from "./FirstLoginPage";
+import { CenterNodesPage, emptyNodeCreation, type NodeCreationState } from "./CenterNodesPage";
+import { OperatorWorkspace } from "./OperatorWorkspace";
+import { operatorNavigation } from "./operatorNavigation";
+import { editionFeatures } from "./runtimeEdition";
+
+const adminItems: CenterNavigationItem[] = [
+  { id: "nodes", label: "服务器", icon: Server, path: "/admin/nodes" },
+  { id: "accounts", label: "账号", icon: Users, path: "/admin/accounts" },
+];
+
+export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
+  bootstrap: BootstrapState; onRefresh: () => Promise<void>; onLoggedOut: () => Promise<void>;
+}) {
+  const api = useMemo(() => createCenterApi(bootstrap.csrfToken ?? ""), [bootstrap.csrfToken]);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const logoutPending = useRef(false);
+  const [nodeSelections, setNodeSelections] = useState(() => new Map<string, string>());
+  const [nodeCreation, setNodeCreation] = useState(emptyNodeCreation);
+  useEffect(() => {
+    const invitation = nodeCreation.invitation;
+    if (!invitation?.code) return;
+    const timeout = window.setTimeout(() => setNodeCreation(current => current.invitation === invitation ? { ...current, invitation: { ...invitation, code: "" } } : current), Math.max(0, Math.min(600_000, new Date(invitation.expiresAt).getTime() - Date.now())));
+    return () => window.clearTimeout(timeout);
+  }, [nodeCreation.invitation]);
+  const availableFeatures = editionFeatures(bootstrap.runtimeEdition);
+  const account = useMemo(() => bootstrap.account ? { ...bootstrap.account,
+    features: bootstrap.account.features.filter(feature => availableFeatures.includes(feature)) } : undefined,
+    [bootstrap.account, availableFeatures]);
+  const creationOwner = useMemo(() => ({ active: true }), [bootstrap.csrfToken, account?.id]);
+  useEffect(() => { creationOwner.active = true; return () => { creationOwner.active = false; }; }, [creationOwner]);
+  const updateNodeCreation = useCallback((value: NodeCreationState) => { if (creationOwner.active) setNodeCreation(value); }, [creationOwner]);
+  const valid = bootstrap.runtimeRole === "CENTER" && bootstrap.authenticated && bootstrap.initializationState === "READY"
+    && !!bootstrap.csrfToken && !!account && account.state === "ACTIVE"
+    && (bootstrap.role === "ADMINISTRATOR" || bootstrap.role === "OPERATOR") && bootstrap.role === account.role;
+  const loginRequired = bootstrap.loginResetRequired === true || account?.loginResetRequired === true;
+  const secondaryRequired = bootstrap.secondaryResetRequired === true || account?.secondaryResetRequired === true;
+  const onboarding = loginRequired || secondaryRequired;
+  const administrator = bootstrap.role === "ADMINISTRATOR";
+  const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }] : operatorNavigation(account.features);
+  const previousNode = account ? nodeSelections.get(account.id) : undefined;
+  const selectedNode = previousNode ?? "";
+  function selectNode(nodeId: string) {
+    if (!account) return;
+    setNodeSelections(previous => new Map(previous).set(account.id, nodeId));
+  }
+  async function logout() {
+    if (logoutPending.current) return;
+    logoutPending.current = true; setLoggingOut(true); setLogoutError(null);
+    try { await api.logout(); creationOwner.active = false; clearUnlockToken(); setNodeCreation(emptyNodeCreation()); setNodeSelections(new Map()); await onLoggedOut(); }
+    catch { setLogoutError("退出失败，请重试"); }
+    finally { logoutPending.current = false; setLoggingOut(false); }
+  }
+  return <CenterShell username={bootstrap.username ?? account?.username ?? ""} groupLabel={onboarding ? "账号安全" : administrator ? "管理后台" : "运维工作区"}
+    groups={groups} reference={valid && !onboarding && !administrator && bootstrap.runtimeEdition === "MAINTENANCE"} onLogout={() => void logout()}
+    loggingOut={loggingOut} logoutError={logoutError}>
+    {!valid ? <div className="center-error" role="alert">账号授权信息不完整，请刷新登录状态。
+      <button className="center-button" type="button" onClick={() => void onRefresh()}>重新读取</button></div>
+      : onboarding ? <FirstLoginPage key={`${account.id}:${loginRequired ? "login" : "secondary"}`} step={loginRequired ? "login" : "secondary"} api={api} onRefresh={onRefresh} />
+      : administrator ? <Routes>
+        <Route path="/admin/accounts" element={<AccountsPage api={api.accounts} availableFeatures={availableFeatures} />} />
+        <Route path="/admin/nodes" element={<CenterNodesPage api={api.nodes} creation={nodeCreation} onCreationChange={updateNodeCreation} />} />
+        <Route path="*" element={<Navigate to="/admin/accounts" replace />} />
+      </Routes> : <Routes>
+        <Route path="/workspace" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures={!!account.features.length} />} />
+        {account.features.includes("host.read") && <Route path="/server/environment" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures environment />} />}
+        {bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<LinuxReferencePage />} />}
+        <Route path="*" element={<Navigate to="/workspace" replace />} />
+      </Routes>}
+  </CenterShell>;
+}

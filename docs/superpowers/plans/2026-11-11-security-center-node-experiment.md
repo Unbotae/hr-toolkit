@@ -1,0 +1,48 @@
+# 安全中控节点实验版 Implementation Plan
+
+> 执行方式：按executing-plans逐项实现；用户已授权自主实验，阶段复核不要求用户离开期间逐次确认。任务brief在对应任务开始前补充实际文件/API和红绿用例；不能把未接通的模块视为验收完成。
+
+**Goal:** 完成用户可体验、可审查的独立安全中控节点实验版，满足同日规格和active goal全部要求。
+
+**Architecture:** 复用当前中心账户/注册/TLS/探针基线，分离常规和维护运行模式；添加持久作用域任务协议和独立离线备份执行器。节点是唯一业务执行端。
+
+**Tech Stack:** Java8、Netty、H2、React/TypeScript、现有公司升级运行时及DM原生工具；不增加目标机Node/Python运行依赖。
+
+## Global Constraints
+
+- 规格：`../specs/2026-11-11-security-center-node-experiment.md`；user本轮授权优先旧暂停/仅本地限制。实验分支不合并main。
+- 原中控733个源码/资源文件完整快照位于核心工作区maintenance/toolkit-security-experiment-20261111，源工作树保持不变；SC单机树不修改。
+- 所有业务目标为重新验证过的111 HR2；EHR只使用新建隔离资源。配置、密码、证书、运行数据、DMP、日志不得入Git。
+- 新行为先观察有意义的失败，再实现并做受影响检查。Java构建用Java8并串行，前端build/typecheck依赖顺序执行。
+- 独立任务完成后做代码及安全复核；真实流程和所有goal要求验证完成前不标记完成。
+
+## 顺序与验收
+
+- [x] S0 保存tracked/untracked完整基线、验证哈希及原树未变，创建独立实验工作树/分支。
+- [x] S1 运行后端全量和前端typecheck/全量基线，完成暂停时R3b的稀疏DTO问题；形成实验规格/威胁模型和运行模式边界测试。实际Java8中心+双节点及三尺寸浏览器取证完成，详见同日technical-validation。
+- [x] S2a 启动及中心授权准入：默认REGULAR、分开默认配置/工作目录、拒绝LEGACY/重复选项；中心账号创建/授权更新、会话投影及解锁与本地运行模式相交，前端菜单/授权编辑同步。
+- [ ] S2b 节点侧运行模式强制与独立构建：节点本地权限/作用域不能由中心扩大，常规交付物不含维护服务/旧LEGACY入口及三项通用功能依赖；这部分未由S2a测试证明，须随S3/S4及发布构建落实。
+- [ ] S3 主控与节点状态/日志真实协议及UI：从两个真实节点读取，配置日志范围并验证越界拒绝；不能隐式读中心本机。
+- [ ] S4 持久作用域任务协议：绑定版本、精确目标、授权快照、资源互斥、幂等准入、结果/outbox、文件对象及取消确认。以实际两节点进程验证失联/撤销/重放。
+- [ ] S5 六项维护适配器与现有UI接入：先迁只读SQL调试/关系，再程序包和中间件，数据库升级/备份管理；不得复活通用终端/文件功能。
+- [ ] S6 独立备份执行器：原生调度/固定任务配置、本机凭据、状态/日志/文件管理与互斥；维护包关闭后继续实测执行。
+- [ ] S7 维护窗口OPEN/DRAINING/CLOSED与用户活动：轮询不续期、最长窗口不可由Web延长、断联不接新任务、执行中安全收尾、监听与进程退出。
+- [ ] S8 EHR/111资源基线及隔离部署，最低权限配置，真实HR2发布/升级/备份/限定还原验证，保护对象回查。
+- [ ] S9 浏览器三尺寸、故障/安全负向、审查修复、全量受影响回归、离线包和运行/回退文档；实验分支提交推送与远端回读，按完整goal审计交付。
+
+## S1：续接基线
+
+Files: `frontend/src/app/center/OperatorWorkspace.tsx`、`frontend/src/pages/HostEnvironmentPage.tsx`及对应测试；当前task-R3b报告只作暂停证据参考。
+
+1. 全量Java8基线：`tools/test-java-serialized.ps1 -JavaHome <Java8>`，保存本轮新报告与退出码；已有WARN按故障注入逐项辨别。
+2. 前端：`node node_modules/typescript/bin/tsc -b --pretty false`，随后`node node_modules/vitest/vitest.mjs run --maxWorkers=2 --minWorkers=1`，保存新结果。
+3. 添加真实节点DTO存在合法可空字段/缺少可选集合时的页面用例，确认未修复前失败；在API边界规范化已知可选字段，拒绝关键身份缺失/错误类型，不伪造主机信息，不修饰不可采集项为0或本机值。
+4. 扩大HostEnvironment/CenterApp/API测试、typecheck与build；下一步才修改运行模式，避免把旧错误归因新安全控制。
+
+## S2：运行模式准入
+
+Files: 新增`platform/security/RuntimeEdition.java`、`RuntimeEditionTest.java`；修改`bootstrap/RuntimeOptions.java`及测试、`bootstrap/HrToolkitApplication.java`、`platform/center/CenterRuntime.java`、`CenterRoutes.java`及HTTP测试。
+
+接口：`RuntimeEdition.parse(String)`只接受regular/maintenance，提供不可变功能白名单；启动参数`--edition`默认regular，未知值失败，不允许远程改运行模式。先添加解析/禁止终端授权/常规维护请求拒绝的失败测试，再接入中心构造与服务端准入。与账户授权相交，不能用edition替代账号授权；节点也必须本地独立准入。后续S4任务携带可信edition与节点作用域，常规节点永不接收维护任务。
+
+后续任务在开始时按当前已验证代码细化brief；不以文档勾选替代真实可运行交付。

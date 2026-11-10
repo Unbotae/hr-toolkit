@@ -1,9 +1,10 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type HostEnvironment } from "../api/client";
 import { HostEnvironmentPage } from "./HostEnvironmentPage";
+import { nodeHostEnvironment } from "../api/nodeHostEnvironment";
 
 function environment(overrides: Partial<HostEnvironment> = {}): HostEnvironment {
   return {
@@ -38,6 +39,32 @@ function renderPage() {
 
 describe("HostEnvironmentPage", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("renders a sparse center sample with unknown measurements instead of zero values or a crash", async () => {
+    const value = nodeHostEnvironment({ nodeId: "node-a", collectedAt: "2026-11-11T00:00:00Z",
+      system: { hostname: "server-a", ipAddresses: null }, hardware: { disks: null }, javaRuntime: { version: "1.8.0" } }, "node-a");
+    const read = async () => value;
+    render(<HostEnvironmentPage csrfToken="" source={{ load: read, refresh: read }} showTabs={false} showJvmArguments={false} />);
+    expect(await screen.findByText("server-a")).toBeInTheDocument();
+    expect(screen.getByText("物理内存").closest(".environment-fact")).toHaveTextContent("-");
+    expect(screen.queryByText("0 B", { exact: true })).not.toBeInTheDocument();
+    expect(screen.getByText("未采集到磁盘信息")).toBeInTheDocument();
+  });
+
+  it("isolates injected target changes from late responses and never invokes legacy endpoints", async () => {
+    const legacy = vi.spyOn(api, "hostEnvironment");
+    const legacyRefresh = vi.spyOn(api, "refreshHostEnvironment");
+    let finishA!: (value: HostEnvironment) => void;
+    const sourceA = { load: () => new Promise<HostEnvironment>(resolve => { finishA = resolve; }), refresh: async () => environment() };
+    const sourceB = { load: async () => environment({ system: { ...environment().system, hostname: "target-B" } }), refresh: async () => environment() };
+    const page = render(<HostEnvironmentPage csrfToken="" source={sourceA} showTabs={false} showJvmArguments={false} />);
+    page.rerender(<HostEnvironmentPage csrfToken="" source={sourceB} showTabs={false} showJvmArguments={false} />);
+    expect(await screen.findByText("target-B")).toBeInTheDocument();
+    await act(async () => finishA(environment({ system: { ...environment().system, hostname: "late-A" } })));
+    expect(screen.queryByText("late-A")).not.toBeInTheDocument();
+    expect(legacy).not.toHaveBeenCalled(); expect(legacyRefresh).not.toHaveBeenCalled();
+    expect(screen.queryByText("启动参数")).not.toBeInTheDocument();
+  });
 
   it("shows full system hardware storage and java without collection commands", async () => {
     vi.spyOn(api, "hostEnvironment").mockResolvedValue(environment());

@@ -1,0 +1,67 @@
+export const ACCOUNT_FEATURES = [
+  { id: "host.read", label: "服务器信息" },
+  { id: "metrics.read", label: "使用情况" },
+  { id: "logs.read", label: "日志查看" },
+  { id: "logs.cleanup.app", label: "应用日志清理" },
+  { id: "logs.cleanup.tomcat", label: "Tomcat 日志清理" },
+  { id: "tomcat.control", label: "Tomcat 控制" },
+  { id: "redis.flushdb", label: "Redis 清理" },
+  { id: "redis.restart", label: "Redis 重启" },
+  { id: "db.update", label: "数据库升级" },
+  { id: "db.terminal", label: "数据库终端" },
+  { id: "db.debug", label: "SQL 调试" },
+  { id: "db.relations", label: "数据库关系" },
+  { id: "db.backup.mode", label: "数据库备份" },
+  { id: "db.backup.schedule", label: "自动备份" },
+  { id: "db.backup.table", label: "单表备份" },
+  { id: "db.restore.table", label: "单表还原" },
+  { id: "package.frontend", label: "前端升级" },
+  { id: "package.war", label: "WAR 升级" },
+  { id: "package.interface", label: "接口包升级" },
+  { id: "package.inject", label: "配置注入" },
+  { id: "file.browse", label: "文件浏览" },
+  { id: "file.write", label: "文件写入" },
+  { id: "shell.open", label: "命令行终端" },
+] as const;
+
+export type AccountFeature = typeof ACCOUNT_FEATURES[number]["id"];
+export const ACCOUNT_FEATURE_GROUPS: ReadonlyArray<{ label: string; features: readonly AccountFeature[] }> = [
+  { label: "服务器信息", features: ["host.read", "metrics.read"] },
+  { label: "日志", features: ["logs.read", "logs.cleanup.app", "logs.cleanup.tomcat"] },
+  { label: "数据库工具", features: ["db.update", "db.terminal", "db.debug", "db.relations"] },
+  { label: "数据库备份", features: ["db.backup.mode", "db.backup.schedule", "db.backup.table", "db.restore.table"] },
+  { label: "程序包", features: ["package.frontend", "package.war", "package.interface", "package.inject"] },
+  { label: "中间件", features: ["tomcat.control", "redis.flushdb", "redis.restart"] },
+  { label: "文件与终端", features: ["file.browse", "file.write", "shell.open"] },
+];
+export type AccountState = "ACTIVE" | "PENDING_DISABLE" | "DISABLED" | "PENDING_DELETE" | "DELETED";
+export type AccountNode = { id: string; name: string };
+export type AccountGrants = { nodeIds: string[]; features: AccountFeature[] };
+export type Account = AccountGrants & {
+  id: string;
+  username: string;
+  displayName: string;
+  role: "ADMINISTRATOR" | "OPERATOR";
+  state: AccountState;
+  loginResetRequired: boolean;
+  secondaryResetRequired: boolean;
+};
+export type CreateAccountInput = AccountGrants & {
+  username: string;
+  displayName: string;
+  initialPassword: string;
+};
+
+// The integration adapter supplies authenticated calls; mutation completion is not a local state prediction.
+export interface AccountsApi {
+  listAccounts(): Promise<Account[]>;
+  listNodes(): Promise<AccountNode[]>;
+  createAccount(input: CreateAccountInput): Promise<void>;
+  updateGrants(accountId: string, grants: AccountGrants): Promise<void>;
+  resetLoginPassword(accountId: string, initialPassword: string): Promise<void>;
+  resetSecondaryPassword(accountId: string): Promise<void>;
+  disableAccount(accountId: string): Promise<void>;
+  enableAccount(accountId: string): Promise<void>;
+  deleteAccount(accountId: string): Promise<void>;
+}
+export type AccountsPageProps = { api: AccountsApi; availableFeatures?: readonly AccountFeature[] };

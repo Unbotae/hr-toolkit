@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
+import com.hrtoolkit.console.platform.security.RuntimeEdition;
 
 public final class RuntimeOptions {
     private static final Pattern SAFE_BASE_PATH = Pattern.compile("/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*");
@@ -13,13 +14,22 @@ public final class RuntimeOptions {
     private final String basePath;
     private final Path configPath;
     private final Path workDir;
+    private final RuntimeRole role;
+    private final String nodeHost;
+    private final int nodePort;
+    private final RuntimeEdition edition;
 
-    private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir) {
+    private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir, RuntimeRole role,
+                           String nodeHost, int nodePort, RuntimeEdition edition) {
         this.host = host;
         this.port = port;
         this.basePath = basePath;
         this.configPath = configPath;
         this.workDir = workDir;
+        this.role = role;
+        this.nodeHost = nodeHost;
+        this.nodePort = nodePort;
+        this.edition = edition;
     }
 
     public static RuntimeOptions parse(String[] args, Path applicationDirectory) {
@@ -33,7 +43,8 @@ public final class RuntimeOptions {
             if (!isSupported(name)) {
                 throw new IllegalArgumentException("unsupported runtime option: " + name);
             }
-            values.put(name, argument.substring(separator + 1));
+            if (values.put(name, argument.substring(separator + 1)) != null)
+                throw new IllegalArgumentException("duplicate runtime option: " + name);
         }
 
         String host = valueOrDefault(values, "host", "127.0.0.1").trim();
@@ -43,14 +54,28 @@ public final class RuntimeOptions {
         int port = parsePort(valueOrDefault(values, "port", "18080"));
         String basePath = normalizeBasePath(valueOrDefault(values, "base-path", ""));
         Path base = applicationDirectory.toAbsolutePath().normalize();
-        Path configPath = resolve(base, valueOrDefault(values, "config", "hr-toolkit.yml"));
-        Path workDir = resolve(base, valueOrDefault(values, "work-dir", "work"));
-        return new RuntimeOptions(host, port, basePath, configPath, workDir);
+        RuntimeRole role = RuntimeRole.parse(valueOrDefault(values, "role", "center"));
+        if (role == RuntimeRole.LEGACY)
+            throw new IllegalArgumentException("legacy role is not available in the security experiment");
+        RuntimeEdition edition = RuntimeEdition.parse(valueOrDefault(values, "edition", "regular"));
+        String nodeHost = valueOrDefault(values, "node-host", "0.0.0.0").trim();
+        if (nodeHost.isEmpty()) throw new IllegalArgumentException("node-host must not be empty");
+        int nodePort = parsePort(valueOrDefault(values, "node-port", "18081"));
+        if (role == RuntimeRole.CENTER && nodePort == port)
+            throw new IllegalArgumentException("browser port and node port must be different");
+        String suffix = role.name().toLowerCase(java.util.Locale.ROOT);
+        String mode = edition.name().toLowerCase(java.util.Locale.ROOT);
+        String defaultConfig = "hr-toolkit-" + mode + "-" + suffix + ".yml";
+        String defaultWork = "work/" + mode + "/" + suffix;
+        Path configPath = resolve(base, valueOrDefault(values, "config", defaultConfig));
+        Path workDir = resolve(base, valueOrDefault(values, "work-dir", defaultWork));
+        return new RuntimeOptions(host, port, basePath, configPath, workDir, role, nodeHost, nodePort, edition);
     }
 
     private static boolean isSupported(String name) {
         return "host".equals(name) || "port".equals(name) || "base-path".equals(name)
-                || "config".equals(name) || "work-dir".equals(name);
+                || "config".equals(name) || "work-dir".equals(name) || "role".equals(name)
+                || "node-host".equals(name) || "node-port".equals(name) || "edition".equals(name);
     }
 
     private static String valueOrDefault(Map<String, String> values, String key, String fallback) {
@@ -106,4 +131,8 @@ public final class RuntimeOptions {
     public String getBasePath() { return basePath; }
     public Path getConfigPath() { return configPath; }
     public Path getWorkDir() { return workDir; }
+    public RuntimeRole getRole() { return role; }
+    public String getNodeHost() { return nodeHost; }
+    public int getNodePort() { return nodePort; }
+    public RuntimeEdition getEdition() { return edition; }
 }
