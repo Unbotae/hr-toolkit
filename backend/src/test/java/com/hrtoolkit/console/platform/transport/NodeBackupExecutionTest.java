@@ -30,7 +30,9 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -38,16 +40,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class NodeBackupExecutionTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String DISPATCH = "b2345678-abcd-1234-9876-abcdef123456";
     private static final String FINGERPRINT = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    private static final Operation OPERATION = Operation.BACKUP_PLAN_UPDATE;
+    private static final String ATTEMPT = "383339ee-71ca-4ea0-b46b-33918507b034";
     @TempDir Path directory;
 
     private enum Scenario {
@@ -55,9 +59,14 @@ class NodeBackupExecutionTest {
         WINDOW_CLOSED_BEFORE_HANDOFF, DISCONNECTED_AFTER_HANDOFF, HARD_LIMIT_AFTER_HANDOFF
     }
 
+    private static Stream<Arguments> mutationsAndScenarios() {
+        return Stream.of(Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_ARTIFACT_DELETE)
+                .flatMap(operation -> Arrays.stream(Scenario.values()).map(scenario -> Arguments.of(operation, scenario)));
+    }
+
     @ParameterizedTest
-    @EnumSource(Scenario.class)
-    void journaledBackupUpdateHonorsLocalLeaseAndNeverReplays(Scenario scenario) throws Exception {
+    @MethodSource("mutationsAndScenarios")
+    void journaledBackupMutationHonorsLocalLeaseAndNeverReplays(Operation operation, Scenario scenario) throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
         AtomicLong leaseClock = new AtomicLong();
         AtomicBoolean open = new AtomicBoolean(true);
@@ -73,12 +82,13 @@ class NodeBackupExecutionTest {
             NodeCredential credential = enroll(registration, "backup-node");
             String entry = enroll(registration, "application").getNodeId();
             nodeId = credential.getNodeId();
-            ExecutionTarget target = new ExecutionTarget("backup", OPERATION, "plan", FINGERPRINT);
+            ExecutionTarget target = new ExecutionTarget("backup", operation, "plan", FINGERPRINT);
             MaintenanceTargets targets = new MaintenanceTargets(db);
             targets.publishExecution(nodeId, 0, Collections.singletonList(target));
             targets.publishEntry(entry, 0, Collections.singletonList(
-                    new MaintenanceTargets.EntryTarget("linked", OPERATION, nodeId, 1, "backup")));
-            String taskId = admitUpdate(db, entry);
+                    new MaintenanceTargets.EntryTarget("linked", operation, nodeId, 1, "backup")));
+            ObjectNode parameters = parameters(operation);
+            String taskId = admit(db, entry, operation, parameters);
             MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db), () -> true);
             MaintenanceNodeScope scope = new MaintenanceNodeScope(nodeId, 1, Collections.singletonList(target));
             try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, leaseClock::get);
@@ -108,8 +118,13 @@ class NodeBackupExecutionTest {
                         @Override public Optional<byte[]> readResponse() throws IOException {
                             ObjectNode reply = JSON.createObjectNode().put("version", 1).put("requestId", taskId)
                                     .put("requestSha256", digest(request)).put("status", "OK");
-                            reply.putObject("plan").put("revision", 1).put("enabled", true)
-                                    .put("zone", "UTC").put("time", "01:00");
+                            if (operation == Operation.BACKUP_ARTIFACT_DELETE) {
+                                assertThat(JSON.readTree(request).path("artifact")).isEqualTo(parameters);
+                                reply.put("attemptId", ATTEMPT).put("removed", true);
+                            } else {
+                                reply.putObject("plan").put("revision", 1).put("enabled", true)
+                                        .put("zone", "UTC").put("time", "01:00");
+                            }
                             return Optional.of(JSON.writeValueAsBytes(reply));
                         }
                     }, Clock.systemUTC());
@@ -117,13 +132,14 @@ class NodeBackupExecutionTest {
                             open::get, Collections.emptyMap(), Collections.singletonMap("plan", mailbox))) {
                         NodeConnector.LeaseReceipt receipt = connector.currentLeaseReceipt().get();
                         MaintenanceDispatch unrecorded = new MaintenanceDispatch(taskId, DISPATCH, nodeId, 1, "backup",
-                                "plan", OPERATION, receipt.centerEpoch, receipt.sequence, FINGERPRINT, update());
+                                "plan", operation, receipt.centerEpoch, receipt.sequence, FINGERPRINT, parameters);
                         assertThat(runner.execute(unrecorded, hardRemaining)).isEmpty();
                         assertThat(posts.get()).isZero();
                         NodeMaintenancePoller poller = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
                                 journal, scope, open::get, true);
                         dispatch = poller.pollOnce(hardRemaining).get();
                         assertThat(dispatch.getTaskId()).isEqualTo(taskId);
+                        assertThat(dispatch.getUpdate()).isEqualTo(parameters);
                         if (scenario == Scenario.WINDOW_CLOSED_AFTER_ACCEPTANCE) open.set(false);
                         if (scenario == Scenario.RENEWAL_BEFORE_START) {
                             assertThat(connector.heartbeatOnce()).isTrue();
@@ -136,7 +152,7 @@ class NodeBackupExecutionTest {
                                 ? Outcome.SUCCEEDED
                                 : safe ? Outcome.FAILED_SAFE : Outcome.UNKNOWN;
                         assertThat(result.getOutcome()).isEqualTo(expected);
-                        assertThat(result.getOperation()).isEqualTo(OPERATION);
+                        assertThat(result.getOperation()).isEqualTo(operation);
                         assertThat(journal.pendingResults(1)).containsExactly(result);
                         assertThat(posts.get()).isEqualTo(safe ? 0 : 1);
                         assertThat(runner.execute(dispatch, hardRemaining)).isEmpty();
@@ -157,23 +173,26 @@ class NodeBackupExecutionTest {
         return registration.pair(invitation.getNodeId(), invitation.getCode());
     }
 
-    private static String admitUpdate(ToolkitDatabase db, String entry) {
+    private static String admit(ToolkitDatabase db, String entry, Operation operation, ObjectNode parameters) {
         JdbcAccountRepository repository = new JdbcAccountRepository(db);
         AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
         String admin = accounts.initializeAdministrator("administrator", "fixture-admin-initial").getId();
         accounts.changeLoginPassword(admin, "fixture-admin-initial", "fixture-admin-login");
         accounts.setSecondaryPassword(admin, "fixture-admin-login", "fixture-admin-secondary");
         String operator = accounts.createOperator(admin, "operator", "fixture-operator-initial",
-                Collections.singleton(entry), Collections.singleton(OPERATION.getFeature())).getId();
+                Collections.singleton(entry), new HashSet<>(Arrays.asList("db.backup.mode", operation.getFeature()))).getId();
         accounts.changeLoginPassword(operator, "fixture-operator-initial", "fixture-operator-login");
         accounts.setSecondaryPassword(operator, "fixture-operator-login", "fixture-operator-secondary");
         AccountService.SessionAuthorization login = accounts.authenticateForSession("operator", "fixture-operator-login");
         return new MaintenanceTaskStore(accounts, repository).admit(login,
-                new MaintenanceTaskRequest(entry, "linked", 1, "fixture-update", OPERATION, update())).getTaskId();
+                new MaintenanceTaskRequest(entry, "linked", 1, "fixture-write", operation, parameters)).getTaskId();
     }
 
-    private static ObjectNode update() {
-        return JSON.createObjectNode().put("expectedRevision", 0).put("enabled", true).put("zone", "UTC").put("time", "01:00");
+    private static ObjectNode parameters(Operation operation) {
+        if (operation == Operation.BACKUP_ARTIFACT_DELETE) {
+            return JSON.createObjectNode().put("attemptId", ATTEMPT).put("artifactToken", FINGERPRINT);
+        }
+        return JSON.createObjectNode().put("expectedRevision", 0L).put("enabled", true).put("zone", "UTC").put("time", "01:00");
     }
 
     private static String digest(byte[] request) {

@@ -46,6 +46,34 @@ final class MailboxProbe {
             case "read-response":
                 require(Arrays.equals(bytes(65536), mailbox.readResponse().get()));
                 break;
+            case "hold-response-reader":
+                try (FileChannel channel = FileChannel.open(root.resolve("response.slot"), StandardOpenOption.READ);
+                        FileLock lock = channel.tryLock(0, Long.MAX_VALUE, true)) {
+                    require(lock != null);
+                    hold();
+                }
+                break;
+            case "worker-response-contended":
+                require(Arrays.equals(bytes(65536), mailbox.readResponse().get()));
+                require(!mailbox.tryAcquireWorkerResponse().isPresent());
+                break;
+            case "worker-response-empty":
+                try (BackupMailbox.WorkerResponseLease lease = mailbox.tryAcquireWorkerResponse().get()) {
+                    require(!lease.read().isPresent());
+                }
+                break;
+            case "worker-response-exchange":
+                try (BackupMailbox.WorkerResponseLease lease = mailbox.tryAcquireWorkerResponse().get()) {
+                    require(Arrays.equals(bytes(65536), lease.read().get()));
+                    expectFailure(() -> lease.post(new byte[65537]));
+                    require(Arrays.equals(bytes(65536), lease.read().get()));
+                    lease.post(bytes(31));
+                    require(Arrays.equals(bytes(31), lease.read().get()));
+                }
+                break;
+            case "read-replaced-response":
+                require(Arrays.equals(bytes(31), mailbox.readResponse().get()));
+                break;
             case "binding":
                 mailbox.verifyBinding(DIGEST);
                 expectFailure(() -> mailbox.verifyBinding(DIGEST.replace('3', '4')));

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MaintenanceBackupPage } from "./MaintenanceBackupPage";
@@ -11,6 +11,13 @@ const jobs = {
   read: "/backup-plan-read-jobs",
   update: "/backup-plan-update-jobs",
   history: "/backup-history-jobs",
+  remove: "/backup-artifact-delete-jobs",
+};
+const artifactToken = "a".repeat(64);
+const artifact = {
+  attemptId: "backup-attempt-1", state: "ARTIFACT_UNVERIFIED", reason: "DEXP_EXIT_ZERO", sizeBytes: 1024,
+  startedAt: "2026-11-11T08:01:00Z", finishedAt: "2026-11-11T08:02:00Z",
+  artifactState: "AVAILABLE", artifactToken,
 };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
 const path = (url: unknown) => new URL(String(url)).pathname;
@@ -42,12 +49,108 @@ async function unlockFor(action: string, confirmation: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("maintenance backup workspace", () => {
+  it("confirms the exact artifact, unlocks the current window, and retains the original size after removal", async () => {
+    const fetch = fixture(route => {
+      if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);
+      if (route === entry + jobs.history + "/history-1") return success("history-1", { limit: 30, attempts: [artifact] });
+      if (route === "/api/security/lock") return json({ locked: true });
+      if (route === entry + jobs.remove) return json({ taskId: "remove-1" }, 202);
+      if (route === entry + jobs.remove + "/remove-1") return success("remove-1", { attemptId: artifact.attemptId, removed: true });
+    });
+    render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-delete" canSchedule={false} canReadHistory canDelete />);
+    const user = await unlockFor("读取备份历史", "解锁并读取");
+    const remove = await screen.findByRole("button", { name: `删除备份文件 ${artifact.attemptId}` });
+    await user.click(screen.getByRole("button", { name: "锁定当前窗口" }));
+    await user.click(remove);
+    const dialog = screen.getByRole("dialog", { name: "删除备份文件" });
+    expect(dialog).toHaveTextContent(artifact.attemptId);
+    expect(dialog).toHaveTextContent(target.targetId);
+    expect(dialog).toHaveTextContent("1 KiB");
+    expect(dialog).toHaveTextContent("删除后无法恢复");
+    expect(dialog).not.toHaveTextContent(artifactToken);
+    expect(fetch.mock.calls.some(([url]) => path(url) === entry + jobs.remove)).toBe(false);
+    await user.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    await user.type(screen.getByLabelText("二级密码"), "personal-password");
+    await user.click(screen.getByRole("button", { name: "解锁并删除" }));
+    expect(await screen.findByText("备份文件已删除")).toBeInTheDocument();
+    const row = screen.getByRole("row", { name: new RegExp(artifact.attemptId) });
+    expect(row).toHaveTextContent("文件已移除");
+    expect(row).toHaveTextContent("1 KiB");
+    expect(within(row).getByRole("button", { name: `删除备份文件 ${artifact.attemptId}` })).toBeDisabled();
+    const [, historyInit] = fetch.mock.calls.find(([url]) => path(url) === entry + jobs.history)!;
+    const [, removeInit] = fetch.mock.calls.find(([url]) => path(url) === entry + jobs.remove)!;
+    const historyRequest = JSON.parse(String(historyInit?.body));
+    expect(JSON.parse(String(removeInit?.body))).toEqual({ ...target, windowId: historyRequest.windowId,
+      requestKey: expect.stringMatching(/^[a-f0-9]{32}$/), artifact: { attemptId: artifact.attemptId, artifactToken } });
+    expect(new Headers(removeInit?.headers).get("X-Unlock-Token")).toBe("proof");
+  });
+
+  it("requires both grants and matching history and deletion target revisions", async () => {
+    const fetch = fixture(route => {
+      if (route === entry + "/backup-artifact-delete-targets") return json({ targets: [{ ...target, settingsRevision: 8 }] });
+      if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);
+      if (route === entry + jobs.history + "/history-1") return success("history-1", { limit: 30, attempts: [artifact] });
+    });
+    const { rerender } = render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-mismatched-delete" canSchedule={false} canReadHistory={false} canDelete />);
+    await screen.findByRole("option", { name: "暂无可用数据库目标" });
+    expect(fetch).not.toHaveBeenCalled();
+    rerender(<MaintenanceBackupPage nodeId="a" csrfToken="backup-mismatched-delete" canSchedule={false} canReadHistory canDelete />);
+    await unlockFor("读取备份历史", "解锁并读取");
+    expect(await screen.findByRole("button", { name: `删除备份文件 ${artifact.attemptId}` })).toBeDisabled();
+    expect(fetch.mock.calls.some(([url]) => path(url) === entry + "/backup-artifact-delete-targets")).toBe(true);
+  });
+
+  it("retains an unknown removal task and only allows rechecking the same task", async () => {
+    const fetch = fixture(route => {
+      if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);
+      if (route === entry + jobs.history + "/history-1") return success("history-1", { limit: 30, attempts: [artifact] });
+      if (route === entry + jobs.remove) return json({ taskId: "remove-unknown" }, 202);
+      if (route === entry + jobs.remove + "/remove-unknown") return result("remove-unknown", "UNKNOWN");
+    });
+    const { unmount } = render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-unknown-delete" canSchedule={false} canReadHistory canDelete />);
+    const user = await unlockFor("读取备份历史", "解锁并读取");
+    await user.click(await screen.findByRole("button", { name: `删除备份文件 ${artifact.attemptId}` }));
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+    expect(await screen.findByText("删除结果未确认")).toBeInTheDocument();
+    expect(screen.getByText("remove-unknown")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: `删除备份文件 ${artifact.attemptId}` })).toBeDisabled();
+    unmount();
+    render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-unknown-delete" canSchedule={false} canReadHistory canDelete />);
+    await user.click(await screen.findByRole("button", { name: "重新查询任务" }));
+    await waitFor(() => expect(fetch.mock.calls.filter(([url]) => path(url) === entry + jobs.remove + "/remove-unknown")).toHaveLength(2));
+    expect(fetch.mock.calls.filter(([url]) => path(url) === entry + jobs.remove)).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "确认提交结果" })).not.toBeInTheDocument();
+  });
+
+  it("lets the operator explicitly continue a pending removal and preserves the row when the artifact is busy", async () => {
+    const fetch = fixture(route => {
+      if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);
+      if (route === entry + jobs.history + "/history-1") return success("history-1",
+        { limit: 30, attempts: [{ ...artifact, artifactState: "DELETE_PENDING" }] });
+      if (route === entry + jobs.remove) return json({ taskId: "remove-busy" }, 202);
+      if (route === entry + jobs.remove + "/remove-busy") return result("remove-busy", "FAILED_SAFE", "ARTIFACT_BUSY");
+    });
+    render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-busy-delete" canSchedule={false} canReadHistory canDelete />);
+    const user = await unlockFor("读取备份历史", "解锁并读取");
+    const retry = await screen.findByRole("button", { name: `继续删除备份文件 ${artifact.attemptId}` });
+    await user.click(retry);
+    await user.keyboard("{Escape}");
+    expect(retry).toHaveFocus();
+    expect(fetch.mock.calls.some(([url]) => path(url) === entry + jobs.remove)).toBe(false);
+    await user.click(retry);
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+    expect(await screen.findByText("备份文件正在使用，请稍后重试")).toBeInTheDocument();
+    expect(screen.getByText("移除待完成")).toBeInTheDocument();
+    expect(retry).toBeEnabled();
+  });
+
   it("fetches only permitted target lists and displays unverified artifacts distinctly from failed exports", async () => {
     const fetch = fixture(route => {
       if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);
       if (route === entry + jobs.history + "/history-1") return success("history-1", { limit: 30, attempts: [
         { attemptId: "b410d5a7-0706-45dd-bbe7-ef03b6c20998", state: "ARTIFACT_UNVERIFIED", reason: "DEXP_EXIT_ZERO",
-          startedAt: "2026-11-11T08:01:00Z", finishedAt: "2026-11-11T08:02:00Z", sizeBytes: 1024 },
+          startedAt: "2026-11-11T08:01:00Z", finishedAt: "2026-11-11T08:02:00Z", sizeBytes: 1024,
+          artifactState: "AVAILABLE", artifactToken },
         { attemptId: "3b719ac0-0b3f-452d-83fd-9b7dbc5512d1", state: "FAILED", reason: "DEXP_TIMEOUT",
           startedAt: "2026-11-10T08:00:00Z", finishedAt: "2026-11-10T08:01:00Z" },
       ] });

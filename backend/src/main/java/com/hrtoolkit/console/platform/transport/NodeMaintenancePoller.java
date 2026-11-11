@@ -144,8 +144,9 @@ public final class NodeMaintenancePoller {
         }
         try {
             Operation operation = Operation.valueOf(text(claim, "operation"));
-            boolean updating = operation == Operation.BACKUP_PLAN_UPDATE;
-            if (claim.size() != 8 + (pinned ? 1 : 0) + (updating ? 1 : 0) || claim.has("update") != updating) {
+            boolean hasParameters = operation.hasParameters();
+            if (claim.size() != 8 + (pinned ? 1 : 0) + (hasParameters ? 1 : 0)
+                    || claim.has("update") != hasParameters) {
                 throw new IOException("Invalid maintenance dispatch response");
             }
             return new MaintenanceDispatch(text(claim, "taskId"), text(claim, "dispatchId"),

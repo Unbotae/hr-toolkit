@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -38,8 +38,8 @@ describe("center edition interface", () => {
     for (const label of ["数据库终端", "命令行终端", "文件传输"])
       expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
   });
-  it("maintenance hides backup from a grant for unsupported table backups alone", async () => {
-    mount("MAINTENANCE", { ...operator, features: ["db.backup.table"] });
+  it("maintenance requires a backup entry grant even when other backup grants exist", async () => {
+    mount("MAINTENANCE", { ...operator, features: ["db.backup.table", "db.backup.delete"] });
     await screen.findByRole("combobox", { name: "服务器" });
     expect(screen.queryByText("数据库备份")).not.toBeInTheDocument();
   });
@@ -48,8 +48,30 @@ describe("center edition interface", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "新建账号" }));
     expect(await screen.findByRole("checkbox", { name: "服务器信息" })).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: "日志查看" })).toBeInTheDocument();
-    for (const label of ["数据库升级", "WAR 升级", "SQL 调试", "应用日志清理", "数据库终端", "命令行终端", "文件写入"])
+    for (const label of ["数据库升级", "WAR 升级", "SQL 调试", "删除备份文件", "应用日志清理", "数据库终端", "命令行终端", "文件写入"])
       expect(screen.queryByRole("checkbox", { name: label })).not.toBeInTheDocument();
+  });
+  it("maintenance account editor requires explicit backup history permission for file deletion", async () => {
+    mount("MAINTENANCE", admin);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "新建账号" }));
+    await user.click(await screen.findByRole("checkbox", { name: "删除备份文件" }));
+    expect(screen.getByRole("checkbox", { name: "数据库备份" })).not.toBeChecked();
+    await user.click(screen.getByRole("checkbox", { name: "Server A" }));
+    await user.type(screen.getByLabelText("用户名"), "backup-operator");
+    await user.type(screen.getByLabelText("显示名称"), "备份值班");
+    await user.type(screen.getByLabelText("初始登录密码"), "fixture-secret");
+    const create = screen.getByRole("button", { name: "创建账号" });
+    await user.click(create);
+    expect(screen.getByText("删除备份文件需要数据库备份")).toBeInTheDocument();
+    const fetch = vi.mocked(window.fetch);
+    expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    await user.click(screen.getByRole("checkbox", { name: "数据库备份" }));
+    await user.click(create);
+    await waitFor(() => {
+      const submit = fetch.mock.calls.find(([, init]) => init?.method === "POST");
+      expect(JSON.parse(String(submit?.[1]?.body)).features).toEqual(["db.backup.delete", "db.backup.mode"]);
+    });
   });
   it("unknown edition does not fall back to maintenance permissions", async () => {
     mount("UNKNOWN", operator);

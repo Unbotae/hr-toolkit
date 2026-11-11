@@ -313,7 +313,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         @Override public synchronized boolean cancel() {
             stopped = true;
             future.cancel(true);
-            return !mayHaveWritten || dispatch.getOperation() != Operation.BACKUP_PLAN_UPDATE;
+            return !mayHaveWritten || !dispatch.getOperation().isMutation();
         }
     }
 

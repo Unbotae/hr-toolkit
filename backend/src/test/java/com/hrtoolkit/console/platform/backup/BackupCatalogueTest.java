@@ -9,14 +9,24 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.FileTime;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.UUID;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -68,8 +78,11 @@ class BackupCatalogueTest {
             if (UNVERIFIED.equals(entry.path("state").asText())) {
                 assertThat(entry.path("reason").asText()).isEqualTo("DEXP_EXIT_ZERO");
                 assertThat(entry.path("sizeBytes").longValue()).isEqualTo(3);
+                assertThat(entry.path("artifactState").asText()).isEqualTo("AVAILABLE");
+                assertThat(entry.path("artifactToken").asText()).matches("[a-f0-9]{64}");
                 assertThat(entry.fieldNames()).toIterable().containsExactlyInAnyOrder(
-                        "attemptId", "state", "startedAt", "finishedAt", "reason", "sizeBytes");
+                        "attemptId", "state", "startedAt", "finishedAt", "reason", "sizeBytes",
+                        "artifactState", "artifactToken");
             } else {
                 assertThat(entry.path("state").asText()).isEqualTo(FAILED);
                 assertThat(entry.path("reason").asText()).isEqualTo("DEXP_START_FAILED");
@@ -190,17 +203,280 @@ class BackupCatalogueTest {
                 .containsExactly(id(101));
     }
 
+    @Test @EnabledOnOs(OS.LINUX)
+    void removesOnlyTheRegisteredDumpAndReplaysTheSameToken() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        BackupFiles.createPrivateFile(attempt.resolve("process.log"), new byte[]{7});
+        byte[] status = Files.readAllBytes(attempt.resolve("status.json"));
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        JsonNode result = delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC));
+        assertThat(result.path("status").asText()).isEqualTo("OK");
+        assertThat(result.path("attemptId").asText()).isEqualTo(id(100));
+        assertThat(result.path("removed").booleanValue()).isTrue();
+        assertThat(result.size()).isEqualTo(6);
+        assertThat(attempt.resolve("backup.dmp")).doesNotExist();
+        assertThat(Files.readAllBytes(attempt.resolve("status.json"))).isEqualTo(status);
+        assertThat(Files.readAllBytes(attempt.resolve("process.log"))).containsExactly((byte) 7);
+        JsonNode record = history(plan, id(100));
+        assertThat(record.path("artifactState").asText()).isEqualTo("REMOVED");
+        assertThat(record.path("sizeBytes").longValue()).isEqualTo(3);
+        assertThat(record.has("artifactToken")).isFalse();
+        assertThat(delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC)).path("status").asText())
+                .isEqualTo("OK");
+        assertThat(delete(plan, id(100), differentToken(token), Clock.fixed(TIME, ZoneOffset.UTC))
+                .path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void rejectsAStaleTokenAndReferencesToOtherAttemptsOrPlans() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        Path other = register(plan, id(101), UNVERIFIED, TIME);
+        Path failed = register(plan, id(102), FAILED, TIME);
+        BackupFiles.createPrivateFile(failed.resolve("backup.dmp"), new byte[]{1, 2, 3});
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        Clock clock = Clock.fixed(TIME, ZoneOffset.UTC);
+        assertThat(delete(plan, id(101), token, clock).path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(delete(plan, id(102), token, clock).path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+        IndependentBackupPlan differentPlan = plan(directory, directory.resolve("different-plan.json"));
+        assertThat(delete(differentPlan, id(100), token, clock).path("status").asText())
+                .isEqualTo("ARTIFACT_UNAVAILABLE");
+        Files.move(attempt.resolve("backup.dmp"), attempt.resolve("original.dmp"));
+        BackupFiles.createPrivateFile(attempt.resolve("backup.dmp"), new byte[]{4, 5, 6});
+        assertThat(delete(plan, id(100), token, clock).path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(history(plan, id(100)).isMissingNode()).isTrue();
+        String otherToken = history(plan, id(101)).path("artifactToken").textValue();
+        Files.move(other.resolve("status.json"), other.resolve("original-status.json"));
+        assertThat(delete(plan, id(101), otherToken, clock).path("status").asText())
+                .isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(Files.readAllBytes(attempt.resolve("backup.dmp"))).containsExactly((byte) 4, (byte) 5, (byte) 6);
+        assertThat(other.resolve("backup.dmp")).exists();
+        assertThat(failed.resolve("backup.dmp")).exists();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void keepsLegacyHistoryWithoutAuthorizingAnUnboundDump() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = privateDirectory(bucket(plan, UNVERIFIED).resolve(id(100)));
+        writeStatus(attempt, status(plan, id(100), UNVERIFIED, TIME));
+        BackupFiles.createPrivateFile(attempt.resolve("backup.dmp"), new byte[]{1, 2, 3});
+        JsonNode record = history(plan, id(100));
+        assertThat(record.path("sizeBytes").asLong()).isEqualTo(3);
+        assertThat(record.has("artifactState")).isFalse();
+        assertThat(record.has("artifactToken")).isFalse();
+        assertThat(delete(plan, id(100), String.format("%064d", 0), Clock.fixed(TIME, ZoneOffset.UTC))
+                .path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(attempt.resolve("backup.dmp")).exists();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void preservesAReplacementRacedIntoTheSourceDuringQuarantine() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        Path dump = attempt.resolve("backup.dmp");
+        Path original = attempt.resolve("original.dmp");
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        AtomicBoolean replaced = new AtomicBoolean();
+        Clock racing = clock(() -> {
+            if (Files.exists(attempt.resolve(".artifact-delete.json")) && replaced.compareAndSet(false, true)) {
+                try {
+                    Files.move(dump, original);
+                    BackupFiles.createPrivateFile(dump, new byte[]{4, 5, 6});
+                } catch (IOException failure) {
+                    throw new AssertionError(failure);
+                }
+            }
+            return TIME;
+        });
+        assertThat(delete(plan, id(100), token, racing).path("status").asText()).isEqualTo("UNAVAILABLE");
+        assertThat(Files.readAllBytes(original)).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        Path staged = staging(attempt).resolve("backup.dmp");
+        assertThat(Files.readAllBytes(Files.exists(dump) ? dump : staged)).containsExactly((byte) 4, (byte) 5, (byte) 6);
+        assertThat(staged.resolveSibling("ready.json")).doesNotExist();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void doesNotOverwriteAnUnexpectedStagedEntry() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        AtomicBoolean planted = new AtomicBoolean();
+        Clock racing = clock(() -> {
+            if (Files.exists(attempt.resolve(".artifact-delete.json")) && planted.compareAndSet(false, true)) {
+                try {
+                    BackupFiles.createPrivateFile(staging(attempt).resolve("backup.dmp"), new byte[]{4, 5, 6});
+                } catch (IOException failure) {
+                    throw new AssertionError(failure);
+                }
+            }
+            return TIME;
+        });
+        assertThat(delete(plan, id(100), token, racing).path("status").asText()).isEqualTo("UNAVAILABLE");
+        assertThat(Files.readAllBytes(attempt.resolve("backup.dmp"))).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        assertThat(Files.readAllBytes(staging(attempt).resolve("backup.dmp"))).containsExactly((byte) 4, (byte) 5, (byte) 6);
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void resumesAfterQuarantineAndRequiresProofBeforeReportingRemoval() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        Clock expiring = clock(() -> {
+            try {
+                return Files.exists(attempt.resolve(".artifact-delete.json"))
+                        && Files.exists(staging(attempt).resolve("ready.json")) ? TIME.plusSeconds(60) : TIME;
+            } catch (IOException failure) {
+                throw new AssertionError(failure);
+            }
+        });
+        assertThat(delete(plan, id(100), token, expiring).path("status").asText()).isEqualTo("UNAVAILABLE");
+        assertThat(attempt.resolve("backup.dmp")).doesNotExist();
+        Path stage = staging(attempt);
+        assertThat(stage.resolve("backup.dmp")).exists();
+        assertThat(history(plan, id(100)).path("artifactState").asText()).isEqualTo("DELETE_PENDING");
+        assertThat(history(plan, id(100)).path("artifactToken").asText()).isEqualTo(token);
+        assertThat(delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC)).path("status").asText()).isEqualTo("OK");
+        assertThat(stage.resolve("backup.dmp")).doesNotExist();
+        assertThat(history(plan, id(100)).path("artifactState").asText()).isEqualTo("REMOVED");
+        Files.delete(stage.resolve("ready.json"));
+        assertThat(history(plan, id(100)).isMissingNode()).isTrue();
+        assertThat(delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC)).path("status").asText())
+                .isEqualTo("ARTIFACT_UNAVAILABLE");
+    }
+
+    private static Path staging(Path attempt) throws IOException {
+        try (Stream<Path> entries = Files.list(attempt)) {
+            return entries.filter(path -> path.getFileName().toString().startsWith(".artifact-quarantine-"))
+                    .findFirst().orElseThrow(() -> new IOException("No quarantine directory"));
+        }
+    }
+
+    private static Clock clock(Supplier<Instant> instant) {
+        return new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { throw new UnsupportedOperationException(); }
+            @Override public Instant instant() { return instant.get(); }
+        };
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void returnsBusyWhileAnotherOperationHoldsTheAttemptLock() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        Path lock = attempt.resolve(".artifact.lock");
+        BackupFiles.createPrivateFile(lock, new byte[0]);
+        try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.WRITE); FileLock ignored = channel.lock()) {
+            JsonNode result = delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC));
+            assertThat(result.path("status").asText()).isEqualTo("ARTIFACT_BUSY");
+            assertThat(attempt.resolve("backup.dmp")).exists();
+            assertThat(attempt.resolve(".artifact-delete.json")).doesNotExist();
+        }
+        assertThat(delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC)).path("status").asText())
+                .isEqualTo("OK");
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void refusesAnUnsafeLockMarkerAndArtifactWithoutRemovingAnyFiles() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        Path outside = privateDirectory(directory.resolve("outside"));
+        Path reference = outside.resolve("private-file");
+        BackupFiles.createPrivateFile(reference, new byte[]{4, 5, 6});
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        Clock clock = Clock.fixed(TIME, ZoneOffset.UTC);
+        Path lock = Files.createSymbolicLink(attempt.resolve(".artifact.lock"), reference);
+        assertThat(delete(plan, id(100), token, clock).path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(Files.isSymbolicLink(lock)).isTrue();
+        Files.delete(lock);
+        Path marker = Files.createLink(attempt.resolve(".artifact-delete.json"), reference);
+        assertThat(delete(plan, id(100), token, clock).path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(marker).exists();
+        Files.delete(marker);
+        Path dump = attempt.resolve("backup.dmp");
+        Path secondLink = Files.createLink(outside.resolve("linked-dump"), dump);
+        assertThat(delete(plan, id(100), token, clock).path("status").asText()).isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(Files.isSameFile(dump, secondLink)).isTrue();
+        assertThat(Files.readAllBytes(reference)).containsExactly((byte) 4, (byte) 5, (byte) 6);
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void refusesTheSameAttemptIdWhenItAlsoAppearsInTheFailedBucket() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        Path failed = register(plan, id(100), FAILED, TIME);
+        assertThat(delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC)).path("status").asText())
+                .isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(attempt.resolve("backup.dmp")).exists();
+        assertThat(attempt.resolve(".artifact.lock")).doesNotExist();
+        assertThat(failed.resolve("status.json")).exists();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void expiryAfterMarkingLeavesADurablePendingDeletionForRetry() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        Path marker = attempt.resolve(".artifact-delete.json");
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        Clock expiring = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { throw new UnsupportedOperationException(); }
+            @Override public Instant instant() { return Files.exists(marker) ? TIME.plusSeconds(60) : TIME; }
+        };
+        assertThat(delete(plan, id(100), token, expiring).path("status").asText()).isEqualTo("UNAVAILABLE");
+        assertThat(attempt.resolve("backup.dmp")).exists();
+        assertThat(Files.getPosixFilePermissions(marker)).isEqualTo(BackupFiles.PRIVATE_FILE);
+        JsonNode pending = history(plan, id(100));
+        assertThat(pending.path("artifactState").asText()).isEqualTo("DELETE_PENDING");
+        assertThat(pending.path("artifactToken").textValue()).isEqualTo(token);
+        assertThat(delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC)).path("status").asText())
+                .isEqualTo("OK");
+        assertThat(history(plan, id(100)).path("artifactState").asText()).isEqualTo("REMOVED");
+        BackupFiles.createPrivateFile(attempt.resolve("backup.dmp"), new byte[]{4, 5, 6});
+        assertThat(delete(plan, id(100), token, Clock.fixed(TIME, ZoneOffset.UTC)).path("status").asText())
+                .isEqualTo("ARTIFACT_UNAVAILABLE");
+        assertThat(history(plan, id(100)).isMissingNode()).isTrue();
+        assertThat(Files.readAllBytes(attempt.resolve("backup.dmp"))).containsExactly((byte) 4, (byte) 5, (byte) 6);
+    }
+
+    private static JsonNode history(IndependentBackupPlan plan, String attemptId) throws IOException {
+        for (JsonNode entry : BackupCatalogue.list(plan)) {
+            if (attemptId.equals(entry.path("attemptId").asText())) return entry;
+        }
+        return com.fasterxml.jackson.databind.node.MissingNode.getInstance();
+    }
+
+    private static JsonNode delete(IndependentBackupPlan plan, String attemptId, String token, Clock clock)
+            throws IOException {
+        ObjectNode request = IndependentBackupPlan.JSON.createObjectNode()
+                .put("version", 1).put("requestId", UUID.randomUUID().toString()).put("operation", "DELETE_ARTIFACT")
+                .put("expiresAt", TIME.plusSeconds(60).toString());
+        request.putObject("artifact").put("attemptId", attemptId).put("artifactToken", token);
+        return BackupManagementWorker.respond(BackupManagementWorker.parse(
+                IndependentBackupPlan.JSON.writeValueAsBytes(request), TIME), null, plan, clock);
+    }
+
+    private static String differentToken(String token) {
+        return (token.charAt(0) == '0' ? "1" : "0") + token.substring(1);
+    }
+
     private IndependentBackupPlan linuxPlan() throws Exception {
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
         return plan(directory);
     }
 
     private IndependentBackupPlan plan(Path root) throws Exception {
+        return plan(root, directory.resolve("plan.json"));
+    }
+
+    private IndependentBackupPlan plan(Path root, Path source) throws Exception {
         return IndependentBackupPlan.parse(IndependentBackupPlan.JSON.createObjectNode()
                 .put("version", 1).put("taskId", "fixture-task").put("schema", "FIXTURE").put("port", 5236)
                 .put("dexpPath", directory.resolve("dexp").toString())
                 .put("credentialFile", directory.resolve("credential.json").toString())
-                .put("backupRoot", root.toString()).toString(), directory.resolve("plan.json"));
+                .put("backupRoot", root.toString()).toString(), source);
     }
 
     private static Path bucket(IndependentBackupPlan plan, String state) throws IOException {
@@ -211,8 +487,15 @@ class BackupCatalogueTest {
 
     private static Path register(IndependentBackupPlan plan, String id, String state, Instant finished) throws IOException {
         Path attempt = privateDirectory(bucket(plan, state).resolve(id));
-        writeStatus(attempt, status(plan, id, state, finished));
-        if (UNVERIFIED.equals(state)) BackupFiles.createPrivateFile(attempt.resolve("backup.dmp"), new byte[]{1, 2, 3});
+        ObjectNode status = status(plan, id, state, finished);
+        if (UNVERIFIED.equals(state)) {
+            Path dump = attempt.resolve("backup.dmp");
+            BackupFiles.createPrivateFile(dump, new byte[]{1, 2, 3});
+            Map<String, Object> attrs = Files.readAttributes(dump, "unix:dev,ino,lastModifiedTime", LinkOption.NOFOLLOW_LINKS);
+            status.putObject("artifactIdentity").put("device", (Long) attrs.get("dev")).put("inode", (Long) attrs.get("ino"))
+                    .put("modifiedAt", ((FileTime) attrs.get("lastModifiedTime")).toInstant().toString());
+        }
+        writeStatus(attempt, status);
         return attempt;
     }
 

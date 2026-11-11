@@ -261,6 +261,36 @@ class NodeMaintenanceJournalTest {
         }
     }
 
+    @Test void restartDoesNotRepeatAStartedDeletionAndKeepsAnExactSafeRefusal() throws Exception {
+        Operation operation = Operation.BACKUP_ARTIFACT_DELETE;
+        ObjectNode artifact = JsonNodeFactory.instance.objectNode().put("attemptId", uuid())
+                .put("artifactToken", FINGERPRINT);
+        MaintenanceDispatch started = new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, operation,
+                EPOCH, 1, FINGERPRINT, artifact);
+        MaintenanceDispatch refused = new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, operation,
+                EPOCH, 1, FINGERPRINT, artifact);
+        MaintenanceResult busy = MaintenanceResult.backup(refused.getTaskId(), refused.getDispatchId(), operation,
+                Outcome.FAILED_SAFE, null, Reason.ARTIFACT_BUSY);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.recordOffer(started, () -> true)).isEqualTo(NEW);
+            assertThat(journal.authorizeOffer(started, () -> true)).isTrue();
+            assertThat(journal.begin(started.withContinuousLease(1), () -> true)).isTrue();
+            assertThat(journal.record(refused)).isEqualTo(NEW);
+            assertThat(journal.begin(refused, () -> true)).isTrue();
+            MaintenanceResult wrongAttempt = MaintenanceResult.backup(refused.getTaskId(), refused.getDispatchId(),
+                    operation, Outcome.SUCCEEDED, JsonNodeFactory.instance.objectNode()
+                    .put("attemptId", uuid()).put("removed", true), null);
+            assertThat(journal.finish(refused, wrongAttempt)).isFalse();
+            assertThat(journal.finish(refused, busy)).isTrue();
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.settleAbandonedBackupRuns()).isEqualTo(1);
+            assertThat(journal.pendingResults(8)).containsExactlyInAnyOrder(backupResult(started, Outcome.UNKNOWN), busy);
+            assertThat(journal.recordOffer(started, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(journal.begin(started.withContinuousLease(1), () -> true)).isFalse();
+        }
+    }
+
     private static MaintenanceDispatch otherBackup(Operation operation) {
         return new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, operation,
                 EPOCH, 1, FINGERPRINT, operation == Operation.BACKUP_PLAN_UPDATE ? backupUpdate(0).getUpdate() : null);
@@ -564,14 +594,14 @@ class NodeMaintenanceJournalTest {
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
-            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_update_shape");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_parameter_shape");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(4);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(4);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(5);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(5);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

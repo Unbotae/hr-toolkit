@@ -2,9 +2,14 @@ package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.accounts.AccountFeatureCatalog;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.security.RuntimeEdition;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -102,6 +107,56 @@ class BackupTaskContractTest {
         value.withArray("attempts").add(row.deepCopy());
         assertThatThrownBy(() -> BackupTaskPayload.success(Operation.BACKUP_HISTORY, value))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void deletionHasAnIndependentGrantAndBindsTheExactObject() {
+        String feature = "db.backup.delete";
+        assertThat(RuntimeEdition.REGULAR.allows(feature)).isFalse();
+        assertThat(RuntimeEdition.MAINTENANCE.allows(feature)).isTrue();
+        assertThatThrownBy(() -> AccountFeatureCatalog.validate(Collections.singleton(feature)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(AccountFeatureCatalog.validate(new HashSet<>(Arrays.asList("db.backup.mode", feature))))
+                .contains(feature);
+
+        Operation delete = Operation.valueOf("BACKUP_ARTIFACT_DELETE");
+        String token = String.join("", Collections.nCopies(64, "a"));
+        ObjectNode requested = object().put("artifactToken", token).put("attemptId", TASK);
+        MaintenanceTaskRequest removal = new MaintenanceTaskRequest("entry", "plan", 2, "request", delete, requested);
+        assertThat(removal.getUpdate()).isEqualTo(requested);
+        assertThat(removal.digest()).containsExactly(new MaintenanceTaskRequest("entry", "plan", 2, "request", delete,
+                object().put("attemptId", TASK).put("artifactToken", token)).digest());
+        assertThat(removal.digest()).isNotEqualTo(new MaintenanceTaskRequest("entry", "plan", 2, "request", delete,
+                requested.deepCopy().put("attemptId", DISPATCH)).digest());
+        assertThatThrownBy(() -> new MaintenanceTaskRequest("entry", "plan", 2, "request", delete,
+                requested.deepCopy().put("file", "/tmp/backup.dmp"))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new MaintenanceTaskRequest("entry", "plan", 2, "request", delete,
+                requested.deepCopy().put("artifactToken", "other-file"))).isInstanceOf(IllegalArgumentException.class);
+
+        ObjectNode data = object().put("attemptId", TASK).put("removed", true);
+        MaintenanceResult deleted = MaintenanceResult.backup(TASK, DISPATCH, delete, Outcome.SUCCEEDED, data, null);
+        assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(deleted))).isEqualTo(deleted);
+        assertThatThrownBy(() -> MaintenanceResult.backup(TASK, DISPATCH, delete, Outcome.SUCCEEDED,
+                data.deepCopy().put("removed", false), null)).isInstanceOf(IllegalArgumentException.class);
+        Reason unavailable = Reason.valueOf("ARTIFACT_UNAVAILABLE");
+        assertThatThrownBy(() -> MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_HISTORY,
+                Outcome.FAILED_SAFE, null, unavailable)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void historyPreservesRemovedRecordsAndKeepsTheirTokenPrivate() {
+        ObjectNode row = object().put("attemptId", TASK).put("state", "ARTIFACT_UNVERIFIED")
+                .put("reason", "DEXP_EXIT_ZERO").put("startedAt", "2026-11-11T05:00:00Z")
+                .put("finishedAt", "2026-11-11T05:00:10Z").put("sizeBytes", 256L)
+                .put("artifactState", "AVAILABLE").put("artifactToken", String.join("", Collections.nCopies(64, "b")));
+        ObjectNode value = object().put("limit", 30);
+        value.putArray("attempts").add(row);
+        assertThat(BackupTaskPayload.success(Operation.BACKUP_HISTORY, value)).isEqualTo(value);
+        row.put("artifactState", "DELETE_PENDING");
+        assertThat(BackupTaskPayload.success(Operation.BACKUP_HISTORY, value)).isEqualTo(value);
+        row.put("artifactState", "REMOVED");
+        assertThatThrownBy(() -> BackupTaskPayload.success(Operation.BACKUP_HISTORY, value))
+                .isInstanceOf(IllegalArgumentException.class);
+        row.remove("artifactToken");
+        assertThat(BackupTaskPayload.success(Operation.BACKUP_HISTORY, value)).isEqualTo(value);
     }
 
     private static MaintenanceTaskRequest update(ObjectNode update) {

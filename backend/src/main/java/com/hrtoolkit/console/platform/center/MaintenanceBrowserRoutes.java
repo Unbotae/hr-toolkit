@@ -30,7 +30,8 @@ import static com.hrtoolkit.console.platform.center.CenterRoutes.text;
 public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExtension {
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
-            "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history)"
+            "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history"
+                    + "|backup-artifact-delete)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private final AccountService accounts;
@@ -93,8 +94,11 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private FullHttpResponse submit(String entryNode, Operation operation, FullHttpRequest request,
                                     CenterSessionService.Session session,
                                     JsonNode body, PersonalUnlockService unlocks) {
-        if (operation == Operation.BACKUP_PLAN_UPDATE) {
-            fields(body, "targetId", "settingsRevision", "requestKey", "windowId", "update");
+        JsonNode parameters = null;
+        if (operation.hasParameters()) {
+            String parameterField = operation == Operation.BACKUP_ARTIFACT_DELETE ? "artifact" : "update";
+            fields(body, "targetId", "settingsRevision", "requestKey", "windowId", parameterField);
+            parameters = body.get(parameterField);
         } else {
             fields(body, "targetId", "settingsRevision", "requestKey", "windowId");
         }
@@ -106,7 +110,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         MaintenanceTaskRequest task;
         try {
             task = new MaintenanceTaskRequest(entryNode, targetId, revision.longValue(), requestKey, operation,
-                    body.get("update"));
+                    parameters);
         } catch (IllegalArgumentException invalid) {
             throw invalidRequest(operation);
         }
@@ -154,6 +158,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "backup-plan-read": return Operation.BACKUP_PLAN_READ;
             case "backup-plan-update": return Operation.BACKUP_PLAN_UPDATE;
             case "backup-history": return Operation.BACKUP_HISTORY;
+            case "backup-artifact-delete": return Operation.BACKUP_ARTIFACT_DELETE;
             default: throw new AssertionError(route);
         }
     }

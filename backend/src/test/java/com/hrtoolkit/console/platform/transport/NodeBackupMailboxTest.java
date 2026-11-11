@@ -116,6 +116,51 @@ class NodeBackupMailboxTest {
                 () -> channel.request == null, () -> Long.MAX_VALUE).getOutcome()).isEqualTo(Outcome.FAILED_SAFE);
     }
 
+    @Test void deletionAcceptsOnlyTheMatchingRemovalOrExactSafeRefusal() throws Exception {
+        Operation operation = Operation.BACKUP_ARTIFACT_DELETE;
+        MaintenanceDispatch dispatch = new MaintenanceDispatch(TASK, DISPATCH, "executor", 1, "backup", "resource",
+                operation, EPOCH, 1, FINGERPRINT, JSON.createObjectNode()
+                .put("attemptId", TASK).put("artifactToken", FINGERPRINT));
+        Channel accepted = new Channel() {
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                JsonNode sent = JSON.readTree(request);
+                assertThat(sent.path("operation").asText()).isEqualTo("DELETE_ARTIFACT");
+                assertThat(sent.path("artifact")).isEqualTo(dispatch.getUpdate());
+                assertThat(sent.has("update")).isFalse();
+                return Optional.of(JSON.writeValueAsBytes(response(request, "OK").put("attemptId", TASK).put("removed", true)));
+            }
+        };
+        MaintenanceResult removed = mailbox(accepted).exchange(dispatch, () -> true, () -> true, () -> Long.MAX_VALUE);
+        assertThat(removed.getOutcome()).isEqualTo(Outcome.SUCCEEDED);
+        assertThat(removed.getData()).isEqualTo(JSON.createObjectNode().put("attemptId", TASK).put("removed", true));
+
+        Channel wrongAttempt = new Channel() {
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                return Optional.of(JSON.writeValueAsBytes(response(request, "OK").put("attemptId", EPOCH).put("removed", true)));
+            }
+        };
+        assertThat(mailbox(wrongAttempt).exchange(dispatch, () -> true, () -> true, () -> Long.MAX_VALUE).getOutcome())
+                .isEqualTo(Outcome.UNKNOWN);
+
+        Channel stale = new Channel() {
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                return Optional.of(JSON.writeValueAsBytes(response(request, "ARTIFACT_UNAVAILABLE")));
+            }
+        };
+        MaintenanceResult unavailable = mailbox(stale).exchange(dispatch, () -> true, () -> true, () -> Long.MAX_VALUE);
+        assertThat(unavailable.getOutcome()).isEqualTo(Outcome.FAILED_SAFE);
+        assertThat(unavailable.getReason()).isEqualTo(Reason.ARTIFACT_UNAVAILABLE);
+        Channel malformed = new Channel() {
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                return Optional.of(JSON.writeValueAsBytes(response(request, "ARTIFACT_BUSY").put("unexpected", true)));
+            }
+        };
+        assertThat(mailbox(malformed).exchange(dispatch, () -> true, () -> true, () -> Long.MAX_VALUE).getOutcome())
+                .isEqualTo(Outcome.UNKNOWN);
+        assertThat(mailbox(accepted).exchange(dispatch, () -> false, () -> true, () -> Long.MAX_VALUE).getOutcome())
+                .isEqualTo(Outcome.FAILED_SAFE);
+    }
+
     private static NodeBackupMailbox mailbox(Channel channel) {
         return new NodeBackupMailbox(() -> channel, Clock.fixed(NOW, ZoneOffset.UTC));
     }

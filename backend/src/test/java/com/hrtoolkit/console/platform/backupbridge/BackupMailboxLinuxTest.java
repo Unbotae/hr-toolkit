@@ -52,8 +52,24 @@ class BackupMailboxLinuxTest {
         provision();
         run(MAINTENANCE_UID, "post-request");
         Files.write(mailbox.resolve("response.slot"), new byte[]{72, 66, 77, 49, 0, 0, 0, 1, 42});
+        run(BACKUP_UID, "worker-response-empty");
         run(BACKUP_UID, "respond");
         run(MAINTENANCE_UID, "read-response");
+    }
+
+    @Test void defersTheWorkerResponseLeaseWhileAReaderHoldsTheDurableFrame() throws Exception {
+        provision();
+        run(MAINTENANCE_UID, "post-request");
+        run(BACKUP_UID, "respond");
+        Process reader = start(MAINTENANCE_UID, "hold-response-reader");
+        try {
+            waitUntilReady(reader);
+            run(BACKUP_UID, "worker-response-contended");
+        } finally {
+            release(reader);
+        }
+        run(BACKUP_UID, "worker-response-exchange");
+        run(MAINTENANCE_UID, "read-replaced-response");
     }
 
     @Test void deniedHandoffLeavesTheExistingRequestIntact() throws Exception {

@@ -10,7 +10,7 @@ public final class MaintenanceResult {
     public static final int MAX_TABLES = 50000;
 
     public enum Outcome { SUCCEEDED, FAILED_SAFE, UNKNOWN }
-    public enum Reason { SCOPE_MISMATCH, REVISION_CONFLICT, INVALID_ZONE }
+    public enum Reason { SCOPE_MISMATCH, REVISION_CONFLICT, INVALID_ZONE, ARTIFACT_UNAVAILABLE, ARTIFACT_BUSY }
 
     private final String taskId;
     private final String dispatchId;
@@ -45,9 +45,11 @@ public final class MaintenanceResult {
                 || (!needsData && data != null)) {
             throw new IllegalArgumentException("Invalid maintenance result payload");
         }
+        boolean planReason = reason == Reason.REVISION_CONFLICT || reason == Reason.INVALID_ZONE;
+        boolean artifactReason = reason == Reason.ARTIFACT_UNAVAILABLE || reason == Reason.ARTIFACT_BUSY;
         if ((reason != null && outcome != Outcome.FAILED_SAFE)
-                || ((reason == Reason.REVISION_CONFLICT || reason == Reason.INVALID_ZONE)
-                    && operation != Operation.BACKUP_PLAN_UPDATE)) {
+                || (planReason && operation != Operation.BACKUP_PLAN_UPDATE)
+                || (artifactReason && operation != Operation.BACKUP_ARTIFACT_DELETE)) {
             throw new IllegalArgumentException("Invalid maintenance result reason");
         }
         this.tableCount = tableCount;

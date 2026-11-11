@@ -98,6 +98,12 @@ public final class MaintenanceResultStore {
         String dataJson = data == null ? null : data.toString();
         if (result.getOperation() == Operation.BACKUP_PLAN_UPDATE && result.getOutcome() == Outcome.SUCCEEDED
                 && !matchesAdmittedUpdate(dispatch.updateJson, data.path("plan"))) return false;
+        String artifactAttemptId = null;
+        if (result.getOperation() == Operation.BACKUP_ARTIFACT_DELETE) {
+            artifactAttemptId = admittedArtifactAttemptId(dispatch.updateJson);
+            if (artifactAttemptId == null || (result.getOutcome() == Outcome.SUCCEEDED
+                    && !artifactAttemptId.equals(data.path("attemptId").textValue()))) return false;
+        }
         if (dispatch.outcome != null) {
             return outcome.equals(dispatch.outcome) && Objects.equals(result.getTableCount(), dispatch.tableCount)
                     && result.getReason() == dispatch.reason && Objects.equals(dataJson, dispatch.dataJson);
@@ -111,7 +117,7 @@ public final class MaintenanceResultStore {
             release(c, result.getTaskId(), dispatch);
             complete.accept(dispatch.accountId, result.getTaskId());
         }
-        recordEvents(c, executor, result, dispatch);
+        recordEvents(c, executor, result, dispatch, artifactAttemptId);
         if (!leaseCurrent.getAsBoolean()) throw new LeaseExpired();
         return true;
     }
@@ -168,6 +174,15 @@ public final class MaintenanceResultStore {
         }
     }
 
+    private static String admittedArtifactAttemptId(String storedArtifact) throws SQLException {
+        if (storedArtifact == null) return null;
+        try {
+            return BackupTaskPayload.artifact(JSON.readTree(storedArtifact)).path("attemptId").textValue();
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
+            throw new SQLException("Invalid stored backup artifact request");
+        }
+    }
+
     private static void recordResult(Connection c, MaintenanceResult result, String dataJson) throws SQLException {
         String outcome = result.getOutcome().name();
         String reason = result.getReason() == null ? null : result.getReason().name();
@@ -210,14 +225,15 @@ public final class MaintenanceResultStore {
         }
     }
 
-    private static void recordEvents(Connection c, String executor, MaintenanceResult result, Dispatch dispatch)
-            throws SQLException {
+    private static void recordEvents(Connection c, String executor, MaintenanceResult result, Dispatch dispatch,
+                                     String artifactAttemptId) throws SQLException {
         ObjectNode details = JsonNodeFactory.instance.objectNode()
                 .put("taskId", result.getTaskId())
                 .put("dispatchId", result.getDispatchId())
                 .put("executorNodeId", executor)
                 .put("outcome", result.getOutcome().name());
         if (result.getOperation().isBackup()) details.put("operation", result.getOperation().name());
+        if (artifactAttemptId != null) details.put("attemptId", artifactAttemptId);
         if (result.getTableCount() != null) details.put("tableCount", result.getTableCount().intValue());
         if (result.getReason() != null) details.put("reason", result.getReason().name());
         String json = details.toString();

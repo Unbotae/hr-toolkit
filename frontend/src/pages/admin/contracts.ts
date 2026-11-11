@@ -4,6 +4,8 @@ const READ_FEATURES = [
   { id: "metrics.read", label: "使用情况" },
   { id: "logs.read", label: "日志查看" },
 ] as const;
+const BACKUP_DELETE_FEATURE = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test")
+  ? [{ id: "db.backup.delete", label: "删除备份文件" }] as const : [];
 const MAINTENANCE_FEATURES = [
   ...((import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? [] : [
     { id: "logs.cleanup.app", label: "应用日志清理" },
@@ -17,6 +19,7 @@ const MAINTENANCE_FEATURES = [
   { id: "db.debug", label: "SQL 调试" },
   { id: "db.relations", label: "数据库关系" },
   { id: "db.backup.mode", label: "数据库备份" },
+  ...BACKUP_DELETE_FEATURE,
   { id: "db.backup.schedule", label: "自动备份" },
   { id: "db.backup.table", label: "单表备份" },
   { id: "db.restore.table", label: "单表还原" },
@@ -38,7 +41,7 @@ export const ACCOUNT_FEATURE_GROUPS: ReadonlyArray<{ label: string; features: re
   { label: "日志", features: (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? ["logs.read"] : ["logs.read", "logs.cleanup.app", "logs.cleanup.tomcat"] },
   ...(import.meta.env.MODE === "regular" ? [] : [
   { label: "数据库工具", features: (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? ["db.update", "db.debug", "db.relations"] : ["db.update", "db.terminal", "db.debug", "db.relations"] },
-  { label: "数据库备份", features: ["db.backup.mode", "db.backup.schedule", "db.backup.table", "db.restore.table"] },
+  { label: "数据库备份", features: ["db.backup.mode", ...BACKUP_DELETE_FEATURE.map(feature => feature.id), "db.backup.schedule", "db.backup.table", "db.restore.table"] },
   { label: "程序包", features: ["package.frontend", "package.war", "package.interface", "package.inject"] },
   { label: "中间件", features: (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? ["tomcat.control", "redis.flushdb"] : ["tomcat.control", "redis.flushdb", "redis.restart"] },
   ...((import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? [] : [{ label: "文件与终端", features: ["file.browse", "file.write", "shell.open"] }] as const),

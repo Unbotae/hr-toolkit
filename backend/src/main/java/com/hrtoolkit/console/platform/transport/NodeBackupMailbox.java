@@ -67,10 +67,12 @@ public final class NodeBackupMailbox {
             long budget = Math.min(MAX_REQUEST_NANOS, hardRemaining.getAsLong());
             if (budget <= 0 || !leaseActive.getAsBoolean()) return unavailable(dispatch, false);
             Instant expiry = now.plusNanos(budget);
-            ObjectNode update = dispatch.getUpdate();
+            ObjectNode parameters = dispatch.getUpdate();
             ObjectNode request = JSON.createObjectNode().put("version", 1).put("requestId", dispatch.getTaskId())
                     .put("expiresAt", expiry.toString()).put("operation", mailboxOperation(operation));
-            if (update != null) request.set("update", update);
+            if (parameters != null) {
+                request.set(operation == Operation.BACKUP_ARTIFACT_DELETE ? "artifact" : "update", parameters);
+            }
             byte[] bytes = JSON.writeValueAsBytes(request);
             String digest = sha256(bytes);
             LongSupplier remaining = () -> Math.min(budget - (System.nanoTime() - start), hardRemaining.getAsLong());
@@ -121,6 +123,11 @@ public final class NodeBackupMailbox {
                         Outcome.FAILED_SAFE, null, Reason.REVISION_CONFLICT);
             }
         }
+        if (operation == Operation.BACKUP_ARTIFACT_DELETE && reply.size() == 4
+                && ("ARTIFACT_UNAVAILABLE".equals(status) || "ARTIFACT_BUSY".equals(status))) {
+            return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
+                    Outcome.FAILED_SAFE, null, Reason.valueOf(status));
+        }
         if (!"OK".equals(status)) return unavailable(dispatch, true);
         ObjectNode data = ((ObjectNode) reply).deepCopy();
         data.remove(java.util.Arrays.asList("version", "requestId", "requestSha256", "status"));
@@ -131,13 +138,17 @@ public final class NodeBackupMailbox {
             expected.put("revision", revision + 1);
             if (!expected.equals(data.get("plan"))) return unavailable(dispatch, true);
         }
+        if (operation == Operation.BACKUP_ARTIFACT_DELETE
+                && !dispatch.getUpdate().path("attemptId").equals(data.path("attemptId"))) {
+            return unavailable(dispatch, true);
+        }
         return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
                 Outcome.SUCCEEDED, data, null);
     }
 
     static MaintenanceResult unavailable(MaintenanceDispatch dispatch, boolean mayHaveWritten) {
         Operation operation = dispatch.getOperation();
-        Outcome outcome = mayHaveWritten && operation == Operation.BACKUP_PLAN_UPDATE ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
+        Outcome outcome = mayHaveWritten && operation.isMutation() ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
         return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation, outcome, null, null);
     }
 
@@ -146,6 +157,7 @@ public final class NodeBackupMailbox {
             case BACKUP_PLAN_READ: return "READ_PLAN";
             case BACKUP_PLAN_UPDATE: return "UPDATE_PLAN";
             case BACKUP_HISTORY: return "LIST_HISTORY";
+            case BACKUP_ARTIFACT_DELETE: return "DELETE_ARTIFACT";
             default: throw new IllegalArgumentException("Expected a backup operation");
         }
     }

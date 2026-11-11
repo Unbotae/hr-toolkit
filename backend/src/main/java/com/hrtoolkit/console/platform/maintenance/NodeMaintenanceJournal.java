@@ -92,13 +92,14 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 s.setString(1, ownerId);
                 offers = s.executeUpdate();
             }
-            // Starting precedes handoff, so a previous process's unfinished update may have been written.
+            // Starting precedes handoff, so a previous process may have begun an unfinished backup mutation.
             try (PreparedStatement s = c.prepareStatement(
                     "INSERT INTO maintenance_node_backup_result (task_id, outcome) "
-                            + "SELECT a.task_id, CASE WHEN a.operation_id = 'BACKUP_PLAN_UPDATE' "
+                            + "SELECT a.task_id, CASE WHEN a.operation_id IN ('BACKUP_PLAN_UPDATE', 'BACKUP_ARTIFACT_DELETE') "
                             + "AND r.started_at IS NOT NULL THEN 'UNKNOWN' ELSE 'FAILED_SAFE' END "
                             + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
-                            + "WHERE r.owner_id <> ? AND a.operation_id IN ('BACKUP_PLAN_READ', 'BACKUP_PLAN_UPDATE', 'BACKUP_HISTORY') "
+                            + "WHERE r.owner_id <> ? AND a.operation_id IN ('BACKUP_PLAN_READ', 'BACKUP_PLAN_UPDATE', "
+                            + "'BACKUP_HISTORY', 'BACKUP_ARTIFACT_DELETE') "
                             + "AND (r.started_at IS NOT NULL OR NOT EXISTS "
                             + "(SELECT 1 FROM maintenance_node_offer o WHERE o.task_id = a.task_id)) "
                             + "AND NOT EXISTS (SELECT 1 FROM maintenance_node_backup_result b WHERE b.task_id = a.task_id)")) {
@@ -264,6 +265,10 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         if (result.getReason() == Reason.SCOPE_MISMATCH || dispatch.getOperation() != result.getOperation()
                 || !dispatch.getTaskId().equals(result.getTaskId())
                 || !dispatch.getDispatchId().equals(result.getDispatchId())) {
+            return false;
+        }
+        if (dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DELETE && result.getOutcome() == Outcome.SUCCEEDED
+                && !dispatch.getUpdate().path("attemptId").equals(result.getData().path("attemptId"))) {
             return false;
         }
         return database.transaction(c -> {

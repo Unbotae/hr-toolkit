@@ -54,6 +54,48 @@ class BackupManagementWorkerTest {
         assertThat(BackupManagementWorker.isCompletedReply(bytes("{bad"), first)).isFalse();
     }
 
+    @Test void deletionRequiresExactlyOneCanonicalArtifactReference() throws Exception {
+        String artifact = ",\"artifact\":{\"attemptId\":\"" + ID + "\",\"artifactToken\":\"" + token() + "\"}";
+        BackupManagementWorker.Request request = parse("DELETE_ARTIFACT", artifact);
+        assertThat(request.operation.name()).isEqualTo("DELETE_ARTIFACT");
+        assertThatThrownBy(() -> parse("DELETE_ARTIFACT", "")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("LIST_HISTORY", artifact)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("DELETE_ARTIFACT", artifact.replace(ID, ID.toUpperCase(java.util.Locale.ROOT))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("DELETE_ARTIFACT", artifact.replace(token(), "ab")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("DELETE_ARTIFACT", artifact.replace(token(), token().toUpperCase(java.util.Locale.ROOT))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("DELETE_ARTIFACT", artifact.replace("}", ",\"path\":\"/tmp/other\"}")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("DELETE_ARTIFACT", artifact + ",\"update\":null"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void deletionCompletionRequiresTheExactBoundResultAndRefusal() throws Exception {
+        BackupManagementWorker.Request request = parse("DELETE_ARTIFACT",
+                ",\"artifact\":{\"attemptId\":\"" + ID + "\",\"artifactToken\":\"" + token() + "\"}");
+        assertThat(BackupManagementWorker.isCompletedReply(IndependentBackupPlan.JSON.writeValueAsBytes(
+                BackupManagementWorker.reply(request, "OK").put("attemptId", ID).put("removed", true)), request)).isTrue();
+        assertThat(BackupManagementWorker.isCompletedReply(IndependentBackupPlan.JSON.writeValueAsBytes(
+                BackupManagementWorker.reply(request, "OK").put("attemptId", ID).put("removed", "true")), request)).isFalse();
+        assertThat(BackupManagementWorker.isCompletedReply(IndependentBackupPlan.JSON.writeValueAsBytes(
+                BackupManagementWorker.reply(request, "OK").put("attemptId", UUID.randomUUID().toString())
+                        .put("removed", true)), request)).isFalse();
+        for (String refusal : new String[]{"ARTIFACT_UNAVAILABLE", "ARTIFACT_BUSY", "UNAVAILABLE"}) {
+            assertThat(BackupManagementWorker.isCompletedReply(IndependentBackupPlan.JSON.writeValueAsBytes(
+                    BackupManagementWorker.reply(request, refusal)), request)).isTrue();
+        }
+        assertThat(BackupManagementWorker.isCompletedReply(IndependentBackupPlan.JSON.writeValueAsBytes(
+                BackupManagementWorker.reply(request, "UNAVAILABLE").put("removed", true)), request)).isFalse();
+        assertThat(BackupManagementWorker.isCompletedReply(IndependentBackupPlan.JSON.writeValueAsBytes(
+                BackupManagementWorker.reply(request, "UNAVAILABLE").put("requestSha256", token())), request)).isFalse();
+    }
+
+    private static String token() {
+        return "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+    }
+
     @Test void unavailableOrNoncanonicalZoneIsAnExactTerminalRefusalBeforeOpeningTheSchedule() throws Exception {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
         for (String zone : new String[] {"America/Future_City", "UTC+8"}) {

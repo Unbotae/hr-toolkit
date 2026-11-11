@@ -100,6 +100,24 @@ public final class MaintenanceNodeDatabase {
                         + "CHECK (acknowledged_at IS NULL OR failed_at IS NOT NULL))",
                 "CREATE INDEX IF NOT EXISTS maintenance_node_offer_pending_idx "
                         + "ON maintenance_node_offer (acknowledged_at, failed_at, task_id)"
+        ), c -> { }), new SchemaMigration(6, "maintenance node backup artifact deletion", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_parameter_shape "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE')) = (update_json IS NOT NULL))",
+                "ALTER TABLE maintenance_node_backup_result ADD CONSTRAINT IF NOT EXISTS maintenance_node_backup_result_shape "
+                        + "CHECK ((outcome = 'SUCCEEDED' AND result_json IS NOT NULL AND reason IS NULL) "
+                        + "OR (outcome = 'FAILED_SAFE' AND result_json IS NULL "
+                        + "AND (reason IS NULL OR reason IN ('REVISION_CONFLICT','INVALID_ZONE','ARTIFACT_UNAVAILABLE','ARTIFACT_BUSY'))) "
+                        + "OR (outcome = 'UNKNOWN' AND result_json IS NULL AND reason IS NULL))",
+                "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_update_shape",
+                // V4 left this check unnamed. Find it by table and predicate so its generated name can vary.
+                "EXECUTE IMMEDIATE 'ALTER TABLE maintenance_node_backup_result DROP CONSTRAINT IF EXISTS \"' "
+                        + "|| COALESCE((SELECT REPLACE(tc.CONSTRAINT_NAME, '\"', '\"\"') "
+                        + "FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.CHECK_CONSTRAINTS cc "
+                        + "ON tc.CONSTRAINT_CATALOG=cc.CONSTRAINT_CATALOG AND tc.CONSTRAINT_SCHEMA=cc.CONSTRAINT_SCHEMA "
+                        + "AND tc.CONSTRAINT_NAME=cc.CONSTRAINT_NAME "
+                        + "WHERE tc.TABLE_SCHEMA=CURRENT_SCHEMA AND tc.TABLE_NAME='MAINTENANCE_NODE_BACKUP_RESULT' "
+                        + "AND cc.CHECK_CLAUSE LIKE '%REVISION_CONFLICT%' AND cc.CHECK_CLAUSE LIKE '%INVALID_ZONE%' "
+                        + "AND cc.CHECK_CLAUSE NOT LIKE '%ARTIFACT_UNAVAILABLE%'), 'UNUSED_LEGACY_RESULT_CHECK') || '\"'"
         ), c -> { }));
     }
 }

@@ -42,6 +42,13 @@
 .maintenance-backup-state svg.lucide-check { color: var(--color-success); }
 .maintenance-backup-state svg.lucide-clock { color: var(--color-primary); }
 
+.maintenance-backup-task-reference {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
 .maintenance-backup-section {
   margin-top: 20px;
   border-top: 1px solid var(--color-border);
@@ -107,15 +114,34 @@
   font-variant-numeric: tabular-nums;
 }
 
+.maintenance-backup-history--with-actions table { min-width: 852px; }
+.maintenance-backup-history-action { width: 92px; }
 .maintenance-backup-history th:nth-child(1) { width: 120px; }
 .maintenance-backup-history th:nth-child(3),
 .maintenance-backup-history th:nth-child(4) { width: 164px; }
 .maintenance-backup-history th:nth-child(5) { width: 100px; }
 .maintenance-backup-history time,
 .maintenance-backup-history .maintenance-backup-state { white-space: nowrap; }
-.maintenance-backup-history td:last-child span {
+.maintenance-backup-attempt-id {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.maintenance-backup-history .center-button {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 13px;
+}
+
+.maintenance-backup-delete-dialog dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.maintenance-backup-delete-dialog dt { color: var(--color-text-secondary); }
+.maintenance-backup-delete-dialog dd { margin: 0; overflow-wrap: anywhere; }

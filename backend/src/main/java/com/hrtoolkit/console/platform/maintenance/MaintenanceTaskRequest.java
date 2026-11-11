@@ -16,14 +16,18 @@ public final class MaintenanceTaskRequest {
         RELATIONS_OVERVIEW("db.relations"),
         BACKUP_PLAN_READ("db.backup.schedule"),
         BACKUP_PLAN_UPDATE("db.backup.schedule"),
-        BACKUP_HISTORY("db.backup.mode");
+        BACKUP_HISTORY("db.backup.mode"),
+        BACKUP_ARTIFACT_DELETE("db.backup.delete");
 
         final String feature;
         Operation(String feature) { this.feature = feature; }
         public String getFeature() { return feature; }
         public boolean isBackup() {
-            return this == BACKUP_PLAN_READ || this == BACKUP_PLAN_UPDATE || this == BACKUP_HISTORY;
+            return this == BACKUP_PLAN_READ || this == BACKUP_PLAN_UPDATE || this == BACKUP_HISTORY
+                    || this == BACKUP_ARTIFACT_DELETE;
         }
+        public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
+        public boolean hasParameters() { return isMutation(); }
     }
 
     final String nodeId;
@@ -53,7 +57,8 @@ public final class MaintenanceTaskRequest {
 
     static ObjectNode canonicalUpdate(Operation operation, JsonNode value) {
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
-        if (value != null) throw new IllegalArgumentException("Operation does not accept a backup plan update");
+        if (operation == Operation.BACKUP_ARTIFACT_DELETE) return BackupTaskPayload.artifact(value);
+        if (value != null) throw new IllegalArgumentException("Operation does not accept maintenance parameters");
         return null;
     }
 

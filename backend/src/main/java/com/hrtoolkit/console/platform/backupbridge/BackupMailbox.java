@@ -121,6 +121,13 @@ public final class BackupMailbox {
         return locked == null ? Optional.empty() : Optional.of(new WorkerLease(locked));
     }
 
+    /** Reserves response capacity before a worker operation that may make a durable change. */
+    public Optional<WorkerResponseLease> tryAcquireWorkerResponse() throws IOException {
+        requireSide(Side.BACKUP);
+        LockedSlot locked = tryLock(response, false, true);
+        return locked == null ? Optional.empty() : Optional.of(new WorkerResponseLease(locked));
+    }
+
     public static final class WorkerLease implements Closeable {
         private final LockedSlot locked;
 
@@ -133,43 +140,75 @@ public final class BackupMailbox {
         }
     }
 
+    public final class WorkerResponseLease implements Closeable {
+        private final LockedSlot locked;
+
+        private WorkerResponseLease(LockedSlot locked) {
+            this.locked = locked;
+        }
+
+        public Optional<byte[]> read() throws IOException {
+            return readFrame(response, locked.channel, RESPONSE_LIMIT);
+        }
+
+        public void post(byte[] message) throws IOException {
+            writeFrame(response, locked.channel, prepareFrame(message, RESPONSE_LIMIT));
+        }
+
+        @Override public void close() throws IOException {
+            locked.close();
+        }
+    }
+
     private void requireSide(Side expected) throws IOException {
         if (side != expected) throw new IOException("Backup mailbox operation is unavailable to this role");
     }
 
     private boolean writeFrame(Slot slot, byte[] message, int limit, BooleanSupplier authorize) throws IOException {
-        if (message == null || message.length > limit) throw new IOException("Backup mailbox message is too large or missing");
-        byte[] snapshot = message.clone();
-        ByteBuffer frame = ByteBuffer.allocate(FRAME_HEADER + snapshot.length);
-        frame.putInt(MAGIC).putInt(snapshot.length).put(digest(snapshot)).put(snapshot).flip();
-
+        ByteBuffer frame = prepareFrame(message, limit);
         try (LockedSlot locked = tryLock(slot, false)) {
             if (locked == null) throw new IOException("Backup mailbox slot is busy");
             if (!authorize.getAsBoolean()) return false;
-            while (frame.hasRemaining()) locked.channel.write(frame);
-            locked.channel.truncate(frame.limit());
-            locked.channel.force(true);
-            slot.verify();
+            writeFrame(slot, locked.channel, frame);
             return true;
         }
     }
 
+    private static ByteBuffer prepareFrame(byte[] message, int limit) throws IOException {
+        if (message == null || message.length > limit) throw new IOException("Backup mailbox message is too large or missing");
+        byte[] snapshot = message.clone();
+        ByteBuffer frame = ByteBuffer.allocate(FRAME_HEADER + snapshot.length);
+        frame.putInt(MAGIC).putInt(snapshot.length).put(digest(snapshot)).put(snapshot).flip();
+        return frame;
+    }
+
+    private static void writeFrame(Slot slot, FileChannel channel, ByteBuffer frame) throws IOException {
+        slot.verify();
+        channel.position(0);
+        while (frame.hasRemaining()) channel.write(frame);
+        channel.truncate(frame.limit());
+        channel.force(true);
+        slot.verify();
+    }
+
     private Optional<byte[]> readFrame(Slot slot, int limit) throws IOException {
         try (LockedSlot locked = tryLock(slot, true)) {
-            if (locked == null) return Optional.empty();
-            ByteBuffer frame = readBounded(locked.channel, FRAME_HEADER + limit);
-            slot.verify();
-            if (frame == null || frame.remaining() < FRAME_HEADER || frame.getInt() != MAGIC) {
-                return Optional.empty();
-            }
-            int size = frame.getInt();
-            if (size != frame.remaining() - DIGEST_BYTES) return Optional.empty();
-            byte[] expectedDigest = new byte[DIGEST_BYTES];
-            frame.get(expectedDigest);
-            byte[] message = new byte[size];
-            frame.get(message);
-            return MessageDigest.isEqual(expectedDigest, digest(message)) ? Optional.of(message) : Optional.empty();
+            return locked == null ? Optional.empty() : readFrame(slot, locked.channel, limit);
         }
+    }
+
+    private static Optional<byte[]> readFrame(Slot slot, FileChannel channel, int limit) throws IOException {
+        channel.position(0);
+        ByteBuffer frame = readBounded(channel, FRAME_HEADER + limit);
+        slot.verify();
+        if (frame == null || frame.remaining() < FRAME_HEADER || frame.getInt() != MAGIC) return Optional.empty();
+        int size = frame.getInt();
+        if (size != frame.remaining() - DIGEST_BYTES) return Optional.empty();
+        byte[] expectedDigest = new byte[DIGEST_BYTES];
+        frame.get(expectedDigest);
+        byte[] message = new byte[size];
+        frame.get(message);
+        return MessageDigest.isEqual(expectedDigest, digest(message)) ? Optional.of(message) : Optional.empty();
     }
 
     private static ByteBuffer readBounded(FileChannel channel, int limit) throws IOException {
@@ -193,6 +232,10 @@ public final class BackupMailbox {
     }
 
     private LockedSlot tryLock(Slot slot, boolean shared) throws IOException {
+        return tryLock(slot, shared, false);
+    }
+
+    private LockedSlot tryLock(Slot slot, boolean shared, boolean readWrite) throws IOException {
         rootIdentity.verify(protectedRoot());
         slot.verify();
         Object key = slot.identity.key;
@@ -201,8 +244,10 @@ public final class BackupMailbox {
         FileChannel channel = null;
         boolean acquired = false;
         try {
-            channel = FileChannel.open(slot.path, shared ? StandardOpenOption.READ : StandardOpenOption.WRITE,
-                    LinkOption.NOFOLLOW_LINKS);
+            channel = readWrite
+                    ? FileChannel.open(slot.path, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+                    : FileChannel.open(slot.path, shared ? StandardOpenOption.READ : StandardOpenOption.WRITE,
+                            LinkOption.NOFOLLOW_LINKS);
             slot.verify();
             if (channel.tryLock(0, Long.MAX_VALUE, shared) == null) return null;
             acquired = true;

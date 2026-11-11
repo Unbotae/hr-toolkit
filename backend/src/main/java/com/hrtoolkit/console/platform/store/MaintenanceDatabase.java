@@ -135,6 +135,21 @@ public final class MaintenanceDatabase {
                         + "lease_id VARCHAR(36) NOT NULL, receiver_id VARCHAR(36) NOT NULL, "
                         + "expires_at TIMESTAMP WITH TIME ZONE NOT NULL)"
         ), c -> { }));
+        migrations.add(new SchemaMigration(12, "typed backup artifact deletion", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_backup_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE') AND update_json IS NOT NULL "
+                        + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) "
+                        + "OR (operation_id NOT IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE') AND update_json IS NULL))",
+                "ALTER TABLE maintenance_backup_task_results ADD CONSTRAINT IF NOT EXISTS maintenance_backup_result_operations "
+                        + "CHECK (operation_id IN ('BACKUP_PLAN_READ','BACKUP_PLAN_UPDATE','BACKUP_HISTORY','BACKUP_ARTIFACT_DELETE'))",
+                "ALTER TABLE maintenance_backup_task_results ADD CONSTRAINT IF NOT EXISTS maintenance_backup_result_reasons "
+                        + "CHECK (reason IS NULL OR (outcome='FAILED_SAFE' AND (reason='SCOPE_MISMATCH' "
+                        + "OR (operation_id='BACKUP_PLAN_UPDATE' AND reason IN ('REVISION_CONFLICT','INVALID_ZONE')) "
+                        + "OR (operation_id='BACKUP_ARTIFACT_DELETE' AND reason IN ('ARTIFACT_UNAVAILABLE','ARTIFACT_BUSY')))))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_backup_update",
+                "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_operation",
+                "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_reason"
+        ), c -> { }));
         return migrations;
     }
 }

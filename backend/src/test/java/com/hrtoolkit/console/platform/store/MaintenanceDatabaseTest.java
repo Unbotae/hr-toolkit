@@ -29,7 +29,7 @@ class MaintenanceDatabaseTest {
 
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(11);
+            assertThat(db.schemaVersion()).isEqualTo(12);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state FROM tasks t "
                     + "JOIN maintenance_task_outbox o ON o.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -59,7 +59,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(11);
+            assertThat(db.schemaVersion()).isEqualTo(12);
             try (ResultSet rows = s.executeQuery("SELECT resource_id,scope_fingerprint FROM maintenance_execution_targets")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("db-resource");
@@ -84,7 +84,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(11);
+            assertThat(db.schemaVersion()).isEqualTo(12);
             try (ResultSet rows = s.executeQuery("SELECT outcome,table_count,reason FROM maintenance_task_results")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("FAILED_SAFE");
@@ -109,7 +109,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(11);
+            assertThat(db.schemaVersion()).isEqualTo(12);
             try (ResultSet rows = s.executeQuery("SELECT t.update_json,r.reason FROM maintenance_tasks t "
                     + "JOIN maintenance_task_results r ON r.task_id=t.task_id")) {
                 assertThat(rows.next()).isTrue();
@@ -140,7 +140,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(11);
+            assertThat(db.schemaVersion()).isEqualTo(12);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state,d.dispatch_id,d.center_epoch FROM tasks t "
                     + "JOIN maintenance_task_dispatches d ON d.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -157,30 +157,59 @@ class MaintenanceDatabaseTest {
         }
     }
 
+    @Test void upgradesVersionElevenWithAnExistingTypedBackupResult() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory, MaintenanceDatabase.migrations().subList(0, 11));
+             Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            insertLegacyTask(s, "BACKUP_HISTORY", "db.backup.mode");
+            insertLegacyDispatch(s, "BACKUP_HISTORY");
+            s.executeUpdate("INSERT INTO maintenance_backup_task_results (task_id,operation_id,outcome,reason) "
+                    + "VALUES ('legacy-task','BACKUP_HISTORY','FAILED_SAFE','SCOPE_MISMATCH')");
+        }
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
+             Connection c = db.openConnection(); Statement s = c.createStatement();
+             ResultSet rows = s.executeQuery("SELECT operation_id,outcome,reason FROM maintenance_backup_task_results")) {
+            assertThat(db.schemaVersion()).isEqualTo(12);
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("BACKUP_HISTORY");
+            assertThat(rows.getString(2)).isEqualTo("FAILED_SAFE");
+            assertThat(rows.getString(3)).isEqualTo("SCOPE_MISMATCH");
+            assertThatThrownBy(() -> s.executeUpdate("UPDATE maintenance_backup_task_results SET reason='ARTIFACT_BUSY'"))
+                    .isInstanceOf(SQLException.class);
+        }
+    }
+
     private static void insertLegacyDispatch(Statement s) throws SQLException {
+        insertLegacyDispatch(s, "RELATIONS_OVERVIEW");
+    }
+
+    private static void insertLegacyDispatch(Statement s, String operation) throws SQLException {
         s.executeUpdate("INSERT INTO maintenance_execution_revisions(node_id,revision) VALUES ('a',1)");
         s.executeUpdate("INSERT INTO maintenance_execution_targets(node_id,revision,target_id,operation_id,resource_id) "
-                + "VALUES ('a',1,'db','RELATIONS_OVERVIEW','db-resource')");
+                + "VALUES ('a',1,'db','" + operation + "','db-resource')");
         s.executeUpdate("INSERT INTO maintenance_task_bindings(task_id,node_id,resource_id,operation_id,"
                 + "executor_node_id,executor_revision,executor_target_id) "
-                + "VALUES ('legacy-task','a','db-resource','RELATIONS_OVERVIEW','a',1,'db')");
+                + "VALUES ('legacy-task','a','db-resource','" + operation + "','a',1,'db')");
         s.executeUpdate("INSERT INTO maintenance_task_dispatches(task_id,dispatch_id,center_epoch) "
                 + "VALUES ('legacy-task','00000000-0000-0000-0000-000000000001','old-epoch')");
     }
 
     private static void insertLegacyTask(Statement s) throws SQLException {
+        insertLegacyTask(s, "RELATIONS_OVERVIEW", "db.relations");
+    }
+
+    private static void insertLegacyTask(Statement s, String operation, String feature) throws SQLException {
         s.executeUpdate("INSERT INTO nodes(id,display_name) VALUES ('a','Legacy entry')");
         s.executeUpdate("INSERT INTO accounts(id,username) VALUES ('operator-id','operator')");
         s.executeUpdate("INSERT INTO node_settings (node_id,revision,settings_json,validated_at) "
                 + "VALUES ('a',1,'{}',CURRENT_TIMESTAMP)");
         s.executeUpdate("INSERT INTO maintenance_targets "
                 + "(node_id,settings_revision,target_id,operation_id,resource_id) "
-                + "VALUES ('a',1,'db','RELATIONS_OVERVIEW','db-resource')");
+                + "VALUES ('a',1,'db','" + operation + "','db-resource')");
         s.executeUpdate("INSERT INTO tasks (id,node_id,account_id,feature_id,task_state) "
-                + "VALUES ('legacy-task','a','operator-id','db.relations','QUEUED')");
+                + "VALUES ('legacy-task','a','operator-id','" + feature + "','QUEUED')");
         s.executeUpdate("INSERT INTO maintenance_tasks (task_id,account_id,node_id,settings_revision,"
                 + "target_id,operation_id,resource_id,request_key,request_hash,login_revision) "
-                + "VALUES ('legacy-task','operator-id','a',1,'db','RELATIONS_OVERVIEW','db-resource',"
+                + "VALUES ('legacy-task','operator-id','a',1,'db','" + operation + "','db-resource',"
                 + "'legacy-key',X'0000000000000000000000000000000000000000000000000000000000000000',1)");
     }
 }

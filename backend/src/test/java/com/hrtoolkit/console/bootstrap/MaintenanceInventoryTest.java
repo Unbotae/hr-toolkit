@@ -56,7 +56,7 @@ class MaintenanceInventoryTest {
                 .hasMessageContaining("scope key");
     }
 
-    @Test void bindsAllThreeBackupOperationsToThePrivateMailboxDirectoryAndPlan() throws Exception {
+    @Test void bindsBackupOperationsToThePrivateMailboxDirectoryAndPlan() throws Exception {
         String scopeKey = "0f210487cd3a4a519a063e3afce0103c92fe9ee9f14c42e5447710170e3942a3";
         String binding = "38b9bedbb8477bfe0a14096076c234bbdb847e48134c603678556e0f46b8444b";
         String mailboxDirectory = root.resolve("local-backup-mailbox").toString().replace('\\', '/');
@@ -69,7 +69,8 @@ class MaintenanceInventoryTest {
         JsonNode moved = export("changed-mailbox", source.replace("local-backup-mailbox", "other-mailbox"));
         JsonNode rebound = export("changed-binding", source.replace(binding, scopeKey));
         assertThat(original.toString()).doesNotContain(scopeKey, binding, mailboxDirectory, "mailboxDirectory", "mailboxBinding");
-        assertThat(original.path("targets")).hasSize(3);
+        assertThat(original.path("targets")).extracting(target -> target.path("operation").asText())
+                .containsExactlyInAnyOrder("BACKUP_PLAN_READ", "BACKUP_PLAN_UPDATE", "BACKUP_HISTORY", "BACKUP_ARTIFACT_DELETE");
         for (int i = 0; i < original.path("targets").size(); i++) {
             JsonNode pin = original.path("targets").get(i).path("scopeFingerprint");
             assertThat(pin.textValue()).matches("[0-9a-f]{64}");

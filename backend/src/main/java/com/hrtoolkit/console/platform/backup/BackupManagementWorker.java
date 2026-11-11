@@ -6,8 +6,6 @@ import com.hrtoolkit.console.platform.backupbridge.BackupMailbox;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.Instant;
@@ -17,13 +15,13 @@ import java.util.UUID;
 
 /** Applies a bounded local management request using the backup identity. */
 final class BackupManagementWorker {
-    enum Operation { READ_PLAN, UPDATE_PLAN, LIST_HISTORY }
+    enum Operation { READ_PLAN, UPDATE_PLAN, LIST_HISTORY, DELETE_ARTIFACT }
 
     private BackupManagementWorker() { }
 
     static void poll(BackupMailbox mailbox, ScheduledBackupStore schedule, IndependentBackupPlan plan, Clock clock)
             throws IOException {
-        mailbox.verifyBinding(digest(plan.mailboxIdentity().getBytes(StandardCharsets.UTF_8)));
+        mailbox.verifyBinding(BackupFiles.sha256(plan.mailboxIdentity().getBytes(StandardCharsets.UTF_8)));
         Optional<BackupMailbox.WorkerLease> available = mailbox.tryAcquireWorker();
         if (!available.isPresent()) return;
         try (BackupMailbox.WorkerLease ignored = available.get()) {
@@ -36,19 +34,31 @@ final class BackupManagementWorker {
                 // No trustworthy request ID to answer and no action is permitted.
                 return;
             }
-            Optional<byte[]> previous = mailbox.readResponse();
-            if (previous.isPresent() && isCompletedReply(previous.get(), request)) return;
-            if (!request.expiresAt.isAfter(clock.instant())) return;
-            ObjectNode response = respond(request, schedule, plan, clock);
-            mailbox.postResponse(IndependentBackupPlan.JSON.writeValueAsBytes(response));
+            if (request.operation == Operation.DELETE_ARTIFACT) {
+                try (BackupMailbox.WorkerResponseLease response = mailbox.tryAcquireWorkerResponse().orElse(null)) {
+                    if (response == null) return;
+                    byte[] reply = nextReply(request, response.read(), schedule, plan, clock);
+                    if (reply != null) response.post(reply);
+                }
+            } else {
+                byte[] reply = nextReply(request, mailbox.readResponse(), schedule, plan, clock);
+                if (reply != null) mailbox.postResponse(reply);
+            }
         }
+    }
+
+    private static byte[] nextReply(Request request, Optional<byte[]> previous, ScheduledBackupStore schedule,
+                                    IndependentBackupPlan plan, Clock clock) throws IOException {
+        if ((previous.isPresent() && isCompletedReply(previous.get(), request))
+                || !request.expiresAt.isAfter(clock.instant())) return null;
+        return IndependentBackupPlan.JSON.writeValueAsBytes(respond(request, schedule, plan, clock));
     }
 
     static Request parse(byte[] payload, Instant now) throws IOException {
         if (payload.length == 0 || payload.length > 8192) throw new IllegalArgumentException("Invalid request size");
         String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(payload)).toString();
         JsonNode data = IndependentBackupPlan.object(json, Arrays.asList(
-                "version", "requestId", "expiresAt", "operation", "update"));
+                "version", "requestId", "expiresAt", "operation", "update", "artifact"));
         JsonNode version = data.path("version");
         if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() != 1) {
             throw new IllegalArgumentException("Invalid management protocol version");
@@ -68,7 +78,10 @@ final class BackupManagementWorker {
         }
         Operation operation = Operation.valueOf(IndependentBackupPlan.text(data, "operation"));
         boolean updating = operation == Operation.UPDATE_PLAN;
-        if (data.has("update") != updating) throw new IllegalArgumentException("Unexpected management request payload");
+        boolean deleting = operation == Operation.DELETE_ARTIFACT;
+        if (data.has("update") != updating || data.has("artifact") != deleting) {
+            throw new IllegalArgumentException("Unexpected management request payload");
+        }
         BackupCommand.Update update = null;
         if (updating) {
             try {
@@ -77,7 +90,8 @@ final class BackupManagementWorker {
                 // The request has an identifiable update and can receive a bound refusal before any schedule access.
             }
         }
-        return new Request(id, expiry, operation, update, digest(payload));
+        BackupArtifact.Reference artifact = deleting ? BackupArtifact.Reference.parse(data.get("artifact")) : null;
+        return new Request(id, expiry, operation, update, artifact, BackupFiles.sha256(payload));
     }
 
     static ObjectNode respond(Request request, ScheduledBackupStore schedule, IndependentBackupPlan plan, Clock clock) {
@@ -96,6 +110,12 @@ final class BackupManagementWorker {
                 case LIST_HISTORY:
                     response.set("attempts", BackupCatalogue.list(plan));
                     response.put("limit", 30);
+                    break;
+                case DELETE_ARTIFACT:
+                    BackupArtifact.Deletion deletion = BackupArtifact.delete(plan, request.artifact,
+                            () -> request.expiresAt.isAfter(clock.instant()));
+                    if (deletion != BackupArtifact.Deletion.REMOVED) return reply(request, deletion.name());
+                    response.put("attemptId", request.artifact.attemptId).put("removed", true);
                     break;
                 default: throw new AssertionError(request.operation);
             }
@@ -122,30 +142,24 @@ final class BackupManagementWorker {
             JsonNode reply = IndependentBackupPlan.JSON.readTree(payload);
             if (reply == null || !reply.isObject()) return false;
             String status = reply.path("status").asText();
-            return reply.path("version").isIntegralNumber() && reply.path("version").canConvertToInt()
-                    && reply.path("version").intValue() == 1
-                    && request.id.toString().equals(reply.path("requestId").textValue())
-                    && request.digest.equals(reply.path("requestSha256").textValue())
-                    && ("OK".equals(status) || (request.operation == Operation.UPDATE_PLAN
-                        && ("REVISION_CONFLICT".equals(status) || ("INVALID_ZONE".equals(status) && reply.size() == 4))));
+            if (!reply.path("version").isIntegralNumber() || !reply.path("version").canConvertToInt()
+                    || reply.path("version").intValue() != 1
+                    || !request.id.toString().equals(reply.path("requestId").textValue())
+                    || !request.digest.equals(reply.path("requestSha256").textValue())) return false;
+            if (request.operation == Operation.DELETE_ARTIFACT) {
+                if ("OK".equals(status)) {
+                    return reply.size() == 6 && request.artifact.attemptId.equals(reply.path("attemptId").textValue())
+                            && reply.path("removed").booleanValue();
+                }
+                // A durable uncertainty reply may follow mutation and must not allow the same request to run again.
+                return reply.size() == 4 && ("ARTIFACT_UNAVAILABLE".equals(status) || "ARTIFACT_BUSY".equals(status)
+                        || "UNAVAILABLE".equals(status));
+            }
+            return "OK".equals(status) || (request.operation == Operation.UPDATE_PLAN
+                    && ("REVISION_CONFLICT".equals(status) || ("INVALID_ZONE".equals(status) && reply.size() == 4)));
         } catch (IOException malformed) {
             return false;
         }
-    }
-
-    private static String digest(byte[] input) {
-        byte[] hash;
-        try {
-            hash = MessageDigest.getInstance("SHA-256").digest(input);
-        } catch (NoSuchAlgorithmException unavailable) {
-            throw new AssertionError(unavailable);
-        }
-        StringBuilder encoded = new StringBuilder(64);
-        for (byte value : hash) {
-            encoded.append(Character.forDigit((value & 0xf0) >>> 4, 16));
-            encoded.append(Character.forDigit(value & 0xf, 16));
-        }
-        return encoded.toString();
     }
 
     static final class Request {
@@ -153,13 +167,16 @@ final class BackupManagementWorker {
         final Instant expiresAt;
         final Operation operation;
         final BackupCommand.Update update;
+        final BackupArtifact.Reference artifact;
         final String digest;
 
-        private Request(UUID id, Instant expiresAt, Operation operation, BackupCommand.Update update, String digest) {
+        private Request(UUID id, Instant expiresAt, Operation operation, BackupCommand.Update update,
+                        BackupArtifact.Reference artifact, String digest) {
             this.id = id;
             this.expiresAt = expiresAt;
             this.operation = operation;
             this.update = update;
+            this.artifact = artifact;
             this.digest = digest;
         }
     }

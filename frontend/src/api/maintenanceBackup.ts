@@ -1,36 +1,43 @@
 import { request } from "./client";
 import type { RelationsJobStatus } from "./maintenanceRelations";
 
-export type BackupOperation = "plan-read" | "plan-update" | "history";
 export type BackupTarget = { targetId: string; settingsRevision: number };
 export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string };
 export type BackupUpdate = Omit<BackupPlan, "revision"> & { expectedRevision: number };
-export type BackupSubmission = BackupTarget & { requestKey: string; windowId: string } & (
+type BackupArtifact = { attemptId: string; artifactToken: string };
+export type BackupIntent = { operation: "plan-read" | "history" }
   | { operation: "plan-update"; update: BackupUpdate }
-  | { operation: "plan-read" | "history"; update?: never }
-);
+  | { operation: "artifact-delete"; artifact: BackupArtifact };
+export type BackupOperation = BackupIntent["operation"];
+export type BackupSubmission = BackupTarget & { requestKey: string; windowId: string } & BackupIntent;
 
 const failureReasons = [
   "SCHEDULE_CLAIM_UNCONFIRMED", "DEXP_SETUP_FAILED", "DEXP_START_FAILED", "DEXP_TIMEOUT", "DEXP_INTERRUPTED",
   "DEXP_STDIN_CLOSE_FAILED", "DEXP_EXIT_NONZERO", "ARTIFACT_MISSING_OR_EMPTY",
 ] as const;
-export type BackupAttempt = { attemptId: string; startedAt: string; finishedAt: string } & (
-  | { state: "ARTIFACT_UNVERIFIED"; reason: "DEXP_EXIT_ZERO"; sizeBytes: number }
-  | { state: "FAILED"; reason: typeof failureReasons[number]; sizeBytes?: never }
-);
+type AttemptIdentity = { attemptId: string; startedAt: string; finishedAt: string };
+type ArtifactDetails = { artifactState: "AVAILABLE" | "DELETE_PENDING"; artifactToken: string }
+  | { artifactState: "REMOVED"; artifactToken?: never }
+  | { artifactState?: never; artifactToken?: never };
+export type BackupArtifactAttempt = AttemptIdentity & { state: "ARTIFACT_UNVERIFIED"; reason: "DEXP_EXIT_ZERO"; sizeBytes: number } & ArtifactDetails;
+export type BackupAttempt = BackupArtifactAttempt | (AttemptIdentity & {
+  state: "FAILED"; reason: typeof failureReasons[number]; sizeBytes?: never; artifactState?: never; artifactToken?: never;
+});
 export type BackupHistory = { attempts: BackupAttempt[]; limit: 30 };
+type BackupResult = { plan: BackupPlan } | BackupHistory | { attemptId: string; removed: true };
 export type BackupJob = {
   taskId: string;
   status: RelationsJobStatus;
   outcome: "SUCCEEDED" | "FAILED_SAFE" | "UNKNOWN" | null;
-  data: { plan: BackupPlan } | BackupHistory | null;
-  reason?: "SCOPE_MISMATCH" | "REVISION_CONFLICT" | "INVALID_ZONE";
+  data: BackupResult | null;
+  reason?: "SCOPE_MISMATCH" | "REVISION_CONFLICT" | "INVALID_ZONE" | "ARTIFACT_UNAVAILABLE" | "ARTIFACT_BUSY";
 };
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const instant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const minute = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const zoneId = /^[A-Za-z0-9_.+~:/-]{1,128}$/;
+const fingerprint = /^[a-f0-9]{64}$/;
 const invalid = () => new Error("数据库备份响应格式无效");
 const base = (nodeId: string, operation: BackupOperation) =>
   `api/maintenance/nodes/${encodeURIComponent(nodeId)}/backup-${operation}`;
@@ -48,14 +55,19 @@ function readPlan(plan: BackupPlan | undefined): BackupPlan {
 function readAttempt(attempt: BackupAttempt): BackupAttempt {
   if (!validId(attempt?.attemptId) || typeof attempt.startedAt !== "string" || typeof attempt.finishedAt !== "string"
       || !instant.test(attempt.startedAt) || !instant.test(attempt.finishedAt)) throw invalid();
-  const { attemptId, state, reason, startedAt, finishedAt, sizeBytes } = attempt;
+  const { attemptId, state, reason, startedAt, finishedAt, sizeBytes, artifactState, artifactToken } = attempt;
   const start = Date.parse(startedAt);
   const finish = Date.parse(finishedAt);
   if (!Number.isFinite(start) || !Number.isFinite(finish) || finish < start) throw invalid();
   if (state === "ARTIFACT_UNVERIFIED" && reason === "DEXP_EXIT_ZERO" && Number.isSafeInteger(sizeBytes) && sizeBytes > 0) {
-    return { attemptId, state, reason, startedAt, finishedAt, sizeBytes };
+    const entry = { attemptId, state, reason, startedAt, finishedAt, sizeBytes };
+    if ((artifactState === "AVAILABLE" || artifactState === "DELETE_PENDING")
+        && typeof artifactToken === "string" && fingerprint.test(artifactToken)) return { ...entry, artifactState, artifactToken };
+    if (artifactState === "REMOVED" && artifactToken === undefined) return { ...entry, artifactState };
+    if (artifactState === undefined && artifactToken === undefined) return entry;
   }
-  if (state === "FAILED" && failureReasons.includes(reason) && sizeBytes === undefined) {
+  if (state === "FAILED" && failureReasons.includes(reason) && sizeBytes === undefined
+      && artifactState === undefined && artifactToken === undefined) {
     return { attemptId, state, reason, startedAt, finishedAt };
   }
   throw invalid();
@@ -95,12 +107,16 @@ export const maintenanceBackupApi = {
     if (response?.taskId !== taskId) throw invalid();
     const { status, outcome, data, reason } = response;
     const updateRefusal = operation === "plan-update" && (reason === "REVISION_CONFLICT" || reason === "INVALID_ZONE");
-    if (reason !== undefined && (status !== "FAILED_SAFE" || (reason !== "SCOPE_MISMATCH" && !updateRefusal))) throw invalid();
+    const deleteRefusal = operation === "artifact-delete" && (reason === "ARTIFACT_UNAVAILABLE" || reason === "ARTIFACT_BUSY");
+    if (reason !== undefined && (status !== "FAILED_SAFE" || (reason !== "SCOPE_MISMATCH" && !updateRefusal && !deleteRefusal))) throw invalid();
     switch (status) {
       case "SUCCEEDED":
         if (outcome !== status || !data || typeof data !== "object") throw invalid();
         if (operation === "history" && "attempts" in data) return { taskId, status, outcome, data: readHistory(data) };
-        if (operation !== "history" && "plan" in data) return { taskId, status, outcome, data: { plan: readPlan(data.plan) } };
+        if ((operation === "plan-read" || operation === "plan-update") && "plan" in data)
+          return { taskId, status, outcome, data: { plan: readPlan(data.plan) } };
+        if (operation === "artifact-delete" && "removed" in data && data.removed === true && validId(data.attemptId))
+          return { taskId, status, outcome, data: { attemptId: data.attemptId, removed: true } };
         throw invalid();
       case "FAILED_SAFE":
       case "UNKNOWN":

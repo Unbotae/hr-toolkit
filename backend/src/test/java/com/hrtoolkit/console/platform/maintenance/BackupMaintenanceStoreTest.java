@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
@@ -183,6 +184,66 @@ class BackupMaintenanceStoreTest {
         }
     }
 
+    @Test void matchesDeletionReceiptsToTheAdmittedAttemptAndRetainsUnknownHolds() throws Exception {
+        Operation operation = Operation.BACKUP_ARTIFACT_DELETE;
+        String attempt = "383339ee-71ca-4ea0-b46b-33918507b034";
+        String token = String.join("", Collections.nCopies(64, "d"));
+        ObjectNode artifact = object().put("attemptId", attempt).put("artifactToken", token);
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db, operation);
+            String taskId = f.admit("remove", operation, artifact);
+            assertThat(f.admit("remove", operation, artifact)).isEqualTo(taskId);
+            ObjectNode changedProof = artifact.deepCopy().put("artifactToken", String.join("", Collections.nCopies(64, "b")));
+            assertThatThrownBy(() -> f.admit("remove", operation, changedProof)).hasMessage("IDEMPOTENCY_CONFLICT");
+            assertThat(new MaintenanceClaimStore(db).claim(f.entry, "epoch", () -> true)).isEmpty();
+            Claim claim = f.claim();
+            assertThat(claim.dispatchEnvelope().path("update")).isEqualTo(artifact);
+            ObjectNode removed = object().put("attemptId", attempt).put("removed", true);
+            MaintenanceResult result = success(claim, operation, removed);
+            assertThat(f.results.accept(f.entry, result)).isFalse();
+            assertThat(f.results.accept(f.executor, success(claim, operation,
+                    removed.deepCopy().put("attemptId", "383339ee-71ca-4ea0-b46b-33918507b035")))).isFalse();
+            assertThatThrownBy(() -> success(claim, operation, removed.deepCopy().put("removed", false)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertCount(db, "maintenance_resource_locks", 1);
+            assertThat(f.results.accept(f.executor, result)).isTrue();
+            assertThat(f.results.accept(f.executor, result)).isTrue();
+            assertCount(db, "maintenance_resource_locks", 0);
+            assertThat(new MaintenanceTaskViews(db).findJob(f.entry, f.login.getAccountId(), taskId, operation).path("data"))
+                    .isEqualTo(removed);
+            assertAuditHasNoPayload(db, token);
+
+            f.admit("stale", operation, artifact);
+            Claim stale = f.claim();
+            MaintenanceResult refused = MaintenanceResult.backup(stale.getTaskId(), stale.getDispatchId(),
+                    operation, Outcome.FAILED_SAFE, null, Reason.ARTIFACT_UNAVAILABLE);
+            assertThat(f.results.accept(f.executor, refused)).isTrue();
+            assertCount(db, "maintenance_resource_locks", 0);
+            assertCount(db, "account_active_tasks", 0);
+
+            f.admit("unknown", operation, artifact);
+            Claim unknown = f.claim();
+            assertThat(f.results.accept(f.executor, MaintenanceResult.backup(unknown.getTaskId(), unknown.getDispatchId(),
+                    operation, Outcome.UNKNOWN, null, null))).isTrue();
+            assertThat(f.results.accept(f.executor, success(unknown, operation, removed))).isFalse();
+            assertCount(db, "maintenance_resource_locks", 1);
+            assertCount(db, "account_active_tasks", 1);
+            assertAuditHasNoPayload(db, token);
+            try (Connection c = db.openConnection(); Statement s = c.createStatement();
+                 ResultSet r = s.executeQuery("SELECT details_json FROM audit_events "
+                         + "WHERE event_type='MAINTENANCE_TASK_RESULT_RECORDED'")) {
+                ObjectMapper json = new ObjectMapper();
+                List<String> outcomes = new ArrayList<>();
+                while (r.next()) {
+                    JsonNode details = json.readTree(r.getString(1));
+                    assertThat(details.path("attemptId").asText()).isEqualTo(attempt);
+                    outcomes.add(details.path("outcome").asText());
+                }
+                assertThat(outcomes).containsExactlyInAnyOrder("SUCCEEDED", "FAILED_SAFE", "UNKNOWN");
+            }
+        }
+    }
+
     private static ObjectNode update(String time) {
         return object().put("expectedRevision", 2L).put("enabled", true).put("zone", "UTC").put("time", time);
     }
@@ -243,15 +304,17 @@ class BackupMaintenanceStoreTest {
         final MaintenanceTaskStore tasks;
         final MaintenanceResultStore results;
 
-        Fixture(ToolkitDatabase db) throws Exception {
+        Fixture(ToolkitDatabase db, Operation... additionalOperations) throws Exception {
             this.db = db;
             NodeRegistrationService registration = new NodeRegistrationService(db);
             entry = pair(registration, "entry");
             executor = pair(registration, "executor");
             List<ExecutionTarget> executionTargets = new ArrayList<>();
             List<EntryTarget> entryTargets = new ArrayList<>();
-            for (Operation operation : Arrays.asList(Operation.BACKUP_PLAN_READ,
-                    Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_HISTORY)) {
+            List<Operation> operations = new ArrayList<>(Arrays.asList(Operation.BACKUP_PLAN_READ,
+                    Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_HISTORY));
+            operations.addAll(Arrays.asList(additionalOperations));
+            for (Operation operation : operations) {
                 executionTargets.add(new ExecutionTarget(EXECUTOR_TARGET, operation, "db-resource", SCOPE));
                 entryTargets.add(new EntryTarget(ENTRY_TARGET, operation, executor, 1, EXECUTOR_TARGET));
             }
@@ -267,8 +330,9 @@ class BackupMaintenanceStoreTest {
             String admin = accounts.initializeAdministrator("administrator", initial).getId();
             accounts.changeLoginPassword(admin, initial, password);
             accounts.setSecondaryPassword(admin, password, secondary);
-            String operator = accounts.createOperator(admin, "operator", initial, Collections.singleton(entry),
-                    new HashSet<>(Arrays.asList("db.backup.schedule", "db.backup.mode"))).getId();
+            HashSet<String> grants = new HashSet<>();
+            for (Operation operation : operations) grants.add(operation.getFeature());
+            String operator = accounts.createOperator(admin, "operator", initial, Collections.singleton(entry), grants).getId();
             accounts.changeLoginPassword(operator, initial, password);
             accounts.setSecondaryPassword(operator, password, secondary);
             login = accounts.authenticateForSession("operator", password);

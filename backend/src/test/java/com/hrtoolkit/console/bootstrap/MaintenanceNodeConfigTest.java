@@ -65,14 +65,14 @@ class MaintenanceNodeConfigTest {
         assertThat(config.getReaders().get("fixture-db").countTables(() -> true)).isEqualTo(1);
     }
 
-    @Test void exportsThreeDistinctPrivateBackupScopesWithoutOpeningTheMailbox() throws Exception {
+    @Test void exportsFourDistinctPrivateBackupScopesWithoutOpeningTheMailbox() throws Exception {
         String mailbox = directory.resolve("mailbox").toString().replace('\\', '/');
         String binding = String.join("", Collections.nCopies(64, "a"));
         writePrivate(configuration, "nodeId: test-node\nrevision: 1\ntargets: []\n"
                 + "scopeKey: '" + binding + "'\n" + backupTarget(mailbox, binding));
         MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
         assertThat(config.getScope().getTargets()).extracting(target -> target.getOperation().name())
-                .containsExactlyInAnyOrder("BACKUP_PLAN_READ", "BACKUP_PLAN_UPDATE", "BACKUP_HISTORY");
+                .containsExactlyInAnyOrder("BACKUP_PLAN_READ", "BACKUP_PLAN_UPDATE", "BACKUP_HISTORY", "BACKUP_ARTIFACT_DELETE");
         assertThat(config.getScope().getTargets()).extracting(target -> target.getScopeFingerprint())
                 .doesNotContainNull().doesNotHaveDuplicates();
         assertThat(config.getReaders()).isEmpty();

@@ -11,6 +11,10 @@ export function grantsError(grants: AccountGrants): string | null {
   if (grants.features.includes("db.restore.table") && !grants.features.includes("db.backup.mode")) {
     issues.push("单表还原需要数据库备份");
   }
+  if ((import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test")
+      && grants.features.includes("db.backup.delete") && !grants.features.includes("db.backup.mode")) {
+    issues.push("删除备份文件需要数据库备份");
+  }
   return issues.length ? issues.join("；") : null;
 }
 

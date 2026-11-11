@@ -61,6 +61,9 @@ public final class MaintenanceNodeConfig {
     private static final String H2_FILE_PREFIX = "jdbc:h2:file:";
     private static final String DATABASE_LOCK_DIRECTORY = "databaseLockDirectory";
     private static final String BACKUP_TARGETS = "backupTargets";
+    private static final List<Operation> BACKUP_OPERATIONS = Collections.unmodifiableList(Arrays.asList(
+            Operation.BACKUP_PLAN_READ, Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_HISTORY,
+            Operation.BACKUP_ARTIFACT_DELETE));
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
     private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory())
@@ -178,7 +181,7 @@ public final class MaintenanceNodeConfig {
                                                                   Set<String> targetIds) throws IOException {
         Map<String, NodeBackupMailbox> mailboxes = new LinkedHashMap<>();
         if (targets == null) return mailboxes;
-        if (!targets.isArray() || targets.size() > (MAX_TARGETS - executionTargets.size()) / 3) {
+        if (!targets.isArray() || targets.size() > (MAX_TARGETS - executionTargets.size()) / BACKUP_OPERATIONS.size()) {
             throw new IOException("Invalid local backup inventory");
         }
         if (!targets.isEmpty() && scopeKey == null) throw new IOException("A private maintenance scope key is required for backup targets");
@@ -201,7 +204,7 @@ public final class MaintenanceNodeConfig {
                 throw new IOException("Duplicate local backup target, resource or mailbox");
             }
             mailboxes.put(resourceId, new NodeBackupMailbox(mailbox, binding));
-            for (Operation operation : Arrays.asList(Operation.BACKUP_PLAN_READ, Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_HISTORY)) {
+            for (Operation operation : BACKUP_OPERATIONS) {
                 String fingerprint = scopeFingerprint(scopeKey, Arrays.asList(nodeId, Long.toString(revision),
                         targetId, resourceId, operation.name(), directory, binding));
                 executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));

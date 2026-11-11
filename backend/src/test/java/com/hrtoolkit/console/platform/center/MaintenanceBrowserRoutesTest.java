@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.EntryTarget;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
@@ -168,6 +169,39 @@ class MaintenanceBrowserRoutesTest {
         call(HttpMethod.GET, edit + "/" + task, operator("another-scheduler", "db.backup.schedule"), null, null, 404);
     }
 
+    @Test void deletionRequiresTheAuthorizedTargetAndCurrentWindowProof() throws Exception {
+        String path = base + "/backup-artifact-delete";
+        assertThat(routes.allowedMethod(path + "-jobs")).isEqualTo("POST");
+        Operation operation = Operation.BACKUP_ARTIFACT_DELETE;
+        String token = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("physical-plan", operation, "backup-resource", token)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("alias-plan", operation, executor, 2, "physical-plan")));
+        CenterSessionService.Session remover = operator("remover", "db.backup.mode", "db.backup.delete");
+        CenterSessionService.Session reader = operator("reader", "db.backup.mode");
+        call(HttpMethod.GET, path + "-targets", reader, null, null, 403);
+        assertThat(call(HttpMethod.GET, path + "-targets", remover, null, null, 200).path("targets").get(0)
+                .path("targetId").asText()).isEqualTo("alias-plan");
+
+        String proof = unlocks.issue(remover.getAccountId(), remover.getToken(), "delete-window", SECONDARY,
+                ignored -> accounts.canPerformBusiness(remover.getAuthorization(), entry, "db.backup.delete")).getSecret();
+        ObjectNode body = JSON.createObjectNode().put("targetId", "alias-plan").put("settingsRevision", 2)
+                .put("requestKey", "remove-1").put("windowId", "delete-window");
+        body.putObject("artifact").put("attemptId", "383339ee-71ca-4ea0-b46b-33918507b034").put("artifactToken", token);
+        call(HttpMethod.POST, path + "-jobs", remover, body.deepCopy().put("windowId", "different-window"), proof, 403);
+        call(HttpMethod.POST, path + "-jobs", remover, body.deepCopy().put("targetId", "physical-plan"), proof, 409);
+        ObjectNode injected = body.deepCopy();
+        ((ObjectNode) injected.path("artifact")).put("path", "/fixture");
+        call(HttpMethod.POST, path + "-jobs", remover, injected, proof, 400);
+        JsonNode admitted = call(HttpMethod.POST, path + "-jobs", remover, body, proof, 202);
+        assertThat(call(HttpMethod.POST, path + "-jobs", remover, body, proof, 200)).isEqualTo(admitted);
+        String jobPath = path + "-jobs/" + admitted.path("taskId").asText();
+        assertThat(call(HttpMethod.GET, jobPath, remover, null, null, 200).toString()).doesNotContain(token);
+        call(HttpMethod.GET, jobPath, reader, null, null, 404);
+        assertThat(activity.get()).isEqualTo(1);
+    }
+
     @Test void rejectsBackupAliasesThatReadOnePlanAndWriteAnother() throws Exception {
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
         String otherFingerprint = String.join("", Collections.nCopies(64, "b"));
@@ -215,9 +249,9 @@ class MaintenanceBrowserRoutesTest {
         return operator(name, "db.relations");
     }
 
-    private CenterSessionService.Session operator(String name, String feature) {
+    private CenterSessionService.Session operator(String name, String... features) {
         String id = accounts.createOperator(admin, name, INITIAL, Collections.singleton(entry),
-                Collections.singleton(feature)).getId();
+                new HashSet<>(Arrays.asList(features))).getId();
         accounts.changeLoginPassword(id, INITIAL, LOGIN);
         accounts.setSecondaryPassword(id, LOGIN, SECONDARY);
         return sessions.login(name, LOGIN);

@@ -1,23 +1,24 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Check, Clock, LockKeyhole, RefreshCw, X } from "lucide-react";
 import {
-  maintenanceBackupApi, type BackupHistory, type BackupJob, type BackupOperation, type BackupPlan,
-  type BackupSubmission, type BackupTarget, type BackupUpdate,
+  maintenanceBackupApi, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
+  type BackupOperation, type BackupPlan, type BackupSubmission, type BackupTarget, type BackupUpdate,
 } from "../../api/maintenanceBackup";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession, type MaintenanceWindowSession } from "../../api/maintenanceRelations";
 import { AccessDialog } from "../../components/AccessDialog";
 import "./maintenance-backup.css";
 
-type Props = { nodeId: string; csrfToken: string; canSchedule: boolean; canReadHistory: boolean };
+type Props = { nodeId: string; csrfToken: string; canSchedule: boolean; canReadHistory: boolean; canDelete?: boolean };
 type TargetLists = Partial<Record<BackupOperation, BackupTarget[]>>;
 type Work = { input: BackupSubmission; taskId?: string; job?: BackupJob };
 type ScopedResult<T> = { settingsRevision: number; value: T };
 type BackupSession = { access: MaintenanceWindowSession; byNode: Map<string, Map<string, Work>> };
-type Intent = { operation: "plan-read" | "history" } | { operation: "plan-update"; update: BackupUpdate };
+type DeletableAttempt = BackupArtifactAttempt & { artifactState: "AVAILABLE" | "DELETE_PENDING"; artifactToken: string };
 let backupSession: BackupSession | undefined;
 
 const codeOf = (error: unknown) => (error as { code?: string })?.code;
-const operationLabel = { "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史" };
+const operationLabel = { "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史", "artifact-delete": "删除备份文件" };
+const successLabel = { "plan-read": "计划已读取", "plan-update": "计划已保存", history: "历史已读取", "artifact-delete": "备份文件已删除" };
 const live = (job: BackupJob | undefined) => !job || job.status === "QUEUED" || job.status === "DISPATCHED";
 
 function sessionFor(csrfToken: string): BackupSession {
@@ -56,10 +57,12 @@ async function requestWithTimeout<T>(signal: AbortSignal, run: (requestSignal: A
 }
 
 export function MaintenanceBackupPage(props: Props) {
-  return <BackupTargets key={JSON.stringify([props.nodeId, props.csrfToken, props.canSchedule, props.canReadHistory])} {...props} />;
+  const canDelete = !!props.canDelete && props.canReadHistory;
+  return <BackupTargets key={JSON.stringify([props.nodeId, props.csrfToken, props.canSchedule, props.canReadHistory, canDelete])}
+    {...props} canDelete={canDelete} />;
 }
 
-function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory }: Props) {
+function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDelete = false }: Props) {
   const [session] = useState(() => sessionFor(csrfToken));
   const { access } = session;
   const [workByTarget] = useState(() => {
@@ -72,13 +75,15 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory }: Props
   const [targetIssue, setTargetIssue] = useState("");
   const [blocked, setBlocked] = useState("");
   const [refresh, setRefresh] = useState(0);
-  const allowed = (operation: BackupOperation) => operation === "history" ? canReadHistory : canSchedule;
+  const allowed = (operation: BackupOperation) => operation === "history" ? canReadHistory
+    : operation === "artifact-delete" ? canDelete : canSchedule;
 
   useEffect(() => {
     const controller = new AbortController();
     const operations: BackupOperation[] = [];
     if (canSchedule) operations.push("plan-read", "plan-update");
     if (canReadHistory) operations.push("history");
+    if (canDelete) operations.push("artifact-delete");
     void Promise.allSettled(operations.map(operation => requestWithTimeout(controller.signal, signal =>
       maintenanceBackupApi.targets(nodeId, operation, signal)))).then(results => {
       if (controller.signal.aborted) return;
@@ -98,7 +103,7 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory }: Props
       if (failures.length) setTargetIssue(`读取数据库目标失败（${failures.join("、")}）`);
     });
     return () => controller.abort();
-  }, [nodeId, access, canSchedule, canReadHistory, refresh]);
+  }, [nodeId, access, canSchedule, canReadHistory, canDelete, refresh]);
 
   const savedTargetIds = Array.from(workByTarget).filter(([, work]) => allowed(work.input.operation)).map(([id]) => id);
   const options = Array.from(new Set([
@@ -131,19 +136,21 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory }: Props
     {targets && <BackupTargetWorkspace key={JSON.stringify([targetId, refresh])}
       nodeId={nodeId} targetId={targetId} access={access} workByTarget={workByTarget}
       readTarget={targetFor("plan-read")} updateTarget={targetFor("plan-update")} historyTarget={targetFor("history")}
+      canDelete={canDelete} deleteTarget={targetFor("artifact-delete")}
       allowSaved={!savedWork || allowed(savedWork.input.operation)} refreshTargets={refreshTargets} />}
   </div>;
 }
 
-function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTarget, updateTarget, historyTarget,
+function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTarget, updateTarget, historyTarget, canDelete, deleteTarget,
   allowSaved, refreshTargets }: {
   nodeId: string; targetId: string; access: MaintenanceWindowSession; workByTarget: Map<string, Work>;
-  readTarget?: BackupTarget; updateTarget?: BackupTarget; historyTarget?: BackupTarget;
+  readTarget?: BackupTarget; updateTarget?: BackupTarget; historyTarget?: BackupTarget; canDelete: boolean; deleteTarget?: BackupTarget;
   allowSaved: boolean; refreshTargets: () => void;
 }) {
   const [work, setWork] = useState<Work | null>(() => allowSaved ? workByTarget.get(targetId) ?? null : null);
   const [planResult, setPlanResult] = useState<ScopedResult<BackupPlan> | null>(null);
   const [historyResult, setHistoryResult] = useState<ScopedResult<BackupHistory> | null>(null);
+  const [deleteCandidate, setDeleteCandidate] = useState<DeletableAttempt | null>(null);
   const [challenge, setChallenge] = useState<BackupSubmission | null>(null);
   const [pending, setPending] = useState<"unlock" | "submit" | "lock" | null>(null);
   const [actionIssue, setActionIssue] = useState("");
@@ -154,16 +161,19 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
   const [lockUnconfirmed, setLockUnconfirmed] = useState(false);
   const action = useRef<AbortController | null>(null);
   const passwordInput = useRef<HTMLInputElement>(null);
+  const deleteTrigger = useRef<HTMLButtonElement | null>(null);
   const challengeId = useId();
   const passwordId = useId();
   const taskStatusId = useId();
   const plan = planResult?.settingsRevision === readTarget?.settingsRevision ? planResult?.value : undefined;
   const history = historyResult?.settingsRevision === historyTarget?.settingsRevision ? historyResult?.value : undefined;
   const scopeCompatible = !!readTarget && !!updateTarget && readTarget.settingsRevision === updateTarget.settingsRevision;
+  const deleteScopeCompatible = !!history && !!deleteTarget && historyResult?.settingsRevision === deleteTarget.settingsRevision;
   const draft = work && !work.taskId ? work.input : null;
   const checking = !!work?.taskId && !pollIssue && (live(work.job) || recheck > 0);
   const unknown = work?.job?.status === "UNKNOWN";
   const busy = !allowSaved || targetStale || !!pending || !!challenge || !!draft || (!!work?.taskId && live(work.job)) || unknown || checking;
+  const controlsDisabled = busy || !!deleteCandidate;
   const pollInput = checking && !blocked ? work?.input : undefined;
   const taskId = pollInput ? work?.taskId : undefined;
 
@@ -189,7 +199,22 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
           setPlanResult({ settingsRevision: input.settingsRevision, value: saved });
         } else if (job.data && "attempts" in job.data) {
           setHistoryResult({ settingsRevision: input.settingsRevision, value: job.data });
-        } else if ((job.reason === "SCOPE_MISMATCH" || job.reason === "REVISION_CONFLICT") && input.operation !== "history") {
+        } else if (input.operation === "artifact-delete" && job.data && "removed" in job.data) {
+          const { attemptId, artifactToken } = input.artifact;
+          if (job.data.attemptId !== attemptId) {
+            setPollIssue("删除回执与执行编号不一致");
+            setRecheck(0);
+            return;
+          }
+          setHistoryResult(current => current?.settingsRevision !== input.settingsRevision ? current : {
+            ...current, value: { ...current.value, attempts: current.value.attempts.map(attempt =>
+              attempt.attemptId === attemptId && attempt.state === "ARTIFACT_UNVERIFIED" && attempt.artifactToken === artifactToken
+                ? { ...attempt, artifactState: "REMOVED", artifactToken: undefined } : attempt) },
+          });
+        } else if (input.operation === "artifact-delete" && job.reason === "ARTIFACT_UNAVAILABLE") {
+          setHistoryResult(null);
+        } else if ((job.reason === "SCOPE_MISMATCH" || job.reason === "REVISION_CONFLICT")
+            && (input.operation === "plan-read" || input.operation === "plan-update")) {
           setPlanResult(null);
         }
         if (job.reason === "SCOPE_MISMATCH") setTargetStale(true);
@@ -262,7 +287,10 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
           || code === "IDEMPOTENCY_CONFLICT" || code === "INVALID_MAINTENANCE_REQUEST") {
         workByTarget.delete(targetId);
         setWork(null);
-        if (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE" || code === "IDEMPOTENCY_CONFLICT") setPlanResult(null);
+        if (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE" || code === "IDEMPOTENCY_CONFLICT") {
+          if (input.operation === "artifact-delete") setHistoryResult(null);
+          else setPlanResult(null);
+        }
         if (code === "TARGET_UNAVAILABLE") setTargetStale(true);
         setActionIssue(code === "ACCESS_DENIED" ? "当前操作未获授权"
           : code === "TARGET_UNAVAILABLE" ? "数据库目标已变更，请刷新数据库目标"
@@ -274,18 +302,34 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
     }
   }
 
-  function start(intent?: Intent) {
+  function start(intent?: BackupIntent) {
     if (action.current || blocked || challenge) return;
     let input = draft;
-    if (intent && !busy) {
-      const target = intent.operation === "history" ? historyTarget : intent.operation === "plan-read" ? readTarget : updateTarget;
+    if (intent) {
+      if (busy || (deleteCandidate && intent.operation !== "artifact-delete")) return;
+      const target = intent.operation === "history" ? historyTarget : intent.operation === "plan-read" ? readTarget
+        : intent.operation === "artifact-delete" ? deleteTarget : updateTarget;
       if (!target || (intent.operation === "plan-update" && (!scopeCompatible || plan?.revision !== intent.update.expectedRevision))) return;
+      if (intent.operation === "artifact-delete" && (!deleteScopeCompatible || !deleteCandidate
+          || intent.artifact.attemptId !== deleteCandidate.attemptId || intent.artifact.artifactToken !== deleteCandidate.artifactToken)) return;
       input = { ...target, requestKey: maintenanceRequestId(), windowId: access.windowId, ...intent };
     }
     if (!input) return;
     setActionIssue("");
     if (access.proof) void submit(input);
     else setChallenge(input);
+  }
+
+  function confirmDelete() {
+    if (!deleteCandidate) return;
+    const { attemptId, artifactToken } = deleteCandidate;
+    start({ operation: "artifact-delete", artifact: { attemptId, artifactToken } });
+    setDeleteCandidate(null);
+  }
+
+  function cancelDelete() {
+    setDeleteCandidate(null);
+    deleteTrigger.current?.focus();
   }
 
   async function lock() {
@@ -326,14 +370,17 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
 
   if (blocked) return <p className="center-error" role="alert">{blocked}</p>;
   const rejectedZone = work?.job?.reason === "INVALID_ZONE" && work.input.operation === "plan-update" ? work.input.update.zone : undefined;
-  const staleResult = work?.job?.status === "SUCCEEDED" && (work.input.operation === "history" ? !history : !plan);
+  const staleResult = work?.job?.status === "SUCCEEDED" && work.input.operation !== "artifact-delete"
+    && (work.input.operation === "history" ? !history : !plan);
   const taskMessage = !allowSaved ? "当前数据库目标有未确认的任务"
     : work?.job?.reason === "REVISION_CONFLICT" ? "计划版本已变更，请重新读取备份计划"
     : work?.job?.reason === "SCOPE_MISMATCH" ? "数据库范围不一致，任务未执行"
     : rejectedZone ? "备份执行器无法使用所选时区，请更换时区后重试"
     : staleResult ? work.input.operation === "history" ? "数据库目标已变更，请重新读取备份历史" : "数据库目标已变更，请重新读取备份计划"
-    : work?.job?.status === "SUCCEEDED" ? { "plan-update": "计划已保存", "plan-read": "计划已读取", history: "历史已读取" }[work.input.operation]
-    : unknown ? work.input.operation === "plan-update" ? "保存结果未确认" : "读取结果未确认"
+    : work?.job?.status === "SUCCEEDED" ? successLabel[work.input.operation]
+    : unknown ? work.input.operation === "artifact-delete" ? "删除结果未确认" : work.input.operation === "plan-update" ? "保存结果未确认" : "读取结果未确认"
+    : work?.job?.reason === "ARTIFACT_UNAVAILABLE" ? "备份文件已变更或不可用，请重新读取备份历史"
+    : work?.job?.reason === "ARTIFACT_BUSY" ? "备份文件正在使用，请稍后重试"
     : work?.job?.status === "FAILED_SAFE" ? "任务执行失败"
     : work?.job?.status === "EXPIRED_BEFORE_DISPATCH" ? "派发前已过期"
     : work?.job?.status === "QUEUED" ? "等待派发"
@@ -345,12 +392,15 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
   return <>
     <div className="maintenance-backup-task">
       {taskMessage && <span id={taskStatusId} className="maintenance-backup-state" role="status"><TaskIcon size={16} aria-hidden="true" />{taskMessage}</span>}
+      {unknown && work?.taskId && <span className="maintenance-backup-task-reference">
+        核对任务 <code>{work.taskId}</code>
+      </span>}
       {draft && !challenge && <button className="center-button" type="button" disabled={!!pending} onClick={() => start()}>确认提交结果</button>}
       {(pollIssue || unknown) && <button type="button" className="center-button" disabled={checking || !!pending}
         onClick={() => { setPollIssue(""); setRecheck(value => value + 1); }}>重新查询任务</button>}
       {targetStale && <button type="button" className="center-button" onClick={refreshTargets}>重新读取目标</button>}
       {(access.proof || pending === "lock" || lockUnconfirmed) && <button type="button" className="center-button maintenance-backup-lock"
-        disabled={!!pending || !!challenge} onClick={() => void lock()}>
+        disabled={!!pending || !!challenge || !!deleteCandidate} onClick={() => void lock()}>
         <LockKeyhole size={15} aria-hidden="true" />{pending === "lock" ? "正在锁定" : lockUnconfirmed ? "重试锁定" : "锁定当前窗口"}
       </button>}
     </div>
@@ -358,17 +408,26 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
     {pollIssue && <p className="center-error" role="alert">{pollIssue}</p>}
     {readTarget && <section className="maintenance-backup-section" aria-label="备份计划">
       <div className="maintenance-backup-heading"><h2>备份计划</h2>
-        <button type="button" className="center-button" disabled={busy} onClick={() => start({ operation: "plan-read" })}>读取备份计划</button>
+        <button type="button" className="center-button" disabled={controlsDisabled} onClick={() => start({ operation: "plan-read" })}>读取备份计划</button>
       </div>
-      {plan && <PlanForm key={plan.revision} plan={plan} editable={scopeCompatible && plan.revision < Number.MAX_SAFE_INTEGER} busy={busy}
+      {plan && <PlanForm key={plan.revision} plan={plan} editable={scopeCompatible && plan.revision < Number.MAX_SAFE_INTEGER} busy={controlsDisabled}
         rejectedZone={rejectedZone} taskStatusId={taskStatusId} save={update => start({ operation: "plan-update", update })} />}
     </section>}
     {historyTarget && <section className="maintenance-backup-section" aria-label="执行历史">
       <div className="maintenance-backup-heading"><h2>执行历史</h2>
-        <button type="button" className="center-button" disabled={busy} onClick={() => start({ operation: "history" })}>读取备份历史</button>
+        <button type="button" className="center-button" disabled={controlsDisabled} onClick={() => start({ operation: "history" })}>读取备份历史</button>
       </div>
-      {history && <HistoryTable history={history} />}
+      {history && canDelete && !deleteScopeCompatible && history.attempts.some(attempt => attempt.artifactToken) &&
+        <p className="maintenance-backup-meta">当前目标无法删除文件。请刷新数据库目标后重新读取历史。</p>}
+      {history && <HistoryTable history={history} showDelete={canDelete} deleteBlocked={busy || !deleteScopeCompatible}
+        onDelete={(attempt, trigger) => {
+          if (deleteCandidate) return;
+          deleteTrigger.current = trigger;
+          setDeleteCandidate(attempt);
+        }} />}
     </section>}
+    {deleteCandidate && <DeleteArtifactDialog targetId={targetId} attempt={deleteCandidate}
+      onCancel={cancelDelete} onConfirm={confirmDelete} />}
     <AccessDialog open={!!challenge} labelledBy={challengeId} initialFocus={passwordInput} onClose={cancelChallenge}>
       <div className="unlock-dialog__header">
         <span className="unlock-dialog__icon"><LockKeyhole size={20} aria-hidden="true" /></span>
@@ -384,8 +443,9 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
         {actionIssue && <p className="unlock-dialog__error" id={passwordId + "-error"} role="alert">{actionIssue}</p>}
         <div className="center-form-actions">
           <button type="button" className="center-button" disabled={!!pending} onClick={cancelChallenge}>取消</button>
-          <button type="submit" className="center-button center-button--primary" disabled={!!pending}>
-            {pending === "unlock" ? "解锁中" : draft ? "解锁并确认" : challenge?.operation === "plan-update" ? "解锁并保存" : "解锁并读取"}
+          <button type="submit" className={`center-button ${challenge?.operation === "artifact-delete" ? "center-button--danger" : "center-button--primary"}`} disabled={!!pending}>
+            {pending === "unlock" ? "解锁中" : draft ? "解锁并确认" : challenge?.operation === "artifact-delete" ? "解锁并删除"
+              : challenge?.operation === "plan-update" ? "解锁并保存" : "解锁并读取"}
           </button>
         </div>
       </form>
@@ -448,21 +508,57 @@ function formatSize(bytes: number) {
   return `${(bytes / 1024 ** index).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} ${units[index]}`;
 }
 
-function HistoryTable({ history }: { history: BackupHistory }) {
+function DeleteArtifactDialog({ targetId, attempt, onCancel, onConfirm }: {
+  targetId: string; attempt: DeletableAttempt; onCancel: () => void; onConfirm: () => void;
+}) {
+  const titleId = useId();
+  const cancel = useRef<HTMLButtonElement>(null);
+  return <AccessDialog open labelledBy={titleId} initialFocus={cancel} onClose={onCancel} className="center-revoke-dialog maintenance-backup-delete-dialog">
+    <h2 id={titleId}>删除备份文件</h2>
+    <dl>
+      <dt>数据库目标</dt><dd>{targetId}</dd>
+      <dt>执行编号</dt><dd>{attempt.attemptId}</dd>
+      <dt>结束时间（UTC）</dt><dd><time dateTime={attempt.finishedAt}>{timestamp.format(new Date(attempt.finishedAt))}</time></dd>
+      <dt>文件大小</dt><dd>{formatSize(attempt.sizeBytes)}</dd>
+    </dl>
+    <p>删除后无法恢复，执行记录会保留。</p>
+    <div className="center-form-actions">
+      <button ref={cancel} type="button" className="center-button" onClick={onCancel}>取消</button>
+      <button type="button" className="center-button center-button--danger" onClick={onConfirm}>确认删除</button>
+    </div>
+  </AccessDialog>;
+}
+
+function HistoryTable({ history, showDelete, deleteBlocked, onDelete }: {
+  history: BackupHistory; showDelete: boolean; deleteBlocked: boolean;
+  onDelete: (attempt: DeletableAttempt, trigger: HTMLButtonElement) => void;
+}) {
   if (!history.attempts.length) return <p className="center-empty" role="status">暂无备份执行记录</p>;
-  return <div className="center-table-wrap maintenance-backup-history" tabIndex={0} role="region" aria-label="备份执行记录">
+  return <div className={`center-table-wrap maintenance-backup-history${showDelete ? " maintenance-backup-history--with-actions" : ""}`}
+    tabIndex={0} role="region" aria-label="备份执行记录">
     <table aria-label="最近备份执行记录">
       <thead><tr><th scope="col">状态</th><th scope="col">原因</th><th scope="col">开始时间（UTC）</th>
-        <th scope="col">结束时间（UTC）</th><th scope="col">文件大小</th><th scope="col">执行编号</th></tr></thead>
+        <th scope="col">结束时间（UTC）</th><th scope="col">文件大小</th><th scope="col">执行编号</th>
+        {showDelete && <th className="maintenance-backup-history-action" scope="col">操作</th>}</tr></thead>
       <tbody>{history.attempts.map(attempt => <tr key={attempt.attemptId}>
-        <td><span className={`maintenance-backup-state${attempt.state === "FAILED" ? " maintenance-backup-state--failed" : ""}`}><AlertCircle size={15} aria-hidden="true" />
-          {attempt.state === "ARTIFACT_UNVERIFIED" ? "文件待验证" : "备份失败"}
+        <td><span className={`maintenance-backup-state${attempt.state === "FAILED" ? " maintenance-backup-state--failed" : ""}`}>
+          {attempt.artifactState === "REMOVED" ? <Check size={15} aria-hidden="true" /> : <AlertCircle size={15} aria-hidden="true" />}
+          {attempt.state === "FAILED" ? "备份失败" : attempt.artifactState === "REMOVED" ? "文件已移除"
+            : attempt.artifactState === "DELETE_PENDING" ? "移除待完成" : "文件待验证"}
         </span></td>
         <td>{attemptReasons[attempt.reason]}</td>
         <td><time dateTime={attempt.startedAt}>{timestamp.format(new Date(attempt.startedAt))}</time></td>
         <td><time dateTime={attempt.finishedAt}>{timestamp.format(new Date(attempt.finishedAt))}</time></td>
         <td>{attempt.sizeBytes === undefined ? "—" : formatSize(attempt.sizeBytes)}</td>
-        <td><span title={attempt.attemptId}>{attempt.attemptId}</span></td>
+        <td><span className="maintenance-backup-attempt-id" title={attempt.attemptId}>{attempt.attemptId}</span></td>
+        {showDelete && <td>{attempt.artifactState ? <button type="button" className="center-button center-button--danger"
+          aria-label={`${attempt.artifactState === "DELETE_PENDING" ? "继续删除备份文件" : "删除备份文件"} ${attempt.attemptId}`}
+          disabled={deleteBlocked || attempt.artifactState === "REMOVED"}
+          onClick={event => {
+            if (attempt.artifactState === "AVAILABLE" || attempt.artifactState === "DELETE_PENDING") onDelete(attempt, event.currentTarget);
+          }}>
+          {attempt.artifactState === "DELETE_PENDING" ? "继续删除" : "删除"}
+        </button> : "—"}</td>}
       </tr>)}</tbody>
     </table>
   </div>;

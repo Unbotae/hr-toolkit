@@ -26,7 +26,6 @@ import java.util.regex.Pattern;
 final class BackupCatalogue {
     private static final int RESULT_LIMIT = 30;
     private static final int SCAN_LIMIT = 4096;
-    private static final String ARTIFACT = "backup.dmp";
     private static final Pattern ATTEMPT_ID = Pattern.compile(
             "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
     private static final Set<String> FAILURE_REASONS = new HashSet<>(Arrays.asList(
@@ -37,8 +36,7 @@ final class BackupCatalogue {
 
     static ArrayNode list(IndependentBackupPlan plan) throws IOException {
         ArrayNode result = IndependentBackupPlan.JSON.createArrayNode();
-        UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
-        BackupFiles.requireEffectiveOwner(plan.backupRoot);
+        UserPrincipal owner = requireOwner(plan);
         Path tasks = plan.backupRoot.resolve("tasks");
         Path task = tasks.resolve(plan.taskId);
         if (!directoryIfPresent(tasks, owner) || !directoryIfPresent(task, owner)) return result;
@@ -52,7 +50,7 @@ final class BackupCatalogue {
                 for (Path attempt : attempts) {
                     if (++scanned > SCAN_LIMIT) throw new IOException("Backup catalogue scan limit exceeded");
                     String attemptId = attempt.getFileName().toString();
-                    if (!ATTEMPT_ID.matcher(attemptId).matches()) continue;
+                    if (!isAttemptId(attemptId)) continue;
                     Entry entry = readAttempt(plan, owner, bucket, attempt, attemptId);
                     if (entry != null) {
                         // A terminal publication has a unique attempt ID across both buckets.
@@ -70,6 +68,43 @@ final class BackupCatalogue {
         return result;
     }
 
+    static boolean isAttemptId(String attemptId) {
+        return ATTEMPT_ID.matcher(attemptId).matches();
+    }
+
+    static UserPrincipal requireOwner(IndependentBackupPlan plan) throws IOException {
+        UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
+        BackupFiles.requireEffectiveOwner(plan.backupRoot);
+        return owner;
+    }
+
+    static Path requireUnverifiedAttempt(IndependentBackupPlan plan, UserPrincipal owner, String attemptId)
+            throws IOException {
+        if (!isAttemptId(attemptId)) throw new IOException("Invalid backup attempt");
+        Path tasks = plan.backupRoot.resolve("tasks");
+        Path task = tasks.resolve(plan.taskId);
+        Path unverified = task.resolve(Bucket.UNVERIFIED.directory);
+        Path failed = task.resolve(Bucket.FAILED.directory);
+        Path attempt = unverified.resolve(attemptId);
+        for (Path directory : Arrays.asList(tasks, task, unverified, attempt)) {
+            BackupFiles.requireDirectory(directory, owner);
+        }
+        if (directoryIfPresent(failed, owner) && !Files.notExists(failed.resolve(attemptId), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Ambiguous backup attempt");
+        }
+        return attempt;
+    }
+
+    static Entry requireUnverifiedStatus(IndependentBackupPlan plan, UserPrincipal owner, Path attempt) throws IOException {
+        try {
+            Entry entry = readStatus(plan, owner, Bucket.UNVERIFIED, attempt, attempt.getFileName().toString());
+            if (entry != null) return entry;
+        } catch (IllegalArgumentException | DateTimeParseException invalid) {
+            throw new IOException("Invalid backup publication", invalid);
+        }
+        throw new IOException("Invalid backup publication");
+    }
+
     private static boolean directoryIfPresent(Path directory, UserPrincipal owner) throws IOException {
         try {
             BackupFiles.requireDirectory(directory, owner);
@@ -84,39 +119,57 @@ final class BackupCatalogue {
                                      Path attempt, String attemptId) {
         try {
             BackupFiles.requireDirectory(attempt, owner);
-            JsonNode status = IndependentBackupPlan.JSON.readTree(
-                    BackupFiles.readPrivateFile(attempt.resolve("status.json"), owner));
-            if (status == null || !status.isObject() || !integerEquals(status, "version", 1)
-                    || !integerEquals(status, "port", plan.port)
-                    || !plan.taskId.equals(IndependentBackupPlan.text(status, "taskId"))
-                    || !plan.schema.equals(IndependentBackupPlan.text(status, "schema"))
-                    || !attemptId.equals(IndependentBackupPlan.text(status, "attemptId"))
-                    || !bucket.state.name().equals(IndependentBackupPlan.text(status, "state"))) return null;
-
-            String reason = IndependentBackupPlan.text(status, "reason");
-            Instant started = Instant.parse(IndependentBackupPlan.text(status, "startedAt"));
-            Instant finished = Instant.parse(IndependentBackupPlan.text(status, "finishedAt"));
-            if (finished.isBefore(started)) return null;
-            ObjectNode summary = IndependentBackupPlan.JSON.createObjectNode().put("attemptId", attemptId)
-                    .put("state", bucket.state.name()).put("startedAt", started.toString())
-                    .put("finishedAt", finished.toString()).put("reason", reason);
-            if (bucket == Bucket.UNVERIFIED) {
-                if (!"DEXP_EXIT_ZERO".equals(reason)
-                        || !ARTIFACT.equals(IndependentBackupPlan.text(status, "artifact"))) return null;
-                JsonNode size = status.path("sizeBytes");
-                if (!size.isIntegralNumber() || !size.canConvertToLong() || size.longValue() <= 0) return null;
-                Path artifact = attempt.resolve(ARTIFACT);
-                BackupFiles.requirePrivateFile(artifact, owner);
-                if (BackupFiles.attributes(artifact).size() != size.longValue()) return null;
-                summary.put("sizeBytes", size.longValue());
-            } else if (!FAILURE_REASONS.contains(reason) || status.has("artifact") || status.has("sizeBytes")) {
-                return null;
+            Entry entry = readStatus(plan, owner, bucket, attempt, attemptId);
+            if (entry != null && bucket == Bucket.UNVERIFIED) {
+                if (entry.artifactIdentity == null) {
+                    // Older publications remain visible without granting a reference to an unbound file.
+                    BackupFiles.FileIdentity legacy = BackupFiles.privateFileIdentity(attempt.resolve(BackupArtifact.FILENAME), owner);
+                    if (legacy.size != entry.summary.path("sizeBytes").longValue()) return null;
+                } else {
+                    BackupArtifact.inspect(plan, owner, attempt, entry).addTo(entry.summary);
+                }
             }
-            return new Entry(finished, summary);
+            return entry;
         } catch (IOException | IllegalArgumentException | DateTimeParseException invalid) {
             // A missing, invalid or unsafe attempt is excluded from the public catalogue.
             return null;
         }
+    }
+
+    private static Entry readStatus(IndependentBackupPlan plan, UserPrincipal owner, Bucket bucket,
+                                    Path attempt, String attemptId) throws IOException {
+        Path file = attempt.resolve("status.json");
+        BackupFiles.FileIdentity identity = BackupFiles.privateFileIdentity(file, owner);
+        JsonNode status = IndependentBackupPlan.JSON.readTree(BackupFiles.readPrivateFile(file, owner));
+        if (!identity.version.equals(BackupFiles.privateFileIdentity(file, owner).version)
+                || status == null || !status.isObject() || !integerEquals(status, "version", 1)
+                || !integerEquals(status, "port", plan.port)
+                || !plan.taskId.equals(IndependentBackupPlan.text(status, "taskId"))
+                || !plan.schema.equals(IndependentBackupPlan.text(status, "schema"))
+                || !attemptId.equals(IndependentBackupPlan.text(status, "attemptId"))
+                || !bucket.state.name().equals(IndependentBackupPlan.text(status, "state"))) return null;
+
+        String reason = IndependentBackupPlan.text(status, "reason");
+        Instant started = Instant.parse(IndependentBackupPlan.text(status, "startedAt"));
+        Instant finished = Instant.parse(IndependentBackupPlan.text(status, "finishedAt"));
+        if (finished.isBefore(started)) return null;
+        ObjectNode summary = IndependentBackupPlan.JSON.createObjectNode().put("attemptId", attemptId)
+                .put("state", bucket.state.name()).put("startedAt", started.toString())
+                .put("finishedAt", finished.toString()).put("reason", reason);
+        BackupFiles.PublishedIdentity artifactIdentity = null;
+        if (bucket == Bucket.UNVERIFIED) {
+            if (!"DEXP_EXIT_ZERO".equals(reason) || !integerEquals(status, "nativeExitCode", 0)
+                    || !BackupArtifact.FILENAME.equals(IndependentBackupPlan.text(status, "artifact"))) return null;
+            JsonNode size = status.path("sizeBytes");
+            if (!size.isIntegralNumber() || !size.canConvertToLong() || size.longValue() <= 0) return null;
+            summary.put("sizeBytes", size.longValue());
+            if (status.has("artifactIdentity")) {
+                artifactIdentity = BackupFiles.PublishedIdentity.parse(status.get("artifactIdentity"), size.longValue());
+            }
+        } else if (!FAILURE_REASONS.contains(reason) || status.has("artifact") || status.has("sizeBytes")) {
+            return null;
+        }
+        return new Entry(finished, summary, identity.version, artifactIdentity);
     }
 
     private static boolean integerEquals(JsonNode status, String field, int expected) {
@@ -137,13 +190,17 @@ final class BackupCatalogue {
         }
     }
 
-    private static final class Entry {
+    static final class Entry {
         final Instant finished;
         final ObjectNode summary;
+        final String statusVersion;
+        final BackupFiles.PublishedIdentity artifactIdentity;
 
-        Entry(Instant finished, ObjectNode summary) {
+        Entry(Instant finished, ObjectNode summary, String statusVersion, BackupFiles.PublishedIdentity artifactIdentity) {
             this.finished = finished;
             this.summary = summary;
+            this.statusVersion = statusVersion;
+            this.artifactIdentity = artifactIdentity;
         }
     }
 }

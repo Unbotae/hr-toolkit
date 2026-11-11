@@ -159,17 +159,17 @@ final class IndependentBackupRunner {
         status.put("nativeExitCode", exitCode);
         protectLogs(attempt, owner);
         Path artifact = attempt.resolve(ARTIFACT);
-        long bytes = Files.isRegularFile(artifact, LinkOption.NOFOLLOW_LINKS)
-                ? BackupFiles.protectAndSyncFile(artifact, owner) : 0;
+        BackupFiles.FileIdentity identity = Files.isRegularFile(artifact, LinkOption.NOFOLLOW_LINKS)
+                ? BackupFiles.protectAndIdentifyArtifact(artifact, owner) : null;
         if (nativeExit != NativeExit.EXITED) {
             return publish(status, pending, attempt, failed, Outcome.FAILED, nativeExit.name());
         }
-        if (exitCode != 0 || bytes == 0) {
+        if (exitCode != 0 || identity == null || identity.size == 0) {
             return publish(status, pending, attempt, failed, Outcome.FAILED,
                     exitCode != 0 ? "DEXP_EXIT_NONZERO" : "ARTIFACT_MISSING_OR_EMPTY");
         }
         status.put("artifact", ARTIFACT);
-        status.put("sizeBytes", bytes);
+        status.put("sizeBytes", identity.size).set("artifactIdentity", identity.published.json());
         return publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED, "DEXP_EXIT_ZERO");
     }
 

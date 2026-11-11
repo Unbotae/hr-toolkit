@@ -17,6 +17,7 @@ import java.util.regex.Pattern;
 public final class BackupTaskPayload {
     private static final long MAX_BROWSER_INTEGER = 9007199254740991L;
     private static final int HISTORY_LIMIT = 30;
+    private static final Pattern ARTIFACT_TOKEN = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern REGION_ZONE = Pattern.compile(
             "(?!(?:UTC|GMT|UT)[+-])[A-Za-z][A-Za-z0-9_~.+-]*(?:/[A-Za-z0-9_~+-][A-Za-z0-9_~.+-]*)*");
     private static final Pattern OFFSET_ZONE = Pattern.compile(
@@ -30,6 +31,11 @@ public final class BackupTaskPayload {
 
     public static ObjectNode update(JsonNode value) {
         return schedule(value, "expectedRevision", MAX_BROWSER_INTEGER - 1);
+    }
+
+    public static ObjectNode artifact(JsonNode value) {
+        exact(value, "attemptId", "artifactToken");
+        return JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value));
     }
 
     public static ObjectNode success(Operation operation, JsonNode value) {
@@ -55,6 +61,10 @@ public final class BackupTaskPayload {
                     history.add(row);
                 }
                 return normalized.put("limit", HISTORY_LIMIT);
+            case BACKUP_ARTIFACT_DELETE:
+                exact(value, "attemptId", "removed");
+                if (!value.path("removed").isBoolean() || !value.path("removed").booleanValue()) throw invalid();
+                return normalized.put("attemptId", attemptId(value)).put("removed", true);
             default:
                 throw invalid();
         }
@@ -81,8 +91,10 @@ public final class BackupTaskPayload {
     private static ObjectNode historyRow(JsonNode value) {
         String state = text(value, "state");
         boolean artifact = "ARTIFACT_UNVERIFIED".equals(state);
+        String artifactState = null;
         if (artifact) {
-            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes");
+            artifactState = value.has("artifactState") ? text(value, "artifactState") : null;
+            checkHistoryArtifact(value, artifactState);
         } else if ("FAILED".equals(state)) {
             exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt");
         } else {
@@ -90,14 +102,38 @@ public final class BackupTaskPayload {
         }
         String reason = text(value, "reason");
         if (artifact ? !"DEXP_EXIT_ZERO".equals(reason) : !FAILURE_REASONS.contains(reason)) throw invalid();
-        String attemptId = MaintenanceDispatch.canonicalUuid(text(value, "attemptId"), "backup attempt ID");
+        String attemptId = attemptId(value);
         Instant started = instant(text(value, "startedAt"));
         Instant finished = instant(text(value, "finishedAt"));
         if (finished.isBefore(started)) throw invalid();
         ObjectNode row = JSON.objectNode().put("attemptId", attemptId).put("state", state).put("reason", reason)
                 .put("startedAt", started.toString()).put("finishedAt", finished.toString());
         if (artifact) row.put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER));
+        if (artifactState != null) row.put("artifactState", artifactState);
+        if (value.has("artifactToken")) row.put("artifactToken", artifactToken(value));
         return row;
+    }
+
+    private static void checkHistoryArtifact(JsonNode value, String artifactState) {
+        if (artifactState == null) {
+            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes");
+        } else if ("REMOVED".equals(artifactState)) {
+            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes", "artifactState");
+        } else if ("AVAILABLE".equals(artifactState) || "DELETE_PENDING".equals(artifactState)) {
+            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes", "artifactState", "artifactToken");
+        } else {
+            throw invalid();
+        }
+    }
+
+    private static String attemptId(JsonNode value) {
+        return MaintenanceDispatch.canonicalUuid(text(value, "attemptId"), "backup attempt ID");
+    }
+
+    private static String artifactToken(JsonNode value) {
+        String token = text(value, "artifactToken");
+        if (!ARTIFACT_TOKEN.matcher(token).matches()) throw invalid();
+        return token;
     }
 
     private static Instant instant(String value) {

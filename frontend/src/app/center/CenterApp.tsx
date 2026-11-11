@@ -58,6 +58,7 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const relations = maintenance && !!MaintenanceRelationsPage && account?.features.includes("db.relations");
   const canScheduleBackup = !!MaintenanceBackupPage && !!account?.features.includes("db.backup.schedule");
   const canReadBackupHistory = !!MaintenanceBackupPage && !!account?.features.includes("db.backup.mode");
+  const canDeleteBackup = canReadBackupHistory && !!account?.features.includes("db.backup.delete");
   const backup = maintenance && (canScheduleBackup || canReadBackupHistory);
   const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }]
     : operatorNavigation(account.features, relations, backup);
@@ -101,7 +102,7 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
           <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
             hasFeatures features={account.features} maintenanceView={{ title: "数据库备份", render: nodeId => <Suspense fallback={<p role="status">正在加载数据库备份</p>}>
               <MaintenanceBackupPage nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""}
-                canSchedule={canScheduleBackup} canReadHistory={canReadBackupHistory} />
+                canSchedule={canScheduleBackup} canReadHistory={canReadBackupHistory} canDelete={canDeleteBackup} />
             </Suspense> }} />
         } />}
         {LinuxReferencePage && bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<Suspense fallback={null}><LinuxReferencePage /></Suspense>} />}
