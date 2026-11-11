@@ -33,16 +33,20 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 final class ScheduledBackupStore {
     private static final Object LOCAL_LOCK = new Object();
     private static final int MAX_PLAN_IDENTITY_JSON_BYTES = 6 * 1024;
+    private static final String MANAGEMENT_REQUEST_ID = "lastManagementRequestId";
     private static final List<String> FIELDS = Arrays.asList(
-            "version", "planIdentity", "revision", "enabled", "zone", "time", "lastClaimedDate", "lastClaimedAt");
+            "version", "planIdentity", "revision", "enabled", "zone", "time", "lastClaimedDate", "lastClaimedAt",
+            MANAGEMENT_REQUEST_ID);
     private static final DateTimeFormatter MINUTE = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
             .withResolverStyle(ResolverStyle.STRICT);
     private static final State DISABLED = new State(new Snapshot(0, false, ZoneId.of("UTC"), LocalTime.MIDNIGHT),
-            null, null);
+            null, null, null);
 
     private final Path directory;
     private final Path settings;
@@ -79,15 +83,40 @@ final class ScheduledBackupStore {
     }
 
     Snapshot replace(long expectedRevision, boolean enabled, ZoneId zone, LocalTime time) throws IOException {
+        return replace(null, expectedRevision, enabled, zone, time, () -> true);
+    }
+
+    Snapshot replaceForRequest(UUID requestId, long expectedRevision, boolean enabled, ZoneId zone, LocalTime time)
+            throws IOException {
+        return replaceForRequest(requestId, expectedRevision, enabled, zone, time, () -> true);
+    }
+
+    Snapshot replaceForRequest(UUID requestId, long expectedRevision, boolean enabled, ZoneId zone, LocalTime time,
+                               BooleanSupplier eligible) throws IOException {
+        return replace(Objects.requireNonNull(requestId, "requestId"), expectedRevision, enabled, zone, time,
+                Objects.requireNonNull(eligible, "eligible"));
+    }
+
+    private Snapshot replace(UUID requestId, long expectedRevision, boolean enabled, ZoneId zone, LocalTime time,
+                             BooleanSupplier eligible) throws IOException {
         if (expectedRevision < 0 || zone == null || time == null || time.getSecond() != 0 || time.getNano() != 0) {
             throw new IllegalArgumentException("Expected a revision, time zone and minute of day");
         }
         return withLock(state -> {
-            long actual = state.settings.revision;
+            if (!eligible.getAsBoolean()) throw new IOException("Backup schedule request expired");
+            Snapshot current = state.settings;
+            long actual = current.revision;
+            if (requestId != null && requestId.equals(state.lastManagementRequestId)) {
+                if (expectedRevision == actual - 1 && enabled == current.enabled
+                        && zone.equals(current.zone) && time.equals(current.time)) {
+                    return current;
+                }
+                throw new RevisionConflictException(expectedRevision, actual);
+            }
             if (expectedRevision != actual) throw new RevisionConflictException(expectedRevision, actual);
             if (actual == Long.MAX_VALUE) throw new IOException("Schedule revision exhausted");
             Snapshot replacement = new Snapshot(actual + 1, enabled, zone, time);
-            writeState(new State(replacement, state.lastClaimedDate, state.lastClaimedAt));
+            writeState(new State(replacement, state.lastClaimedDate, state.lastClaimedAt, requestId));
             return replacement;
         });
     }
@@ -101,7 +130,7 @@ final class ScheduledBackupStore {
             Instant now = clock.instant();
             LocalDate date = dueDate(state, now);
             if (date == null) return false;
-            writeState(new State(state.settings, date, now));
+            writeState(new State(state.settings, date, now, state.lastManagementRequestId));
             return true;
         });
     }
@@ -192,7 +221,15 @@ final class ScheduledBackupStore {
                     "lastClaimedDate"));
             Instant lastClaimedAt = instant.isNull() ? null : Instant.parse(IndependentBackupPlan.text(data,
                     "lastClaimedAt"));
-            return new State(snapshot, lastClaimedDate, lastClaimedAt);
+            UUID lastManagementRequestId = null;
+            if (data.has(MANAGEMENT_REQUEST_ID)) {
+                String requestId = IndependentBackupPlan.text(data, MANAGEMENT_REQUEST_ID);
+                lastManagementRequestId = UUID.fromString(requestId);
+                if (!lastManagementRequestId.toString().equals(requestId)) {
+                    throw new IllegalArgumentException("Invalid schedule management request ID");
+                }
+            }
+            return new State(snapshot, lastClaimedDate, lastClaimedAt, lastManagementRequestId);
         } catch (IllegalArgumentException | DateTimeException corrupt) {
             throw new IOException("Invalid backup schedule", corrupt);
         }
@@ -208,6 +245,9 @@ final class ScheduledBackupStore {
         data.put("time", MINUTE.format(state.settings.time));
         data.put("lastClaimedDate", Objects.toString(state.lastClaimedDate, null));
         data.put("lastClaimedAt", Objects.toString(state.lastClaimedAt, null));
+        if (state.lastManagementRequestId != null) {
+            data.put(MANAGEMENT_REQUEST_ID, state.lastManagementRequestId.toString());
+        }
         ByteBuffer content = ByteBuffer.wrap(IndependentBackupPlan.JSON.writeValueAsBytes(data));
         Path temporary = Files.createTempFile(directory, ".schedule-", ".tmp",
                 PosixFilePermissions.asFileAttribute(BackupFiles.PRIVATE_FILE));
@@ -253,11 +293,13 @@ final class ScheduledBackupStore {
         final Snapshot settings;
         final LocalDate lastClaimedDate;
         final Instant lastClaimedAt;
+        final UUID lastManagementRequestId;
 
-        State(Snapshot settings, LocalDate lastClaimedDate, Instant lastClaimedAt) {
+        State(Snapshot settings, LocalDate lastClaimedDate, Instant lastClaimedAt, UUID lastManagementRequestId) {
             this.settings = settings;
             this.lastClaimedDate = lastClaimedDate;
             this.lastClaimedAt = lastClaimedAt;
+            this.lastManagementRequestId = lastManagementRequestId;
         }
     }
 

@@ -24,6 +24,7 @@ final class IndependentBackupPlan {
     private static final Pattern TASK_ID = Pattern.compile("[a-z][a-z0-9-]{0,63}");
 
     final String taskId;
+    final Path source;
     final String schema;
     final int port;
     final Path executable;
@@ -35,6 +36,7 @@ final class IndependentBackupPlan {
 
     private IndependentBackupPlan(JsonNode data, Path source) {
         integer(data, "version", 1, 1);
+        this.source = source;
         this.taskId = text(data, "taskId");
         if (!TASK_ID.matcher(taskId).matches()) throw new IllegalArgumentException("Invalid task ID");
         this.schema = identifier(text(data, "schema"));
@@ -55,12 +57,23 @@ final class IndependentBackupPlan {
     }
 
     static JsonNode object(String json, List<String> fields) throws IOException {
-        JsonNode data = JSON.readTree(json);
+        return validateObject(JSON.readTree(json), fields);
+    }
+
+    static JsonNode validateObject(JsonNode data, List<String> fields) {
         if (data == null || !data.isObject()) throw new IllegalArgumentException("Expected JSON object");
         for (Iterator<String> names = data.fieldNames(); names.hasNext();) {
             if (!fields.contains(names.next())) throw new IllegalArgumentException("Unrecognized JSON field");
         }
         return data;
+    }
+
+    String bindingIdentity() {
+        return taskId + ":" + port + ":" + schema + ":" + backupRoot;
+    }
+
+    String mailboxIdentity() {
+        return "hr-toolkit-backup-mailbox-v1\0" + bindingIdentity() + "\0" + source;
     }
 
     static String text(JsonNode data, String field) {

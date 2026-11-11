@@ -17,7 +17,7 @@ try {
             throw "Invalid backup JAR entry: $name"
         }
         if ($name.EndsWith('/')) { continue }
-        if ($name -cmatch '^com/hrtoolkit/console/platform/(?:backup/[A-Za-z0-9_$]+|maintenance/LocalDatabaseLock(?:\$[A-Za-z0-9_$]+)?)\.class$') {
+        if ($name -cmatch '^com/hrtoolkit/console/platform/(?:backup/[A-Za-z0-9_$]+|(?:maintenance/LocalDatabaseLock|backupbridge/BackupMailbox)(?:\$[A-Za-z0-9_$]+)?)\.class$') {
             $appClasses++
         } elseif ($name -cnotmatch '^(?:com/fasterxml/jackson/(?:annotation|core|databind)/(?:[A-Za-z0-9_$]+/)*(?:[A-Za-z0-9_$]+|package-info)\.class|META-INF/(?:MANIFEST\.MF|(?:LICENSE|NOTICE)(?:\.txt)?|FastDoubleParser-(?:LICENSE|NOTICE)|thirdparty-LICENSE|maven/(?:com\.fasterxml\.jackson\.core/jackson-(?:annotations|core|databind)|com\.hrtoolkit/hr-toolkit-backup)/pom\.(?:xml|properties)|services/com\.fasterxml\.jackson\.core\.(?:JsonFactory|ObjectCodec)))$') {
             throw "Unexpected backup JAR entry: $name"

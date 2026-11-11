@@ -40,6 +40,22 @@ class BackupCommandTest {
         assertThatThrownBy(() -> BackupCommand.parse(input, input)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void managementMailboxIsLocalDeploymentConfigurationForTickCommands() {
+        String input = "--plan=" + plan;
+        String directory = "--management-dir=" + locks;
+        BackupCommand worker = BackupCommand.parse(input, "--management-tick", directory);
+        assertThat(worker.action).isEqualTo(BackupCommand.Action.MANAGEMENT);
+        assertThat(worker.management).isEqualTo(locks);
+        assertThatThrownBy(() -> BackupCommand.parse(input, "--schedule-tick", directory))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupCommand.parse(input, "--management-tick"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupCommand.parse(input, "--schedule-set", directory))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupCommand.parse(input, "--schedule-tick", directory, directory))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void scheduleInputIsVersionedStrictlyTypedAndLimitedToTimingFields() throws Exception {
         String settings = "{\"expectedRevision\":4,\"enabled\":true,\"zone\":\"Asia/Shanghai\",\"time\":\"02:30\"}";
         BackupCommand.Update update = BackupCommand.readUpdate(input(settings));

@@ -51,10 +51,12 @@
           </compilerArgs>
           <includes>
             <include>com/hrtoolkit/console/platform/backup/*.java</include>
+            <include>com/hrtoolkit/console/platform/backupbridge/BackupMailbox.java</include>
             <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>
           </includes>
           <testIncludes>
             <testInclude>com/hrtoolkit/console/platform/backup/*.java</testInclude>
+            <testInclude>com/hrtoolkit/console/platform/backupbridge/*.java</testInclude>
           </testIncludes>
         </configuration>
       </plugin>

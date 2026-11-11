@@ -28,6 +28,7 @@ class BackupExecutablePolicyTest {
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
         long owner = Integer.toUnsignedLong((Integer) Files.getAttribute(fixture, "unix:uid", LinkOption.NOFOLLOW_LINKS));
         assertThatThrownBy(() -> BackupExecutablePolicy.verify(fixture, owner, owner)).isInstanceOf(IOException.class);
+        Files.setPosixFilePermissions(temporary, PosixFilePermissions.fromString("rwxrwx---"));
         assertThatThrownBy(() -> BackupExecutablePolicy.verify(fixture, owner, owner == 65534 ? 65533 : 65534))
                 .isInstanceOf(IOException.class);
     }

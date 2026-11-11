@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.platform.backup;
 
+import com.hrtoolkit.console.platform.backupbridge.BackupMailbox;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -26,14 +27,17 @@ public final class IndependentBackupMain {
             long backupUid = BackupExecutablePolicy.ownerUid(source);
             if (backupUid == 0) throw new IOException("Backup requires a non-root identity");
             IndependentBackupPlan plan = IndependentBackupPlan.parse(BackupFiles.readPrivateFile(source, null), source);
+            Clock clock = Clock.systemUTC();
             ScheduledBackupStore schedule = new ScheduledBackupStore(
-                    source.resolveSibling(source.getFileName() + ".schedule"), Clock.systemUTC(),
-                    plan.taskId + ":" + plan.port + ":" + plan.schema + ":" + plan.backupRoot);
+                    source.resolveSibling(source.getFileName() + ".schedule"), clock, plan.bindingIdentity());
             switch (command.action) {
                 case SHOW: return showSchedule(schedule.read());
                 case SET:
                     BackupCommand.Update update = BackupCommand.readUpdate(System.in);
                     return showSchedule(schedule.replace(update.expectedRevision, update.enabled, update.zone, update.time));
+                case MANAGEMENT:
+                    pollManagement(command, schedule, plan, clock);
+                    return 0;
                 case TICK:
                     if (!schedule.isDue()) return 0;
                     break;
@@ -45,7 +49,7 @@ public final class IndependentBackupMain {
             BackupExecutablePolicy.verify(plan.executable, plan.dexpOwnerUid, backupUid);
             IndependentBackupRunner.Permit permit = command.action == BackupCommand.Action.TICK
                     ? schedule::claimDue : () -> true;
-            IndependentBackupRunner.Outcome outcome = new IndependentBackupRunner(Clock.systemUTC(), ProcessBuilder::start)
+            IndependentBackupRunner.Outcome outcome = new IndependentBackupRunner(clock, ProcessBuilder::start)
                     .run(plan, new LocalDatabaseLock(command.registry), permit);
             if (outcome == IndependentBackupRunner.Outcome.NOT_DUE) return 0;
             System.out.println(outcome.name());
@@ -67,9 +71,13 @@ public final class IndependentBackupMain {
         }
     }
 
+    private static void pollManagement(BackupCommand command, ScheduledBackupStore schedule, IndependentBackupPlan plan,
+                                       Clock clock) throws IOException {
+        BackupManagementWorker.poll(new BackupMailbox(command.management, BackupMailbox.Side.BACKUP), schedule, plan, clock);
+    }
+
     private static int showSchedule(ScheduledBackupStore.Snapshot schedule) {
-        System.out.println(IndependentBackupPlan.JSON.createObjectNode().put("revision", schedule.revision)
-                .put("enabled", schedule.enabled).put("zone", schedule.zone.getId()).put("time", schedule.time.toString()));
+        System.out.println(BackupManagementWorker.scheduleView(schedule));
         return 0;
     }
 }

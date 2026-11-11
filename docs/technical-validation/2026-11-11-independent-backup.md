@@ -113,5 +113,40 @@ Java 8 五套维护定向测试共 75 项，67 项通过，8 项环境能力检�
 
 111 上以 Java 8 和 UID 978 执行最终备份成品的 33 项测试，全数通过。现场临时定时器实际触发两次，已安装的 `dexp` 仅执行一次并在空闲回环测试端口返回预期错误。第二个非 root 身份能持同一把锁，但不能写备份状态。忙碌与待核查均保留当日领取资格。更换输出根无法避开共享锁和标记。替换计划文件无法继承旧的启用设置。停用后保留执行记录，过期版本修改被拒绝。证据 `111-s6b-schedule-lock-final.json`、`111-s6b-backup-suite-final.json`。备份成品 SHA-256 为 `7c62f34ecda1b47e65fec0c0bea7151cf795ff400d53d769d5f9508fde5a6edb`，维护成品 SHA-256 为 `5abf98878c731e9038b01c2a0e5494396a3c93c245f58fc3d6e9eafbc5d1ed57`。
 
+## 本机管理请求和回执
+
+为每个固定计划预建一个本机共享目录，由 root 和专用共享组持有，模式为 0750。祖先目录由 root 持有，组和其他用户无写权限。目录内文件只创建一次，运行账号只能按自己的角色写入文件内容。
+
+| 文件 | 属主与权限 |
+| --- | --- |
+| `request.slot` | 维护节点账号和共享组，0640 |
+| `response.slot` | 备份账号和共享组，0640 |
+| `worker.lock` | 备份账号和共享组，0600 |
+| `plan.binding` | root 和共享组，0640 |
+
+两个消息文件和工作锁初始为空。绑定文件保存固定标识、资源标识和计划文件路径三个 UTF-8 字段，以 NUL 字节分隔，计算小写 SHA-256 后写入，末尾可带一个 LF。下面用独立示例说明摘要的输入。维护账号可用共享组读取回执。备份凭据、产物和原生诊断保留在备份账号私有目录。
+
+```bash
+printf '%s\0%s\0%s' 'hr-toolkit-backup-mailbox-v1' \
+  'hr2-backup:5236:HR_DEMO:/var/lib/hr-toolkit-backup/exports' \
+  '/var/lib/hr-toolkit-backup/plan.json' | sha256sum
+```
+
+备份账号可用单独的原生定时器触发以下入口，即使计划停用或另一个任务正在执行导出，仍能处理管理请求。
+
+```bash
+/opt/jdk8/bin/java -jar /opt/hr-toolkit-backup.jar --plan=/var/lib/hr-toolkit-backup/plan.json --management-tick --management-dir=/var/lib/hr-toolkit/backup-management/hr2-backup
+```
+
+分别注册管理与导出触发器。导出触发器只调用 `--schedule-tick`，避免管理文件的操作系统等待影响备份。消息文件使用长度、SHA-256 和非阻塞文件锁。半写入、摘要错误或占用中的请求等后续触发处理。带有效期的请求只接受 `READ_PLAN`、`UPDATE_PLAN` 和 `LIST_HISTORY`。更新需要当前版本，最近一次已生效的修改可在丢失回执后用原请求重发。计划修改、最后管理请求和调度领取状态保存在同一版本化私有文件。每个通道一次承载一项请求，发送端按计划串行提交并核对回执的请求编号和摘要。 [Linux 文件租约](https://man7.org/linux/man-pages/man2/F_SETLEASE.2const.html)
+
+历史回执最多包含最近 30 条有效登记，最多检查 4096 个目录项。验证记录归属、终态及产物大小后，只返回尝试编号、状态、固定原因、时间和可用大小。产物依然保留待核验标记。此阶段管理入口使用本机通道，维护中心的节点路由、浏览器页面、文件下载及删除仍待接入。
+
+降级到早期备份 JAR 前先停用两种触发器并确认正在运行的任务已结束。若计划刚通过本机通道修改，使用当前 JAR 的 `--schedule-set` 按当前版本再次写入需要保留的启停及时刻，清除早期版本无法识别的回执编号。此操作保留最近调度领取日期。保留管理文件和原计划记录用于审计。
+
+成品 `hr-toolkit-backup-s6c-d8a0f31b01ac.jar` 在本机隔离 Ubuntu x86_64、Java 8 虚拟机中以两个不同的非 root 身份完成请求和回执。通过实验发起器查看并更新计划，人为破坏回执后重发，原计划只更新一次。过期、附带路径、同编号改内容和使用另一份计划文件都无法写入。历史回执返回已登记原生失败的公开字段。独立导出在管理进程等待维护账号持有的 Linux 文件租约时仍启动真实 `dexp`，测试端口为空闲回环端口，返回预期错误 `-70028`。证据 `s6c-local-backup-mailbox-final.json`。
+
+同一成品 SHA-256 为 `d8a0f31b01ac865d5b5f35c9f788feb7f4762648c115870830337c90d723191d`。Java 8 非 root 备份套件 57 项通过。另行验证本机通道的 Linux 套件 7 项通过，1 项 Windows 专用测试跳过。Windows 构建 65 项中 13 项通过，52 项按环境跳过。常驻和维护包分别通过发布检查。备份回归首轮在自定义私有临时目录中暴露旧权限用例隐式依赖系统临时目录的权限，现已给夹具明确设置组可写权限。
+
 [达梦 dexp 文档](https://eco.dameng.com/document/dm/zh-cn/pm/dexp-logical-export.html)
 [systemd 定时器](https://freedesktop.org/software/systemd/man/latest/systemd.timer.html)

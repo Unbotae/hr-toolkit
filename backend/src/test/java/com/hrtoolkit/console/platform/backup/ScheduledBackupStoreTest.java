@@ -22,6 +22,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -56,6 +57,162 @@ class ScheduledBackupStoreTest {
         assertSnapshot(reloaded.replace(2, true, UTC, due), 3, true, UTC, due);
         assertFalse(store(directory, "2026-11-11T12:00:01Z").claimDue());
         assertTrue(store(directory, "2026-11-12T12:00:00Z").claimDue());
+    }
+
+    @Test void replaysTheLastManagementEditAfterReloadWithoutIncrementingTheRevision() throws Exception {
+        Path directory = privateDirectory();
+        UUID request = UUID.randomUUID();
+        LocalTime due = LocalTime.of(11, 45);
+        assertSnapshot(store(directory, NOON).replaceForRequest(request, 0, true, UTC, due), 1, true, UTC, due);
+
+        ScheduledBackupStore reloaded = store(directory, "2026-11-12T12:00:00Z");
+        assertSnapshot(reloaded.replaceForRequest(request, 0, true, UTC, due), 1, true, UTC, due);
+        assertSnapshot(reloaded.read(), 1, true, UTC, due);
+    }
+
+    @Test void rejectsExpiredManagementEditsWithoutWritingScheduleSettings() throws Exception {
+        Path directory = privateDirectory();
+        ScheduledBackupStore store = store(directory, NOON);
+
+        assertThrows(IOException.class, () -> store.replaceForRequest(
+                UUID.randomUUID(), 0, true, UTC, LocalTime.NOON, () -> false));
+        assertFalse(Files.exists(directory.resolve("schedule.json")));
+        assertSnapshot(store.read(), 0, false, UTC, LocalTime.MIDNIGHT);
+    }
+
+    @Test void rejectsExpiredReplaysOfAppliedManagementEdits() throws Exception {
+        Path directory = privateDirectory();
+        UUID request = UUID.randomUUID();
+        store(directory, NOON).replaceForRequest(request, 0, true, UTC, LocalTime.NOON, () -> true);
+        ScheduledBackupStore reloaded = store(directory, NOON);
+
+        assertThrows(IOException.class, () -> reloaded.replaceForRequest(
+                request, 0, true, UTC, LocalTime.NOON, () -> false));
+        assertSnapshot(reloaded.read(), 1, true, UTC, LocalTime.NOON);
+    }
+
+    @Test void checksManagementRequestExpiryAfterWaitingForTheScheduleLock() throws Exception {
+        Path directory = privateDirectory();
+        ScheduledBackupStore store = store(directory, NOON);
+        store.read();
+        Path lockPath = directory.resolve("schedule.lock");
+        Object lockInode = Files.getAttribute(lockPath, "unix:ino");
+        Path ready = directory.resolve("edit-ready");
+        Path expired = directory.resolve("edit-expired");
+        String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        String classPath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        Process child = null;
+        try {
+            try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.WRITE);
+                 FileLock lock = channel.lock()) {
+                child = new ProcessBuilder(java, "-cp", classPath, ExpiringEditProcess.class.getName(),
+                        directory.toString(), ready.toString(), expired.toString()).inheritIO().start();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                while (!waitingForScheduleLock(ready, lockInode) && System.nanoTime() < deadline) Thread.sleep(20);
+                assertTrue(waitingForScheduleLock(ready, lockInode), "Child never waited for the schedule lock");
+                Files.createFile(expired);
+            }
+            assertTrue(child.waitFor(15, TimeUnit.SECONDS));
+            assertEquals(0, child.exitValue());
+            assertSnapshot(store.read(), 0, false, UTC, LocalTime.MIDNIGHT);
+        } finally {
+            if (child != null && child.isAlive()) child.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static boolean waitingForScheduleLock(Path ready, Object lockInode) throws IOException {
+        if (!Files.exists(ready)) return false;
+        String pid = new String(Files.readAllBytes(ready), StandardCharsets.US_ASCII);
+        if (pid.isEmpty()) return false;
+        return Files.readAllLines(Paths.get("/proc/locks"), StandardCharsets.US_ASCII).stream().anyMatch(line ->
+                line.contains(" -> POSIX ") && line.contains(" " + pid + " ") && line.contains(":" + lockInode + " "));
+    }
+
+    @Test void rejectsTheSameManagementRequestWithDifferentSettingsOrExpectedRevision() throws Exception {
+        ScheduledBackupStore store = store(privateDirectory(), NOON);
+        UUID request = UUID.randomUUID();
+        store.replaceForRequest(request, 0, true, UTC, LocalTime.NOON);
+
+        assertThrows(ScheduledBackupStore.RevisionConflictException.class,
+                () -> store.replaceForRequest(request, 0, false, UTC, LocalTime.NOON));
+        assertThrows(ScheduledBackupStore.RevisionConflictException.class,
+                () -> store.replaceForRequest(request, 0, true, ZoneId.of("Etc/UTC"), LocalTime.NOON));
+        assertThrows(ScheduledBackupStore.RevisionConflictException.class,
+                () -> store.replaceForRequest(request, 0, true, UTC, LocalTime.MIDNIGHT));
+        assertThrows(ScheduledBackupStore.RevisionConflictException.class,
+                () -> store.replaceForRequest(request, 1, true, UTC, LocalTime.NOON));
+        assertSnapshot(store.read(), 1, true, UTC, LocalTime.NOON);
+    }
+
+    @Test void rejectsAnOlderManagementRequestAfterASubsequentEdit() throws Exception {
+        Path directory = privateDirectory();
+        ScheduledBackupStore store = store(directory, NOON);
+        UUID older = UUID.randomUUID();
+        UUID latest = UUID.randomUUID();
+        store.replaceForRequest(older, 0, true, UTC, LocalTime.NOON);
+        assertSnapshot(store.replaceForRequest(latest, 1, true, UTC, LocalTime.NOON), 2, true, UTC, LocalTime.NOON);
+
+        ScheduledBackupStore reloaded = store(directory, NOON);
+        ScheduledBackupStore.RevisionConflictException conflict = assertThrows(
+                ScheduledBackupStore.RevisionConflictException.class,
+                () -> reloaded.replaceForRequest(older, 0, true, UTC, LocalTime.NOON));
+        assertEquals(0, conflict.expectedRevision);
+        assertEquals(2, conflict.actualRevision);
+        assertSnapshot(reloaded.replaceForRequest(latest, 1, true, UTC, LocalTime.NOON), 2, true, UTC, LocalTime.NOON);
+    }
+
+    @Test void directEditClearsManagementReplay() throws Exception {
+        Path directory = privateDirectory();
+        ScheduledBackupStore store = store(directory, NOON);
+        UUID request = UUID.randomUUID();
+        store.replaceForRequest(request, 0, true, UTC, LocalTime.NOON);
+        assertSnapshot(store.replace(1, false, UTC, LocalTime.MIDNIGHT), 2, false, UTC, LocalTime.MIDNIGHT);
+
+        ScheduledBackupStore reloaded = store(directory, NOON);
+        assertThrows(ScheduledBackupStore.RevisionConflictException.class,
+                () -> reloaded.replaceForRequest(request, 0, true, UTC, LocalTime.NOON));
+        assertThrows(ScheduledBackupStore.RevisionConflictException.class,
+                () -> reloaded.replaceForRequest(request, 1, false, UTC, LocalTime.MIDNIGHT));
+        assertSnapshot(reloaded.read(), 2, false, UTC, LocalTime.MIDNIGHT);
+    }
+
+    @Test void acceptsManagementEditOfAnOlderScheduleFileWithoutARequestId() throws Exception {
+        Path directory = privateDirectory();
+        BackupFiles.createPrivateFile(directory.resolve("schedule.lock"), new byte[0]);
+        String legacy = "{\"version\":1,\"planIdentity\":\"" + PLAN_IDENTITY + "\",\"revision\":5,\"enabled\":true,"
+                + "\"zone\":\"UTC\",\"time\":\"11:45\",\"lastClaimedDate\":\"2026-11-11\","
+                + "\"lastClaimedAt\":\"2026-11-11T11:45:00Z\"}";
+        BackupFiles.createPrivateFile(directory.resolve("schedule.json"), legacy.getBytes(StandardCharsets.UTF_8));
+
+        ScheduledBackupStore store = store(directory, NOON);
+        assertSnapshot(store.read(), 5, true, UTC, LocalTime.of(11, 45));
+        assertSnapshot(store.replaceForRequest(UUID.randomUUID(), 5, true, UTC, LocalTime.MIDNIGHT),
+                6, true, UTC, LocalTime.MIDNIGHT);
+        assertFalse(store.claimDue());
+    }
+
+    @Test void keepsManagementReplayAndClaimWatermarkAfterClaimingTheDay() throws Exception {
+        Path directory = privateDirectory();
+        ScheduledBackupStore store = store(directory, NOON);
+        UUID request = UUID.randomUUID();
+        store.replaceForRequest(request, 0, true, UTC, LocalTime.NOON);
+        assertTrue(store.claimDue());
+
+        ScheduledBackupStore reloaded = store(directory, "2026-11-11T12:00:01Z");
+        assertSnapshot(reloaded.replaceForRequest(request, 0, true, UTC, LocalTime.NOON), 1, true, UTC, LocalTime.NOON);
+        assertFalse(reloaded.claimDue());
+    }
+
+    @Test void rejectsMalformedPersistedManagementRequestIds() throws Exception {
+        Path directory = privateDirectory();
+        ScheduledBackupStore store = store(directory, NOON);
+        store.replaceForRequest(UUID.randomUUID(), 0, true, UTC, LocalTime.NOON);
+        Path settings = directory.resolve("schedule.json");
+        ObjectNode data = (ObjectNode) IndependentBackupPlan.JSON.readTree(Files.readAllBytes(settings));
+        data.put("lastManagementRequestId", "1-2-3-4-5");
+        Files.write(settings, IndependentBackupPlan.JSON.writeValueAsBytes(data));
+
+        assertThrows(IOException.class, store::read);
     }
 
     @Test void onlyTheCurrentDateCanBeClaimedAtOrAfterItsDueTime() throws Exception {
@@ -140,13 +297,15 @@ class ScheduledBackupStoreTest {
     @Test void refusesScheduleAccessAfterTheFixedBackupPlanChanges() throws Exception {
         Path directory = privateDirectory();
         ScheduledBackupStore original = store(directory, NOON);
-        original.replace(0, true, UTC, LocalTime.MIDNIGHT);
+        UUID request = UUID.randomUUID();
+        original.replaceForRequest(request, 0, true, UTC, LocalTime.MIDNIGHT);
         for (String identity : new String[]{"js-backup:5236:GD:/var/lib/backup/js", "js-backup:5236:JS:/other/js"}) {
             ScheduledBackupStore changed = store(directory, NOON, identity);
             assertThrows(IOException.class, changed::read);
             assertThrows(IOException.class, changed::isDue);
             assertThrows(IOException.class, changed::claimDue);
             assertThrows(IOException.class, () -> changed.replace(1, false, UTC, LocalTime.MIDNIGHT));
+            assertThrows(IOException.class, () -> changed.replaceForRequest(request, 0, true, UTC, LocalTime.MIDNIGHT));
         }
         assertSnapshot(original.read(), 1, true, UTC, LocalTime.MIDNIGHT);
         assertTrue(original.claimDue());
@@ -233,6 +392,18 @@ class ScheduledBackupStoreTest {
             ScheduledBackupStore store = store(Paths.get(args[0]), NOON, args[2]);
             Files.createFile(Paths.get(args[1]));
             System.exit(store.claimDue() ? 0 : 3);
+        }
+    }
+
+    public static final class ExpiringEditProcess {
+        public static void main(String[] args) throws Exception {
+            ScheduledBackupStore store = store(Paths.get(args[0]), NOON);
+            Path expired = Paths.get(args[2]);
+            String pid = Files.readSymbolicLink(Paths.get("/proc/self")).toString();
+            Files.write(Paths.get(args[1]), pid.getBytes(StandardCharsets.US_ASCII));
+            IOException rejected = assertThrows(IOException.class, () -> store.replaceForRequest(
+                    UUID.randomUUID(), 0, true, UTC, LocalTime.NOON, () -> !Files.exists(expired)));
+            assertEquals("Backup schedule request expired", rejected.getMessage());
         }
     }
 

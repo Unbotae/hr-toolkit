@@ -1,0 +1,102 @@
+package com.hrtoolkit.console.platform.backup;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class BackupManagementWorkerTest {
+    private static final Instant NOW = Instant.parse("2026-11-11T05:00:00Z");
+    private static final String ID = "383339ee-71ca-4ea0-b46b-33918507b034";
+    @TempDir Path temporary;
+
+    @Test void acceptsOnlyTypedCanonicalAndFreshRequests() throws Exception {
+        BackupManagementWorker.Request valid = parse("READ_PLAN", "");
+        assertThat(valid.id).isEqualTo(UUID.fromString(ID));
+        assertThat(valid.operation).isEqualTo(BackupManagementWorker.Operation.READ_PLAN);
+        assertThat(parse("LIST_HISTORY", "").operation).isEqualTo(BackupManagementWorker.Operation.LIST_HISTORY);
+        assertThatThrownBy(() -> parse("READ_PLAN", ",\"backupRoot\":\"/other\""))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("RUN_COMMAND", "")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("UPDATE_PLAN", "")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("UPDATE_PLAN", ",\"update\":{\"expectedRevision\":1,\"enabled\":true,"
+                + "\"zone\":\"UTC\",\"time\":\"03:00\",\"dexpPath\":\"/any\"}"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupManagementWorker.parse(bytes(request("READ_PLAN", "").replace(ID, "1-1-1-1-1")), NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupManagementWorker.parse(bytes(request("READ_PLAN", "").replace("05:01:00", "05:00:00")), NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupManagementWorker.parse(bytes(request("READ_PLAN", "").replace("05:01:00", "05:03:01")), NOW))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupManagementWorker.parse(new byte[8193], NOW)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void completedResponseMatchesTheExactRequestAndRetryableResponsesDoNotSuppressReprocessing() throws Exception {
+        BackupManagementWorker.Request first = parse("READ_PLAN", "");
+        BackupManagementWorker.Request changed = parse("LIST_HISTORY", "");
+        byte[] okay = IndependentBackupPlan.JSON.writeValueAsBytes(BackupManagementWorker.reply(first, "OK"));
+        assertThat(BackupManagementWorker.isCompletedReply(okay, first)).isTrue();
+        assertThat(BackupManagementWorker.isCompletedReply(okay, changed)).isFalse();
+        byte[] unavailable = IndependentBackupPlan.JSON.writeValueAsBytes(BackupManagementWorker.reply(first, "UNAVAILABLE"));
+        assertThat(BackupManagementWorker.isCompletedReply(unavailable, first)).isFalse();
+        assertThat(BackupManagementWorker.isCompletedReply(bytes("{bad"), first)).isFalse();
+    }
+
+    @Test void mailboxBindingDistinguishesPlanFilesWithSeparateScheduleState() throws Exception {
+        String planJson = IndependentBackupPlan.JSON.createObjectNode()
+                .put("version", 1).put("taskId", "fixture-backup").put("schema", "FIXTURE").put("port", 5236)
+                .put("dexpPath", temporary.resolve("dexp").toString())
+                .put("credentialFile", temporary.resolve("credential.json").toString())
+                .put("backupRoot", temporary.resolve("exports").toString()).toString();
+        IndependentBackupPlan first = IndependentBackupPlan.parse(planJson, temporary.resolve("a.json"));
+        IndependentBackupPlan second = IndependentBackupPlan.parse(planJson, temporary.resolve("b.json"));
+        assertThat(first.bindingIdentity()).isEqualTo(second.bindingIdentity());
+        assertThat(first.mailboxIdentity()).isNotEqualTo(second.mailboxIdentity());
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void appliesVersionedUpdatesThroughThePrivateStoreAndProjectsOnlyPublicFields() throws Exception {
+        Path schedule = Files.createDirectory(temporary.resolve("schedule"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        ScheduledBackupStore store = new ScheduledBackupStore(schedule, clock, "fixture-binding");
+        BackupManagementWorker.Request update = parse("UPDATE_PLAN", ",\"update\":{\"expectedRevision\":0,\"enabled\":true,"
+                + "\"zone\":\"Asia/Shanghai\",\"time\":\"01:30\"}");
+        JsonNode applied = BackupManagementWorker.respond(update, store, null, clock);
+        assertThat(applied.path("status").asText()).isEqualTo("OK");
+        assertThat(applied.path("plan").path("revision").longValue()).isEqualTo(1);
+        assertThat(applied.path("plan").size()).isEqualTo(4);
+        assertThat(applied.toString()).doesNotContain("fixture-binding", schedule.toString(), "expectedRevision");
+        assertThat(BackupManagementWorker.respond(update, store, null, clock)).isEqualTo(applied);
+        BackupManagementWorker.Request stale = BackupManagementWorker.parse(
+                bytes(request("UPDATE_PLAN", ",\"update\":{\"expectedRevision\":0,\"enabled\":false,"
+                        + "\"zone\":\"UTC\",\"time\":\"01:30\"}").replace(ID, "495136bb-4113-46d4-bd0d-e2c6944f2d12")), NOW);
+        JsonNode conflict = BackupManagementWorker.respond(stale, store, null, clock);
+        assertThat(conflict.path("status").asText()).isEqualTo("REVISION_CONFLICT");
+        assertThat(conflict.path("currentRevision").longValue()).isEqualTo(1);
+        assertThat(store.read().enabled).isTrue();
+    }
+
+    private static BackupManagementWorker.Request parse(String operation, String tail) throws Exception {
+        return BackupManagementWorker.parse(bytes(request(operation, tail)), NOW);
+    }
+
+    private static String request(String operation, String tail) {
+        return "{\"version\":1,\"requestId\":\"" + ID + "\",\"expiresAt\":\"2026-11-11T05:01:00Z\","
+                + "\"operation\":\"" + operation + "\"" + tail + "}";
+    }
+
+    private static byte[] bytes(String json) { return json.getBytes(StandardCharsets.UTF_8); }
+}
