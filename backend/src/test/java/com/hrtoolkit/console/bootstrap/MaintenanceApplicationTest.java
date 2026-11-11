@@ -77,6 +77,36 @@ class MaintenanceApplicationTest {
         assertThat(work).doesNotExist();
     }
 
+    @Test void startsFromItsOwnEmptyWorkDirectoryWithoutLoggingBeforeRoleClaim() throws Exception {
+        Path work = root.resolve("same-cwd");
+        if (Files.getFileStore(root).supportsFileAttributeView("posix")) {
+            Files.createDirectory(work, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        } else {
+            Files.createDirectory(work);
+        }
+        int browserPort;
+        int machinePort;
+        try (ServerSocket browser = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             ServerSocket machine = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            browserPort = browser.getLocalPort();
+            machinePort = machine.getLocalPort();
+        }
+        Path output = root.resolve("same-cwd.log");
+        Process process = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), MaintenanceApplication.class.getName(),
+                "--edition=maintenance", "--role=center", "--work-dir=" + work, "--port=" + browserPort,
+                "--node-port=" + machinePort, "--window-seconds=1", "--drain-seconds=1")
+                .directory(work.toFile()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        try {
+            assertThat(process.waitFor(15, TimeUnit.SECONDS)).isTrue();
+            assertThat(process.exitValue()).withFailMessage(() -> log(output)).isZero();
+            assertThat(work.resolve(".maintenance-role")).exists();
+            assertThat(work.resolve("logs/hr-toolkit.log")).exists();
+        } finally {
+            stop(process);
+        }
+    }
+
     @Test void recoversInterruptedOwnershipBeforeAnyStateWasCreated() throws Exception {
         Path work = root.resolve("interrupted");
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE)) {
@@ -308,7 +338,7 @@ class MaintenanceApplicationTest {
         catch (java.io.IOException unavailable) { return "Fixture log unavailable"; }
     }
 
-    private static void writePrivate(Path file, String content) throws Exception {
+    static void writePrivate(Path file, String content) throws Exception {
         if (Files.getFileStore(file.getParent()).supportsFileAttributeView("posix")) {
             Files.createFile(file, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         } else {

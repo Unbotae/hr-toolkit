@@ -90,3 +90,64 @@ Java 8 五套 48 项，46 项通过、2 项 POSIX 检查在 Windows 跳过，快
 实际维护 JAR 以两个独立 Windows Java 8 进程启动，Edge 在 `/hr-toolkit` 子路径完成登录、解锁、提交、TLS 节点执行、终态展示和主动锁定。1440×900、1280×720、1024×768 三个尺寸分别提交并收到独立任务结果，每次返回测试 schema 的两张表。三个尺寸都检查了控制台无页面异常、无横向溢出、锁定后再次读取要求二级密码。测试数据库为隔离 H2。`maintenance/toolkit-security-experiment-20261111` 下留存 `s5-maintenance-build.log`、`s5-relations-regular-rebuild.log`、`maintenance-package-browser-9R2DPR/verification.json` 及三张截图。成品 `hr-toolkit-maintenance-2759d57c.jar` 的 SHA-256 为 `2759d57c1c57150150d32c79027ea8fc21c3e6acf817a5f5271d6f62000972a0`。
 
 本轮的运行验证在本机完成。维护版 Linux 非 root、达梦、MySQL、现场目标配置和跨机仍待验证，其他维护操作、独立备份以及关键写入任务收尾仍待实现。
+
+## 现场目标配置
+
+在执行节点的私有文件中配置关系查询目标。下例使用达梦，MySQL 使用 `driver: MYSQL` 并把 `schema` 填成数据库名。`nodeId` 取自中控创建的节点配对信息。`credentialFile` 是同目录私有文件名，内容为 `username` 与 `password`，只给执行节点的运行账号读取。为查询选用限定目标库的账号。达梦账号需要对待查表直接授予读取权限，当前驱动的元数据权限过滤不展开角色继承。MySQL 非回环连接校验服务器 TLS 身份，节点 JVM 信任库需包含实际签发方。`127.0.0.1` 连接优先使用 TLS。网络配置支持 DNS 名称和规范 IPv4。
+
+```yaml
+nodeId: example-database-node
+revision: 1
+targets:
+  - targetId: hr-metadata
+    resourceId: hr-demo-database
+    driver: DM
+    host: 127.0.0.1
+    port: 5236
+    schema: HR_DEMO
+    credentialFile: metadata-account.yml
+```
+
+首次配对时可使用同节点编号及 `revision: 1` 的空目标清单。节点完成配对后，准备私有配置并运行导出。`--config` 使用绝对路径。导出校验本地文件并打印可移交中控的 JSON，其中只有节点、目标、操作、资源编号和版本。实际读连接在节点领取任务后才打开。
+
+```bash
+umask 077
+java -jar /opt/hr-toolkit-maintenance.jar --inventory-action=export-execution --config=/private/node/targets.yml > execution.json
+```
+
+用节点运行账号保管私有数据库配置，将导出的 `execution.json` 交给中控主机的维护运行账号。确认维护中心停止后，使用同一账号和已有中控工作目录发布。`entry.json` 指定应用入口及其关联执行目标，首次 `expectedRevision` 为 0。执行清单和关联清单都需要相应节点已经配对。
+
+```json
+{
+  "nodeId": "example-app-node",
+  "expectedRevision": 0,
+  "targets": [{
+    "targetId": "hr-demo",
+    "operation": "RELATIONS_OVERVIEW",
+    "executorNodeId": "example-database-node",
+    "executorRevision": 1,
+    "executorTargetId": "hr-metadata"
+  }]
+}
+```
+
+```bash
+java -jar /opt/hr-toolkit-maintenance.jar --inventory-action=publish-execution --work-dir=/private/center/work --config=/private/center/execution.json
+java -jar /opt/hr-toolkit-maintenance.jar --inventory-action=publish-entry --work-dir=/private/center/work --config=/private/center/entry.json
+```
+
+发布结果返回节点编号和新版本，同一事务写审计。目标更新时，执行节点的清单版本递增，先发布执行清单再更新关联。执行清单更新后，绑定旧执行版本的关联会暂停可用。配置运维人员为同一实际数据库资源复用同一个资源编号，包括存在多个 DNS 名称的情况。中心只保存不透明关联信息，业务连接地址与凭据由节点自己保管。
+
+发布需要占有已有维护中控的实例锁。实际 JAR 的浏览器验收先用该命令从节点私有配置导出清单，再分别发布执行节点和关联入口。三种窗口尺寸中，浏览器提交都由独立节点进程执行，测试目标为 H2。定向测试覆盖中控运行中拒绝发布、旧版本冲突、关联未发布版本拒绝、事务审计、字段限制，以及已有中控目录的检查。
+
+维护 JAR 内嵌仓库已有的达梦和 MySQL 驱动。发行检查与节点加载校验相同的固定 SHA-256，执行节点从本包加载指定驱动。常驻包排除两份业务驱动、维护配置和执行类。节点以固定字段构建连接，重验连接资格后打开连接，并精确核对可见范围。页面按可见基础表数量展示。驱动连接、会话设置或查询明确失败且资源已释放时返回失败并释放占用。运行窗口过期、取得连接后的断链或超时，以及连接关闭未确认时保留不确定结果和占用。
+
+111 和 EHR 的独立实验目录分别使用新建的非 root 账号。111 以实际 HR2 启动配置匹配 `DMDEMOTEST`，使用现有应用登录通过进程标准输入对打包驱动做了一次固定查询。读取返回 2,424 张可见表，账号未复制到配置文件。此处覆盖真实达梦连接和查询，专用数据库账号授权及跨机任务待验。独立 Windows MySQL 8.0.37 仅使用合成表和专用账号，读取 2 张可见基础表，视图和其他库均排除，独立 MySQL 客户端写入测试被服务端拒绝。未覆盖远端 MySQL 的 TLS 证书配置。
+
+EHR 的维护 JAR 在 Kylin x86_64、Java 8u291 环境使用专用账号，从自己的工作目录启动。首轮发现日志组件在角色检查前创建目录，已改为先锁定并确认工作目录，再初始化日志。实际复验检查了中控的两个回环监听、持续状态轮询、空闲到期自动退出和监听关闭。运行只在独立实验目录，EHR 业务库和既有工具箱未接入。两台主机的业务进程、受保护文件和 Nginx 配置前后回查一致。
+
+下一步在跨机前补齐节点本机数据库范围的版本指纹。当前中控和节点比对的是节点编号、目标编号、资源编号和版本，现场人员须按步骤为数据库地址或模式变更提升版本，程序尚未阻止复用旧版本修改范围。测试结果仅覆盖 x86_64。本阶段仍需验证达梦专用读取授权、跨机浏览器任务链和实际业务操作。
+
+Java 8 定向快照包括 20261111-110758-1640032c、20261111-111433-2018bcc3、20261111-112421-c78e573d、20261111-112528-70898414 和 20261111-113156-7b75c5bd。各组有重叠。最后的异常分类 28 项中 26 项通过，2 项 POSIX 检查在 Windows 跳过。前端两套 12 项通过。候选 JAR 为 `hr-toolkit-maintenance-00a1964a.jar`，SHA-256 `00a1964a45dfae3cd4ec53ba38aebc4c3d60d509b77921c95eaa24eb6053bef0`。同包浏览器、MySQL 证据分别为 `maintenance-package-browser-7G8A6x/verification.json`、`mysql-read-lab-t7qdLY/verification.json`，位于 `maintenance/toolkit-security-experiment-20261111`。
+
+同包现场证据为 `111-s5-maintenance-dameng-00a1964a.json` 和 `ehr-s5-maintenance-center-00a1964a.json`，现场保护回查为 `111-s5-resource-00a1964a.json`、`ehr-s5-resource-00a1964a.json`。在 111 上用实际常驻实验账号验证无法进入维护工作目录。EHR 维护中心空闲退出后关闭测试监听。维护包及独立实验目录保留供下一阶段使用。

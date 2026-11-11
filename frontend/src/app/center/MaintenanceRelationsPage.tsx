@@ -75,7 +75,7 @@ function TaskStatus({ job, issue, retry }: {
           {status ? labels[status] : issue ? "状态待查询" : "正在查询任务状态"}
         </span>
       </dd></div>
-      {status === "SUCCEEDED" && <div><dt>表数量</dt><dd>{job.result?.tableCount?.toLocaleString("zh-CN")} 张</dd></div>}
+      {status === "SUCCEEDED" && <div><dt>可见表数量</dt><dd>{job.result?.tableCount?.toLocaleString("zh-CN")} 张</dd></div>}
     </dl>
     {issue && <div className="center-error" role="alert">
       {issue.message}

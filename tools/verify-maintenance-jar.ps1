@@ -58,6 +58,12 @@ if (!$inventoryFiles.Contains('index.html')) { throw 'Web inventory lacks index.
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($jarPath)
+# Keep these pins in sync with MaintenanceRelationDrivers when reviewing a driver update.
+$driverHashes = @{
+    'drivers/dmjdbc.jar' = 'bfae3318a1136c79ce9026ce78ff96a9c8aa6d4259fe4eb299e010370200c378'
+    'drivers/mysql-connector.jar' = 'e2a3b2fc726a1ac64e998585db86b30fa8bf3f706195b78bb77c5f99bf877bd9'
+}
+$driverEntries = @($driverHashes.Keys)
 $dependencyPath = '^(?:ch/qos/logback|com/fasterxml/jackson|com/sun/jna|io/netty|org/(?:bouncycastle|h2|slf4j|yaml/snakeyaml))/'
 $appClasses = 0
 $webFiles = 0
@@ -66,6 +72,16 @@ try {
     foreach ($entry in $archive.Entries) {
         $name = $entry.FullName
         if (!$entries.Add($name)) { throw "Duplicate JAR entry: $name" }
+        if ($name -ceq 'drivers/') { continue }
+        if ($driverEntries -ccontains $name) {
+            $reference = Join-Path $project ('spikes/platform-smoke/lib/' + $name.Substring('drivers/'.Length))
+            $stream = $entry.Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+            if ($actual -ne $driverHashes[$name] -or $actual -ne (Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash) {
+                throw "Maintenance driver differs from the pinned JDBC distribution: $name"
+            }
+            continue
+        }
         if ($name -match '\\|(?:^|/)\.{1,2}(?:/|$)|^/' -or
             $name -match '(?i)^(?:embedded/|drivers/|com/jcraft/jsch/|org/jetbrains/pty4j/|com/pty4j/|jtermios/|purejavacomm/|com/sun/jna/platform/|dm/jdbc/|com/mysql/)' -or
             ($name -match '\.(?:jar|war|zip|tar|gz|tgz|rar|7z|sh|bash|cmd|bat|ps1|exe)$' -and $name -cne 'org/h2/util/data.zip') -or
@@ -126,7 +142,7 @@ try {
         if ($relative -eq 'bundle-inventory.json') { continue }
         if (!$entries.Contains("web/$relative")) { throw "Built web asset missing from JAR: $relative" }
     }
-    foreach ($required in @('web/index.html', 'logback.xml', 'org/h2/Driver.class', 'META-INF/MANIFEST.MF', 'META-INF/services/java.sql.Driver')) {
+    foreach ($required in @('web/index.html', 'logback.xml', 'org/h2/Driver.class', 'META-INF/MANIFEST.MF', 'META-INF/services/java.sql.Driver') + $driverEntries) {
         if (!$entries.Contains($required)) { throw "Required maintenance JAR entry is missing: $required" }
     }
     $manifestReader = [IO.StreamReader]::new($archive.GetEntry('META-INF/MANIFEST.MF').Open())

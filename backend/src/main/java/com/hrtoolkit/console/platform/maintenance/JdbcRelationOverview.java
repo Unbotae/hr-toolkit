@@ -2,59 +2,188 @@ package com.hrtoolkit.console.platform.maintenance;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import javax.sql.DataSource;
 
 /** Fixed metadata read on a locally provisioned data source and exact schema. */
 public final class JdbcRelationOverview {
-    private final DataSource source;
+    // The bundled DM driver reports EC_RN_STMT_TIMEOUT with a blank SQLState.
+    private static final int DM_STATEMENT_TIMEOUT = -7049;
+
+    private enum Scope { H2_SCHEMA, DM_SCHEMA, MYSQL_CATALOG }
+
+    @FunctionalInterface
+    public interface ConnectionFactory {
+        Connection open(BooleanSupplier eligible) throws SQLException;
+    }
+
+    /** The connection never opened, or JDBC confirmed the operation failed and the connection closed. */
+    public static final class ConfirmedReadFailure extends SQLException {
+        private static final long serialVersionUID = 1L;
+
+        private ConfirmedReadFailure() {
+            super("Local database metadata read failed");
+        }
+    }
+
+    private static final class EligibilityChanged extends SQLException {
+        private static final long serialVersionUID = 1L;
+
+        private EligibilityChanged() {
+            super("Maintenance execution eligibility changed");
+        }
+    }
+
+    private final ConnectionFactory source;
+    private final Scope scope;
     private final String catalog;
     private final String schema;
 
     public JdbcRelationOverview(DataSource source, String catalog, String schema) {
+        this(fixtureSource(source), Scope.H2_SCHEMA, catalog, schema);
+    }
+
+    private static ConnectionFactory fixtureSource(DataSource source) {
+        Objects.requireNonNull(source, "source");
+        return eligible -> source.getConnection();
+    }
+
+    public static JdbcRelationOverview forDameng(ConnectionFactory source, String schema) {
+        return new JdbcRelationOverview(source, Scope.DM_SCHEMA, null, schema);
+    }
+
+    public static JdbcRelationOverview forMysql(ConnectionFactory source, String catalog) {
+        return new JdbcRelationOverview(source, Scope.MYSQL_CATALOG, catalog, catalog);
+    }
+
+    private JdbcRelationOverview(ConnectionFactory source, Scope scope, String catalog, String schema) {
         this.source = Objects.requireNonNull(source, "source");
         if (schema == null || schema.trim().isEmpty() || schema.length() > 128
                 || (catalog != null && (catalog.trim().isEmpty() || catalog.length() > 128))) {
             throw new IllegalArgumentException("Invalid local database metadata scope");
         }
+        this.scope = scope;
         this.catalog = catalog;
         this.schema = schema;
     }
 
     public int countTables(BooleanSupplier eligible) throws SQLException {
         requireEligible(eligible);
-        try (Connection connection = source.getConnection()) {
-            requireEligible(eligible);
-            connection.setReadOnly(true);
-            requireEligible(eligible);
-            if (!Objects.equals(catalog, connection.getCatalog())) {
-                throw new SQLException("Configured database catalog does not match the connection");
+        try {
+            try (Connection connection = open(eligible)) {
+                try {
+                    return readTables(connection, eligible);
+                } catch (SQLException failure) {
+                    throw mayStillBeExecuting(failure) ? failure : classify(failure);
+                }
             }
+        } catch (ConfirmedReadFailure failure) {
+            // try-with-resources suppresses connection-close failures under a read failure.
+            if (failure.getSuppressed().length != 0) {
+                throw new SQLException("Local database connection close was not confirmed");
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new SQLException("Local database metadata read was interrupted");
+            }
+            throw failure;
+        } catch (SQLException | RuntimeException | LinkageError failure) {
+            if (scope == Scope.H2_SCHEMA) throw failure;
+            // Driver exceptions can contain connection details, SQL parameters and server-supplied text.
+            throw new SQLException("Local database metadata read failed");
+        }
+    }
+
+    private Connection open(BooleanSupplier eligible) throws SQLException {
+        try {
+            return source.open(eligible);
+        } catch (SQLException failure) {
+            throw classify(failure);
+        }
+    }
+
+    private static SQLException classify(SQLException failure) {
+        return failure instanceof EligibilityChanged || Thread.currentThread().isInterrupted()
+                ? failure : new ConfirmedReadFailure();
+    }
+
+    private boolean mayStillBeExecuting(SQLException failure) {
+        String sqlState = failure.getSQLState();
+        return failure instanceof SQLTimeoutException || failure instanceof SQLRecoverableException
+                || (sqlState != null && sqlState.startsWith("08"))
+                || (scope == Scope.DM_SCHEMA && failure.getErrorCode() == DM_STATEMENT_TIMEOUT);
+    }
+
+    private int readTables(Connection connection, BooleanSupplier eligible) throws SQLException {
+        requireEligible(eligible);
+        connection.setReadOnly(true);
+        requireEligible(eligible);
+        if (!Objects.equals(catalog, connection.getCatalog())) {
+            throw new SQLException("Configured database catalog does not match the connection");
+        }
+        requireEligible(eligible);
+        if (scope == Scope.MYSQL_CATALOG) return countMysqlTables(connection, eligible);
+        DatabaseMetaData metadata = connection.getMetaData();
+        requireEligible(eligible);
+        String schemaPattern = schemaPattern(metadata);
+        verifySchema(metadata, schemaPattern, eligible);
+        requireEligible(eligible);
+        String[] types = scope == Scope.DM_SCHEMA ? new String[] { "TABLE" } : null;
+        try (ResultSet tables = metadata.getTables(catalog, schemaPattern, null, types)) {
+            int scanned = 0;
+            int count = 0;
+            while (next(tables, eligible)) {
+                if (++scanned > MaintenanceResult.MAX_TABLES) throw new SQLException("Metadata budget exceeded");
+                String type = tables.getString("TABLE_TYPE");
+                if (schema.equals(tables.getString("TABLE_SCHEM"))
+                        && Objects.equals(catalog, tables.getString("TABLE_CAT"))
+                        && ("TABLE".equals(type) || "BASE TABLE".equals(type))) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    private int countMysqlTables(Connection connection, BooleanSupplier eligible) throws SQLException {
+        // MySQL INFORMATION_SCHEMA comparisons can use a case-insensitive collation.
+        // Verify that the real catalog is visible and compare returned names exactly.
+        try (PreparedStatement schemas = connection.prepareStatement(
+                "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?")) {
+            schemas.setString(1, catalog);
+            schemas.setMaxRows(MaintenanceResult.MAX_TABLES + 1);
             requireEligible(eligible);
-            DatabaseMetaData metadata = connection.getMetaData();
-            requireEligible(eligible);
-            String schemaPattern = schemaPattern(metadata);
-            verifySchema(metadata, schemaPattern, eligible);
-            requireEligible(eligible);
-            try (ResultSet tables = metadata.getTables(catalog, schemaPattern, null, null)) {
+            boolean visible = false;
+            try (ResultSet rows = schemas.executeQuery()) {
                 int scanned = 0;
-                int count = 0;
-                while (true) {
-                    requireEligible(eligible);
-                    if (!tables.next()) break;
-                    requireEligible(eligible);
+                while (next(rows, eligible)) {
                     if (++scanned > MaintenanceResult.MAX_TABLES) throw new SQLException("Metadata budget exceeded");
-                    String type = tables.getString("TABLE_TYPE");
-                    if (schema.equals(tables.getString("TABLE_SCHEM"))
-                            && Objects.equals(catalog, tables.getString("TABLE_CAT"))
-                            && ("TABLE".equals(type) || "BASE TABLE".equals(type))) {
-                        count++;
+                    if (catalog.equals(rows.getString(1))) {
+                        visible = true;
+                        break;
                     }
                 }
-                requireEligible(eligible);
+            }
+            if (!visible) throw new SQLException("Configured database catalog is not visible");
+        }
+        requireEligible(eligible);
+        try (PreparedStatement tables = connection.prepareStatement(
+                "SELECT TABLE_SCHEMA FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'")) {
+            tables.setString(1, catalog);
+            tables.setMaxRows(MaintenanceResult.MAX_TABLES + 1);
+            requireEligible(eligible);
+            try (ResultSet rows = tables.executeQuery()) {
+                int scanned = 0;
+                int count = 0;
+                while (next(rows, eligible)) {
+                    if (++scanned > MaintenanceResult.MAX_TABLES) throw new SQLException("Metadata budget exceeded");
+                    if (catalog.equals(rows.getString(1))) count++;
+                }
                 return count;
             }
         }
@@ -88,6 +217,13 @@ public final class JdbcRelationOverview {
     }
 
     private static void requireEligible(BooleanSupplier eligible) throws SQLException {
-        if (!eligible.getAsBoolean()) throw new SQLException("Maintenance execution eligibility changed");
+        if (!eligible.getAsBoolean()) throw new EligibilityChanged();
+    }
+
+    private static boolean next(ResultSet rows, BooleanSupplier eligible) throws SQLException {
+        requireEligible(eligible);
+        boolean present = rows.next();
+        requireEligible(eligible);
+        return present;
     }
 }

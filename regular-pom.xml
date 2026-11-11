@@ -289,6 +289,13 @@
       </properties>
       <build>
         <finalName>hr-toolkit-maintenance-thin</finalName>
+        <resources>
+          <resource>
+            <directory>spikes/platform-smoke/lib</directory>
+            <targetPath>drivers</targetPath>
+            <includes><include>dmjdbc.jar</include><include>mysql-connector.jar</include></includes>
+          </resource>
+        </resources>
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
@@ -296,7 +303,9 @@
             <configuration>
               <includes combine.children="append">
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceApplication.java</include>
+                <include>com/hrtoolkit/console/bootstrap/MaintenanceInventory.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceNodeConfig.java</include>
+                <include>com/hrtoolkit/console/bootstrap/MaintenanceRelationDrivers.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceWindow.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceWorkDirectory.java</include>
                 <include>com/hrtoolkit/console/platform/center/MaintenanceBrowserRoutes.java</include>

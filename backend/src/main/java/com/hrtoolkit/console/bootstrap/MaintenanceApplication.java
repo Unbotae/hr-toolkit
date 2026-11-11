@@ -20,7 +20,9 @@ import org.slf4j.LoggerFactory;
 
 /** Manually started, isolated maintenance role. No regular runtime enables it. */
 public final class MaintenanceApplication {
-    private static final Logger LOG = LoggerFactory.getLogger(MaintenanceApplication.class);
+    private static final class Logging {
+        private static final Logger LOG = LoggerFactory.getLogger(MaintenanceApplication.class);
+    }
     private static final String TARGETS = "targets-config";
     private static final String WINDOW = "window-seconds";
     private static final String DRAIN = "drain-seconds";
@@ -30,6 +32,7 @@ public final class MaintenanceApplication {
 
     public static void main(String[] args) throws Exception {
         Path application = RuntimeBootstrap.applicationDirectory();
+        if (MaintenanceInventory.runIfRequested(args, application)) return;
         Map<String, String> own = new HashMap<>();
         List<String> shared = new ArrayList<>();
         for (String argument : args) {
@@ -78,12 +81,12 @@ public final class MaintenanceApplication {
                 new InetSocketAddress(options.getNodeHost(), options.getNodePort()),
                 options.getBasePath(), window::isOpen, window::recordAcceptedActivity)) {
             window.arm();
-            LOG.info("Maintenance center active. Machine TLS SHA-256 fingerprint: {}", center.machineFingerprint());
+            Logging.LOG.info("Maintenance center active. Machine TLS SHA-256 fingerprint: {}", center.machineFingerprint());
             while (window.isOpen()) Thread.sleep(200);
             center.closeBrowser();
             while (window.remainingNanos() > 0) Thread.sleep(200);
         }
-        LOG.info("Maintenance center window closed");
+        Logging.LOG.info("Maintenance center window closed");
     }
 
     private static void runNode(RuntimeOptions options, MaintenanceNodeConfig config, MaintenanceWindow window) throws Exception {
@@ -98,7 +101,7 @@ public final class MaintenanceApplication {
                     journal, config.getScope(), window::isOpen);
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);
             window.arm();
-            LOG.info("Maintenance node active");
+            Logging.LOG.info("Maintenance node active");
             boolean unavailable = false;
             while (window.remainingNanos() > 0) {
                 try {
@@ -109,13 +112,13 @@ public final class MaintenanceApplication {
                     }
                     unavailable = false;
                 } catch (java.io.IOException | java.sql.SQLException | RuntimeException failure) {
-                    if (!unavailable) LOG.warn("Maintenance machine operation unavailable; durable evidence is retained");
+                    if (!unavailable) Logging.LOG.warn("Maintenance machine operation unavailable; durable evidence is retained");
                     unavailable = true;
                 }
                 Thread.sleep(200);
             }
         }
-        LOG.info("Maintenance node window closed");
+        Logging.LOG.info("Maintenance node window closed");
     }
 
     private static long seconds(Map<String, String> options, String name, long fallback, long max) {

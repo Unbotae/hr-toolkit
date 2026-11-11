@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.transport;
 
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
+import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview.ConfirmedReadFailure;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
@@ -118,7 +119,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         ReadAttempt attempt = new ReadAttempt(dispatch, reader, receipt, gate);
         active.set(attempt);
         boolean registered = false;
-        boolean succeeded = false;
+        boolean terminalRecorded = false;
         try {
             if (closed.get() || remainingNanos.getAsLong() <= 0) return result(dispatch, Outcome.FAILED_SAFE, null);
             try {
@@ -133,17 +134,24 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 long wait = Math.min(deadlineNanos, Math.max(0, remainingNanos.getAsLong()));
                 MaintenanceResult observed = attempt.future.get(wait, TimeUnit.NANOSECONDS);
                 if (observed.getOutcome() != Outcome.SUCCEEDED) return observed;
-                succeeded = attempt.eligibleDuringRead() && gate.complete(receipt.lease, id);
-                return succeeded ? observed : result(dispatch, Outcome.UNKNOWN, null);
+                terminalRecorded = attempt.eligibleDuringRead() && gate.complete(receipt.lease, id);
+                return terminalRecorded ? observed : result(dispatch, Outcome.UNKNOWN, null);
             } catch (InterruptedException stop) {
                 attempt.cancel();
                 throw stop;
-            } catch (TimeoutException | CancellationException | ExecutionException uncertain) {
+            } catch (ExecutionException failure) {
+                terminalRecorded = failure.getCause() instanceof ConfirmedReadFailure
+                        && remainingNanos.getAsLong() > 0 && attempt.eligibleDuringRead()
+                        && gate.fail(receipt.lease, id);
+                if (terminalRecorded) return result(dispatch, Outcome.FAILED_SAFE, null);
+                attempt.cancel();
+                return result(dispatch, Outcome.UNKNOWN, null);
+            } catch (TimeoutException | CancellationException uncertain) {
                 attempt.cancel();
                 return result(dispatch, Outcome.UNKNOWN, null);
             }
         } finally {
-            if (registered && !succeeded && attempt.noReadInProgress()) gate.fail(receipt.lease, id);
+            if (registered && !terminalRecorded && attempt.noReadInProgress()) gate.fail(receipt.lease, id);
             active.compareAndSet(attempt, null);
         }
     }

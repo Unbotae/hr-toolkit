@@ -24,7 +24,13 @@ import com.hrtoolkit.console.platform.registration.NodeCredential;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.net.URI;
 import java.util.Collections;
@@ -38,6 +44,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import javax.net.ssl.HttpsURLConnection;
 import java.net.URL;
 import java.net.InetSocketAddress;
@@ -549,6 +557,94 @@ class MachineControlServerTest {
             }
         } finally {
             release.countDown();
+        }
+    }
+
+    private enum MetadataFailure {
+        CONNECT, CONNECT_TIMEOUT, SETUP, READ, READ_TIMEOUT, READ_DISCONNECTED, READ_RECOVERABLE,
+        READ_DM_TIMEOUT, READ_AND_CLOSE, LEASE_LOST
+    }
+
+    @ParameterizedTest
+    @EnumSource(MetadataFailure.class)
+    void jdbcFailureReleasesHoldsOnlyWhenExecutionEndedSafely(MetadataFailure failure) throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        AtomicLong clock = new AtomicLong();
+        AtomicBoolean closeAttempted = new AtomicBoolean();
+        JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> {
+            if (failure == MetadataFailure.CONNECT) throw new SQLException("fixture authentication failure");
+            if (failure == MetadataFailure.CONNECT_TIMEOUT) throw new SQLTimeoutException("fixture login timeout");
+            return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { Connection.class },
+                    (proxy, method, args) -> {
+                        switch (method.getName()) {
+                            case "setReadOnly":
+                                if (failure == MetadataFailure.SETUP) throw new SQLException("fixture setup failure");
+                                return null;
+                            case "getCatalog": return null;
+                            case "getMetaData":
+                                if (failure == MetadataFailure.LEASE_LOST) clock.set(Duration.ofSeconds(30).toNanos());
+                                if (failure == MetadataFailure.READ_TIMEOUT) throw new SQLTimeoutException("fixture timeout");
+                                if (failure == MetadataFailure.READ_DISCONNECTED) {
+                                    throw new SQLException("fixture disconnected", "08S01");
+                                }
+                                if (failure == MetadataFailure.READ_RECOVERABLE) {
+                                    throw new SQLRecoverableException("fixture connection recovery required");
+                                }
+                                if (failure == MetadataFailure.READ_DM_TIMEOUT) {
+                                    throw new SQLException("fixture DM statement timeout", "", -7049);
+                                }
+                                throw new SQLException("fixture metadata failure");
+                            case "close":
+                                closeAttempted.set(true);
+                                if (failure == MetadataFailure.READ_AND_CLOSE) throw new SQLException("fixture close failure");
+                                return null;
+                            default: throw new AssertionError(method.getName());
+                        }
+                    });
+        }, "LOCAL");
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential app = enroll(registration, "app");
+            NodeCredential executor = enroll(registration, "executor");
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, app, executor, operation);
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
+            String taskId = queueTask(accounts, repository, app.getNodeId(), operation);
+            String node = executor.getNodeId();
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(node, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a")));
+            try (MachineControlServer server = claimServer(identity, registration, db, clock);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("node-state"), node)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        node, executor.getCredential(), identity.fingerprint(), clock::get);
+                     NodeMaintenanceRunner runner = new NodeMaintenanceRunner(connector, journal, scope, () -> true,
+                             Collections.singletonMap("resource-a", reader))) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    MaintenanceDispatch dispatch = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, () -> true).pollOnce().get();
+                    MaintenanceResult result = runner.execute(dispatch).get();
+                    boolean unknown = failure == MetadataFailure.READ_TIMEOUT || failure == MetadataFailure.READ_DISCONNECTED
+                            || failure == MetadataFailure.READ_RECOVERABLE || failure == MetadataFailure.READ_DM_TIMEOUT
+                            || failure == MetadataFailure.READ_AND_CLOSE || failure == MetadataFailure.LEASE_LOST;
+                    assertThat(closeAttempted.get()).isEqualTo(failure != MetadataFailure.CONNECT
+                            && failure != MetadataFailure.CONNECT_TIMEOUT);
+                    assertThat(result.getTaskId()).isEqualTo(taskId);
+                    assertThat(result.getOutcome()).isEqualTo(unknown ? MaintenanceResult.Outcome.UNKNOWN
+                            : MaintenanceResult.Outcome.FAILED_SAFE);
+                    assertThat(result.getTableCount()).isNull();
+                    assertThat(journal.pendingResults(1)).containsExactly(result);
+                    assertThat(new MaintenanceResultStore(accounts, repository).accept(node, result)).isTrue();
+                    try (Connection connection = db.openConnection(); Statement sql = connection.createStatement();
+                         ResultSet holds = sql.executeQuery("SELECT (SELECT COUNT(*) FROM maintenance_resource_locks), "
+                                 + "(SELECT COUNT(*) FROM account_active_tasks)")) {
+                        assertThat(holds.next()).isTrue();
+                        assertThat(holds.getInt(1)).isEqualTo(unknown ? 1 : 0);
+                        assertThat(holds.getInt(2)).isEqualTo(unknown ? 1 : 0);
+                    }
+                }
+            }
         }
     }
 

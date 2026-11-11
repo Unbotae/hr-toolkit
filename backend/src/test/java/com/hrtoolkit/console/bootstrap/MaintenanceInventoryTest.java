@@ -1,0 +1,110 @@
+package com.hrtoolkit.console.bootstrap;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hrtoolkit.console.platform.registration.Invitation;
+import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
+import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
+import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Duration;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class MaintenanceInventoryTest {
+    @TempDir Path root;
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    @Test void exportsOnlyTheNodeInventoryAndStartsNoWorkDirectory() throws Exception {
+        Path config = root.resolve("empty.json");
+        MaintenanceApplicationTest.writePrivate(config, "{\"nodeId\":\"node-a\",\"revision\":1,\"targets\":[]}");
+        JsonNode exported = output("--inventory-action=export-execution", "--config=" + config);
+        assertThat(exported).isEqualTo(JSON.readTree("{\"nodeId\":\"node-a\",\"revision\":1,\"targets\":[]}"));
+        assertThat(root.resolve(".maintenance-role")).doesNotExist();
+    }
+
+    @Test void publishesVersionedPairedInventoriesAndAuditsOnlyCommittedChanges() throws Exception {
+        Path center = root.resolve("center");
+        String entry;
+        String executor;
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(center, RuntimeRole.CENTER);
+             ToolkitDatabase db = MaintenanceDatabase.open(center.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            entry = pair(registration, "application");
+            executor = pair(registration, "database");
+        }
+        Path execution = root.resolve("execution.json");
+        MaintenanceApplicationTest.writePrivate(execution, "{\"nodeId\":\"" + executor + "\",\"revision\":1,\"targets\":["
+                + "{\"targetId\":\"db\",\"resourceId\":\"resource-db\",\"operation\":\"RELATIONS_OVERVIEW\"}]}");
+        Path binding = root.resolve("entry.json");
+        MaintenanceApplicationTest.writePrivate(binding, "{\"nodeId\":\"" + entry + "\",\"expectedRevision\":0,\"targets\":["
+                + "{\"targetId\":\"app-db\",\"executorNodeId\":\"" + executor + "\",\"executorRevision\":1,"
+                + "\"executorTargetId\":\"db\",\"operation\":\"RELATIONS_OVERVIEW\"}]}");
+        assertThatThrownBy(() -> publish("publish-entry", center, binding)).hasMessage("TARGET_UNAVAILABLE");
+        assertThat(publish("publish-execution", center, execution).path("revision").longValue()).isEqualTo(1);
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(center, RuntimeRole.CENTER)) {
+            assertThatThrownBy(() -> publish("publish-entry", center, binding)).hasMessageContaining("工作目录正在使用");
+        }
+        assertThat(publish("publish-entry", center, binding).path("revision").longValue()).isEqualTo(1);
+        assertThatThrownBy(() -> publish("publish-execution", center, execution)).hasMessage("REVISION_CONFLICT");
+
+        try (ToolkitDatabase db = MaintenanceDatabase.open(center.resolve("data"));
+             Connection connection = db.openConnection(); Statement sql = connection.createStatement();
+             ResultSet audit = sql.executeQuery("SELECT node_id,event_type,details_json FROM audit_events ORDER BY id")) {
+            assertThat(audit.next()).isTrue();
+            assertThat(audit.getString("node_id")).isEqualTo(executor);
+            assertThat(audit.getString("event_type")).isEqualTo("MAINTENANCE_EXECUTION_INVENTORY_PUBLISHED");
+            assertThat(JSON.readTree(audit.getString("details_json")).path("revision").longValue()).isEqualTo(1);
+            assertThat(audit.next()).isTrue();
+            assertThat(audit.getString("node_id")).isEqualTo(entry);
+            assertThat(audit.getString("event_type")).isEqualTo("MAINTENANCE_ENTRY_INVENTORY_PUBLISHED");
+            assertThat(audit.next()).isFalse();
+        }
+    }
+
+    @Test void refusesMissingWorkDirectoryAndManifestWithConnectionParameters() throws Exception {
+        Path missing = root.resolve("missing");
+        Path valid = root.resolve("execution.json");
+        MaintenanceApplicationTest.writePrivate(valid, "{\"nodeId\":\"node-a\",\"revision\":1,\"targets\":[]}");
+        assertThatThrownBy(() -> publish("publish-execution", missing, valid)).hasMessageContaining("existing maintenance center");
+        assertThat(missing).doesNotExist();
+
+        Path invalid = root.resolve("private.json");
+        MaintenanceApplicationTest.writePrivate(invalid, "{\"nodeId\":\"node-a\",\"revision\":1,\"targets\":[{"
+                + "\"targetId\":\"db\",\"resourceId\":\"resource-db\",\"operation\":\"RELATIONS_OVERVIEW\","
+                + "\"password\":\"fixture-should-never-be-echoed\"}]}");
+        assertThatThrownBy(() -> publish("publish-execution", missing, invalid)).hasMessageContaining("fields")
+                .hasMessageNotContaining("fixture-should-never-be-echoed");
+    }
+
+    private static JsonNode publish(String action, Path work, Path config) throws Exception {
+        return output("--inventory-action=" + action, "--work-dir=" + work, "--config=" + config);
+    }
+
+    private static JsonNode output(String... args) throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        PrintStream previous = System.out;
+        try (PrintStream output = new PrintStream(buffer, true, StandardCharsets.UTF_8.name())) {
+            System.setOut(output);
+            MaintenanceApplication.main(args);
+        } finally {
+            System.setOut(previous);
+        }
+        return JSON.readTree(buffer.toByteArray());
+    }
+
+    private static String pair(NodeRegistrationService registration, String name) throws Exception {
+        Invitation invitation = registration.createInvitation(name, Duration.ofMinutes(1));
+        registration.pair(invitation.getNodeId(), invitation.getCode());
+        return invitation.getNodeId();
+    }
+}

@@ -56,6 +56,7 @@ public final class MaintenanceTargets {
                 }
                 s.executeBatch();
             }
+            auditPublication(c, nodeId, "MAINTENANCE_EXECUTION_INVENTORY_PUBLISHED", revision, inventory.size());
             return revision;
         });
     }
@@ -84,8 +85,19 @@ public final class MaintenanceTargets {
                 s.executeUpdate();
             }
             writeEntryTargets(c, entryNodeId, revision, inventory);
+            auditPublication(c, entryNodeId, "MAINTENANCE_ENTRY_INVENTORY_PUBLISHED", revision, inventory.size());
             return revision;
         });
+    }
+
+    private static void auditPublication(Connection c, String nodeId, String event, long revision, int count) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO audit_events "
+                + "(node_id,event_type,details_json) VALUES (?,?,?)")) {
+            s.setString(1, nodeId);
+            s.setString(2, event);
+            s.setString(3, "{\"revision\":" + revision + ",\"targetCount\":" + count + "}");
+            s.executeUpdate();
+        }
     }
 
     private static void writeEntryTargets(Connection c, String nodeId, long revision, List<EntryTarget> inventory)
@@ -196,6 +208,10 @@ public final class MaintenanceTargets {
             this.operation = requireOperation(operation);
             this.resourceId = identifier(resourceId);
         }
+
+        public String getTargetId() { return targetId; }
+        public Operation getOperation() { return operation; }
+        public String getResourceId() { return resourceId; }
     }
 
     public static final class EntryTarget {

@@ -309,7 +309,8 @@ class MaintenanceTaskStoreTest {
         try (Connection c = db.openConnection(); Statement s = c.createStatement()) {
             for (String table : new String[] { "tasks", "task_events", "audit_events", "account_active_tasks",
                     "maintenance_tasks", "maintenance_resource_locks", "maintenance_task_bindings", "maintenance_task_outbox" }) {
-                try (ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + table)) {
+                String scope = "audit_events".equals(table) ? " WHERE event_type LIKE 'MAINTENANCE_TASK_%'" : "";
+                try (ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + table + scope)) {
                     assertThat(r.next()).isTrue();
                     assertThat(r.getInt(1)).as(table).isEqualTo(expected);
                 }

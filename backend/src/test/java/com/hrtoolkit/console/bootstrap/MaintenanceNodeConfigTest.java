@@ -1,6 +1,10 @@
 package com.hrtoolkit.console.bootstrap;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,12 +16,21 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -48,6 +61,107 @@ class MaintenanceNodeConfigTest {
         assertThat(config.getScope().getNodeId()).isEqualTo("test-node");
         assertThat(config.getReaders()).containsOnlyKeys("fixture-db");
         assertThat(config.getReaders().get("fixture-db").countTables(() -> true)).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"DM", "MYSQL"})
+    void loadsNetworkTargetsAndUsesTheBundledDriverOnlyOnDemand(String driver) throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (ServerSocket endpoint = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            endpoint.setSoTimeout(7000);
+            writePrivate(configuration, inventory(networkTarget(driver, "127.0.0.1",
+                    Integer.toString(endpoint.getLocalPort()), "Fixture_1", "fixture-credentials.yml")));
+            MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
+            assertThat(config.getReaders()).containsOnlyKeys("network-db");
+            endpoint.setSoTimeout(200);
+            assertThatThrownBy(endpoint::accept).isInstanceOf(SocketTimeoutException.class);
+            endpoint.setSoTimeout(7000);
+            Future<Boolean> received = executor.submit(() -> {
+                try (Socket connection = endpoint.accept()) {
+                    return connection.isConnected();
+                }
+            });
+            assertThatThrownBy(() -> config.getReaders().get("network-db").countTables(() -> true))
+                    .isInstanceOf(SQLException.class)
+                    .hasMessageNotContaining("fixture-password")
+                    .hasMessageNotContaining("127.0.0.1")
+                    .hasNoCause();
+            assertThat(received.get(8, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test void interruptsTheBundledDamengDriverWhenTheServerStallsBeforeAuthentication() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (ServerSocket endpoint = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            endpoint.setSoTimeout(7000);
+            writePrivate(configuration, inventory(networkTarget("DM", "127.0.0.1",
+                    Integer.toString(endpoint.getLocalPort()), "FIXTURE_1", "fixture-credentials.yml")));
+            MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
+            CountDownLatch finished = new CountDownLatch(1);
+            Future<Integer> pending = executor.submit(() -> {
+                try {
+                    return config.getReaders().get("network-db").countTables(() -> true);
+                } finally {
+                    finished.countDown();
+                }
+            });
+            try (Socket accepted = endpoint.accept()) {
+                accepted.setSoTimeout(5000);
+                assertThat(accepted.getInputStream().read()).isGreaterThanOrEqualTo(0);
+                assertThat(pending.cancel(true)).isTrue();
+                assertThat(finished.await(3, TimeUnit.SECONDS)).isTrue();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test void rechecksEligibilityBeforeOpeningTheNetworkConnection() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (ServerSocket endpoint = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            endpoint.setSoTimeout(1500);
+            writePrivate(configuration, inventory(networkTarget("DM", "127.0.0.1",
+                    Integer.toString(endpoint.getLocalPort()), "FIXTURE_1", "fixture-credentials.yml")));
+            MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
+            Future<Boolean> received = executor.submit(() -> {
+                try (ServerSocket listener = endpoint; Socket connection = listener.accept()) {
+                    return connection.isConnected();
+                } catch (SocketTimeoutException expected) {
+                    return false;
+                }
+            });
+            AtomicInteger checks = new AtomicInteger();
+            assertThatThrownBy(() -> config.getReaders().get("network-db").countTables(() -> checks.getAndIncrement() == 0))
+                    .isInstanceOf(SQLException.class);
+            assertThat(checks).hasValue(2);
+            assertThat(received.get(3, TimeUnit.SECONDS)).isFalse();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test void rejectsNetworkTargetsThatTryToSupplyUrlSyntaxOrCredentialPaths() throws Exception {
+        String valid = networkTarget("MYSQL", "db.example", "3306", "Fixture_1", "fixture-credentials.yml");
+        reject(inventory(valid + "    jdbcUrl: 'jdbc:mysql://other.example/data'\n"));
+        reject(inventory(valid + "    properties: { allowMultiQueries: true }\n"));
+        reject(inventory(valid.replace("db.example", "db.example,other.example")));
+        reject(inventory(valid.replace("db.example", "db.example/another?allowMultiQueries=true")));
+        reject(inventory(valid.replace("db.example", "127.1")));
+        reject(inventory(valid.replace("db.example", "127.000.000.001")));
+        reject(inventory(valid.replace("db.example", "127.0.0.256")));
+        reject(inventory(valid.replace("Fixture_1", "Fixture_1?allowMultiQueries=true")));
+        reject(inventory(valid.replace("3306", "65536")));
+        reject(inventory(valid.replace("3306", "'3306'")));
+        reject(inventory(valid.replace("fixture-credentials.yml", "../fixture-credentials.yml")));
+    }
+
+    @Test void rejectsDuplicateDeclaredNetworkScopesAcrossHostLetterCase() throws Exception {
+        String first = networkTarget("MYSQL", "DB.example", "3306", "Fixture_1", "fixture-credentials.yml");
+        String second = first.replace("DB.example", "db.example")
+                .replace("network-relations", "other-relations").replace("network-db", "other-db");
+        reject(inventory(first + second));
     }
 
     @Test void rejectsRepeatedTargetsAndResourceReaders() throws Exception {
@@ -148,6 +262,16 @@ class MaintenanceNodeConfigTest {
                 + "    jdbcUrl: '" + jdbcUrl + "'\n"
                 + "    catalog: FIXTURE\n"
                 + "    schema: PUBLIC\n"
+                + "    credentialFile: '" + credentialFile + "'\n";
+    }
+
+    private static String networkTarget(String driver, String host, String port, String schema, String credentialFile) {
+        return "  - targetId: network-relations\n"
+                + "    resourceId: network-db\n"
+                + "    driver: " + driver + "\n"
+                + "    host: '" + host + "'\n"
+                + "    port: " + port + "\n"
+                + "    schema: '" + schema + "'\n"
                 + "    credentialFile: '" + credentialFile + "'\n";
     }
 }

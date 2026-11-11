@@ -30,6 +30,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.h2.jdbcx.JdbcDataSource;
@@ -85,8 +86,14 @@ public final class MaintenanceNodeConfig {
             Map<String, JdbcRelationOverview> readers = new LinkedHashMap<>();
             Set<String> targetIds = new HashSet<>();
             Set<Path> databases = new HashSet<>();
+            Set<String> networkDatabases = new HashSet<>();
             for (JsonNode target : targets) {
-                requireFields(target, "targetId", "resourceId", "driver", "jdbcUrl", "catalog", "schema", "credentialFile");
+                String driver = requiredText(target.get("driver"), 32);
+                if ("H2".equals(driver)) {
+                    requireFields(target, "targetId", "resourceId", "driver", "jdbcUrl", "catalog", "schema", "credentialFile");
+                } else {
+                    requireFields(target, "targetId", "resourceId", "driver", "host", "port", "schema", "credentialFile");
+                }
                 String targetId = requiredText(target.get("targetId"), 128);
                 String resourceId = requiredText(target.get("resourceId"), 128);
                 if (!targetIds.add(targetId) || readers.containsKey(resourceId)) {
@@ -94,12 +101,16 @@ public final class MaintenanceNodeConfig {
                 }
                 executionTargets.add(new ExecutionTarget(targetId, RELATIONS_OVERVIEW, resourceId));
 
-                Path database = h2Database(target);
-                if (!databases.add(database)) throw new IOException("Local maintenance fixture is already configured");
-                JdbcDataSource source = h2Source(config.getParent(), target, database);
-                JsonNode catalog = target.get("catalog");
-                readers.put(resourceId, new JdbcRelationOverview(source,
-                        catalog.isNull() ? null : requiredText(catalog, 128), requiredText(target.get("schema"), 128)));
+                if ("H2".equals(driver)) {
+                    Path database = h2Database(target);
+                    if (!databases.add(database)) throw new IOException("Local maintenance fixture is already configured");
+                    JdbcDataSource source = h2Source(config.getParent(), target, database);
+                    JsonNode catalog = target.get("catalog");
+                    readers.put(resourceId, new JdbcRelationOverview(source,
+                            catalog.isNull() ? null : requiredText(catalog, 128), requiredText(target.get("schema"), 128)));
+                } else {
+                    readers.put(resourceId, networkReader(config.getParent(), target, driver, networkDatabases));
+                }
             }
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(requiredText(inventory.get("nodeId"), 128),
                     revision.longValue(), executionTargets), readers);
@@ -109,9 +120,6 @@ public final class MaintenanceNodeConfig {
     }
 
     private static Path h2Database(JsonNode target) throws IOException {
-        if (!"H2".equals(requiredText(target.get("driver"), 32))) {
-            throw new IOException("Unsupported local maintenance JDBC driver");
-        }
         String url = requiredText(target.get("jdbcUrl"), 2048);
         if (!url.startsWith(H2_FILE_PREFIX)) throw new IOException("Local H2 file fixture is required");
         String raw = url.substring(H2_FILE_PREFIX.length());
@@ -132,12 +140,7 @@ public final class MaintenanceNodeConfig {
     }
 
     private static JdbcDataSource h2Source(Path directory, JsonNode target, Path database) throws IOException {
-        String name = requiredText(target.get("credentialFile"), 128);
-        if (!name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) {
-            throw new IOException("Invalid local maintenance credential filename");
-        }
-        JsonNode credential = readYaml(directory.resolve(name), CREDENTIAL_LIMIT);
-        requireFields(credential, "username", "password");
+        JsonNode credential = credential(directory, target);
         JdbcDataSource source = new JdbcDataSource();
         source.setURL(H2_FILE_PREFIX + database.toString().replace('\\', '/') + ";IFEXISTS=TRUE;ACCESS_MODE_DATA=r");
         source.setUser(requiredText(credential.get("username"), 256));
@@ -145,7 +148,54 @@ public final class MaintenanceNodeConfig {
         return source;
     }
 
-    private static JsonNode readYaml(Path file, int limit) throws IOException {
+    private static JdbcRelationOverview networkReader(Path directory, JsonNode target, String driver,
+                                                       Set<String> databases) throws IOException {
+        if (!"DM".equals(driver) && !"MYSQL".equals(driver)) {
+            throw new IOException("Unsupported local maintenance JDBC driver");
+        }
+        String host = requiredText(target.get("host"), 253);
+        String[] labels = host.split("\\.", -1);
+        for (String label : labels) {
+            if (!label.matches("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")) {
+                throw new IOException("Invalid local maintenance database host");
+            }
+        }
+        if (host.matches("[0-9.]+")) {
+            if (labels.length != 4) throw new IOException("Invalid local maintenance IPv4 address");
+            for (String label : labels) {
+                if (!label.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(label) > 255) {
+                    throw new IOException("Invalid local maintenance IPv4 address");
+                }
+            }
+        }
+        JsonNode port = target.get("port");
+        if (!port.isIntegralNumber() || !port.canConvertToInt() || port.intValue() < 1 || port.intValue() > 65535) {
+            throw new IOException("Invalid local maintenance database port");
+        }
+        String schema = requiredText(target.get("schema"), "MYSQL".equals(driver) ? 64 : 128);
+        if (!schema.matches("[\\p{L}\\p{N}_$-]+")) {
+            throw new IOException("Invalid local maintenance database schema");
+        }
+        String endpoint = host + ":" + port.intValue();
+        if (!databases.add(driver + ":" + endpoint.toLowerCase(Locale.ROOT) + "/" + schema)) {
+            throw new IOException("Local maintenance database scope is already configured");
+        }
+        JsonNode credential = credential(directory, target);
+        return MaintenanceRelationDrivers.reader(driver, endpoint, schema,
+                requiredText(credential.get("username"), 256), requiredText(credential.get("password"), 1024));
+    }
+
+    private static JsonNode credential(Path directory, JsonNode target) throws IOException {
+        String name = requiredText(target.get("credentialFile"), 128);
+        if (!name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) {
+            throw new IOException("Invalid local maintenance credential filename");
+        }
+        JsonNode credential = readYaml(directory.resolve(name), CREDENTIAL_LIMIT);
+        requireFields(credential, "username", "password");
+        return credential;
+    }
+
+    static JsonNode readYaml(Path file, int limit) throws IOException {
         byte[] contents;
         try {
             requireLocalFile(file);
@@ -213,7 +263,7 @@ public final class MaintenanceNodeConfig {
         throw new IOException("Expected an owner-only readable file");
     }
 
-    private static void requireFields(JsonNode node, String... fields) throws IOException {
+    static void requireFields(JsonNode node, String... fields) throws IOException {
         if (node == null || !node.isObject() || node.size() != fields.length) {
             throw new IOException("Unexpected private local maintenance YAML fields");
         }
@@ -222,14 +272,14 @@ public final class MaintenanceNodeConfig {
         }
     }
 
-    private static String requiredText(JsonNode node, int limit) throws IOException {
+    static String requiredText(JsonNode node, int limit) throws IOException {
         String value = text(node, limit);
         if (value.trim().isEmpty()) throw new IOException("Missing private local maintenance YAML text");
         return value;
     }
 
     private static String text(JsonNode node, int limit) throws IOException {
-        if (!node.isTextual() || node.textValue().length() > limit
+        if (node == null || !node.isTextual() || node.textValue().length() > limit
                 || node.textValue().chars().anyMatch(Character::isISOControl)) {
             throw new IOException("Invalid private local maintenance YAML text");
         }

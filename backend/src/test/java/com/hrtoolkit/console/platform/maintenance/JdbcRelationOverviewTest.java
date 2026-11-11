@@ -4,8 +4,10 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.function.BiFunction;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
@@ -14,6 +16,51 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcRelationOverviewTest {
+    @Test void damengCountsOnlyBaseTablesInTheExactEscapedSchema() throws SQLException {
+        String schema = "HR_LOCAL";
+        DatabaseMetaData metadata = fixture(DatabaseMetaData.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "getSearchStringEscape": return "!";
+                case "getSchemas":
+                    assertThat(args).containsExactly(null, "HR!_LOCAL");
+                    return rows(2, (row, column) -> "TABLE_SCHEM".equals(column)
+                            ? (row == 0 ? "hr_local" : schema) : null);
+                case "getTables":
+                    assertThat(args[0]).isNull();
+                    assertThat(args[1]).isEqualTo("HR!_LOCAL");
+                    assertThat((String[]) args[3]).containsExactly("TABLE");
+                    return rows(4, (row, column) -> {
+                        if ("TABLE_SCHEM".equals(column)) return row == 1 ? "HRXLOCAL" : schema;
+                        if ("TABLE_TYPE".equals(column)) return row == 2 ? "VIEW" : "TABLE";
+                        if ("TABLE_CAT".equals(column)) return row == 3 ? "another-catalog" : null;
+                        throw new AssertionError(column);
+                    });
+                default: throw new AssertionError(method.getName());
+            }
+        });
+        Connection connection = fixture(Connection.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "getCatalog": return null;
+                case "setReadOnly": assertThat(args).containsExactly(true); return null;
+                case "getMetaData": return metadata;
+                case "close": return null;
+                default: throw new AssertionError(method.getName());
+            }
+        });
+        assertThat(JdbcRelationOverview.forDameng(eligible -> connection, schema).countTables(() -> true)).isEqualTo(1);
+    }
+
+    @Test void mysqlCountsOnlyBaseTablesWithTheExactCatalogSpelling() throws SQLException {
+        Connection connection = mysql("Hr_Local", "hr_local", "Hr_Local");
+        assertThat(JdbcRelationOverview.forMysql(eligible -> connection, "Hr_Local").countTables(() -> true)).isEqualTo(2);
+    }
+
+    @Test void mysqlRejectsAnInvisibleExactCatalogBeforeQueryingTables() {
+        Connection connection = mysql("Hr_Local", "hr_local");
+        assertThatThrownBy(() -> JdbcRelationOverview.forMysql(eligible -> connection, "Hr_Local").countTables(() -> true))
+                .isInstanceOf(SQLException.class);
+    }
+
     @Test void doesNotStartFetchingRowsWhenMetadataReturnsAfterEligibilityWasLost() {
         AtomicBoolean eligible = new AtomicBoolean(true);
         AtomicInteger fetches = new AtomicInteger();
@@ -51,5 +98,57 @@ class JdbcRelationOverviewTest {
 
     private static <T> T fixture(Class<T> type, InvocationHandler handler) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, handler));
+    }
+
+    private static Connection mysql(String expectedCatalog, String... visibleCatalogs) {
+        AtomicBoolean readOnly = new AtomicBoolean();
+        return fixture(Connection.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "getCatalog": return expectedCatalog;
+                case "setReadOnly": readOnly.set((Boolean) args[0]); return null;
+                case "prepareStatement":
+                    assertThat(readOnly).isTrue();
+                    String sql = (String) args[0];
+                    if (sql.equals("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?")) {
+                        return mysqlStatement(expectedCatalog, visibleCatalogs);
+                    }
+                    assertThat(visibleCatalogs).contains(expectedCatalog);
+                    assertThat(sql).isEqualTo("SELECT TABLE_SCHEMA FROM information_schema.TABLES "
+                            + "WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'");
+                    return mysqlStatement(expectedCatalog, "hr_local", expectedCatalog, expectedCatalog, "other");
+                case "close": return null;
+                default: throw new AssertionError(method.getName());
+            }
+        });
+    }
+
+    private static PreparedStatement mysqlStatement(String expectedCatalog, String... values) {
+        AtomicBoolean bound = new AtomicBoolean();
+        return fixture(PreparedStatement.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "setString":
+                    assertThat(args).containsExactly(1, expectedCatalog);
+                    bound.set(true);
+                    return null;
+                case "setMaxRows": assertThat(args).containsExactly(MaintenanceResult.MAX_TABLES + 1); return null;
+                case "executeQuery":
+                    assertThat(bound).isTrue();
+                    return rows(values.length, (row, column) -> values[row]);
+                case "close": return null;
+                default: throw new AssertionError(method.getName());
+            }
+        });
+    }
+
+    private static ResultSet rows(int count, BiFunction<Integer, Object, String> getString) {
+        AtomicInteger index = new AtomicInteger(-1);
+        return fixture(ResultSet.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "next": return index.incrementAndGet() < count;
+                case "getString": return getString.apply(index.get(), args[0]);
+                case "close": return null;
+                default: throw new AssertionError(method.getName());
+            }
+        });
     }
 }
