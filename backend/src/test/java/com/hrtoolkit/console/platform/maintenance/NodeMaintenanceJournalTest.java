@@ -1,11 +1,17 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.store.MaintenanceNodeDatabase;
+import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -118,6 +124,142 @@ class NodeMaintenanceJournalTest {
             assertThat(journal.record(dispatch())).isEqualTo(NEW);
             assertThat(journal.record(dispatch(), () -> false)).isEqualTo(INACTIVE);
             assertThat(journal.record(dispatch())).isEqualTo(DUPLICATE);
+        }
+    }
+
+    @Test void startsTheExactAcceptanceOnceAndKeepsItsFirstResult() throws Exception {
+        MaintenanceDispatch accepted = dispatch();
+        MaintenanceDispatch changed = dispatch(TASK, DISPATCH, NODE, 2, TARGET, RESOURCE, EPOCH, 1);
+        MaintenanceResult result = new MaintenanceResult(TASK, DISPATCH, Outcome.SUCCEEDED, 7);
+        MaintenanceResult conflict = new MaintenanceResult(TASK, DISPATCH, Outcome.SUCCEEDED, 8);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.begin(accepted, () -> true)).isFalse();
+            assertThat(journal.record(accepted)).isEqualTo(NEW);
+            assertThat(journal.finish(accepted, result)).isFalse();
+            assertThat(journal.begin(changed, () -> true)).isFalse();
+            assertThat(journal.begin(accepted, () -> true)).isTrue();
+            assertThat(journal.begin(accepted, () -> true)).isFalse();
+            assertThat(journal.finish(changed, result)).isFalse();
+            assertThat(journal.finish(accepted, new MaintenanceResult(uuid(), DISPATCH, Outcome.SUCCEEDED, 7))).isFalse();
+            assertThat(journal.finish(accepted, result)).isTrue();
+            assertThat(journal.finish(accepted, result)).isTrue();
+            assertThat(journal.finish(accepted, conflict)).isFalse();
+            assertThat(journal.pendingResults(1)).containsExactly(result);
+        }
+    }
+
+    @Test void rollsBackStartWhenEligibilityExpiresBeforeCommit() throws Exception {
+        AtomicInteger checks = new AtomicInteger();
+        MaintenanceDispatch accepted = dispatch();
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(accepted)).isEqualTo(NEW);
+            assertThat(journal.begin(accepted, () -> false)).isFalse();
+            assertThat(journal.begin(accepted, () -> checks.incrementAndGet() == 1)).isFalse();
+            assertThat(checks).hasValue(2);
+            assertThat(journal.finish(accepted, new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null))).isFalse();
+            assertThat(journal.begin(accepted, () -> true)).isTrue();
+        }
+    }
+
+    @Test void keepsUnfinishedRunsBoundToTheirOriginalHandle() throws Exception {
+        MaintenanceDispatch accepted = dispatch();
+        MaintenanceDispatch running = dispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, EPOCH, 1);
+        MaintenanceResult result = new MaintenanceResult(running.getTaskId(), running.getDispatchId(), Outcome.UNKNOWN, null);
+        try (NodeMaintenanceJournal original = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(original.record(accepted)).isEqualTo(NEW);
+            assertThat(original.record(running)).isEqualTo(NEW);
+            try (NodeMaintenanceJournal other = NodeMaintenanceJournal.open(directory, NODE)) {
+                assertThat(other.record(running)).isEqualTo(DUPLICATE);
+                assertThat(other.begin(running, () -> true)).isFalse();
+                assertThat(original.begin(running, () -> true)).isTrue();
+                assertThat(other.finish(running, result)).isFalse();
+                assertThat(other.pendingResults(1)).isEmpty();
+            }
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.record(accepted)).isEqualTo(DUPLICATE);
+            assertThat(reopened.record(running)).isEqualTo(DUPLICATE);
+            assertThat(reopened.begin(accepted, () -> true)).isFalse();
+            assertThat(reopened.begin(running, () -> true)).isFalse();
+            assertThat(reopened.finish(running, result)).isFalse();
+            assertThat(reopened.pendingResults(1)).isEmpty();
+        }
+    }
+
+    @Test void retainsTheResultAcrossReopenUntilItsExactAcknowledgement() throws Exception {
+        MaintenanceDispatch accepted = dispatch();
+        MaintenanceResult result = new MaintenanceResult(TASK, DISPATCH, Outcome.SUCCEEDED, 0);
+        MaintenanceResult conflict = new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null);
+        try (NodeMaintenanceJournal original = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(original.record(accepted)).isEqualTo(NEW);
+            assertThat(original.begin(accepted, () -> true)).isTrue();
+            assertThat(original.finish(accepted, result)).isTrue();
+            try (NodeMaintenanceJournal other = NodeMaintenanceJournal.open(directory, NODE)) {
+                assertThat(other.pendingResults(1)).containsExactly(result);
+                assertThat(other.acknowledge(conflict)).isFalse();
+                assertThat(other.acknowledge(new MaintenanceResult(TASK, DISPATCH, Outcome.SUCCEEDED, 1))).isFalse();
+                assertThat(other.pendingResults(1)).containsExactly(result);
+                assertThat(other.acknowledge(result)).isTrue();
+            }
+            assertThat(original.finish(accepted, result)).isTrue();
+            assertThat(original.pendingResults(1)).isEmpty();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.pendingResults(1)).isEmpty();
+            assertThat(reopened.acknowledge(result)).isTrue();
+            assertThat(reopened.acknowledge(conflict)).isFalse();
+            assertThat(reopened.record(accepted)).isEqualTo(DUPLICATE);
+        }
+    }
+
+    @Test void limitsPendingResultsAndPreservesNullCounts() throws Exception {
+        MaintenanceDispatch first = dispatch();
+        MaintenanceDispatch second = dispatch("d2345678-abcd-1234-9876-abcdef123456", uuid(), NODE, 1,
+                TARGET, RESOURCE, EPOCH, 1);
+        MaintenanceResult firstResult = new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null);
+        MaintenanceResult secondResult = new MaintenanceResult(second.getTaskId(), second.getDispatchId(), Outcome.UNKNOWN, null);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(first)).isEqualTo(NEW);
+            assertThat(journal.begin(first, () -> true)).isTrue();
+            assertThat(journal.finish(first, firstResult)).isTrue();
+            assertThat(journal.record(second)).isEqualTo(NEW);
+            assertThat(journal.begin(second, () -> true)).isTrue();
+            assertThat(journal.finish(second, secondResult)).isTrue();
+            assertThat(journal.pendingResults(1)).containsExactly(firstResult);
+            assertThat(journal.pendingResults(2)).containsExactly(firstResult, secondResult);
+            assertThat(journal.pendingResultsAfter(firstResult.getTaskId(), 1)).containsExactly(secondResult);
+            assertThat(journal.pendingResultsAfter(secondResult.getTaskId(), 1)).isEmpty();
+            assertThatThrownBy(() -> journal.pendingResults(0)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> journal.pendingResults(65)).isInstanceOf(IllegalArgumentException.class);
+            assertThat(journal.acknowledge(firstResult)).isTrue();
+            assertThat(journal.pendingResults(1)).containsExactly(secondResult);
+        }
+    }
+
+    @Test void upgradesVersionOneWithoutMakingOldAcceptancesExecutable() throws Exception {
+        MaintenanceDispatch legacy = dispatch();
+        MaintenanceDispatch fresh = dispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, EPOCH, 1);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(legacy)).isEqualTo(NEW);
+        }
+        try (ToolkitDatabase database = MaintenanceNodeDatabase.open(directory);
+             Connection c = database.openConnection(); Statement s = c.createStatement()) {
+            try (ResultSet r = s.executeQuery("SELECT fingerprint FROM schema_migrations WHERE version = 1")) {
+                assertThat(r.next()).isTrue();
+                assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
+            }
+            // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_run");
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version = 2")).isEqualTo(1);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version = 2")).isEqualTo(1);
+            assertThat(database.schemaVersion()).isEqualTo(1);
+        }
+        try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(upgraded.record(legacy)).isEqualTo(DUPLICATE);
+            assertThat(upgraded.begin(legacy, () -> true)).isFalse();
+            assertThat(upgraded.pendingResults(1)).isEmpty();
+            assertThat(upgraded.record(fresh)).isEqualTo(NEW);
+            assertThat(upgraded.begin(fresh, () -> true)).isTrue();
         }
     }
 

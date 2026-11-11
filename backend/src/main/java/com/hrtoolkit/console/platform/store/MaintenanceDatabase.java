@@ -82,6 +82,14 @@ public final class MaintenanceDatabase {
                         + "dispatch_id VARCHAR(36) NOT NULL UNIQUE, center_epoch VARCHAR(128) NOT NULL, "
                         + "dispatched_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
         ), c -> { }));
+        migrations.add(new SchemaMigration(6, "durable maintenance result", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_task_results ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
+                        + "outcome VARCHAR(40) NOT NULL, table_count INTEGER, "
+                        + "recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+                        + "CHECK ((outcome='SUCCEEDED' AND table_count IS NOT NULL AND table_count BETWEEN 0 AND 50000) OR "
+                        + "(outcome IN ('FAILED_SAFE','UNKNOWN') AND table_count IS NULL)))"
+        ), c -> { }));
         return migrations;
     }
 }

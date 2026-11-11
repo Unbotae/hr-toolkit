@@ -2,6 +2,7 @@ package com.hrtoolkit.console.platform.accounts;
 
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import java.util.*;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -310,12 +311,37 @@ public final class AccountService {
     public void completeTask(String accountId, String taskId) {
         requireIdentifier(taskId);
         repository.transact(tx -> {
-            Account account = require(tx, accountId);
-            account.activeTasks.remove(taskId);
-            settle(account);
-            tx.save(account);
+            completeTask(tx, accountId, taskId);
             return null;
         });
+    }
+
+    /** Runs trusted completion work with access to settlement in the same account transaction. */
+    public <T> T withTaskCompletion(BiFunction<AccountRepository.Session, BiConsumer<String, String>, T> work) {
+        Objects.requireNonNull(work, "work");
+        return repository.transact(tx -> {
+            Thread owner = Thread.currentThread();
+            class Completion implements BiConsumer<String, String> {
+                private boolean open = true;
+
+                @Override public void accept(String accountId, String taskId) {
+                    if (Thread.currentThread() != owner || !open)
+                        throw new IllegalStateException("Task completion callback closed");
+                    requireIdentifier(taskId);
+                    completeTask(tx, accountId, taskId);
+                }
+            }
+            Completion completion = new Completion();
+            try { return work.apply(tx, completion); }
+            finally { completion.open = false; }
+        });
+    }
+
+    private static void completeTask(AccountRepository.Session tx, String accountId, String taskId) {
+        Account account = require(tx, accountId);
+        account.activeTasks.remove(taskId);
+        settle(account);
+        tx.save(account);
     }
 
     public AccountView disable(String actorId, String accountId) { return revoke(actorId, accountId, false); }

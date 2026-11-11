@@ -10,7 +10,6 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -40,7 +39,7 @@ public final class MaintenanceNodeDatabase {
     }
 
     static List<SchemaMigration> migrations() {
-        return Collections.singletonList(new SchemaMigration(1, "maintenance node acceptance journal", Arrays.asList(
+        return Arrays.asList(new SchemaMigration(1, "maintenance node acceptance journal", Arrays.asList(
                 "CREATE TABLE IF NOT EXISTS maintenance_node_identity ("
                         + "lock_id INT PRIMARY KEY CHECK(lock_id = 1), node_id VARCHAR(128) UNIQUE)",
                 "CREATE TABLE IF NOT EXISTS maintenance_node_acceptance ("
@@ -55,6 +54,18 @@ public final class MaintenanceNodeDatabase {
             try (Statement s = c.createStatement()) {
                 s.executeUpdate("INSERT INTO maintenance_node_identity (lock_id) VALUES (1)");
             }
-        }));
+        }), new SchemaMigration(2, "maintenance node execution journal and result outbox", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_node_run ("
+                        + "task_id VARCHAR(36) PRIMARY KEY REFERENCES maintenance_node_acceptance(task_id), "
+                        + "owner_id VARCHAR(36) NOT NULL, started_at TIMESTAMP WITH TIME ZONE, "
+                        + "finished_at TIMESTAMP WITH TIME ZONE, outcome VARCHAR(16), table_count INT, "
+                        + "acknowledged_at TIMESTAMP WITH TIME ZONE, "
+                        + "CHECK ((outcome IS NULL AND finished_at IS NULL AND table_count IS NULL "
+                        + "AND acknowledged_at IS NULL) OR (outcome IS NOT NULL AND finished_at IS NOT NULL "
+                        + "AND started_at IS NOT NULL AND ((outcome = 'SUCCEEDED' AND table_count IS NOT NULL "
+                        + "AND table_count >= 0) OR (outcome IN ('FAILED_SAFE', 'UNKNOWN') AND table_count IS NULL)))))",
+                "CREATE INDEX IF NOT EXISTS maintenance_node_pending_idx "
+                        + "ON maintenance_node_run (acknowledged_at, finished_at, task_id)"
+        ), c -> { }));
     }
 }

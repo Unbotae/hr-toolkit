@@ -9,15 +9,21 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 /** Persists acceptance before any execution can start. A replay never receives a second NEW result. */
 public final class NodeMaintenanceJournal implements AutoCloseable {
     public enum Acceptance { NEW, DUPLICATE, CONFLICT, INACTIVE }
 
+    private static final int MAX_PENDING_RESULTS = 64;
     private final ToolkitDatabase database;
     private final String nodeId;
+    private final String ownerId = UUID.randomUUID().toString();
 
     private NodeMaintenanceJournal(ToolkitDatabase database, String nodeId) {
         this.database = database;
@@ -56,15 +62,12 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
 
     /** The eligibility check must be local and safe to call while holding the journal lock. */
     public Acceptance record(MaintenanceDispatch dispatch, BooleanSupplier stillEligible) throws SQLException {
-        Objects.requireNonNull(dispatch, "dispatch");
+        checkDispatchNode(dispatch);
         Objects.requireNonNull(stillEligible, "stillEligible");
-        if (!nodeId.equals(dispatch.getExecutorNodeId())) {
-            throw new IllegalArgumentException("Dispatch is addressed to a different maintenance node");
-        }
         try {
             return database.transaction(c -> {
                 // The fixed row also serializes competing inserts when neither identifier exists yet.
-                if (!nodeId.equals(lockIdentity(c))) throw new SQLException("Maintenance journal node identity changed");
+                lockNode(c);
                 if (!stillEligible.getAsBoolean()) return Acceptance.INACTIVE;
                 try (PreparedStatement s = c.prepareStatement(
                         "SELECT task_id, dispatch_id, executor_node_id, executor_revision, executor_target_id, "
@@ -77,13 +80,141 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                     }
                 }
                 insert(c, dispatch);
-                if (!stillEligible.getAsBoolean()) throw new AcceptanceInactive();
+                try (PreparedStatement s = c.prepareStatement(
+                        "INSERT INTO maintenance_node_run (task_id, owner_id) VALUES (?, ?)")) {
+                    s.setString(1, dispatch.getTaskId());
+                    s.setString(2, ownerId);
+                    s.executeUpdate();
+                }
+                if (!stillEligible.getAsBoolean()) throw new EligibilityExpired();
                 return Acceptance.NEW;
             });
-        } catch (AcceptanceInactive inactive) {
+        } catch (EligibilityExpired inactive) {
             if (inactive.getSuppressed().length > 0) throw inactive;
             return Acceptance.INACTIVE;
         }
+    }
+
+    /** Starts an exact dispatch once, through the handle that recorded its acceptance. */
+    public boolean begin(MaintenanceDispatch dispatch, BooleanSupplier stillEligible) throws SQLException {
+        checkDispatchNode(dispatch);
+        Objects.requireNonNull(stillEligible, "stillEligible");
+        try {
+            return database.transaction(c -> {
+                lockNode(c);
+                if (!stillEligible.getAsBoolean()) return false;
+                Run run = readOwnedRun(c, dispatch);
+                if (run == null || run.started) return false;
+                try (PreparedStatement s = c.prepareStatement(
+                        "UPDATE maintenance_node_run SET started_at = CURRENT_TIMESTAMP WHERE task_id = ?")) {
+                    s.setString(1, dispatch.getTaskId());
+                    if (s.executeUpdate() != 1) throw new SQLException("Missing maintenance journal execution");
+                }
+                if (!stillEligible.getAsBoolean()) throw new EligibilityExpired();
+                return true;
+            });
+        } catch (EligibilityExpired inactive) {
+            if (inactive.getSuppressed().length > 0) throw inactive;
+            return false;
+        }
+    }
+
+    /** Persists the terminal result and makes it eligible for delivery in the same transaction. */
+    public boolean finish(MaintenanceDispatch dispatch, MaintenanceResult result) throws SQLException {
+        checkDispatchNode(dispatch);
+        Objects.requireNonNull(result, "result");
+        if (!dispatch.getTaskId().equals(result.getTaskId()) || !dispatch.getDispatchId().equals(result.getDispatchId())) {
+            return false;
+        }
+        return database.transaction(c -> {
+            lockNode(c);
+            Run run = readOwnedRun(c, dispatch);
+            if (run == null || !run.started) return false;
+            if (run.result != null) return run.result.equals(result);
+            try (PreparedStatement s = c.prepareStatement(
+                    "UPDATE maintenance_node_run SET finished_at = CURRENT_TIMESTAMP, outcome = ?, table_count = ? "
+                            + "WHERE task_id = ?")) {
+                s.setString(1, result.getOutcome().name());
+                s.setObject(2, result.getTableCount(), Types.INTEGER);
+                s.setString(3, result.getTaskId());
+                if (s.executeUpdate() != 1) throw new SQLException("Missing maintenance journal execution");
+            }
+            return true;
+        });
+    }
+
+    public List<MaintenanceResult> pendingResults(int limit) throws SQLException {
+        return pendingResultsAfter(null, limit);
+    }
+
+    /** Stable cursor over unacknowledged results. A null cursor starts a new pass. */
+    public List<MaintenanceResult> pendingResultsAfter(String taskId, int limit) throws SQLException {
+        if (limit < 1 || limit > MAX_PENDING_RESULTS) throw new IllegalArgumentException("Invalid pending result limit");
+        if (taskId != null) MaintenanceDispatch.canonicalUuid(taskId, "task ID");
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(
+                "SELECT a.task_id, a.dispatch_id, r.outcome, r.table_count "
+                        + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
+                        + "WHERE r.acknowledged_at IS NULL AND r.finished_at IS NOT NULL "
+                        + "AND (? IS NULL OR r.task_id > ?) ORDER BY r.task_id LIMIT ?")) {
+            s.setString(1, taskId);
+            s.setString(2, taskId);
+            s.setInt(3, limit);
+            List<MaintenanceResult> results = new ArrayList<>();
+            try (ResultSet r = s.executeQuery()) {
+                while (r.next()) results.add(readResult(r));
+            }
+            return results;
+        }
+    }
+
+    /** Acknowledges an exact result after the center confirms acceptance. */
+    public boolean acknowledge(MaintenanceResult result) throws SQLException {
+        Objects.requireNonNull(result, "result");
+        return database.transaction(c -> {
+            lockNode(c);
+            try (PreparedStatement s = c.prepareStatement(
+                    "UPDATE maintenance_node_run SET acknowledged_at = COALESCE(acknowledged_at, CURRENT_TIMESTAMP) "
+                            + "WHERE task_id = (SELECT task_id FROM maintenance_node_acceptance "
+                            + "WHERE task_id = ? AND dispatch_id = ?) AND outcome = ? "
+                            + "AND table_count IS NOT DISTINCT FROM ?")) {
+                s.setString(1, result.getTaskId());
+                s.setString(2, result.getDispatchId());
+                s.setString(3, result.getOutcome().name());
+                s.setObject(4, result.getTableCount(), Types.INTEGER);
+                return s.executeUpdate() == 1;
+            }
+        });
+    }
+
+    private Run readOwnedRun(Connection c, MaintenanceDispatch dispatch) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement(
+                "SELECT a.*, r.started_at, r.outcome, r.table_count "
+                        + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
+                        + "WHERE a.task_id = ? AND r.owner_id = ?")) {
+            s.setString(1, dispatch.getTaskId());
+            s.setString(2, ownerId);
+            try (ResultSet r = s.executeQuery()) {
+                if (!r.next() || !matches(r, dispatch)) return null;
+                MaintenanceResult result = r.getString("outcome") == null ? null : readResult(r);
+                return new Run(r.getObject("started_at") != null, result);
+            }
+        }
+    }
+
+    private static MaintenanceResult readResult(ResultSet r) throws SQLException {
+        return new MaintenanceResult(r.getString("task_id"), r.getString("dispatch_id"),
+                MaintenanceResult.Outcome.valueOf(r.getString("outcome")), r.getObject("table_count", Integer.class));
+    }
+
+    private void checkDispatchNode(MaintenanceDispatch dispatch) {
+        Objects.requireNonNull(dispatch, "dispatch");
+        if (!nodeId.equals(dispatch.getExecutorNodeId())) {
+            throw new IllegalArgumentException("Dispatch is addressed to a different maintenance node");
+        }
+    }
+
+    private void lockNode(Connection c) throws SQLException {
+        if (!nodeId.equals(lockIdentity(c))) throw new SQLException("Maintenance journal node identity changed");
     }
 
     private static String lockIdentity(Connection c) throws SQLException {
@@ -125,10 +256,20 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         }
     }
 
-    private static final class AcceptanceInactive extends SQLException {
+    private static final class Run {
+        private final boolean started;
+        private final MaintenanceResult result;
+
+        private Run(boolean started, MaintenanceResult result) {
+            this.started = started;
+            this.result = result;
+        }
+    }
+
+    private static final class EligibilityExpired extends SQLException {
         private static final long serialVersionUID = 1L;
 
-        private AcceptanceInactive() {
+        private EligibilityExpired() {
             super("Dispatch became ineligible before journal commit");
         }
     }

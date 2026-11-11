@@ -220,13 +220,23 @@ public final class NodeLeaseCoordinator {
 
     /** Late completion cannot overwrite lease failure or complete a different epoch's job. */
     public boolean complete(Lease lease, String jobId) {
+        return finish(lease, jobId, JobState.SUCCEEDED);
+    }
+
+    /** Records that a failed adapter has ended and no cancellation callback is needed. */
+    public boolean fail(Lease lease, String jobId) {
+        return finish(lease, jobId, JobState.FAILED);
+    }
+
+    private boolean finish(Lease lease, String jobId, JobState state) {
         return checked(pending -> {
             Job job = jobs.get(jobId);
             if (!matches(lease) || job == null || job.generation != lease.generation
                     || job.state != JobState.RUNNING) {
                 return false;
             }
-            job.state = JobState.SUCCEEDED;
+            job.state = state;
+            if (state == JobState.FAILED) job.failureReason = "ADAPTER_FAILED";
             job.cancellation = null;
             return true;
         });

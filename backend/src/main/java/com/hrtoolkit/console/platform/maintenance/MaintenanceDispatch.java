@@ -33,7 +33,7 @@ public final class MaintenanceDispatch {
         this.leaseSequence = leaseSequence;
     }
 
-    private static String canonicalUuid(String value, String field) {
+    static String canonicalUuid(String value, String field) {
         if (value == null || value.length() != 36 || !UUID.fromString(value).toString().equals(value)) {
             throw new IllegalArgumentException("Invalid " + field);
         }

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -147,13 +148,18 @@ public final class NodeConnector implements AutoCloseable {
     }
 
     Optional<JsonNode> postLeased(LeaseReceipt expected, String path) throws IOException {
+        return postLeased(expected, path, null);
+    }
+
+    Optional<JsonNode> postLeased(LeaseReceipt expected, String path, JsonNode payload) throws IOException {
         if (path == null || !path.matches("/v1/[a-z]+(?:/[a-z]+)*")) {
             throw new IllegalArgumentException("Invalid machine path");
         }
         if (!isCurrent(expected)) return Optional.empty();
-        byte[] body = json.createObjectNode().put("nodeId", nodeId)
-                .put("centerSessionId", expected.centerEpoch).put("sequence", expected.sequence)
-                .toString().getBytes(StandardCharsets.UTF_8);
+        ObjectNode request = json.createObjectNode().put("nodeId", nodeId)
+                .put("centerSessionId", expected.centerEpoch).put("sequence", expected.sequence);
+        if (payload != null) request.set("payload", payload);
+        byte[] body = json.writeValueAsBytes(request);
         HttpsURLConnection connection = openPost(new URL(heartbeatUrl, path), body.length);
         try {
             try (OutputStream output = connection.getOutputStream()) { output.write(body); }
@@ -353,7 +359,7 @@ public final class NodeConnector implements AutoCloseable {
     }
 
     static final class LeaseReceipt {
-        private final NodeLeaseCoordinator.Lease lease;
+        final NodeLeaseCoordinator.Lease lease;
         final String centerEpoch;
         final long sequence;
 

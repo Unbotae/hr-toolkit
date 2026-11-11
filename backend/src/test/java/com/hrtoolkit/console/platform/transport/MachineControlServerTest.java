@@ -9,6 +9,10 @@ import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimEndpoint;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResultEndpoint;
+import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
@@ -396,6 +400,158 @@ class MachineControlServerTest {
         }
     }
 
+    @Test void scopedNodeRunsARealReadAndCenterStoresItsDurableResultOnlyOnce() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        Path state = directory.resolve("node-state");
+        AtomicLong clock = new AtomicLong();
+        String executorId;
+        MaintenanceResult result;
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential app = enroll(registration, "app");
+            NodeCredential executor = enroll(registration, "executor");
+            executorId = executor.getNodeId();
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, app, executor, operation);
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
+            String taskId = queueTask(accounts, repository, app.getNodeId(), operation);
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(executorId, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a")));
+            org.h2.jdbcx.JdbcDataSource source = new org.h2.jdbcx.JdbcDataSource();
+            source.setURL("jdbc:h2:mem:RELATIONS_FIXTURE");
+            source.setUser("sa");
+            try (java.sql.Connection business = source.getConnection(); java.sql.Statement sql = business.createStatement();
+                 MachineControlServer server = claimServer(identity, registration, db, clock);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, executorId)) {
+                sql.execute("CREATE SCHEMA HR_LOCAL");
+                sql.execute("CREATE TABLE HR_LOCAL.EMPLOYEE(ID INT)");
+                sql.execute("CREATE TABLE HR_LOCAL.DEPARTMENT(ID INT)");
+                sql.execute("CREATE VIEW HR_LOCAL.VISIBLE_EMPLOYEE AS SELECT ID FROM HR_LOCAL.EMPLOYEE");
+                sql.execute("CREATE TABLE PUBLIC.UNRELATED(ID INT)");
+                sql.execute("CREATE USER FIXTURE_READER PASSWORD 'fixture-reader-password'");
+                sql.execute("GRANT SELECT ON HR_LOCAL.EMPLOYEE, HR_LOCAL.DEPARTMENT, "
+                        + "HR_LOCAL.VISIBLE_EMPLOYEE, PUBLIC.UNRELATED TO FIXTURE_READER");
+                org.h2.jdbcx.JdbcDataSource readerSource = new org.h2.jdbcx.JdbcDataSource();
+                readerSource.setURL(source.getURL());
+                readerSource.setUser("FIXTURE_READER");
+                readerSource.setPassword("fixture-reader-password");
+                try (java.sql.Connection reader = readerSource.getConnection(); java.sql.Statement restricted = reader.createStatement()) {
+                    assertThatThrownBy(() -> restricted.executeUpdate("INSERT INTO HR_LOCAL.EMPLOYEE VALUES (1)"))
+                            .isInstanceOf(SQLException.class);
+                }
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        executorId, executor.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenancePoller poller = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, () -> true);
+                    MaintenanceDispatch dispatch = poller.pollOnce().get();
+                    try (NodeMaintenanceRunner runner = new NodeMaintenanceRunner(connector, journal, scope, () -> true,
+                            Collections.singletonMap("resource-a", new JdbcRelationOverview(readerSource, "RELATIONS_FIXTURE", "HR_LOCAL")))) {
+                        result = runner.execute(dispatch).get();
+                        assertThat(result.getTaskId()).isEqualTo(taskId);
+                        assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+                        assertThat(result.getTableCount()).isEqualTo(2);
+                        assertThat(runner.execute(dispatch)).isEmpty();
+                    }
+                }
+            }
+            MaintenanceResultStore center = new MaintenanceResultStore(accounts, repository);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(center);
+            AtomicLong restartedClock = new AtomicLong();
+            AtomicBoolean dropFirstAcknowledgement = new AtomicBoolean(true);
+            MachineControlServer.LeasedSubmission losingResponse = new MachineControlServer.LeasedSubmission() {
+                @Override public String path() { return endpoint.path(); }
+
+                @Override public boolean submit(String node, JsonNode payload, BooleanSupplier leaseCurrent) {
+                    boolean accepted = endpoint.submit(node, payload, leaseCurrent);
+                    if (accepted && dropFirstAcknowledgement.compareAndSet(true, false)) {
+                        restartedClock.set(Duration.ofSeconds(30).toNanos());
+                    }
+                    return accepted;
+                }
+            };
+            try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, executorId);
+                 MachineControlServer restarted = new MachineControlServer(identity, registration,
+                         new MaintenanceClaimEndpoint(new MaintenanceClaimStore(db)), losingResponse, restartedClock::get)) {
+                assertThat(journal.pendingResults(8)).containsExactly(result);
+                restarted.start(new InetSocketAddress("127.0.0.1", 0));
+                URI origin = URI.create("https://127.0.0.1:" + restarted.port());
+                try (NodeConnector wrongNode = new NodeConnector(origin, app.getNodeId(), app.getCredential(),
+                        identity.fingerprint(), clock::get);
+                     NodeConnector connector = new NodeConnector(origin, executorId, executor.getCredential(),
+                             identity.fingerprint(), clock::get)) {
+                    assertThat(wrongNode.heartbeatOnce()).isTrue();
+                    assertThat(wrongNode.postLeased(wrongNode.currentLeaseReceipt().get(), MaintenanceResultEndpoint.PATH,
+                            MaintenanceResultEndpoint.payload(result)).get().path("acknowledged").booleanValue()).isFalse();
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(connector, journal);
+                    assertThat(reporter.flushOnce()).isZero();
+                    assertThat(dropFirstAcknowledgement).isFalse();
+                    assertThat(journal.pendingResults(8)).containsExactly(result);
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    assertThat(reporter.flushOnce()).isEqualTo(1);
+                    assertThat(reporter.flushOnce()).isZero();
+                    assertThat(journal.pendingResults(8)).isEmpty();
+                    assertThat(connector.postLeased(connector.currentLeaseReceipt().get(), MaintenanceResultEndpoint.PATH,
+                            MaintenanceResultEndpoint.payload(result)).get().path("acknowledged").booleanValue()).isTrue();
+                }
+            }
+        }
+    }
+
+    @Test void blockingMetadataDriverLeavesADurableUnknownResultWithinTheReadDeadline() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        AtomicLong clock = new AtomicLong();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        javax.sql.DataSource blocked = (javax.sql.DataSource) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] { javax.sql.DataSource.class }, (proxy, method, args) -> {
+                    if (!"getConnection".equals(method.getName())) throw new AssertionError(method.getName());
+                    entered.countDown();
+                    for (;;) {
+                        try {
+                            if (release.await(5, TimeUnit.SECONDS)) break;
+                            throw new SQLException("Fixture driver was not released");
+                        } catch (InterruptedException ignored) {
+                            // Fixture intentionally does not cooperate with JDBC cancellation.
+                        }
+                    }
+                    throw new SQLException("Fixture driver released without a connection");
+                });
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential app = enroll(registration, "app");
+            NodeCredential executor = enroll(registration, "executor");
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, app, executor, operation);
+            queueTask(db, app.getNodeId(), operation);
+            String node = executor.getNodeId();
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(node, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a")));
+            try (MachineControlServer server = claimServer(identity, registration, db, clock);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("node-state"), node)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        node, executor.getCredential(), identity.fingerprint(), clock::get);
+                     NodeMaintenanceRunner runner = new NodeMaintenanceRunner(connector, journal, scope, () -> true,
+                             Collections.singletonMap("resource-a", new JdbcRelationOverview(blocked, null, "LOCAL")),
+                             Duration.ofMillis(500))) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    MaintenanceDispatch dispatch = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, () -> true).pollOnce().get();
+                    MaintenanceResult result = runner.execute(dispatch).get();
+                    assertThat(entered.getCount()).isZero();
+                    assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.UNKNOWN);
+                    assertThat(journal.pendingResults(1)).containsExactly(result);
+                }
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
     private MachineControlServer claimServer(TlsIdentity identity, NodeRegistrationService registration,
                                              ToolkitDatabase db, AtomicLong clock) {
         return new MachineControlServer(identity, registration, new MaintenanceClaimEndpoint(new MaintenanceClaimStore(db)),
@@ -419,6 +575,11 @@ class MachineControlServerTest {
     private static String queueTask(ToolkitDatabase db, String node, MaintenanceTaskRequest.Operation operation) {
         JdbcAccountRepository repo = new JdbcAccountRepository(db);
         AccountService accounts = new AccountService(repo, new SecretHasher(), ignored -> { });
+        return queueTask(accounts, repo, node, operation);
+    }
+
+    private static String queueTask(AccountService accounts, JdbcAccountRepository repo, String node,
+                                    MaintenanceTaskRequest.Operation operation) {
         String admin = accounts.initializeAdministrator("admin", "fixture-admin-initial").getId();
         accounts.changeLoginPassword(admin, "fixture-admin-initial", "fixture-admin-login");
         accounts.setSecondaryPassword(admin, "fixture-admin-login", "fixture-admin-secondary");
