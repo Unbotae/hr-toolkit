@@ -15,6 +15,8 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResultEndpoint;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceQueueRetirement;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
@@ -38,6 +40,7 @@ import java.time.Duration;
 import java.net.URI;
 import java.util.Collections;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -45,6 +48,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -484,8 +488,224 @@ class MachineControlServerTest {
                     assertThat(claimSent).isTrue();
                     assertThat(connector.currentLease()).isEmpty();
                     assertThat(journal.pendingResults(1)).isEmpty();
+                    // Reconnection cannot repair the original one-step protocol's consumed claim.
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    assertThat(node.pollOnce()).isEmpty();
                 }
             }
+            try (Connection connection = db.openConnection(); Statement sql = connection.createStatement();
+                 ResultSet row = sql.executeQuery("SELECT task_state, "
+                         + "(SELECT COUNT(*) FROM maintenance_resource_locks), "
+                         + "(SELECT COUNT(*) FROM account_active_tasks) FROM tasks")) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("DISPATCHED");
+                assertThat(row.getInt(2)).isEqualTo(1);
+                assertThat(row.getInt(3)).isEqualTo(1);
+            }
+            try (ToolkitDatabase nodeDb = MaintenanceNodeDatabase.open(directory.resolve("node-state"));
+                 Connection connection = nodeDb.openConnection(); Statement sql = connection.createStatement();
+                 ResultSet row = sql.executeQuery("SELECT COUNT(*) FROM maintenance_node_acceptance")) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getInt(1)).isZero();
+            }
+        }
+    }
+
+    private enum OfferFailure {
+        FIRST_REPLY_LOST, RECEIVER_LEASE_EXPIRED, SERVER_LEASE_EXPIRED, WINDOW_CLOSED, GRANT_REPLY_LOST, RENEWAL_DURING_GRANT
+    }
+
+    @ParameterizedTest
+    @EnumSource(OfferFailure.class)
+    void confirmedMaintenanceDispatchSettlesWithoutExecutingOnAnUncertainGrant(OfferFailure fault) throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        AtomicLong nodeClock = new AtomicLong();
+        AtomicLong centerClock = new AtomicLong();
+        AtomicBoolean window = new AtomicBoolean(true);
+        AtomicReference<String> firstDispatch = new AtomicReference<>();
+        AtomicReference<String> firstReceiver = new AtomicReference<>();
+        CountDownLatch grantPersisted = new CountDownLatch(1);
+        CountDownLatch releaseGrantReply = new CountDownLatch(1);
+        CountDownLatch releaseLostReply = new CountDownLatch(1);
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential entry = enroll(registration, "application");
+            NodeCredential executor = enroll(registration, "executor");
+            String executorId = executor.getNodeId();
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, entry, executor, operation);
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
+            String taskId = queueTask(accounts, repository, entry.getNodeId(), operation);
+            String windowId = UUID.randomUUID().toString();
+            try (Connection connection = db.openConnection(); java.sql.PreparedStatement insert = connection.prepareStatement(
+                    "INSERT INTO maintenance_browser_admissions (task_id,window_id) VALUES (?,?)")) {
+                insert.setString(1, taskId);
+                insert.setString(2, windowId);
+                insert.executeUpdate();
+            }
+            MaintenanceOfferEndpoint actual = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db, windowId), window::get);
+            MachineControlServer.LeasedEndpoint wire = new MachineControlServer.LeasedEndpoint() {
+                @Override public String path() { return actual.path(); }
+                @Override public boolean requiresPayload() { return true; }
+                @Override public boolean permitsRenewal() { return true; }
+                @Override public JsonNode poll(String node, String epoch, BooleanSupplier eligible) {
+                    throw new AssertionError("Expected an authenticated offer payload");
+                }
+                @Override public JsonNode poll(String node, String epoch, String leaseId, JsonNode payload,
+                                              BooleanSupplier eligible) throws SQLException {
+                    JsonNode reply = actual.poll(node, epoch, leaseId, payload, eligible);
+                    if (payload.size() == 1 && reply.isObject()) {
+                        String dispatchId = reply.path("dispatchId").textValue();
+                        if (firstDispatch.compareAndSet(null, dispatchId)) {
+                            firstReceiver.set(payload.path("receiverId").textValue());
+                            if (fault == OfferFailure.FIRST_REPLY_LOST || fault == OfferFailure.SERVER_LEASE_EXPIRED) {
+                                awaitFixtureRelease(releaseLostReply);
+                            }
+                            if (fault == OfferFailure.WINDOW_CLOSED) window.set(false);
+                            if (fault == OfferFailure.RECEIVER_LEASE_EXPIRED) nodeClock.set(Duration.ofSeconds(30).toNanos());
+                        } else {
+                            assertThat(dispatchId).isEqualTo(firstDispatch.get());
+                        }
+                    } else if (reply.isBoolean() && reply.booleanValue()) {
+                        if (fault == OfferFailure.GRANT_REPLY_LOST) awaitFixtureRelease(releaseLostReply);
+                        if (fault == OfferFailure.RENEWAL_DURING_GRANT) {
+                            grantPersisted.countDown();
+                            awaitFixtureRelease(releaseGrantReply);
+                        }
+                    }
+                    return reply;
+                }
+            };
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(executorId, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a")));
+            MaintenanceResultEndpoint resultEndpoint = new MaintenanceResultEndpoint(new MaintenanceResultStore(accounts, repository));
+            try (MachineControlServer server = new MachineControlServer(identity, registration, wire, resultEndpoint, centerClock::get);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("node"), executorId)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        executorId, executor.getCredential(), identity.fingerprint(), nodeClock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenancePoller poller = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, () -> true, true);
+                    Optional<MaintenanceDispatch> firstAccepted = Optional.empty();
+                    if (fault == OfferFailure.FIRST_REPLY_LOST || fault == OfferFailure.GRANT_REPLY_LOST
+                            || fault == OfferFailure.SERVER_LEASE_EXPIRED) {
+                        try {
+                            assertThatThrownBy(poller::pollOnce).isInstanceOf(java.net.SocketTimeoutException.class);
+                        } finally {
+                            releaseLostReply.countDown();
+                        }
+                    } else if (fault == OfferFailure.RENEWAL_DURING_GRANT) {
+                        ExecutorService pool = Executors.newSingleThreadExecutor();
+                        try {
+                            Future<Optional<MaintenanceDispatch>> polling = pool.submit(() -> poller.pollOnce());
+                            assertThat(grantPersisted.await(5, TimeUnit.SECONDS)).isTrue();
+                            assertThat(connector.heartbeatOnce()).isTrue();
+                            TimeUnit.MILLISECONDS.sleep(2500);
+                            releaseGrantReply.countDown();
+                            firstAccepted = polling.get(5, TimeUnit.SECONDS);
+                        } finally {
+                            releaseGrantReply.countDown();
+                            pool.shutdownNow();
+                        }
+                    } else {
+                        assertThat(poller.pollOnce()).isEmpty();
+                    }
+                    assertThat(firstDispatch.get()).isNotNull();
+                    NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(connector, journal);
+                    if (fault == OfferFailure.FIRST_REPLY_LOST || fault == OfferFailure.RENEWAL_DURING_GRANT) {
+                        if (fault == OfferFailure.FIRST_REPLY_LOST) {
+                            assertOfferState(db, "QUEUED", 0, 1);
+                            assertThat(journal.pendingResults(1)).isEmpty();
+                            assertThat(connector.heartbeatOnce()).isTrue();
+                            firstAccepted = poller.pollOnce();
+                        }
+                        assertThat(firstAccepted).isPresent();
+                        MaintenanceDispatch authorized = firstAccepted.get();
+                        assertThat(authorized.getDispatchId()).isEqualTo(firstDispatch.get());
+                        assertOfferState(db, "DISPATCHED", 1, 1);
+                        assertThat(connector.heartbeatOnce()).isTrue();
+                        org.h2.jdbcx.JdbcDataSource source = new org.h2.jdbcx.JdbcDataSource();
+                        source.setURL("jdbc:h2:mem:OFFER_RELATIONS_FIXTURE");
+                        source.setUser("sa");
+                        try (Connection business = source.getConnection(); Statement setup = business.createStatement();
+                             NodeMaintenanceRunner runner = new NodeMaintenanceRunner(connector, journal, scope, () -> true,
+                                     Collections.singletonMap("resource-a", new JdbcRelationOverview(
+                                             source, "OFFER_RELATIONS_FIXTURE", "HR_LOCAL")))) {
+                            setup.execute("CREATE SCHEMA HR_LOCAL");
+                            setup.execute("CREATE TABLE HR_LOCAL.EMPLOYEE(ID INT)");
+                            MaintenanceResult result = runner.execute(authorized).get();
+                            assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+                            assertThat(result.getTableCount()).isEqualTo(1);
+                            assertThat(runner.execute(authorized)).isEmpty();
+                        }
+                        assertThat(reporter.flushOnce()).isEqualTo(1);
+                        assertOfferState(db, "SUCCEEDED", 1, 0);
+                    } else if (fault == OfferFailure.RECEIVER_LEASE_EXPIRED || fault == OfferFailure.SERVER_LEASE_EXPIRED) {
+                        if (fault == OfferFailure.SERVER_LEASE_EXPIRED) {
+                            NodeConnector.LeaseReceipt old = connector.currentLeaseReceipt().get();
+                            assertThat(connector.heartbeatOnce()).isTrue();
+                            ObjectNode replay = json.createObjectNode().put("receiverId", firstReceiver.get());
+                            JsonNode sameLease = connector.postContinuouslyLeased(old, MaintenanceOfferEndpoint.PATH,
+                                    replay, () -> Long.MAX_VALUE).get();
+                            assertThat(sameLease.path("claim").path("dispatchId").asText()).isEqualTo(firstDispatch.get());
+                            centerClock.set(Duration.ofSeconds(30).toNanos());
+                            assertThat(connector.isContinuous(old)).isTrue();
+                            assertThat(connector.heartbeatOnce()).isTrue();
+                            assertThat(connector.isContinuous(old)).isFalse();
+                            NodeConnector.LeaseReceipt current = connector.currentLeaseReceipt().get();
+                            assertThat(connector.postContinuouslyLeased(current, MaintenanceOfferEndpoint.PATH,
+                                    replay, () -> Long.MAX_VALUE).get().path("claim").isNull()).isTrue();
+                            replay.put("taskId", taskId).put("dispatchId", firstDispatch.get());
+                            assertThat(connector.postContinuouslyLeased(current, MaintenanceOfferEndpoint.PATH,
+                                    replay, () -> Long.MAX_VALUE).get().path("claim").booleanValue()).isFalse();
+                        } else {
+                            assertThat(connector.currentLease()).isEmpty();
+                            assertThat(connector.heartbeatOnce()).isTrue();
+                        }
+                        assertThat(poller.pollOnce()).isEmpty();
+                        assertOfferState(db, "QUEUED", 0, 1);
+                        try (Connection connection = db.openConnection(); Statement sql = connection.createStatement()) {
+                            sql.executeUpdate("UPDATE maintenance_task_offers SET expires_at=DATEADD(SECOND,-1,CURRENT_TIMESTAMP)");
+                        }
+                        assertThat(new MaintenanceQueueRetirement(accounts, repository).retireExpiredOffers(windowId)).isEqualTo(1);
+                        assertThat(journal.pendingResults(1)).isEmpty();
+                        assertOfferState(db, "EXPIRED_BEFORE_DISPATCH", 0, 0);
+                    } else {
+                        boolean promoted = fault == OfferFailure.GRANT_REPLY_LOST;
+                        assertOfferState(db, promoted ? "DISPATCHED" : "QUEUED", promoted ? 1 : 0, 1);
+                        assertThat(journal.pendingResults(1)).extracting(MaintenanceResult::getOutcome)
+                                .containsExactly(MaintenanceResult.Outcome.FAILED_SAFE);
+                        assertThat(reporter.flushOnce()).isEqualTo(1);
+                        assertOfferState(db, promoted ? "FAILED_SAFE" : "EXPIRED_BEFORE_DISPATCH", promoted ? 1 : 0, 0);
+                        assertThat(poller.pollOnce()).isEmpty();
+                    }
+                }
+            }
+        }
+    }
+
+    private static void awaitFixtureRelease(CountDownLatch latch) throws SQLException {
+        try {
+            if (!latch.await(6, TimeUnit.SECONDS)) throw new SQLException("Fixture reply was not released");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new SQLException("Fixture reply interrupted", interrupted);
+        }
+    }
+
+    private static void assertOfferState(ToolkitDatabase db, String state, int dispatched, int held) throws SQLException {
+        try (Connection connection = db.openConnection(); Statement sql = connection.createStatement();
+             ResultSet row = sql.executeQuery("SELECT task_state, "
+                     + "(SELECT COUNT(*) FROM maintenance_task_dispatches), "
+                     + "(SELECT COUNT(*) FROM maintenance_resource_locks), "
+                     + "(SELECT COUNT(*) FROM account_active_tasks) FROM tasks")) {
+            assertThat(row.next()).isTrue();
+            assertThat(row.getString(1)).isEqualTo(state);
+            assertThat(row.getInt(2)).isEqualTo(dispatched);
+            assertThat(row.getInt(3)).isEqualTo(held);
+            assertThat(row.getInt(4)).isEqualTo(held);
         }
     }
 

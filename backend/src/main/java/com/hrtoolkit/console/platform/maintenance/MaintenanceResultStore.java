@@ -22,6 +22,18 @@ import java.util.function.BooleanSupplier;
 /** Durable completion for trusted machine callers that have authenticated the executor. */
 public final class MaintenanceResultStore {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String RESULT_BINDING =
+            "JOIN maintenance_tasks m ON m.task_id=d.task_id "
+            + "JOIN maintenance_task_bindings b ON b.task_id=m.task_id AND b.node_id=m.node_id "
+            + "AND b.resource_id=m.resource_id AND b.operation_id=m.operation_id "
+            + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
+            + "JOIN maintenance_target_bindings p ON p.node_id=m.node_id AND p.settings_revision=m.settings_revision "
+            + "AND p.target_id=m.target_id AND p.operation_id=b.operation_id AND p.resource_id=b.resource_id "
+            + "AND p.executor_node_id=b.executor_node_id AND p.executor_revision=b.executor_revision "
+            + "AND p.executor_target_id=b.executor_target_id ";
+    private static final String EXACT_RESULT =
+            "WHERE d.task_id=? AND d.dispatch_id=? AND b.executor_node_id=? "
+            + "AND b.operation_id=? AND t.feature_id=? ";
     private static final String DISPATCH =
             "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,COALESCE(r.outcome,br.outcome),r.table_count,"
             + "COALESCE(r.reason,br.reason),"
@@ -29,19 +41,17 @@ public final class MaintenanceResultStore {
             + "WHERE l.task_id=m.task_id AND l.node_id=m.node_id AND l.resource_id=m.resource_id),"
             + "EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id AND a.account_id=m.account_id),"
             + "EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id),m.update_json,br.data_json "
-            + "FROM maintenance_task_dispatches d "
-            + "JOIN maintenance_tasks m ON m.task_id=d.task_id "
-            + "JOIN maintenance_task_bindings b ON b.task_id=m.task_id AND b.node_id=m.node_id "
-            + "AND b.resource_id=m.resource_id AND b.operation_id=m.operation_id "
-            + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
-            + "JOIN maintenance_target_bindings p ON p.node_id=m.node_id AND p.settings_revision=m.settings_revision "
-            + "AND p.target_id=m.target_id AND p.operation_id=b.operation_id AND p.resource_id=b.resource_id "
-            + "AND p.executor_node_id=b.executor_node_id AND p.executor_revision=b.executor_revision "
-            + "AND p.executor_target_id=b.executor_target_id "
+            + "FROM maintenance_task_dispatches d " + RESULT_BINDING
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
             + "LEFT JOIN maintenance_backup_task_results br ON br.task_id=m.task_id AND br.operation_id=m.operation_id "
-            + "WHERE d.task_id=? AND d.dispatch_id=? AND b.executor_node_id=? "
-            + "AND b.operation_id=? AND t.feature_id=?";
+            + EXACT_RESULT;
+    private static final String UNGRANTED_OFFER =
+            "SELECT t.task_state FROM maintenance_task_offers d " + RESULT_BINDING + EXACT_RESULT
+            + "AND NOT EXISTS (SELECT 1 FROM maintenance_task_dispatches g WHERE g.task_id=m.task_id) "
+            + "AND (t.task_state='QUEUED' OR (t.task_state='EXPIRED_BEFORE_DISPATCH' "
+            + "AND NOT EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id) "
+            + "AND NOT EXISTS (SELECT 1 FROM maintenance_resource_locks l WHERE l.task_id=m.task_id) "
+            + "AND NOT EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id)))";
 
     private final AccountService accounts;
     private final JdbcAccountRepository repository;
@@ -80,7 +90,8 @@ public final class MaintenanceResultStore {
         }
 
         Dispatch dispatch = dispatch(c, executor, result);
-        if (dispatch == null || !leaseCurrent.getAsBoolean()) return false;
+        if (dispatch == null) return reconcileDeclinedOffer(c, executor, result, complete, leaseCurrent);
+        if (!leaseCurrent.getAsBoolean()) return false;
         String outcome = result.getOutcome().name();
         boolean retainHolds = result.getOutcome() == Outcome.UNKNOWN;
         ObjectNode data = result.getData();
@@ -107,15 +118,41 @@ public final class MaintenanceResultStore {
 
     private static Dispatch dispatch(Connection c, String executor, MaintenanceResult result) throws SQLException {
         try (PreparedStatement s = c.prepareStatement(DISPATCH)) {
-            s.setString(1, result.getTaskId());
-            s.setString(2, result.getDispatchId());
-            s.setString(3, executor);
-            s.setString(4, result.getOperation().name());
-            s.setString(5, result.getOperation().getFeature());
+            bindResult(s, executor, result);
             try (ResultSet r = s.executeQuery()) {
                 return r.next() ? new Dispatch(r) : null;
             }
         }
+    }
+
+    private static boolean reconcileDeclinedOffer(Connection c, String executor, MaintenanceResult result,
+                                                  BiConsumer<String, String> complete, BooleanSupplier leaseCurrent)
+            throws SQLException {
+        Reason reason = result.getReason();
+        if (result.getOutcome() != Outcome.FAILED_SAFE || result.getTableCount() != null || result.getData() != null
+                || (reason != null && reason != Reason.SCOPE_MISMATCH)) return false;
+
+        String state;
+        try (PreparedStatement s = c.prepareStatement(UNGRANTED_OFFER)) {
+            bindResult(s, executor, result);
+            try (ResultSet r = s.executeQuery()) {
+                if (!r.next()) return false;
+                state = r.getString(1);
+            }
+        }
+        if (!leaseCurrent.getAsBoolean()) return false;
+        if ("EXPIRED_BEFORE_DISPATCH".equals(state)) return true;
+        if (!MaintenanceQueueRetirement.retireDeclinedOffer(c, result.getTaskId(), complete)) return false;
+        if (!leaseCurrent.getAsBoolean()) throw new LeaseExpired();
+        return true;
+    }
+
+    private static void bindResult(PreparedStatement s, String executor, MaintenanceResult result) throws SQLException {
+        s.setString(1, result.getTaskId());
+        s.setString(2, result.getDispatchId());
+        s.setString(3, executor);
+        s.setString(4, result.getOperation().name());
+        s.setString(5, result.getOperation().getFeature());
     }
 
     private static boolean matchesAdmittedUpdate(String storedUpdate, JsonNode plan) throws SQLException {

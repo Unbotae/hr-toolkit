@@ -112,9 +112,13 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             Optional<NodeConnector.LeaseReceipt> current = connector.currentLeaseReceipt();
             if (!current.isPresent()) return failBeforeStart(dispatch);
             NodeConnector.LeaseReceipt receipt = current.get();
+            boolean offered = dispatch.getLeaseGeneration() != 0;
             BooleanSupplier eligible = () -> !closed.get() && remainingNanos.getAsLong() > 0
-                    && windowOpen.getAsBoolean() && connector.isCurrent(receipt);
-            if (!dispatch.getCenterEpoch().equals(receipt.centerEpoch) || dispatch.getLeaseSequence() != receipt.sequence
+                    && windowOpen.getAsBoolean()
+                    && (offered ? connector.isContinuous(receipt) : connector.isCurrent(receipt));
+            boolean matchingLease = offered ? dispatch.getLeaseGeneration() == receipt.lease.getGeneration()
+                    : dispatch.getLeaseSequence() == receipt.sequence;
+            if (!dispatch.getCenterEpoch().equals(receipt.centerEpoch) || !matchingLease
                     || !journal.begin(dispatch, eligible)) return failBeforeStart(dispatch);
             BackupAttempt backup = mailbox == null ? null : new BackupAttempt(dispatch, mailbox, receipt, remainingNanos);
             MaintenanceResult result;
@@ -133,10 +137,11 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     }
 
     private Optional<MaintenanceResult> failBeforeStart(MaintenanceDispatch dispatch) throws SQLException {
-        if (!dispatch.getOperation().isBackup() || !journal.getNodeId().equals(dispatch.getExecutorNodeId())) {
+        if (!journal.getNodeId().equals(dispatch.getExecutorNodeId())) {
             return Optional.empty();
         }
-        return journal.failUnstartedBackup(dispatch);
+        if (dispatch.getLeaseGeneration() != 0) return journal.failUnstartedOffer(dispatch);
+        return dispatch.getOperation().isBackup() ? journal.failUnstartedBackup(dispatch) : Optional.empty();
     }
 
     private MaintenanceResult run(MaintenanceDispatch dispatch, JdbcRelationOverview reader,
@@ -206,7 +211,9 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 return result(dispatch, Outcome.FAILED_SAFE, null);
             }
             try {
-                if (stopped.get() || closed.get() || !windowOpen.getAsBoolean() || !connector.isCurrent(receipt)) {
+                boolean leaseValid = dispatch.getLeaseGeneration() != 0
+                        ? connector.isContinuous(receipt) : connector.isCurrent(receipt);
+                if (stopped.get() || closed.get() || !windowOpen.getAsBoolean() || !leaseValid) {
                     return result(dispatch, Outcome.FAILED_SAFE, null);
                 }
                 int count = reader.countTables(this::eligibleDuringRead);

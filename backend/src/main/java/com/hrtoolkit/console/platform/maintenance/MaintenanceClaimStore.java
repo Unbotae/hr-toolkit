@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -18,12 +19,12 @@ import java.util.function.BooleanSupplier;
 /** Durable dispatch for trusted machine callers that have authenticated the executor. */
 public final class MaintenanceClaimStore {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int OFFER_LIFETIME_SECONDS = 30;
 
     private static final String ELIGIBLE_TASKS =
             "SELECT m.task_id,m.node_id,m.account_id,m.resource_id,b.executor_revision,b.executor_target_id, "
-            + "e.scope_fingerprint,b.operation_id,m.update_json "
-            + "FROM maintenance_task_outbox o "
-            + "JOIN maintenance_tasks m ON m.task_id=o.task_id "
+            + "e.scope_fingerprint,b.operation_id,m.update_json,f.dispatch_id,f.expires_at,t.task_state "
+            + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "JOIN maintenance_task_bindings b ON b.task_id=m.task_id AND b.node_id=m.node_id "
             + "AND b.resource_id=m.resource_id AND b.operation_id=m.operation_id "
@@ -34,23 +35,36 @@ public final class MaintenanceClaimStore {
             + "JOIN maintenance_execution_targets e ON e.node_id=b.executor_node_id AND e.revision=b.executor_revision "
             + "AND e.target_id=b.executor_target_id AND e.operation_id=b.operation_id AND e.resource_id=b.resource_id "
             + "JOIN node_enrollments a ON a.node_id=m.node_id AND a.enrollment_state='PAIRED' "
-            + "JOIN node_enrollments d ON d.node_id=b.executor_node_id AND d.enrollment_state='PAIRED' "
+            + "JOIN node_enrollments x ON x.node_id=b.executor_node_id AND x.enrollment_state='PAIRED' "
             + "JOIN account_active_tasks active ON active.task_id=m.task_id AND active.account_id=m.account_id "
             + "JOIN maintenance_resource_locks l ON l.task_id=m.task_id "
             + "AND l.node_id=m.node_id AND l.resource_id=m.resource_id "
-            + "WHERE b.executor_node_id=? AND t.task_state='QUEUED' "
+            + "LEFT JOIN maintenance_task_outbox o ON o.task_id=m.task_id "
+            + "LEFT JOIN maintenance_task_dispatches d ON d.task_id=m.task_id "
+            + "LEFT JOIN maintenance_task_offers f ON f.task_id=m.task_id "
+            + "WHERE b.executor_node_id=? "
             + "AND t.feature_id=CASE b.operation_id WHEN 'RELATIONS_OVERVIEW' THEN ? "
             + "WHEN 'BACKUP_PLAN_READ' THEN ? WHEN 'BACKUP_PLAN_UPDATE' THEN ? WHEN 'BACKUP_HISTORY' THEN ? END "
             + "AND (b.operation_id='RELATIONS_OVERVIEW' OR e.scope_fingerprint IS NOT NULL) "
             + "AND m.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=m.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
-            + "WHERE node_id=b.executor_node_id) "
-            + "AND NOT EXISTS (SELECT 1 FROM maintenance_task_dispatches WHERE task_id=m.task_id)";
+            + "WHERE node_id=b.executor_node_id)";
+    private static final String QUEUED =
+            "t.task_state='QUEUED' AND o.task_id IS NOT NULL AND d.task_id IS NULL";
+    private static final String LEGACY_CLAIM = " AND " + QUEUED + " AND f.task_id IS NULL";
+    private static final String ACTIVE_OFFER = "f.center_epoch=? AND f.lease_id=? AND f.receiver_id=? AND f.expires_at>?";
+    private static final String OFFERABLE = " AND " + QUEUED + " AND (f.task_id IS NULL OR (" + ACTIVE_OFFER + "))";
+    private static final String AUTHORIZABLE = " AND ((" + QUEUED + ") OR (t.task_state='DISPATCHED' "
+            + "AND o.task_id IS NULL AND d.dispatch_id=f.dispatch_id AND d.center_epoch=f.center_epoch)) "
+            + "AND " + ACTIVE_OFFER + " AND m.task_id=? AND f.dispatch_id=?";
+    private static final String FIRST_QUEUED = " ORDER BY o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY";
+    private static final String FIRST_OFFERABLE =
+            " ORDER BY CASE WHEN f.task_id IS NULL THEN 1 ELSE 0 END,o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY";
 
     private final ToolkitDatabase database;
     private final String windowId;
 
-    /** Unscoped claims are for isolated store fixtures. */
+    /** Unscoped access is for isolated store fixtures. */
     public MaintenanceClaimStore(ToolkitDatabase database) {
         this.database = Objects.requireNonNull(database, "database");
         this.windowId = null;
@@ -74,17 +88,18 @@ public final class MaintenanceClaimStore {
         try {
             return database.transaction(c -> {
                 lockRegistry(c);
-                Candidate candidate = candidate(c, authenticatedExecutorNodeId, null);
+                Candidate candidate = candidate(c, authenticatedExecutorNodeId, LEGACY_CLAIM + FIRST_QUEUED);
                 if (candidate == null || !lockPaired(c, candidate.entryNodeId, authenticatedExecutorNodeId)) {
                     return Optional.empty();
                 }
                 // Enrollment locks serialize with publication and revocation. Re-read after taking them.
-                Candidate current = candidate(c, authenticatedExecutorNodeId, candidate.taskId);
+                Candidate current = candidate(c, authenticatedExecutorNodeId, LEGACY_CLAIM + " AND m.task_id=?",
+                        candidate.taskId);
                 if (current == null || !candidate.entryNodeId.equals(current.entryNodeId)
                         || !leaseCurrent.getAsBoolean()) {
                     return Optional.empty();
                 }
-                Claim claim = new Claim(current, authenticatedExecutorNodeId, centerEpoch);
+                Claim claim = new Claim(current, authenticatedExecutorNodeId, centerEpoch, UUID.randomUUID().toString());
                 dispatch(c, current, claim);
                 if (!leaseCurrent.getAsBoolean()) throw new LeaseExpired();
                 return Optional.of(claim);
@@ -92,6 +107,98 @@ public final class MaintenanceClaimStore {
         } catch (LeaseExpired expired) {
             if (expired.getSuppressed().length > 0) throw expired;
             return Optional.empty();
+        }
+    }
+
+    /** Reserves a queued task for one continuous receiver lease without allowing execution. */
+    public Optional<Claim> offer(String executor, String centerEpoch, String leaseId, String receiverId,
+                                 BooleanSupplier eligible) throws SQLException {
+        MaintenanceTaskRequest.identifier(executor);
+        MaintenanceDispatch.canonicalUuid(centerEpoch, "center epoch");
+        MaintenanceDispatch.canonicalUuid(leaseId, "lease ID");
+        MaintenanceDispatch.canonicalUuid(receiverId, "receiver ID");
+        Objects.requireNonNull(eligible, "eligible");
+        try {
+            return database.transaction(c -> {
+                lockRegistry(c);
+                Candidate first = candidate(c, executor, OFFERABLE + FIRST_OFFERABLE,
+                        centerEpoch, leaseId, receiverId, databaseTime());
+                if (first == null || !lockPaired(c, first.entryNodeId, executor)) return Optional.empty();
+                Candidate current = candidate(c, executor, OFFERABLE + " AND m.task_id=?",
+                        centerEpoch, leaseId, receiverId, databaseTime(), first.taskId);
+                if (current == null || !first.entryNodeId.equals(current.entryNodeId) || !eligible.getAsBoolean()) {
+                    return Optional.empty();
+                }
+                MaintenanceDispatch.canonicalUuid(current.taskId, "task ID");
+                String dispatchId = current.offeredDispatchId;
+                OffsetDateTime expiresAt = current.offerExpiresAt;
+                if (dispatchId == null) {
+                    dispatchId = UUID.randomUUID().toString();
+                    expiresAt = databaseTime().plusSeconds(OFFER_LIFETIME_SECONDS);
+                    insertOffer(c, current.taskId, dispatchId, centerEpoch, leaseId, receiverId, expiresAt);
+                }
+                if (!eligible.getAsBoolean() || !expiresAt.isAfter(databaseTime())) throw new LeaseExpired();
+                return Optional.of(new Claim(current, executor, centerEpoch, dispatchId));
+            });
+        } catch (LeaseExpired expired) {
+            if (expired.getSuppressed().length > 0) throw expired;
+            return Optional.empty();
+        }
+    }
+
+    /** Promotes the receiver's exact offer once it has been durably received. */
+    public boolean authorize(String executor, String centerEpoch, String leaseId, String receiverId,
+                             String taskId, String dispatchId, BooleanSupplier eligible) throws SQLException {
+        MaintenanceTaskRequest.identifier(executor);
+        MaintenanceDispatch.canonicalUuid(centerEpoch, "center epoch");
+        MaintenanceDispatch.canonicalUuid(leaseId, "lease ID");
+        MaintenanceDispatch.canonicalUuid(receiverId, "receiver ID");
+        MaintenanceDispatch.canonicalUuid(taskId, "task ID");
+        MaintenanceDispatch.canonicalUuid(dispatchId, "dispatch ID");
+        Objects.requireNonNull(eligible, "eligible");
+        try {
+            return database.transaction(c -> {
+                lockRegistry(c);
+                Candidate first = candidate(c, executor, AUTHORIZABLE, centerEpoch, leaseId, receiverId, databaseTime(),
+                        taskId, dispatchId);
+                if (first == null || !lockPaired(c, first.entryNodeId, executor)) return false;
+                Candidate current = candidate(c, executor, AUTHORIZABLE, centerEpoch, leaseId, receiverId, databaseTime(),
+                        taskId, dispatchId);
+                if (current == null || !first.entryNodeId.equals(current.entryNodeId) || !eligible.getAsBoolean()
+                        || !current.offerExpiresAt.isAfter(databaseTime())) return false;
+                if (!current.dispatched) {
+                    dispatch(c, current, new Claim(current, executor, centerEpoch, dispatchId));
+                }
+                if (!eligible.getAsBoolean() || !current.offerExpiresAt.isAfter(databaseTime())) throw new LeaseExpired();
+                return true;
+            });
+        } catch (LeaseExpired expired) {
+            if (expired.getSuppressed().length > 0) throw expired;
+            return false;
+        }
+    }
+
+    private OffsetDateTime databaseTime() throws SQLException {
+        // H2's CURRENT_TIMESTAMP is fixed within a transaction. Read on an auto-commit connection
+        // so time spent waiting for locks and rechecking eligibility counts against the offer.
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement("SELECT CURRENT_TIMESTAMP");
+             ResultSet r = s.executeQuery()) {
+            if (!r.next()) throw new SQLException("Database clock unavailable");
+            return r.getObject(1, OffsetDateTime.class);
+        }
+    }
+
+    private static void insertOffer(Connection c, String taskId, String dispatchId, String centerEpoch,
+                                    String leaseId, String receiverId, OffsetDateTime expiresAt) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_task_offers "
+                + "(task_id,dispatch_id,center_epoch,lease_id,receiver_id,expires_at) VALUES (?,?,?,?,?,?)")) {
+            s.setString(1, taskId);
+            s.setString(2, dispatchId);
+            s.setString(3, centerEpoch);
+            s.setString(4, leaseId);
+            s.setString(5, receiverId);
+            s.setObject(6, expiresAt);
+            s.executeUpdate();
         }
     }
 
@@ -114,11 +221,10 @@ public final class MaintenanceClaimStore {
         }
     }
 
-    private Candidate candidate(Connection c, String executor, String taskId) throws SQLException {
+    private Candidate candidate(Connection c, String executor, String criteria, Object... parameters) throws SQLException {
         String window = windowId == null ? "" : " AND EXISTS (SELECT 1 FROM maintenance_browser_admissions a "
                 + "WHERE a.task_id=m.task_id AND a.window_id=?)";
-        String limit = taskId == null ? " ORDER BY o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY" : " AND m.task_id=?";
-        try (PreparedStatement s = c.prepareStatement(ELIGIBLE_TASKS + window + limit)) {
+        try (PreparedStatement s = c.prepareStatement(ELIGIBLE_TASKS + window + criteria)) {
             s.setString(1, executor);
             s.setString(2, Operation.RELATIONS_OVERVIEW.getFeature());
             s.setString(3, Operation.BACKUP_PLAN_READ.getFeature());
@@ -126,7 +232,7 @@ public final class MaintenanceClaimStore {
             s.setString(5, Operation.BACKUP_HISTORY.getFeature());
             int parameter = 6;
             if (windowId != null) s.setString(parameter++, windowId);
-            if (taskId != null) s.setString(parameter, taskId);
+            for (Object value : parameters) s.setObject(parameter++, value);
             try (ResultSet r = s.executeQuery()) {
                 return r.next() ? new Candidate(r) : null;
             }
@@ -173,7 +279,7 @@ public final class MaintenanceClaimStore {
         private static final long serialVersionUID = 1L;
 
         private LeaseExpired() {
-            super("Node lease expired during dispatch");
+            super("Maintenance dispatch eligibility expired");
         }
     }
 
@@ -187,6 +293,9 @@ public final class MaintenanceClaimStore {
         private final String scopeFingerprint;
         private final Operation operation;
         private final ObjectNode update;
+        private final String offeredDispatchId;
+        private final OffsetDateTime offerExpiresAt;
+        private final boolean dispatched;
 
         private Candidate(ResultSet row) throws SQLException {
             taskId = row.getString(1);
@@ -198,6 +307,9 @@ public final class MaintenanceClaimStore {
             scopeFingerprint = row.getString(7);
             operation = Operation.valueOf(row.getString(8));
             String storedUpdate = row.getString(9);
+            offeredDispatchId = row.getString(10);
+            offerExpiresAt = row.getObject(11, OffsetDateTime.class);
+            dispatched = "DISPATCHED".equals(row.getString(12));
             try {
                 update = MaintenanceTaskRequest.canonicalUpdate(operation,
                         storedUpdate == null ? null : JSON.readTree(storedUpdate));
@@ -219,9 +331,9 @@ public final class MaintenanceClaimStore {
         private final Operation operation;
         private final ObjectNode update;
 
-        private Claim(Candidate task, String executorNodeId, String centerEpoch) {
+        private Claim(Candidate task, String executorNodeId, String centerEpoch, String dispatchId) {
             taskId = task.taskId;
-            dispatchId = UUID.randomUUID().toString();
+            this.dispatchId = dispatchId;
             this.executorNodeId = executorNodeId;
             executorRevision = task.executorRevision;
             executorTargetId = task.executorTargetId;

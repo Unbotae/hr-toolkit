@@ -18,6 +18,7 @@ public final class MaintenanceDispatch {
     private final Operation operation;
     private final String centerEpoch;
     private final long leaseSequence;
+    private final long leaseGeneration;
     private final String scopeFingerprint;
     private final ObjectNode update;
 
@@ -38,6 +39,13 @@ public final class MaintenanceDispatch {
     public MaintenanceDispatch(String taskId, String dispatchId, String executorNodeId, long executorRevision,
                                String executorTargetId, String resourceId, Operation operation, String centerEpoch,
                                long leaseSequence, String scopeFingerprint, JsonNode update) {
+        this(taskId, dispatchId, executorNodeId, executorRevision, executorTargetId, resourceId, operation,
+                centerEpoch, leaseSequence, scopeFingerprint, update, 0);
+    }
+
+    private MaintenanceDispatch(String taskId, String dispatchId, String executorNodeId, long executorRevision,
+                                String executorTargetId, String resourceId, Operation operation, String centerEpoch,
+                                long leaseSequence, String scopeFingerprint, JsonNode update, long leaseGeneration) {
         this.taskId = canonicalUuid(taskId, "task ID");
         this.dispatchId = canonicalUuid(dispatchId, "dispatch ID");
         this.executorNodeId = MaintenanceTaskRequest.identifier(executorNodeId);
@@ -50,11 +58,19 @@ public final class MaintenanceDispatch {
         this.centerEpoch = canonicalUuid(centerEpoch, "center epoch");
         if (leaseSequence < 1) throw new IllegalArgumentException("Invalid lease sequence");
         this.leaseSequence = leaseSequence;
+        this.leaseGeneration = leaseGeneration;
         this.scopeFingerprint = canonicalScopeFingerprint(scopeFingerprint);
         if (operation.isBackup() && this.scopeFingerprint == null) {
             throw new IllegalArgumentException("Backup dispatch requires a bound scope");
         }
         this.update = MaintenanceTaskRequest.canonicalUpdate(operation, update);
+    }
+
+    /** Adds the local continuity proof after the center grants execution. */
+    public MaintenanceDispatch withContinuousLease(long generation) {
+        if (generation < 1 || leaseGeneration != 0) throw new IllegalArgumentException("Invalid local lease generation");
+        return new MaintenanceDispatch(taskId, dispatchId, executorNodeId, executorRevision, executorTargetId,
+                resourceId, operation, centerEpoch, leaseSequence, scopeFingerprint, update, generation);
     }
 
     static String canonicalUuid(String value, String field) {
@@ -80,6 +96,7 @@ public final class MaintenanceDispatch {
     public Operation getOperation() { return operation; }
     public String getCenterEpoch() { return centerEpoch; }
     public long getLeaseSequence() { return leaseSequence; }
+    public long getLeaseGeneration() { return leaseGeneration; }
     public String getScopeFingerprint() { return scopeFingerprint; }
     public ObjectNode getUpdate() { return update == null ? null : update.deepCopy(); }
 }

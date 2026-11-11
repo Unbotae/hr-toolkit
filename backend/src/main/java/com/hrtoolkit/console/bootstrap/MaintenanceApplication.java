@@ -82,7 +82,21 @@ public final class MaintenanceApplication {
                 options.getBasePath(), window::isOpen, window::recordAcceptedActivity)) {
             window.arm();
             Logging.LOG.info("Maintenance center active. Machine TLS SHA-256 fingerprint: {}", center.machineFingerprint());
-            while (window.isOpen()) Thread.sleep(200);
+            long nextRetirement = System.nanoTime();
+            boolean retirementUnavailable = false;
+            while (window.isOpen()) {
+                if (System.nanoTime() - nextRetirement >= 0) {
+                    try {
+                        center.retireExpiredOffers();
+                        retirementUnavailable = false;
+                    } catch (RuntimeException failure) {
+                        if (!retirementUnavailable) Logging.LOG.warn("Maintenance offer retirement unavailable");
+                        retirementUnavailable = true;
+                    }
+                    nextRetirement = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                }
+                Thread.sleep(200);
+            }
             center.closeBrowser();
             while (window.remainingNanos() > 0) Thread.sleep(200);
         }
@@ -105,7 +119,7 @@ public final class MaintenanceApplication {
              NodeMaintenanceRunner runner = new NodeMaintenanceRunner(node.connector(), journal,
                      config.getScope(), window::isOpen, config.getReaders(), config.getBackupMailboxes())) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
-                    journal, config.getScope(), window::isOpen);
+                    journal, config.getScope(), window::isOpen, true);
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);
             window.arm();
             Logging.LOG.info("Maintenance node active");
@@ -119,7 +133,9 @@ public final class MaintenanceApplication {
                     }
                     unavailable = false;
                 } catch (java.io.IOException | java.sql.SQLException | RuntimeException failure) {
-                    if (!unavailable) Logging.LOG.warn("Maintenance machine operation unavailable; durable evidence is retained");
+                    if (!unavailable) Logging.LOG.warn(
+                            "Maintenance machine operation unavailable ({}); durable evidence is retained",
+                            failure.getClass().getSimpleName());
                     unavailable = true;
                 }
                 Thread.sleep(200);

@@ -36,6 +36,7 @@ public final class NodeConnector implements AutoCloseable {
     public static final Duration DEFAULT_HEARTBEAT_INTERVAL = Duration.ofSeconds(5);
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofSeconds(1);
     public static final int IO_TIMEOUT_MILLIS = 2000;
+    private static final int MAINTENANCE_OFFER_IO_TIMEOUT_MILLIS = 5000;
     public static final int MAX_RESPONSE_BYTES = 65536;
 
     private final Object lifecycle = new Object();
@@ -151,18 +152,39 @@ public final class NodeConnector implements AutoCloseable {
         return postLeased(expected, path, null);
     }
 
+    boolean isContinuous(LeaseReceipt expected) {
+        synchronized (lifecycle) {
+            pollLeaseLocked();
+            return expected != null && receipt != null && receipt.lease == expected.lease;
+        }
+    }
+
     Optional<JsonNode> postLeased(LeaseReceipt expected, String path, JsonNode payload) throws IOException {
         return postLeased(expected, path, payload, () -> Long.MAX_VALUE);
     }
 
     Optional<JsonNode> postLeased(LeaseReceipt expected, String path, JsonNode payload, LongSupplier remainingNanos)
             throws IOException {
+        return postLeased(expected, path, payload, remainingNanos, false);
+    }
+
+    Optional<JsonNode> postContinuouslyLeased(LeaseReceipt expected, String path, JsonNode payload,
+                                             LongSupplier remainingNanos) throws IOException {
+        return postLeased(expected, path, payload, remainingNanos, true);
+    }
+
+    private Optional<JsonNode> postLeased(LeaseReceipt expected, String path, JsonNode payload, LongSupplier remainingNanos,
+                                          boolean permitRenewal)
+            throws IOException {
         if (path == null || !path.matches("/v1/[a-z]+(?:/[a-z]+)*")) {
             throw new IllegalArgumentException("Invalid machine path");
         }
         long remaining = remainingNanos.getAsLong();
-        if (remaining < TimeUnit.MILLISECONDS.toNanos(4) || !isCurrent(expected)) return Optional.empty();
-        int timeout = (int) Math.min(ioTimeoutMillis, TimeUnit.NANOSECONDS.toMillis(remaining) / 4);
+        if (remaining < TimeUnit.MILLISECONDS.toNanos(4) || !leaseValidForResponse(expected, permitRenewal)) {
+            return Optional.empty();
+        }
+        int operationTimeout = permitRenewal ? MAINTENANCE_OFFER_IO_TIMEOUT_MILLIS : ioTimeoutMillis;
+        int timeout = (int) Math.min(operationTimeout, TimeUnit.NANOSECONDS.toMillis(remaining) / 4);
         ObjectNode request = json.createObjectNode().put("nodeId", nodeId)
                 .put("centerSessionId", expected.centerEpoch).put("sequence", expected.sequence);
         if (payload != null) request.set("payload", payload);
@@ -177,15 +199,20 @@ public final class NodeConnector implements AutoCloseable {
                 }
                 return Optional.empty();
             }
-            if (status == 409 || !isCurrent(expected)) return Optional.empty();
+            if (status == 409 || !leaseValidForResponse(expected, permitRenewal)) return Optional.empty();
             if (status != 200) throw new IOException("Machine operation unavailable");
             if (remainingNanos.getAsLong() <= 0) return Optional.empty();
             JsonNode result = json.readTree(readResponse(connection, timeout, remainingNanos));
             if (result == null) throw new IOException("Missing machine response");
-            return remainingNanos.getAsLong() > 0 && isCurrent(expected) ? Optional.of(result) : Optional.empty();
+            return remainingNanos.getAsLong() > 0 && leaseValidForResponse(expected, permitRenewal)
+                    ? Optional.of(result) : Optional.empty();
         } finally {
             connection.disconnect();
         }
+    }
+
+    private boolean leaseValidForResponse(LeaseReceipt expected, boolean permitRenewal) {
+        return permitRenewal ? isContinuous(expected) : isCurrent(expected);
     }
 
     void pollLease() {
@@ -248,7 +275,8 @@ public final class NodeConnector implements AutoCloseable {
             pollLeaseLocked();
             // A request that crossed expiry cannot serve as a new authentication exchange.
             if (attemptVersion != lifecycleVersion) { return false; }
-            boolean newEpoch = lease == null || !reply.session.equals(lease.getCenterSessionId());
+            boolean newEpoch = lease == null || !reply.session.equals(lease.getCenterSessionId())
+                    || !Objects.equals(receipt.serverLeaseId, reply.serverLeaseId);
             if (newEpoch) {
                 authenticatedSession.set(reply.session);
                 lease = gate.connect(reply.session);
@@ -257,7 +285,7 @@ public final class NodeConnector implements AutoCloseable {
                 pollLeaseLocked();
                 return false;
             }
-            receipt = new LeaseReceipt(lease, reply.sequence);
+            receipt = new LeaseReceipt(lease, reply.sequence, reply.serverLeaseId);
             lastCenterSession = reply.session;
             lastSequence = reply.sequence;
             if (newEpoch) { lifecycleVersion++; }
@@ -326,7 +354,15 @@ public final class NodeConnector implements AutoCloseable {
         if (!uuid.toString().equalsIgnoreCase(session)) {
             throw new IOException("Invalid center session identifier");
         }
-        return new Reply(uuid.toString(), root.path("sequence").longValue());
+        String serverLeaseId = null;
+        if (root.has("leaseId")) {
+            serverLeaseId = root.path("leaseId").textValue();
+            if (serverLeaseId == null || serverLeaseId.length() != 36
+                    || !UUID.fromString(serverLeaseId).toString().equals(serverLeaseId)) {
+                throw new IOException("Invalid server lease identifier");
+            }
+        }
+        return new Reply(uuid.toString(), root.path("sequence").longValue(), serverLeaseId);
     }
 
     private byte[] readBounded(InputStream input, int timeoutMillis, LongSupplier remainingNanos) throws IOException {
@@ -380,18 +416,25 @@ public final class NodeConnector implements AutoCloseable {
         final NodeLeaseCoordinator.Lease lease;
         final String centerEpoch;
         final long sequence;
+        final String serverLeaseId;
 
-        private LeaseReceipt(NodeLeaseCoordinator.Lease lease, long sequence) {
+        private LeaseReceipt(NodeLeaseCoordinator.Lease lease, long sequence, String serverLeaseId) {
             this.lease = lease;
             this.centerEpoch = lease.getCenterSessionId();
             this.sequence = sequence;
+            this.serverLeaseId = serverLeaseId;
         }
     }
 
     private static final class Reply {
         private final String session;
         private final long sequence;
-        private Reply(String session, long sequence) { this.session = session; this.sequence = sequence; }
+        private final String serverLeaseId;
+        private Reply(String session, long sequence, String serverLeaseId) {
+            this.session = session;
+            this.sequence = sequence;
+            this.serverLeaseId = serverLeaseId;
+        }
     }
 
     /** Closes admission immediately; late I/O is bounded by timeouts and discarded. */

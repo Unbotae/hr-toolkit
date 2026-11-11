@@ -36,6 +36,211 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenanceClaimStoreTest {
     @TempDir Path directory;
 
+    @Test void retriesAnUnreceivedOfferAcrossReopenAndPromotesItOnce() throws Exception {
+        String window = UUID.randomUUID().toString();
+        String epoch = UUID.randomUUID().toString();
+        String lease = UUID.randomUUID().toString();
+        String receiver = UUID.randomUUID().toString();
+        String executor;
+        String task;
+        String dispatch;
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            executor = f.executor;
+            task = f.admit("current", 1);
+            registerWindow(db, task, window);
+            Optional<MaintenanceClaimStore.Claim> offered = new MaintenanceClaimStore(db, window)
+                    .offer(executor, epoch, lease, receiver, () -> true);
+            assertThat(offered).isPresent();
+            MaintenanceClaimStore.Claim lost = offered.get();
+            dispatch = lost.getDispatchId();
+            assertThat(lost.getTaskId()).isEqualTo(task);
+            assertCount(db, "maintenance_task_offers WHERE DATEDIFF('SECOND',CURRENT_TIMESTAMP,expires_at) BETWEEN 25 AND 30", 1);
+            assertCount(db, "tasks WHERE task_state='QUEUED'", 1);
+            assertCount(db, "maintenance_task_dispatches", 0);
+            assertCount(db, "maintenance_task_outbox", 1);
+            assertCount(db, "account_active_tasks", 1);
+            assertCount(db, "maintenance_resource_locks", 1);
+        }
+
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+            assertThat(store.offer(executor, epoch, lease, receiver, () -> true).get().getDispatchId()).isEqualTo(dispatch);
+            assertThat(store.authorize(executor, epoch, lease, receiver, task, dispatch, () -> true)).isTrue();
+            assertThat(store.authorize(executor, epoch, lease, receiver, task, dispatch, () -> true)).isTrue();
+            assertThat(store.offer(executor, epoch, lease, receiver, () -> true)).isEmpty();
+            assertCount(db, "maintenance_task_offers", 1);
+            assertCount(db, "maintenance_task_dispatches WHERE dispatch_id='" + dispatch + "'", 1);
+            assertCount(db, "tasks WHERE task_state='DISPATCHED'", 1);
+            assertCount(db, "maintenance_task_outbox", 0);
+            assertCount(db, "task_events WHERE event_type='DISPATCHED'", 1);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_TASK_DISPATCHED'", 1);
+            assertCount(db, "account_active_tasks", 1);
+            assertCount(db, "maintenance_resource_locks", 1);
+        }
+    }
+
+    @Test void mismatchedReceiverEpochExecutorOrWindowCannotUseAnOffer() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            String receiver = UUID.randomUUID().toString();
+            String other = UUID.randomUUID().toString();
+            String task = f.admit("current", 1);
+            registerWindow(db, task, window);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+            String dispatch = store.offer(f.executor, epoch, lease, receiver, () -> true).get().getDispatchId();
+
+            assertThat(store.offer(f.executor, epoch, lease, other, () -> true)).isEmpty();
+            assertThat(store.offer(f.executor, other, lease, receiver, () -> true)).isEmpty();
+            assertThat(store.offer(f.entry, epoch, lease, receiver, () -> true)).isEmpty();
+            assertThat(store.claim(f.executor, "old-epoch", () -> true)).isEmpty();
+            assertThat(store.authorize(f.executor, epoch, lease, other, task, dispatch, () -> true)).isFalse();
+            assertThat(store.authorize(f.executor, other, lease, receiver, task, dispatch, () -> true)).isFalse();
+            assertThat(store.authorize(f.entry, epoch, lease, receiver, task, dispatch, () -> true)).isFalse();
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, other, () -> true)).isFalse();
+            assertThat(new MaintenanceClaimStore(db, other)
+                    .authorize(f.executor, epoch, lease, receiver, task, dispatch, () -> true)).isFalse();
+            assertThatThrownBy(() -> store.offer(f.executor, epoch, lease, "1-1-1-1-1", () -> true))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> store.authorize(f.executor, epoch, lease, receiver, "legacy-id", dispatch, () -> true))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertCount(db, "maintenance_task_dispatches", 0);
+
+            String fresh = f.admit("stale", 1);
+            registerWindow(db, fresh, window);
+            assertThat(store.offer(f.executor, epoch, lease, other, () -> true).get().getTaskId()).isEqualTo(fresh);
+        }
+    }
+
+    @Test void expiryPreventsOfferReplayAndAuthorizationWhileRetainingItsIdentity() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            String receiver = UUID.randomUUID().toString();
+            String task = f.admit("current", 1);
+            registerWindow(db, task, window);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+            String dispatch = store.offer(f.executor, epoch, lease, receiver, () -> true).get().getDispatchId();
+
+            sql(db, "UPDATE maintenance_task_offers SET expires_at=DATEADD('SECOND',-1,CURRENT_TIMESTAMP)");
+            assertThat(store.offer(f.executor, epoch, lease, receiver, () -> true)).isEmpty();
+            assertThat(store.offer(f.executor, epoch, lease, UUID.randomUUID().toString(), () -> true)).isEmpty();
+            assertThat(store.claim(f.executor, "old-epoch", () -> true)).isEmpty();
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, dispatch, () -> true)).isFalse();
+            assertCount(db, "maintenance_task_offers WHERE dispatch_id='" + dispatch + "'", 1);
+            assertCount(db, "maintenance_task_dispatches", 0);
+            assertCount(db, "maintenance_task_outbox", 1);
+        }
+    }
+
+    @Test void reusingAReceiverOnANewServerLeaseCannotRecoverOrAuthorizeItsOldOffer() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            String epoch = UUID.randomUUID().toString();
+            String originalLease = UUID.randomUUID().toString();
+            String newLease = UUID.randomUUID().toString();
+            String receiver = UUID.randomUUID().toString();
+            String task = f.admit("current", 1);
+            registerWindow(db, task, window);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+            String dispatch = store.offer(f.executor, epoch, originalLease, receiver, () -> true).get().getDispatchId();
+
+            assertThat(store.offer(f.executor, epoch, newLease, receiver, () -> true)).isEmpty();
+            assertThat(store.authorize(f.executor, epoch, newLease, receiver, task, dispatch, () -> true)).isFalse();
+            assertThat(store.authorize(f.executor, epoch, originalLease, receiver, task, dispatch, () -> true)).isTrue();
+            assertThat(store.authorize(f.executor, epoch, newLease, receiver, task, dispatch, () -> true)).isFalse();
+            assertCount(db, "maintenance_task_offers WHERE lease_id='" + originalLease + "'", 1);
+        }
+    }
+
+    @Test void authorizationRechecksTheCurrentExecutionBinding() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            String receiver = UUID.randomUUID().toString();
+            String task = f.admit("current", 1);
+            registerWindow(db, task, window);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+            String dispatch = store.offer(f.executor, epoch, lease, receiver, () -> true).get().getDispatchId();
+
+            f.targets.publishExecution(f.executor, 1, Collections.singletonList(Fixture.target("current")));
+            assertThat(store.offer(f.executor, epoch, lease, receiver, () -> true)).isEmpty();
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, dispatch, () -> true)).isFalse();
+            assertCount(db, "maintenance_task_dispatches", 0);
+        }
+    }
+
+    @Test void retryOfAuthorizedDispatchRequiresAnActiveOfferAndCurrentDispatchedState() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            String receiver = UUID.randomUUID().toString();
+            String task = f.admit("current", 1);
+            registerWindow(db, task, window);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+            String dispatch = store.offer(f.executor, epoch, lease, receiver, () -> true).get().getDispatchId();
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, dispatch, () -> true)).isTrue();
+
+            sql(db, "UPDATE maintenance_task_offers SET expires_at=DATEADD('SECOND',-1,CURRENT_TIMESTAMP)");
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, dispatch, () -> true)).isFalse();
+            sql(db, "UPDATE maintenance_task_offers SET expires_at=DATEADD('SECOND',30,CURRENT_TIMESTAMP)");
+            sql(db, "UPDATE tasks SET task_state='FAILED_SAFE' WHERE id='" + task + "'");
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, dispatch, () -> true)).isFalse();
+            assertCount(db, "task_events WHERE event_type='DISPATCHED'", 1);
+        }
+    }
+
+    @Test void authorizationRollsBackIfEligibilityOrOfferExpiresBeforeCommit() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            String receiver = UUID.randomUUID().toString();
+            String task = f.admit("current", 1);
+            registerWindow(db, task, window);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+            AtomicInteger checks = new AtomicInteger();
+            assertThat(store.offer(f.executor, epoch, lease, receiver, () -> checks.incrementAndGet() == 1)).isEmpty();
+            assertCount(db, "maintenance_task_offers", 0);
+            String dispatch = store.offer(f.executor, epoch, lease, receiver, () -> true).get().getDispatchId();
+
+            checks.set(0);
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, dispatch,
+                    () -> checks.incrementAndGet() == 1)).isFalse();
+            assertThat(checks).hasValue(2);
+            sql(db, "UPDATE maintenance_task_offers SET expires_at=DATEADD('SECOND',3,CURRENT_TIMESTAMP)");
+            checks.set(0);
+            assertThat(store.authorize(f.executor, epoch, lease, receiver, task, dispatch, () -> {
+                if (checks.incrementAndGet() == 2) {
+                    try {
+                        TimeUnit.MILLISECONDS.sleep(3100);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(interrupted);
+                    }
+                }
+                return true;
+            })).isFalse();
+            assertThat(checks).hasValue(2);
+            assertCount(db, "maintenance_task_dispatches", 0);
+            assertCount(db, "maintenance_task_outbox", 1);
+            assertCount(db, "tasks WHERE task_state='QUEUED'", 1);
+            assertCount(db, "task_events WHERE event_type='DISPATCHED'", 0);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_TASK_DISPATCHED'", 0);
+        }
+    }
+
     @Test void scopedClaimOnlyDispatchesTasksAdmittedInItsWindow() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);

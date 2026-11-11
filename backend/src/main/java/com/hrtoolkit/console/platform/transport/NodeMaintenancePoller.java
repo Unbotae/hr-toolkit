@@ -1,16 +1,21 @@
 package com.hrtoolkit.console.platform.transport;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimEndpoint;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
+import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator.Lease;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import java.io.IOException;
 import java.sql.SQLException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
@@ -27,14 +32,23 @@ public final class NodeMaintenancePoller {
     private final NodeMaintenanceJournal journal;
     private final MaintenanceNodeScope scope;
     private final BooleanSupplier windowOpen;
+    private final boolean confirmedOffers;
     private final AtomicBoolean polling = new AtomicBoolean();
+    private Lease receiverLease;
+    private String receiverId;
 
     public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
                                  MaintenanceNodeScope scope, BooleanSupplier windowOpen) {
+        this(connector, edition, journal, scope, windowOpen, false);
+    }
+
+    public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
+                                 MaintenanceNodeScope scope, BooleanSupplier windowOpen, boolean confirmedOffers) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.journal = Objects.requireNonNull(journal, "journal");
         this.scope = Objects.requireNonNull(scope, "scope");
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
+        this.confirmedOffers = confirmedOffers;
         if (edition != RuntimeEdition.MAINTENANCE || !connector.nodeId().equals(scope.getNodeId())
                 || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance polling requires a matching local maintenance identity");
@@ -51,6 +65,7 @@ public final class NodeMaintenancePoller {
             Optional<NodeConnector.LeaseReceipt> lease = connector.currentLeaseReceipt();
             if (!lease.isPresent() || !windowOpen.getAsBoolean()) return Optional.empty();
             NodeConnector.LeaseReceipt receipt = lease.get();
+            if (confirmedOffers) return pollOffered(receipt, remainingNanos);
             Optional<JsonNode> reply = connector.postLeased(receipt, MaintenanceClaimEndpoint.PATH, null, remainingNanos);
             if (!reply.isPresent()) return Optional.empty();
             MaintenanceDispatch dispatch = parse(reply.get(), receipt);
@@ -73,16 +88,55 @@ public final class NodeMaintenancePoller {
         }
     }
 
+    private Optional<MaintenanceDispatch> pollOffered(NodeConnector.LeaseReceipt receipt, LongSupplier remainingNanos)
+            throws IOException, SQLException {
+        if (receipt.serverLeaseId == null) return Optional.empty();
+        if (receiverLease != receipt.lease) {
+            receiverLease = receipt.lease;
+            receiverId = UUID.randomUUID().toString();
+        }
+        ObjectNode request = JsonNodeFactory.instance.objectNode().put("receiverId", receiverId);
+        Optional<JsonNode> reply = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH, request,
+                remainingNanos);
+        if (!reply.isPresent()) return Optional.empty();
+        MaintenanceDispatch dispatch = parse(reply.get(), receipt);
+        BooleanSupplier eligible = () -> windowOpen.getAsBoolean() && remainingNanos.getAsLong() > 0
+                && connector.isContinuous(receipt);
+        if (dispatch == null || !connector.nodeId().equals(dispatch.getExecutorNodeId()) || !eligible.getAsBoolean()) {
+            return Optional.empty();
+        }
+        if (!scope.allows(dispatch)) {
+            journal.refuseScopeMismatch(dispatch, eligible);
+            return Optional.empty();
+        }
+        if (journal.recordOffer(dispatch, eligible) != NodeMaintenanceJournal.Acceptance.NEW) return Optional.empty();
+
+        boolean granted = false;
+        try {
+            Optional<NodeConnector.LeaseReceipt> current = connector.currentLeaseReceipt();
+            if (!current.isPresent() || current.get().lease != receipt.lease || !eligible.getAsBoolean()) {
+                return Optional.empty();
+            }
+            request.put("taskId", dispatch.getTaskId()).put("dispatchId", dispatch.getDispatchId());
+            Optional<JsonNode> authorization = connector.postContinuouslyLeased(current.get(), MaintenanceOfferEndpoint.PATH,
+                    request, remainingNanos);
+            if (!authorization.isPresent()) return Optional.empty();
+            JsonNode permission = responseValue(authorization.get(), current.get());
+            if (!permission.isBoolean()) throw new IOException("Invalid maintenance execution permission");
+            if (!permission.booleanValue() || !journal.authorizeOffer(dispatch, eligible)) return Optional.empty();
+            granted = true;
+            return Optional.of(dispatch.withContinuousLease(receipt.lease.getGeneration()));
+        } finally {
+            if (!granted) journal.failUnstartedOffer(dispatch);
+        }
+    }
+
     private boolean canAccept(NodeConnector.LeaseReceipt receipt) {
         return windowOpen.getAsBoolean() && connector.isCurrent(receipt);
     }
 
     private static MaintenanceDispatch parse(JsonNode response, NodeConnector.LeaseReceipt receipt) throws IOException {
-        if (!response.isObject() || response.size() != 2 || !response.has("claim")
-                || number(response, "leaseSequence") != receipt.sequence) {
-            throw new IOException("Invalid maintenance lease response");
-        }
-        JsonNode claim = response.get("claim");
+        JsonNode claim = responseValue(response, receipt);
         if (claim.isNull()) return null;
         boolean pinned = claim.has(SCOPE_FINGERPRINT);
         if (!claim.isObject() || !receipt.centerEpoch.equals(text(claim, "centerEpoch"))) {
@@ -102,6 +156,14 @@ public final class NodeMaintenancePoller {
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Invalid maintenance dispatch response");
         }
+    }
+
+    private static JsonNode responseValue(JsonNode response, NodeConnector.LeaseReceipt receipt) throws IOException {
+        if (!response.isObject() || response.size() != 2 || !response.has("claim")
+                || number(response, "leaseSequence") != receipt.sequence) {
+            throw new IOException("Invalid maintenance lease response");
+        }
+        return response.get("claim");
     }
 
     private static String text(JsonNode node, String key) throws IOException {

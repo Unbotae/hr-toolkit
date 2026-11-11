@@ -1,15 +1,21 @@
 package com.hrtoolkit.console.platform.transport;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimEndpoint;
+import com.hrtoolkit.console.features.initialization.SecretHasher;
+import com.hrtoolkit.console.platform.accounts.AccountService;
+import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskStore;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.registration.Invitation;
 import com.hrtoolkit.console.platform.registration.NodeCredential;
@@ -39,7 +45,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class NodeBackupExecutionTest {
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final String TASK = "a2345678-abcd-1234-9876-abcdef123456";
     private static final String DISPATCH = "b2345678-abcd-1234-9876-abcdef123456";
     private static final String FINGERPRINT = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private static final Operation OPERATION = Operation.BACKUP_PLAN_UPDATE;
@@ -65,22 +70,17 @@ class NodeBackupExecutionTest {
         String nodeId;
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
             NodeRegistrationService registration = new NodeRegistrationService(db);
-            Invitation invitation = registration.createInvitation("backup-node", Duration.ofMinutes(1));
-            NodeCredential credential = registration.pair(invitation.getNodeId(), invitation.getCode());
+            NodeCredential credential = enroll(registration, "backup-node");
+            String entry = enroll(registration, "application").getNodeId();
             nodeId = credential.getNodeId();
-            MachineControlServer.LeasedEndpoint endpoint = new MachineControlServer.LeasedEndpoint() {
-                @Override public String path() { return MaintenanceClaimEndpoint.PATH; }
-                @Override public JsonNode poll(String node, String epoch, BooleanSupplier eligible) {
-                    ObjectNode claim = JSON.createObjectNode().put("taskId", TASK).put("dispatchId", DISPATCH)
-                            .put("executorNodeId", node).put("executorRevision", 1).put("executorTargetId", "backup")
-                            .put("resourceId", "plan").put("operation", OPERATION.name()).put("centerEpoch", epoch)
-                            .put("scopeFingerprint", FINGERPRINT);
-                    claim.set("update", update());
-                    return claim;
-                }
-            };
-            MaintenanceNodeScope scope = new MaintenanceNodeScope(nodeId, 1, Collections.singletonList(
-                    new ExecutionTarget("backup", OPERATION, "plan", FINGERPRINT)));
+            ExecutionTarget target = new ExecutionTarget("backup", OPERATION, "plan", FINGERPRINT);
+            MaintenanceTargets targets = new MaintenanceTargets(db);
+            targets.publishExecution(nodeId, 0, Collections.singletonList(target));
+            targets.publishEntry(entry, 0, Collections.singletonList(
+                    new MaintenanceTargets.EntryTarget("linked", OPERATION, nodeId, 1, "backup")));
+            String taskId = admitUpdate(db, entry);
+            MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db), () -> true);
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(nodeId, 1, Collections.singletonList(target));
             try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, leaseClock::get);
                  NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, nodeId)) {
                 server.start(new InetSocketAddress("127.0.0.1", 0));
@@ -106,7 +106,7 @@ class NodeBackupExecutionTest {
                             return true;
                         }
                         @Override public Optional<byte[]> readResponse() throws IOException {
-                            ObjectNode reply = JSON.createObjectNode().put("version", 1).put("requestId", TASK)
+                            ObjectNode reply = JSON.createObjectNode().put("version", 1).put("requestId", taskId)
                                     .put("requestSha256", digest(request)).put("status", "OK");
                             reply.putObject("plan").put("revision", 1).put("enabled", true)
                                     .put("zone", "UTC").put("time", "01:00");
@@ -116,31 +116,24 @@ class NodeBackupExecutionTest {
                     try (NodeMaintenanceRunner runner = new NodeMaintenanceRunner(connector, journal, scope,
                             open::get, Collections.emptyMap(), Collections.singletonMap("plan", mailbox))) {
                         NodeConnector.LeaseReceipt receipt = connector.currentLeaseReceipt().get();
-                        MaintenanceDispatch unrecorded = new MaintenanceDispatch(TASK, DISPATCH, nodeId, 1, "backup",
+                        MaintenanceDispatch unrecorded = new MaintenanceDispatch(taskId, DISPATCH, nodeId, 1, "backup",
                                 "plan", OPERATION, receipt.centerEpoch, receipt.sequence, FINGERPRINT, update());
                         assertThat(runner.execute(unrecorded, hardRemaining)).isEmpty();
                         assertThat(posts.get()).isZero();
-                        AtomicInteger windowChecks = new AtomicInteger();
-                        BooleanSupplier pollWindow = () -> {
-                            // Close admission on the journal's last successful eligibility check, before it returns NEW.
-                            if (scenario == Scenario.WINDOW_CLOSED_AFTER_ACCEPTANCE && windowChecks.incrementAndGet() == 5) {
-                                open.set(false);
-                                return true;
-                            }
-                            return open.get();
-                        };
                         NodeMaintenancePoller poller = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
-                                journal, scope, pollWindow);
+                                journal, scope, open::get, true);
                         dispatch = poller.pollOnce(hardRemaining).get();
+                        assertThat(dispatch.getTaskId()).isEqualTo(taskId);
+                        if (scenario == Scenario.WINDOW_CLOSED_AFTER_ACCEPTANCE) open.set(false);
                         if (scenario == Scenario.RENEWAL_BEFORE_START) {
                             assertThat(connector.heartbeatOnce()).isTrue();
                             assertThat(connector.currentLeaseReceipt().get().sequence).isGreaterThan(dispatch.getLeaseSequence());
                         }
                         result = runner.execute(dispatch, hardRemaining).get();
-                        boolean safe = scenario == Scenario.RENEWAL_BEFORE_START
-                                || scenario == Scenario.WINDOW_CLOSED_AFTER_ACCEPTANCE
+                        boolean safe = scenario == Scenario.WINDOW_CLOSED_AFTER_ACCEPTANCE
                                 || scenario == Scenario.WINDOW_CLOSED_BEFORE_HANDOFF;
-                        Outcome expected = scenario == Scenario.RENEWAL_DURING_DRAIN ? Outcome.SUCCEEDED
+                        Outcome expected = scenario == Scenario.RENEWAL_DURING_DRAIN || scenario == Scenario.RENEWAL_BEFORE_START
+                                ? Outcome.SUCCEEDED
                                 : safe ? Outcome.FAILED_SAFE : Outcome.UNKNOWN;
                         assertThat(result.getOutcome()).isEqualTo(expected);
                         assertThat(result.getOperation()).isEqualTo(OPERATION);
@@ -157,6 +150,26 @@ class NodeBackupExecutionTest {
             assertThat(reopened.begin(dispatch, () -> true)).isFalse();
             assertThat(reopened.pendingResults(1)).containsExactly(result);
         }
+    }
+
+    private static NodeCredential enroll(NodeRegistrationService registration, String name) throws Exception {
+        Invitation invitation = registration.createInvitation(name, Duration.ofMinutes(1));
+        return registration.pair(invitation.getNodeId(), invitation.getCode());
+    }
+
+    private static String admitUpdate(ToolkitDatabase db, String entry) {
+        JdbcAccountRepository repository = new JdbcAccountRepository(db);
+        AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
+        String admin = accounts.initializeAdministrator("administrator", "fixture-admin-initial").getId();
+        accounts.changeLoginPassword(admin, "fixture-admin-initial", "fixture-admin-login");
+        accounts.setSecondaryPassword(admin, "fixture-admin-login", "fixture-admin-secondary");
+        String operator = accounts.createOperator(admin, "operator", "fixture-operator-initial",
+                Collections.singleton(entry), Collections.singleton(OPERATION.getFeature())).getId();
+        accounts.changeLoginPassword(operator, "fixture-operator-initial", "fixture-operator-login");
+        accounts.setSecondaryPassword(operator, "fixture-operator-login", "fixture-operator-secondary");
+        AccountService.SessionAuthorization login = accounts.authenticateForSession("operator", "fixture-operator-login");
+        return new MaintenanceTaskStore(accounts, repository).admit(login,
+                new MaintenanceTaskRequest(entry, "linked", 1, "fixture-update", OPERATION, update())).getTaskId();
     }
 
     private static ObjectNode update() {

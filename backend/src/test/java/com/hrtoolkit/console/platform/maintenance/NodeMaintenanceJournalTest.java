@@ -79,6 +79,102 @@ class NodeMaintenanceJournalTest {
         }
     }
 
+    @Test void anOfferCanStartOnlyAfterTheExactOwnerPersistsAuthorization() throws Exception {
+        MaintenanceDispatch offer = dispatch();
+        MaintenanceDispatch changedScope = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
+                Operation.RELATIONS_OVERVIEW, EPOCH, 1, FINGERPRINT);
+        AtomicInteger checks = new AtomicInteger();
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE);
+             NodeMaintenanceJournal other = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.recordOffer(offer, () -> true)).isEqualTo(NEW);
+            assertThat(journal.record(offer)).isEqualTo(DUPLICATE);
+            assertThat(journal.recordOffer(changedScope, () -> true)).isEqualTo(CONFLICT);
+            assertThat(journal.begin(offer, () -> true)).isFalse();
+            assertThat(journal.authorizeOffer(changedScope, () -> true)).isFalse();
+            assertThat(other.authorizeOffer(offer, () -> true)).isFalse();
+            assertThat(journal.authorizeOffer(offer, () -> checks.incrementAndGet() == 1)).isFalse();
+            assertThat(checks).hasValue(2);
+            assertThat(journal.begin(offer, () -> true)).isFalse();
+            assertThat(journal.authorizeOffer(offer, () -> true)).isTrue();
+            assertThat(journal.authorizeOffer(offer, () -> true)).isTrue();
+            assertThat(other.begin(offer, () -> true)).isFalse();
+            assertThat(journal.begin(offer, () -> true)).isTrue();
+            assertThat(journal.begin(offer, () -> true)).isFalse();
+            assertThat(journal.authorizeOffer(offer, () -> true)).isFalse();
+            assertThat(journal.failUnstartedOffer(offer)).isEmpty();
+            assertThat(journal.pendingResults(1)).isEmpty();
+        }
+    }
+
+    @Test void settlesAnUnstartedOfferDurablyWithoutRecordingAStart() throws Exception {
+        MaintenanceDispatch offer = dispatch();
+        MaintenanceDispatch changedScope = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
+                Operation.RELATIONS_OVERVIEW, EPOCH, 1, FINGERPRINT);
+        MaintenanceResult safe = new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null);
+        MaintenanceResult unknown = new MaintenanceResult(TASK, DISPATCH, Outcome.UNKNOWN, null);
+        AtomicInteger checks = new AtomicInteger();
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE);
+             NodeMaintenanceJournal other = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.recordOffer(offer, () -> checks.incrementAndGet() == 1)).isEqualTo(INACTIVE);
+            assertThat(checks).hasValue(2);
+            assertThat(journal.recordOffer(offer, () -> true)).isEqualTo(NEW);
+            assertThat(other.failUnstartedOffer(offer)).isEmpty();
+            assertThat(journal.failUnstartedOffer(changedScope)).isEmpty();
+            assertThat(journal.authorizeOffer(offer, () -> true)).isTrue();
+            assertThat(journal.failUnstartedOffer(offer)).contains(safe);
+            assertThat(journal.failUnstartedOffer(offer)).isEmpty();
+            assertThat(journal.authorizeOffer(offer, () -> true)).isFalse();
+            assertThat(journal.begin(offer, () -> true)).isFalse();
+            assertThat(journal.finish(offer, safe)).isFalse();
+        }
+        try (ToolkitDatabase database = MaintenanceNodeDatabase.open(directory);
+             Connection c = database.openConnection(); Statement s = c.createStatement();
+             ResultSet r = s.executeQuery("SELECT started_at FROM maintenance_node_run")) {
+            assertThat(r.next()).isTrue();
+            assertThat(r.getObject(1)).isNull();
+            assertThat(r.next()).isFalse();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.recordOffer(offer, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(reopened.pendingResults(1)).containsExactly(safe);
+            assertThat(reopened.acknowledge(unknown)).isFalse();
+            assertThat(reopened.acknowledge(safe)).isTrue();
+            assertThat(reopened.acknowledge(safe)).isTrue();
+            assertThat(reopened.pendingResults(1)).isEmpty();
+        }
+    }
+
+    @Test void settlesAbandonedOffersOfEitherTypeWhilePreservingOtherRuns() throws Exception {
+        MaintenanceDispatch relation = dispatch();
+        MaintenanceDispatch backup = new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE,
+                Operation.BACKUP_PLAN_READ, EPOCH, 1, FINGERPRINT);
+        MaintenanceDispatch legacy = dispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, EPOCH, 1);
+        MaintenanceDispatch current = dispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, EPOCH, 1);
+        MaintenanceResult failedRelation = new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null);
+        MaintenanceResult failedBackup = backupResult(backup, Outcome.FAILED_SAFE);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.recordOffer(relation, () -> true)).isEqualTo(NEW);
+            assertThat(journal.authorizeOffer(relation, () -> true)).isTrue();
+            assertThat(journal.recordOffer(backup, () -> true)).isEqualTo(NEW);
+            assertThat(journal.record(legacy)).isEqualTo(NEW);
+            assertThat(journal.failUnstartedOffer(legacy)).isEmpty();
+            assertThat(journal.begin(legacy, () -> true)).isTrue();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.recordOffer(current, () -> true)).isEqualTo(NEW);
+            assertThat(reopened.settleAbandonedBackupRuns()).isEqualTo(2);
+            assertThat(reopened.settleAbandonedBackupRuns()).isZero();
+            assertThat(reopened.pendingResults(8)).containsExactlyInAnyOrder(failedRelation, failedBackup);
+            assertThat(reopened.acknowledge(failedBackup)).isTrue();
+            assertThat(reopened.pendingResults(8)).containsExactly(failedRelation);
+            assertThat(reopened.authorizeOffer(relation, () -> true)).isFalse();
+            assertThat(reopened.begin(relation, () -> true)).isFalse();
+            assertThat(reopened.begin(backup, () -> true)).isFalse();
+            assertThat(reopened.authorizeOffer(current, () -> true)).isTrue();
+            assertThat(reopened.begin(current, () -> true)).isTrue();
+        }
+    }
+
     @Test void persistsTypedBackupSuccessAndRequiresTheExactAcknowledgement() throws Exception {
         MaintenanceDispatch dispatch = backupUpdate(0);
         MaintenanceResult success = backupSuccess(1);
@@ -466,6 +562,7 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_update_shape");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
@@ -473,8 +570,8 @@ class NodeMaintenanceJournalTest {
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(3);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(3);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(4);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(4);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

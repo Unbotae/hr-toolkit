@@ -92,6 +92,14 @@ public final class MaintenanceNodeDatabase {
                         + "OR (outcome = 'UNKNOWN' AND result_json IS NULL AND reason IS NULL)))",
                 "CREATE INDEX IF NOT EXISTS maintenance_node_backup_result_pending_idx "
                         + "ON maintenance_node_backup_result (acknowledged_at, task_id)"
+        ), c -> { }), new SchemaMigration(5, "maintenance node dispatch offers and pre-start results", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_node_offer ("
+                        + "task_id VARCHAR(36) PRIMARY KEY REFERENCES maintenance_node_run(task_id), "
+                        + "authorized_at TIMESTAMP WITH TIME ZONE, failed_at TIMESTAMP WITH TIME ZONE, "
+                        + "acknowledged_at TIMESTAMP WITH TIME ZONE, "
+                        + "CHECK (acknowledged_at IS NULL OR failed_at IS NOT NULL))",
+                "CREATE INDEX IF NOT EXISTS maintenance_node_offer_pending_idx "
+                        + "ON maintenance_node_offer (acknowledged_at, failed_at, task_id)"
         ), c -> { }));
     }
 }

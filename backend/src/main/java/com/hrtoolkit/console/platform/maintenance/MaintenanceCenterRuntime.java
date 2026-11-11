@@ -1,7 +1,5 @@
 package com.hrtoolkit.console.platform.maintenance;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.NullNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.center.CenterRuntime;
@@ -62,9 +60,10 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
             @Override public MachineControlServer createMachine(TlsIdentity identity, NodeRegistrationService registration,
                                                                NodeProbeBroker probes, ToolkitDatabase database,
                                                                AccountService accounts, JdbcAccountRepository repository) {
-                MaintenanceClaimEndpoint claim = new MaintenanceClaimEndpoint(new MaintenanceClaimStore(database, generation));
+                MaintenanceOfferEndpoint offers = new MaintenanceOfferEndpoint(
+                        new MaintenanceClaimStore(database, generation), admissionOpen);
                 MaintenanceResultEndpoint result = new MaintenanceResultEndpoint(new MaintenanceResultStore(accounts, repository));
-                return new MachineControlServer(identity, registration, probes, gatedClaim(claim, admissionOpen), result, admissionOpen);
+                return new MachineControlServer(identity, registration, probes, offers, result, admissionOpen);
             }
         });
         return new MaintenanceCenterRuntime(center, Objects.requireNonNull(retirement.get(), "queue"), generation, closing);
@@ -78,6 +77,10 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
         center.closeBrowser();
     }
 
+    public int retireExpiredOffers() {
+        return queue.retireExpiredOffers(generation);
+    }
+
     @Override public void close() throws Exception {
         if (!closing.compareAndSet(false, true)) return;
         try (CenterRuntime ignored = center) {
@@ -86,18 +89,4 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
         }
     }
 
-    private static MachineControlServer.LeasedEndpoint gatedClaim(MaintenanceClaimEndpoint claim,
-                                                                   BooleanSupplier windowOpen) {
-        return new MachineControlServer.LeasedEndpoint() {
-            @Override public String path() {
-                return claim.path();
-            }
-
-            @Override public JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent)
-                    throws SQLException {
-                if (!windowOpen.getAsBoolean()) return NullNode.getInstance();
-                return claim.poll(nodeId, centerEpoch, () -> windowOpen.getAsBoolean() && leaseCurrent.getAsBoolean());
-            }
-        };
-    }
 }

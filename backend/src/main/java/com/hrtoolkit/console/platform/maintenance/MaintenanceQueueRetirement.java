@@ -39,11 +39,17 @@ public final class MaintenanceQueueRetirement {
     }
 
     public int retirePrior(String activeWindow) {
-        return retire(requireWindowId(activeWindow), false);
+        return retire(activeWindow, "AND (w.window_id IS NULL OR w.window_id<>?) ", "PRIOR_WINDOW");
     }
 
     public int retireCurrent(String windowId) {
-        return retire(requireWindowId(windowId), true);
+        return retire(windowId, "AND w.window_id=? ", "WINDOW_CLOSED");
+    }
+
+    public int retireExpiredOffers(String activeWindow) {
+        return retire(activeWindow, "AND w.window_id=? "
+                + "AND EXISTS (SELECT 1 FROM maintenance_task_offers f WHERE f.task_id=m.task_id "
+                + "AND f.expires_at<=CURRENT_TIMESTAMP) ", "OFFER_EXPIRED");
     }
 
     static String requireWindowId(String windowId) {
@@ -52,20 +58,20 @@ public final class MaintenanceQueueRetirement {
         return windowId;
     }
 
-    private int retire(String windowId, boolean current) {
+    private int retire(String windowId, String scope, String reason) {
+        requireWindowId(windowId);
         int retired = 0;
         int count;
         do {
             count = accounts.withTaskCompletion((session, complete) -> repository.withConnection(session,
-                    c -> retireBatch(c, windowId, current, complete)));
+                    c -> retireBatch(c, windowId, scope, reason, complete)));
             retired = Math.addExact(retired, count);
         } while (count == BATCH_SIZE);
         return retired;
     }
 
-    private static int retireBatch(Connection c, String windowId, boolean current,
+    private static int retireBatch(Connection c, String windowId, String scope, String reason,
                                    BiConsumer<String, String> complete) throws SQLException {
-        String scope = current ? "AND w.window_id=? " : "AND (w.window_id IS NULL OR w.window_id<>?) ";
         List<Candidate> candidates = new ArrayList<>(BATCH_SIZE);
         try (PreparedStatement s = c.prepareStatement(CANDIDATES + scope
                 + "ORDER BY o.queued_at,o.task_id FETCH FIRST " + BATCH_SIZE + " ROWS ONLY")) {
@@ -75,11 +81,31 @@ public final class MaintenanceQueueRetirement {
             }
         }
         for (Candidate candidate : candidates) {
-            expire(c, candidate);
-            complete.accept(candidate.accountId, candidate.taskId);
-            recordEvents(c, candidate, current ? "WINDOW_CLOSED" : "PRIOR_WINDOW");
+            retireCandidate(c, candidate, reason, complete);
         }
         return candidates.size();
+    }
+
+    // The caller has matched the offer to the authenticated executor under the registry lock.
+    static boolean retireDeclinedOffer(Connection c, String taskId, BiConsumer<String, String> complete)
+            throws SQLException {
+        Candidate candidate;
+        try (PreparedStatement s = c.prepareStatement(CANDIDATES + "AND m.task_id=?")) {
+            s.setString(1, taskId);
+            try (ResultSet r = s.executeQuery()) {
+                if (!r.next()) return false;
+                candidate = new Candidate(r);
+            }
+        }
+        retireCandidate(c, candidate, "OFFER_DECLINED", complete);
+        return true;
+    }
+
+    private static void retireCandidate(Connection c, Candidate candidate, String reason,
+                                        BiConsumer<String, String> complete) throws SQLException {
+        expire(c, candidate);
+        complete.accept(candidate.accountId, candidate.taskId);
+        recordEvents(c, candidate, reason);
     }
 
     private static void expire(Connection c, Candidate candidate) throws SQLException {

@@ -128,6 +128,13 @@ public final class MaintenanceDatabase {
                         + "(outcome='FAILED_SAFE' AND (reason='SCOPE_MISMATCH' "
                         + "OR (operation_id='BACKUP_PLAN_UPDATE' AND reason IN ('REVISION_CONFLICT','INVALID_ZONE'))))))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(11, "durable maintenance dispatch offers", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_task_offers ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_bindings(task_id), "
+                        + "dispatch_id VARCHAR(36) NOT NULL UNIQUE, center_epoch VARCHAR(36) NOT NULL, "
+                        + "lease_id VARCHAR(36) NOT NULL, receiver_id VARCHAR(36) NOT NULL, "
+                        + "expires_at TIMESTAMP WITH TIME ZONE NOT NULL)"
+        ), c -> { }));
         return migrations;
     }
 }

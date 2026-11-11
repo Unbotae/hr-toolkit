@@ -29,7 +29,7 @@ class MaintenanceDatabaseTest {
 
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(10);
+            assertThat(db.schemaVersion()).isEqualTo(11);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state FROM tasks t "
                     + "JOIN maintenance_task_outbox o ON o.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -59,7 +59,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(10);
+            assertThat(db.schemaVersion()).isEqualTo(11);
             try (ResultSet rows = s.executeQuery("SELECT resource_id,scope_fingerprint FROM maintenance_execution_targets")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("db-resource");
@@ -84,7 +84,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(10);
+            assertThat(db.schemaVersion()).isEqualTo(11);
             try (ResultSet rows = s.executeQuery("SELECT outcome,table_count,reason FROM maintenance_task_results")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("FAILED_SAFE");
@@ -109,7 +109,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(10);
+            assertThat(db.schemaVersion()).isEqualTo(11);
             try (ResultSet rows = s.executeQuery("SELECT t.update_json,r.reason FROM maintenance_tasks t "
                     + "JOIN maintenance_task_results r ON r.task_id=t.task_id")) {
                 assertThat(rows.next()).isTrue();
@@ -125,6 +125,35 @@ class MaintenanceDatabaseTest {
             assertThatThrownBy(() -> s.executeUpdate("INSERT INTO maintenance_backup_task_results "
                     + "(task_id,operation_id,outcome) VALUES ('legacy-task','BACKUP_PLAN_UPDATE','UNKNOWN')"))
                     .isInstanceOf(SQLException.class);
+        }
+    }
+
+    @Test void upgradesVersionTenWithoutChangingDispatchOrItsHolds() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory, MaintenanceDatabase.migrations().subList(0, 10));
+             Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            assertThat(db.schemaVersion()).isEqualTo(10);
+            insertLegacyTask(s);
+            insertLegacyDispatch(s);
+            s.executeUpdate("UPDATE tasks SET task_state='DISPATCHED' WHERE id='legacy-task'");
+            s.executeUpdate("INSERT INTO account_active_tasks VALUES ('operator-id','legacy-task')");
+            s.executeUpdate("INSERT INTO maintenance_resource_locks VALUES ('a','db-resource','legacy-task')");
+        }
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
+             Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            assertThat(db.schemaVersion()).isEqualTo(11);
+            try (ResultSet rows = s.executeQuery("SELECT t.task_state,d.dispatch_id,d.center_epoch FROM tasks t "
+                    + "JOIN maintenance_task_dispatches d ON d.task_id=t.id "
+                    + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
+                    + "JOIN account_active_tasks a ON a.task_id=t.id WHERE t.id='legacy-task'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("DISPATCHED");
+                assertThat(rows.getString(2)).isEqualTo("00000000-0000-0000-0000-000000000001");
+                assertThat(rows.getString(3)).isEqualTo("old-epoch");
+            }
+            try (ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_task_offers")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isZero();
+            }
         }
     }
 

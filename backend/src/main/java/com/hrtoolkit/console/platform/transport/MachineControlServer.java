@@ -38,6 +38,12 @@ public final class MachineControlServer implements AutoCloseable {
     public interface LeasedEndpoint {
         String path();
         JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent) throws SQLException;
+        default boolean requiresPayload() { return false; }
+        default boolean permitsRenewal() { return false; }
+        default JsonNode poll(String nodeId, String centerEpoch, String leaseId, JsonNode payload, BooleanSupplier leaseCurrent)
+                throws SQLException {
+            return poll(nodeId, centerEpoch, leaseCurrent);
+        }
     }
 
     public interface LeasedSubmission {
@@ -190,11 +196,19 @@ public final class MachineControlServer implements AutoCloseable {
                 } else if ("/v1/heartbeat".equals(request.uri())) {
                     if (registration != null && !registration.recordHeartbeat(node))
                         throw new SecurityException("Node revoked before heartbeat renewal");
-                    Heartbeat heartbeat = heartbeats.compute(node, (ignored, previous) -> new Heartbeat(
-                            previous == null ? 1 : Math.addExact(previous.sequence, 1), nanoTime.getAsLong()));
+                    Heartbeat heartbeat = heartbeats.compute(node, (ignored, previous) -> {
+                        long now = nanoTime.getAsLong();
+                        long next = previous == null ? 1 : Math.addExact(previous.sequence, 1);
+                        boolean continuous = previous != null && previous.validAt(now);
+                        return new Heartbeat(next, now, continuous ? previous.firstSequence : next,
+                                continuous ? previous.continuity : UUID.randomUUID());
+                    });
                     result.put("centerSessionId", session);
                     result.put("sequence", heartbeat.sequence);
                     result.put("leaseTimeoutSeconds", LEASE_SECONDS);
+                    if (leasedEndpoint != null && leasedEndpoint.permitsRenewal()) {
+                        result.put("leaseId", heartbeat.continuity.toString());
+                    }
                 } else if (leasedOperation) {
                     status = handleLeased(node, body, result, leasedSubmit);
                 } else if (!session.equals(body.path("centerSessionId").asText())) {
@@ -238,44 +252,61 @@ public final class MachineControlServer implements AutoCloseable {
 
     private int handleLeased(String node, JsonNode body, ObjectNode result, boolean submitting) throws SQLException {
         JsonNode sequence = body.path("sequence");
-        if (body.size() != (submitting ? 4 : 3) || (submitting && !body.path("payload").isObject())
+        boolean requiresPayload = submitting || leasedEndpoint.requiresPayload();
+        if (body.size() != (requiresPayload ? 4 : 3) || (requiresPayload && !body.path("payload").isObject())
                 || !body.path("centerSessionId").isTextual()
                 || !sequence.isIntegralNumber() || !sequence.canConvertToLong() || sequence.asLong() < 1) {
             result.put("message", "Invalid lease request");
             return 400;
         }
         Heartbeat issued = heartbeats.get(node);
+        boolean permitRenewal = !submitting && leasedEndpoint.permitsRenewal();
+        long requestedSequence = sequence.longValue();
+        BooleanSupplier eligible = permitRenewal ? () -> leaseContinues(node, issued) : () -> leaseCurrent(node, issued);
         if (!session.equals(body.path("centerSessionId").asText()) || issued == null
-                || issued.sequence != sequence.asLong() || !leaseCurrent(node, issued)) {
+                || requestedSequence > issued.sequence
+                || requestedSequence < (permitRenewal ? issued.firstSequence : issued.sequence)
+                || !eligible.getAsBoolean()) {
             result.put("message", "Node lease is no longer current");
             return 409;
         }
         JsonNode reply = submitting
-                ? com.fasterxml.jackson.databind.node.BooleanNode.valueOf(leasedSubmission.submit(node, body.get("payload"), () -> leaseCurrent(node, issued)))
-                : leasedEndpoint.poll(node, session, () -> leaseCurrent(node, issued));
-        if (!leaseCurrent(node, issued)) {
-            // The endpoint may have committed a dispatch. Do not expose it on an expired
-            // lease or compensate by putting it back in the queue.
+                ? com.fasterxml.jackson.databind.node.BooleanNode.valueOf(leasedSubmission.submit(node, body.get("payload"), eligible))
+                : leasedEndpoint.poll(node, session, issued.continuity.toString(), body.get("payload"), eligible);
+        if (!eligible.getAsBoolean()) {
             result.put("message", "Node lease is no longer current");
             return 409;
         }
-        result.put("leaseSequence", issued.sequence);
+        result.put("leaseSequence", requestedSequence);
         result.set(submitting ? "acknowledged" : "claim", reply);
         return 200;
     }
 
     private boolean leaseCurrent(String node, Heartbeat issued) {
-        long elapsed = nanoTime.getAsLong() - issued.issuedAt;
-        return heartbeats.get(node) == issued && elapsed >= 0 && elapsed < TimeUnit.SECONDS.toNanos(LEASE_SECONDS);
+        return heartbeats.get(node) == issued && issued.validAt(nanoTime.getAsLong());
+    }
+
+    private boolean leaseContinues(String node, Heartbeat issued) {
+        Heartbeat current = heartbeats.get(node);
+        return current != null && current.continuity == issued.continuity && current.validAt(nanoTime.getAsLong());
     }
 
     private static final class Heartbeat {
         private final long sequence;
         private final long issuedAt;
+        private final long firstSequence;
+        private final UUID continuity;
 
-        private Heartbeat(long sequence, long issuedAt) {
+        private Heartbeat(long sequence, long issuedAt, long firstSequence, UUID continuity) {
             this.sequence = sequence;
             this.issuedAt = issuedAt;
+            this.firstSequence = firstSequence;
+            this.continuity = continuity;
+        }
+
+        private boolean validAt(long now) {
+            long elapsed = now - issuedAt;
+            return elapsed >= 0 && elapsed < TimeUnit.SECONDS.toNanos(LEASE_SECONDS);
         }
     }
 

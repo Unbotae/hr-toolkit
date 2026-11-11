@@ -318,6 +318,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceClaimStore.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceDispatch.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceNodeScope.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceOfferEndpoint.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceQueueRetirement.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResult.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResultEndpoint.java</include>
