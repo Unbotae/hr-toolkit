@@ -31,11 +31,17 @@ describe("center edition interface", () => {
   it("maintenance retains the six intended modules and never renders removed generic functions", async () => {
     mount("MAINTENANCE", operator);
     await screen.findByRole("combobox", { name: "服务器" });
-    for (const label of ["数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试"])
+    for (const label of ["数据库升级", "程序包升级", "中间件控制", "SQL 调试"])
       expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "数据库备份" })).toHaveAttribute("href", "/database/backup");
     expect(screen.getByRole("link", { name: "数据库关系" })).toHaveAttribute("href", "/database/relations");
     for (const label of ["数据库终端", "命令行终端", "文件传输"])
       expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+  });
+  it("maintenance hides backup from a grant for unsupported table backups alone", async () => {
+    mount("MAINTENANCE", { ...operator, features: ["db.backup.table"] });
+    await screen.findByRole("combobox", { name: "服务器" });
+    expect(screen.queryByText("数据库备份")).not.toBeInTheDocument();
   });
   it("regular account editor cannot offer maintenance or removed permissions", async () => {
     mount("REGULAR", admin);

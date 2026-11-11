@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
@@ -47,6 +49,141 @@ class NodeMaintenanceJournalTest {
         try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
             assertThat(reopened.record(dispatch())).isEqualTo(DUPLICATE);
         }
+    }
+
+    @Test void persistsBackupUpdateIdentityAndRejectsChangedReplayAfterRestart() throws Exception {
+        MaintenanceDispatch first = backupUpdate(0);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(first)).isEqualTo(NEW);
+            assertThat(journal.begin(backupUpdate(1), () -> true)).isFalse();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.record(first)).isEqualTo(DUPLICATE);
+            assertThat(reopened.record(backupUpdate(1))).isEqualTo(CONFLICT);
+            assertThat(reopened.begin(first, () -> true)).isFalse();
+        }
+    }
+
+    @Test void onlyTheOwningHandleCanSettleTheExactUnstartedBackup() throws Exception {
+        MaintenanceDispatch accepted = backupUpdate(0);
+        MaintenanceResult safe = backupResult(accepted, Outcome.FAILED_SAFE);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE);
+             NodeMaintenanceJournal other = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(accepted)).isEqualTo(NEW);
+            assertThat(other.failUnstartedBackup(accepted)).isEmpty();
+            assertThat(journal.failUnstartedBackup(backupUpdate(1))).isEmpty();
+            assertThat(journal.failUnstartedBackup(accepted)).contains(safe);
+            assertThat(journal.begin(accepted, () -> true)).isFalse();
+            assertThat(journal.failUnstartedBackup(accepted)).isEmpty();
+            assertThat(journal.pendingResults(1)).containsExactly(safe);
+        }
+    }
+
+    @Test void persistsTypedBackupSuccessAndRequiresTheExactAcknowledgement() throws Exception {
+        MaintenanceDispatch dispatch = backupUpdate(0);
+        MaintenanceResult success = backupSuccess(1);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(dispatch)).isEqualTo(NEW);
+            assertThat(journal.begin(dispatch, () -> true)).isTrue();
+            assertThat(journal.finish(dispatch, new MaintenanceResult(TASK, DISPATCH, Outcome.SUCCEEDED, 1)))
+                    .isFalse();
+            assertThat(journal.finish(dispatch, success)).isTrue();
+            assertThat(journal.finish(dispatch, success)).isTrue();
+            assertThat(journal.finish(dispatch, backupSuccess(2))).isFalse();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.pendingResults(8)).containsExactly(success);
+            assertThat(reopened.acknowledge(backupSuccess(2))).isFalse();
+            assertThat(reopened.acknowledge(success)).isTrue();
+            assertThat(reopened.acknowledge(success)).isTrue();
+            assertThat(reopened.pendingResults(8)).isEmpty();
+        }
+    }
+
+    @Test void storesRevisionConflictAsTypedResultWithoutConfusingItWithScopeRefusal() throws Exception {
+        MaintenanceDispatch dispatch = backupUpdate(1);
+        MaintenanceResult conflict = MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE,
+                Outcome.FAILED_SAFE, null, Reason.REVISION_CONFLICT);
+        MaintenanceResult refusal = MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE,
+                Outcome.FAILED_SAFE, null, Reason.SCOPE_MISMATCH);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(dispatch)).isEqualTo(NEW);
+            assertThat(journal.begin(dispatch, () -> true)).isTrue();
+            assertThat(journal.finish(dispatch, refusal)).isFalse();
+            assertThat(journal.finish(dispatch, conflict)).isTrue();
+            assertThat(journal.pendingResults(8)).containsExactly(conflict);
+            assertThat(journal.acknowledge(refusal)).isFalse();
+            assertThat(journal.acknowledge(conflict)).isTrue();
+        }
+    }
+
+    @Test void storesScopeRefusalWithTheBackupOperationWithoutAllowingExecution() throws Exception {
+        MaintenanceDispatch dispatch = backupUpdate(1);
+        MaintenanceResult refusal = MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE,
+                Outcome.FAILED_SAFE, null, Reason.SCOPE_MISMATCH);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.refuseScopeMismatch(dispatch, () -> true)).isEqualTo(NEW);
+            assertThat(journal.begin(dispatch, () -> true)).isFalse();
+            assertThat(journal.pendingResults(8)).containsExactly(refusal);
+            assertThat(journal.acknowledge(new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null,
+                    Reason.SCOPE_MISMATCH))).isFalse();
+            assertThat(journal.acknowledge(refusal)).isTrue();
+        }
+    }
+
+    @Test void startupSettlesAbandonedBackupRunsWithoutRepeatingHandoffsOrReplacingEvidence() throws Exception {
+        MaintenanceDispatch possibleWrite = backupUpdate(0);
+        MaintenanceDispatch neverStarted = otherBackup(Operation.BACKUP_PLAN_UPDATE);
+        MaintenanceDispatch read = otherBackup(Operation.BACKUP_HISTORY);
+        MaintenanceDispatch terminal = otherBackup(Operation.BACKUP_PLAN_READ);
+        MaintenanceResult recorded = MaintenanceResult.backup(terminal.getTaskId(), terminal.getDispatchId(),
+                terminal.getOperation(), Outcome.FAILED_SAFE, null, null);
+        MaintenanceDispatch relation = dispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, EPOCH, 1);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(possibleWrite)).isEqualTo(NEW);
+            assertThat(journal.begin(possibleWrite, () -> true)).isTrue();
+            assertThat(journal.record(neverStarted)).isEqualTo(NEW);
+            assertThat(journal.record(read)).isEqualTo(NEW);
+            assertThat(journal.begin(read, () -> true)).isTrue();
+            assertThat(journal.record(terminal)).isEqualTo(NEW);
+            assertThat(journal.begin(terminal, () -> true)).isTrue();
+            assertThat(journal.finish(terminal, recorded)).isTrue();
+            assertThat(journal.record(relation)).isEqualTo(NEW);
+            assertThat(journal.begin(relation, () -> true)).isTrue();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            MaintenanceDispatch current = otherBackup(Operation.BACKUP_PLAN_UPDATE);
+            assertThat(reopened.record(current)).isEqualTo(NEW);
+            assertThat(reopened.settleAbandonedBackupRuns()).isEqualTo(3);
+            assertThat(reopened.settleAbandonedBackupRuns()).isZero();
+            assertThat(reopened.pendingResults(8)).containsExactlyInAnyOrder(recorded,
+                    backupResult(possibleWrite, Outcome.UNKNOWN), backupResult(neverStarted, Outcome.FAILED_SAFE),
+                    backupResult(read, Outcome.FAILED_SAFE));
+            assertThat(reopened.begin(possibleWrite, () -> true)).isFalse();
+            assertThat(reopened.begin(neverStarted, () -> true)).isFalse();
+            assertThat(reopened.begin(current, () -> true)).isTrue();
+        }
+    }
+
+    private static MaintenanceDispatch otherBackup(Operation operation) {
+        return new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, operation,
+                EPOCH, 1, FINGERPRINT, operation == Operation.BACKUP_PLAN_UPDATE ? backupUpdate(0).getUpdate() : null);
+    }
+
+    private static MaintenanceResult backupResult(MaintenanceDispatch dispatch, Outcome outcome) {
+        return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), dispatch.getOperation(), outcome, null, null);
+    }
+
+    private static MaintenanceDispatch backupUpdate(long revision) {
+        return new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE, Operation.BACKUP_PLAN_UPDATE,
+                EPOCH, 1, FINGERPRINT, JsonNodeFactory.instance.objectNode().put("expectedRevision", revision)
+                        .put("enabled", true).put("zone", "UTC").put("time", "01:00"));
+    }
+
+    private static MaintenanceResult backupSuccess(long revision) {
+        ObjectNode data = JsonNodeFactory.instance.objectNode();
+        data.putObject("plan").put("revision", revision).put("enabled", true).put("zone", "UTC").put("time", "01:00");
+        return MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE, Outcome.SUCCEEDED, data, null);
     }
 
     @Test void rejectsAnyChangedFieldForAnAcceptedTask() throws Exception {
@@ -329,12 +466,15 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_backup_result");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_update_shape");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(2);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(2);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(3);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(3);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

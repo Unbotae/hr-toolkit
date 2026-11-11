@@ -1,7 +1,10 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.store.MaintenanceNodeDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 
@@ -15,6 +18,7 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
@@ -23,6 +27,17 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     public enum Acceptance { NEW, DUPLICATE, CONFLICT, INACTIVE }
 
     private static final int MAX_PENDING_RESULTS = 64;
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String OUTBOX = "SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, "
+            + "r.table_count, CAST(NULL AS VARCHAR(32)) AS reason, CAST(NULL AS VARCHAR(65536)) AS result_json, "
+            + "r.acknowledged_at FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
+            + "WHERE r.finished_at IS NOT NULL "
+            + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), r.reason, "
+            + "r.result_json, r.acknowledged_at FROM maintenance_node_backup_result r "
+            + "JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
+            + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, 'FAILED_SAFE', CAST(NULL AS INTEGER), r.reason, "
+            + "CAST(NULL AS VARCHAR(65536)), r.acknowledged_at FROM maintenance_node_refusal r "
+            + "JOIN maintenance_node_acceptance a ON r.task_id = a.task_id";
     private final ToolkitDatabase database;
     private final String nodeId;
     private final String ownerId = UUID.randomUUID().toString();
@@ -58,6 +73,24 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
 
     public String getNodeId() { return nodeId; }
 
+    /** Call at process startup with the maintenance work-directory lock held exclusively. */
+    public int settleAbandonedBackupRuns() throws SQLException {
+        return database.transaction(c -> {
+            lockNode(c);
+            // Starting precedes handoff, so a previous process's unfinished update may have been written.
+            try (PreparedStatement s = c.prepareStatement(
+                    "INSERT INTO maintenance_node_backup_result (task_id, outcome) "
+                            + "SELECT a.task_id, CASE WHEN a.operation_id = 'BACKUP_PLAN_UPDATE' "
+                            + "AND r.started_at IS NOT NULL THEN 'UNKNOWN' ELSE 'FAILED_SAFE' END "
+                            + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
+                            + "WHERE r.owner_id <> ? AND a.operation_id IN ('BACKUP_PLAN_READ', 'BACKUP_PLAN_UPDATE', 'BACKUP_HISTORY') "
+                            + "AND NOT EXISTS (SELECT 1 FROM maintenance_node_backup_result b WHERE b.task_id = a.task_id)")) {
+                s.setString(1, ownerId);
+                return s.executeUpdate();
+            }
+        });
+    }
+
     public Acceptance record(MaintenanceDispatch dispatch) throws SQLException {
         return record(dispatch, () -> true);
     }
@@ -82,7 +115,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 if (!stillEligible.getAsBoolean()) return Acceptance.INACTIVE;
                 try (PreparedStatement s = c.prepareStatement(
                         "SELECT task_id, dispatch_id, executor_node_id, executor_revision, executor_target_id, "
-                                + "resource_id, operation_id, center_epoch, lease_sequence, scope_fingerprint "
+                                + "resource_id, operation_id, center_epoch, lease_sequence, scope_fingerprint, update_json "
                                 + "FROM maintenance_node_acceptance "
                                 + "WHERE task_id = ? OR dispatch_id = ?")) {
                     s.setString(1, dispatch.getTaskId());
@@ -117,7 +150,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 lockNode(c);
                 if (!stillEligible.getAsBoolean()) return false;
                 Run run = readOwnedRun(c, dispatch);
-                if (run == null || run.started) return false;
+                if (run == null || run.started || run.result != null) return false;
                 try (PreparedStatement s = c.prepareStatement(
                         "UPDATE maintenance_node_run SET started_at = CURRENT_TIMESTAMP WHERE task_id = ?")) {
                     s.setString(1, dispatch.getTaskId());
@@ -132,11 +165,27 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         }
     }
 
+    /** Settles an exact backup dispatch owned by this handle when it cannot start. */
+    public Optional<MaintenanceResult> failUnstartedBackup(MaintenanceDispatch dispatch) throws SQLException {
+        checkDispatchNode(dispatch);
+        if (!dispatch.getOperation().isBackup()) return Optional.empty();
+        return database.transaction(c -> {
+            lockNode(c);
+            Run run = readOwnedRun(c, dispatch);
+            if (run == null || run.started || run.result != null) return Optional.empty();
+            MaintenanceResult result = MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(),
+                    dispatch.getOperation(), Outcome.FAILED_SAFE, null, null);
+            insertBackupResult(c, result);
+            return Optional.of(result);
+        });
+    }
+
     /** Persists the terminal result and makes it eligible for delivery in the same transaction. */
     public boolean finish(MaintenanceDispatch dispatch, MaintenanceResult result) throws SQLException {
         checkDispatchNode(dispatch);
         Objects.requireNonNull(result, "result");
-        if (result.getReason() != null || !dispatch.getTaskId().equals(result.getTaskId())
+        if (result.getReason() == Reason.SCOPE_MISMATCH || dispatch.getOperation() != result.getOperation()
+                || !dispatch.getTaskId().equals(result.getTaskId())
                 || !dispatch.getDispatchId().equals(result.getDispatchId())) {
             return false;
         }
@@ -145,16 +194,32 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             Run run = readOwnedRun(c, dispatch);
             if (run == null || !run.started) return false;
             if (run.result != null) return run.result.equals(result);
-            try (PreparedStatement s = c.prepareStatement(
-                    "UPDATE maintenance_node_run SET finished_at = CURRENT_TIMESTAMP, outcome = ?, table_count = ? "
-                            + "WHERE task_id = ?")) {
-                s.setString(1, result.getOutcome().name());
-                s.setObject(2, result.getTableCount(), Types.INTEGER);
-                s.setString(3, result.getTaskId());
-                if (s.executeUpdate() != 1) throw new SQLException("Missing maintenance journal execution");
-            }
+            if (result.getOperation().isBackup()) insertBackupResult(c, result);
+            else finishRelationRead(c, result);
             return true;
         });
+    }
+
+    private static void finishRelationRead(Connection c, MaintenanceResult result) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement(
+                "UPDATE maintenance_node_run SET finished_at = CURRENT_TIMESTAMP, outcome = ?, table_count = ? "
+                        + "WHERE task_id = ?")) {
+            s.setString(1, result.getOutcome().name());
+            s.setObject(2, result.getTableCount(), Types.INTEGER);
+            s.setString(3, result.getTaskId());
+            if (s.executeUpdate() != 1) throw new SQLException("Missing maintenance journal execution");
+        }
+    }
+
+    private static void insertBackupResult(Connection c, MaintenanceResult result) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement(
+                "INSERT INTO maintenance_node_backup_result (task_id, outcome, result_json, reason) VALUES (?, ?, ?, ?)")) {
+            s.setString(1, result.getTaskId());
+            s.setString(2, result.getOutcome().name());
+            s.setString(3, json(result.getData()));
+            s.setString(4, result.getReason() == null ? null : result.getReason().name());
+            s.executeUpdate();
+        }
     }
 
     public List<MaintenanceResult> pendingResults(int limit) throws SQLException {
@@ -166,14 +231,8 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         if (limit < 1 || limit > MAX_PENDING_RESULTS) throw new IllegalArgumentException("Invalid pending result limit");
         if (taskId != null) MaintenanceDispatch.canonicalUuid(taskId, "task ID");
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(
-                "SELECT task_id, dispatch_id, outcome, table_count, reason FROM ("
-                        + "SELECT a.task_id, a.dispatch_id, r.outcome, r.table_count, CAST(NULL AS VARCHAR(32)) AS reason "
-                        + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
-                        + "WHERE r.acknowledged_at IS NULL AND r.finished_at IS NOT NULL "
-                        + "UNION ALL SELECT a.task_id, a.dispatch_id, 'FAILED_SAFE', CAST(NULL AS INTEGER), r.reason "
-                        + "FROM maintenance_node_refusal r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
-                        + "WHERE r.acknowledged_at IS NULL) pending "
-                        + "WHERE (? IS NULL OR task_id > ?) ORDER BY task_id LIMIT ?")) {
+                "SELECT * FROM (" + OUTBOX + ") pending "
+                        + "WHERE acknowledged_at IS NULL AND (? IS NULL OR task_id > ?) ORDER BY task_id LIMIT ?")) {
             s.setString(1, taskId);
             s.setString(2, taskId);
             s.setInt(3, limit);
@@ -190,56 +249,56 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         Objects.requireNonNull(result, "result");
         return database.transaction(c -> {
             lockNode(c);
-            if (result.getReason() != null) return acknowledgeRefusal(c, result);
-            try (PreparedStatement s = c.prepareStatement(
-                    "UPDATE maintenance_node_run SET acknowledged_at = COALESCE(acknowledged_at, CURRENT_TIMESTAMP) "
-                            + "WHERE task_id = (SELECT task_id FROM maintenance_node_acceptance "
-                            + "WHERE task_id = ? AND dispatch_id = ?) AND outcome = ? "
-                            + "AND table_count IS NOT DISTINCT FROM ?")) {
+            try (PreparedStatement s = c.prepareStatement("SELECT * FROM (" + OUTBOX + ") stored WHERE task_id = ?")) {
                 s.setString(1, result.getTaskId());
-                s.setString(2, result.getDispatchId());
-                s.setString(3, result.getOutcome().name());
-                s.setObject(4, result.getTableCount(), Types.INTEGER);
+                try (ResultSet r = s.executeQuery()) {
+                    if (!r.next() || !result.equals(readResult(r)) || r.next()) return false;
+                }
+            }
+            String table = result.getReason() == Reason.SCOPE_MISMATCH ? "maintenance_node_refusal"
+                    : result.getOperation().isBackup() ? "maintenance_node_backup_result" : "maintenance_node_run";
+            try (PreparedStatement s = c.prepareStatement(
+                    "UPDATE " + table + " SET acknowledged_at = COALESCE(acknowledged_at, CURRENT_TIMESTAMP) "
+                            + "WHERE task_id = ?")) {
+                s.setString(1, result.getTaskId());
                 return s.executeUpdate() == 1;
             }
         });
     }
 
-    private static boolean acknowledgeRefusal(Connection c, MaintenanceResult result) throws SQLException {
-        try (PreparedStatement s = c.prepareStatement(
-                "UPDATE maintenance_node_refusal SET acknowledged_at = COALESCE(acknowledged_at, CURRENT_TIMESTAMP) "
-                        + "WHERE task_id = (SELECT task_id FROM maintenance_node_acceptance "
-                        + "WHERE task_id = ? AND dispatch_id = ?) AND reason = ?")) {
-            s.setString(1, result.getTaskId());
-            s.setString(2, result.getDispatchId());
-            s.setString(3, result.getReason().name());
-            return s.executeUpdate() == 1;
-        }
-    }
-
     private Run readOwnedRun(Connection c, MaintenanceDispatch dispatch) throws SQLException {
         try (PreparedStatement s = c.prepareStatement(
-                "SELECT a.*, r.started_at, r.outcome, r.table_count "
+                "SELECT a.*, r.started_at, COALESCE(b.outcome, r.outcome) AS outcome, r.table_count, b.reason, b.result_json "
                         + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
+                        + "LEFT JOIN maintenance_node_backup_result b ON b.task_id = r.task_id "
                         + "WHERE a.task_id = ? AND r.owner_id = ?")) {
             s.setString(1, dispatch.getTaskId());
             s.setString(2, ownerId);
             try (ResultSet r = s.executeQuery()) {
                 if (!r.next() || !matches(r, dispatch)) return null;
-                MaintenanceResult result = r.getString("outcome") == null ? null : readResult(r, null);
+                MaintenanceResult result = r.getString("outcome") == null ? null : readResult(r);
                 return new Run(r.getObject("started_at") != null, result);
             }
         }
     }
 
     private static MaintenanceResult readResult(ResultSet r) throws SQLException {
-        String reason = r.getString("reason");
-        return readResult(r, reason == null ? null : Reason.valueOf(reason));
-    }
-
-    private static MaintenanceResult readResult(ResultSet r, Reason reason) throws SQLException {
-        return new MaintenanceResult(r.getString("task_id"), r.getString("dispatch_id"),
-                Outcome.valueOf(r.getString("outcome")), r.getObject("table_count", Integer.class), reason);
+        String taskId = r.getString("task_id");
+        String dispatchId = r.getString("dispatch_id");
+        try {
+            String reasonText = r.getString("reason");
+            Reason reason = reasonText == null ? null : Reason.valueOf(reasonText);
+            Operation operation = Operation.valueOf(r.getString("operation_id"));
+            Outcome outcome = Outcome.valueOf(r.getString("outcome"));
+            if (operation.isBackup()) {
+                String data = r.getString("result_json");
+                return MaintenanceResult.backup(taskId, dispatchId, operation, outcome,
+                        data == null ? null : JSON.readTree(data), reason);
+            }
+            return new MaintenanceResult(taskId, dispatchId, outcome, r.getObject("table_count", Integer.class), reason);
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw new SQLException("Invalid stored maintenance result");
+        }
     }
 
     private void checkDispatchNode(MaintenanceDispatch dispatch) {
@@ -272,14 +331,15 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 && dispatch.getOperation().name().equals(r.getString("operation_id"))
                 && dispatch.getCenterEpoch().equals(r.getString("center_epoch"))
                 && dispatch.getLeaseSequence() == r.getLong("lease_sequence")
-                && Objects.equals(dispatch.getScopeFingerprint(), r.getString("scope_fingerprint"));
+                && Objects.equals(dispatch.getScopeFingerprint(), r.getString("scope_fingerprint"))
+                && Objects.equals(json(dispatch.getUpdate()), r.getString("update_json"));
     }
 
     private static void insert(Connection c, MaintenanceDispatch dispatch) throws SQLException {
         try (PreparedStatement s = c.prepareStatement(
                 "INSERT INTO maintenance_node_acceptance (task_id, dispatch_id, executor_node_id, executor_revision, "
-                        + "executor_target_id, resource_id, operation_id, center_epoch, lease_sequence, scope_fingerprint) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                        + "executor_target_id, resource_id, operation_id, center_epoch, lease_sequence, scope_fingerprint, update_json) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             s.setString(1, dispatch.getTaskId());
             s.setString(2, dispatch.getDispatchId());
             s.setString(3, dispatch.getExecutorNodeId());
@@ -290,8 +350,13 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             s.setString(8, dispatch.getCenterEpoch());
             s.setLong(9, dispatch.getLeaseSequence());
             s.setString(10, dispatch.getScopeFingerprint());
+            s.setString(11, json(dispatch.getUpdate()));
             s.executeUpdate();
         }
+    }
+
+    private static String json(JsonNode value) {
+        return value == null ? null : value.toString();
     }
 
     private static final class Run {

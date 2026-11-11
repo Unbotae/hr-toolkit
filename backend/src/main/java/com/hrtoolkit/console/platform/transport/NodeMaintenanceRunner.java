@@ -11,6 +11,7 @@ import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -28,34 +29,51 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
-/** Local execution of the fixed metadata read. No caller-provided SQL or path is accepted. */
+/** Executes accepted maintenance tasks against the provisioned local scope. */
 public final class NodeMaintenanceRunner implements AutoCloseable {
     private static final Duration DEFAULT_READ_DEADLINE = Duration.ofSeconds(10);
     private enum ReadState { WAITING, READING, ENDED, PREVENTED }
+    private interface Attempt extends NodeLeaseCoordinator.CancellationHandle {
+        @Override boolean cancel();
+    }
 
     private final NodeConnector connector;
     private final NodeMaintenanceJournal journal;
     private final MaintenanceNodeScope scope;
     private final BooleanSupplier windowOpen;
     private final Map<String, JdbcRelationOverview> readers;
+    private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final AtomicReference<ReadAttempt> active = new AtomicReference<>();
+    private final AtomicReference<Attempt> active = new AtomicReference<>();
     private final ThreadPoolExecutor worker;
     private final long deadlineNanos;
 
     public NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
                                  BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers) {
-        this(connector, journal, scope, windowOpen, readers, DEFAULT_READ_DEADLINE);
+        this(connector, journal, scope, windowOpen, readers, Collections.emptyMap());
+    }
+
+    public NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
+                                 BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
+                                 Map<String, NodeBackupMailbox> backupMailboxes) {
+        this(connector, journal, scope, windowOpen, readers, backupMailboxes, DEFAULT_READ_DEADLINE);
     }
 
     NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
                           BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers, Duration deadline) {
+        this(connector, journal, scope, windowOpen, readers, Collections.emptyMap(), deadline);
+    }
+
+    private NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
+                                  BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
+                                  Map<String, NodeBackupMailbox> backupMailboxes, Duration deadline) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.journal = Objects.requireNonNull(journal, "journal");
         this.scope = Objects.requireNonNull(scope, "scope");
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
         this.readers = new HashMap<>(readers);
+        this.backupMailboxes = new HashMap<>(backupMailboxes);
         if (!connector.nodeId().equals(scope.getNodeId()) || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance execution requires a matching local identity");
         }
@@ -65,7 +83,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         }
         deadlineNanos = deadline.toNanos();
         worker = new ThreadPoolExecutor(1, 1, 10, TimeUnit.SECONDS, new SynchronousQueue<>(), work -> {
-            Thread thread = new Thread(work, "maintenance-relation-read");
+            Thread thread = new Thread(work, "maintenance-operation");
             thread.setDaemon(true);
             return thread;
         });
@@ -83,25 +101,28 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
 
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos)
             throws SQLException {
-        JdbcRelationOverview reader = readers.get(dispatch.getResourceId());
+        Operation operation = dispatch.getOperation();
+        JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW ? readers.get(dispatch.getResourceId()) : null;
+        NodeBackupMailbox mailbox = operation.isBackup() ? backupMailboxes.get(dispatch.getResourceId()) : null;
         if (closed.get() || remainingNanos.getAsLong() <= 0 || !windowOpen.getAsBoolean() || !scope.allows(dispatch)
-                || dispatch.getOperation() != Operation.RELATIONS_OVERVIEW || reader == null
-                || !running.compareAndSet(false, true)) return Optional.empty();
+                || (reader == null && mailbox == null)) return failBeforeStart(dispatch);
+        if (!running.compareAndSet(false, true)) return Optional.empty();
         boolean interrupted = false;
         try {
             Optional<NodeConnector.LeaseReceipt> current = connector.currentLeaseReceipt();
-            if (!current.isPresent()) return Optional.empty();
+            if (!current.isPresent()) return failBeforeStart(dispatch);
             NodeConnector.LeaseReceipt receipt = current.get();
             BooleanSupplier eligible = () -> !closed.get() && remainingNanos.getAsLong() > 0
                     && windowOpen.getAsBoolean() && connector.isCurrent(receipt);
             if (!dispatch.getCenterEpoch().equals(receipt.centerEpoch) || dispatch.getLeaseSequence() != receipt.sequence
-                    || !journal.begin(dispatch, eligible)) return Optional.empty();
+                    || !journal.begin(dispatch, eligible)) return failBeforeStart(dispatch);
+            BackupAttempt backup = mailbox == null ? null : new BackupAttempt(dispatch, mailbox, receipt, remainingNanos);
             MaintenanceResult result;
             try {
-                result = run(dispatch, reader, receipt, remainingNanos);
+                result = backup == null ? run(dispatch, reader, receipt, remainingNanos) : backup.run();
             } catch (InterruptedException stop) {
                 interrupted = true;
-                result = result(dispatch, Outcome.UNKNOWN, null);
+                result = backup == null ? result(dispatch, Outcome.UNKNOWN, null) : backup.unavailable();
             }
             if (!journal.finish(dispatch, result)) throw new SQLException("Maintenance result could not be recorded");
             return Optional.of(result);
@@ -109,6 +130,13 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             running.set(false);
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    private Optional<MaintenanceResult> failBeforeStart(MaintenanceDispatch dispatch) throws SQLException {
+        if (!dispatch.getOperation().isBackup() || !journal.getNodeId().equals(dispatch.getExecutorNodeId())) {
+            return Optional.empty();
+        }
+        return journal.failUnstartedBackup(dispatch);
     }
 
     private MaintenanceResult run(MaintenanceDispatch dispatch, JdbcRelationOverview reader,
@@ -123,7 +151,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         try {
             if (closed.get() || remainingNanos.getAsLong() <= 0) return result(dispatch, Outcome.FAILED_SAFE, null);
             try {
-                gate.register(receipt.lease, id, attempt::cancel);
+                gate.register(receipt.lease, id, attempt);
                 registered = true;
                 worker.execute(attempt.future);
             } catch (IllegalStateException | IllegalArgumentException | RejectedExecutionException rejected) {
@@ -156,7 +184,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         }
     }
 
-    private final class ReadAttempt {
+    private final class ReadAttempt implements Attempt {
         private final MaintenanceDispatch dispatch;
         private final JdbcRelationOverview reader;
         private final NodeConnector.LeaseReceipt receipt;
@@ -194,7 +222,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             return !stopped.get() && !closed.get() && windowOpen.getAsBoolean() && gate.isActive(receipt.lease);
         }
 
-        private boolean cancel() {
+        @Override public boolean cancel() {
             stopped.set(true);
             state.compareAndSet(ReadState.WAITING, ReadState.PREVENTED);
             future.cancel(true);
@@ -206,9 +234,85 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         }
     }
 
+    private final class BackupAttempt implements Attempt {
+        private final MaintenanceDispatch dispatch;
+        private final NodeBackupMailbox mailbox;
+        private final NodeLeaseCoordinator.Lease lease;
+        private final LongSupplier remainingNanos;
+        private final NodeLeaseCoordinator gate = connector.gate();
+        private final FutureTask<MaintenanceResult> future = new FutureTask<>(this::exchange);
+        private volatile boolean stopped;
+        private boolean mayHaveWritten;
+
+        private BackupAttempt(MaintenanceDispatch dispatch, NodeBackupMailbox mailbox,
+                              NodeConnector.LeaseReceipt receipt, LongSupplier hardRemaining) {
+            this.dispatch = dispatch;
+            this.mailbox = mailbox;
+            lease = receipt.lease;
+            long start = System.nanoTime();
+            remainingNanos = () -> Math.min(NodeBackupMailbox.MAX_REQUEST_NANOS - (System.nanoTime() - start),
+                    hardRemaining.getAsLong());
+        }
+
+        private MaintenanceResult run() throws InterruptedException {
+            String id = dispatch.getDispatchId();
+            active.set(this);
+            boolean registered = false;
+            boolean completed = false;
+            try {
+                gate.register(lease, id, this);
+                registered = true;
+                worker.execute(future);
+                MaintenanceResult result = future.get(Math.max(0, remainingNanos.getAsLong()), TimeUnit.NANOSECONDS);
+                if (result.getOutcome() == Outcome.SUCCEEDED) {
+                    completed = leaseActive() && remainingNanos.getAsLong() > 0 && gate.complete(lease, id);
+                    return completed ? result : unavailable();
+                }
+                if (result.getReason() != null && (!leaseActive() || remainingNanos.getAsLong() <= 0)) {
+                    return unavailable();
+                }
+                return result;
+            } catch (InterruptedException stop) {
+                cancel();
+                throw stop;
+            } catch (IllegalStateException | IllegalArgumentException | RejectedExecutionException
+                     | ExecutionException | TimeoutException failure) {
+                cancel();
+                return unavailable();
+            } finally {
+                if (registered && !completed) gate.fail(lease, id);
+                active.compareAndSet(this, null);
+            }
+        }
+
+        private MaintenanceResult exchange() {
+            return mailbox.exchange(dispatch, this::authorizeHandoff, this::leaseActive, remainingNanos);
+        }
+
+        private synchronized boolean authorizeHandoff() {
+            if (!windowOpen.getAsBoolean() || remainingNanos.getAsLong() <= 0 || !leaseActive()) return false;
+            mayHaveWritten = true;
+            return true;
+        }
+
+        private boolean leaseActive() {
+            return !stopped && !closed.get() && gate.isActive(lease);
+        }
+
+        private synchronized MaintenanceResult unavailable() {
+            return NodeBackupMailbox.unavailable(dispatch, mayHaveWritten);
+        }
+
+        @Override public synchronized boolean cancel() {
+            stopped = true;
+            future.cancel(true);
+            return !mayHaveWritten || dispatch.getOperation() != Operation.BACKUP_PLAN_UPDATE;
+        }
+    }
+
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
-        ReadAttempt attempt = active.get();
+        Attempt attempt = active.get();
         if (attempt != null) attempt.cancel();
         worker.shutdownNow();
     }

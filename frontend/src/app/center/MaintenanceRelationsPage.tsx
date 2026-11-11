@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Check, Clock, LoaderCircle, RefreshCw } from "lucide-react";
 import {
-  maintenanceRelationsApi, type RelationsJob, type RelationsJobStatus, type RelationsSubmission, type RelationsTarget,
+  maintenanceRelationsApi, maintenanceRequestId, maintenanceWindowSession, type MaintenanceWindowSession,
+  type RelationsJob, type RelationsJobStatus, type RelationsSubmission, type RelationsTarget,
 } from "../../api/maintenanceRelations";
 import "./maintenance-relations.css";
 
@@ -9,38 +10,32 @@ type Props = { nodeId: string; csrfToken: string };
 type EntryWork =
   | { kind: "draft"; request: RelationsSubmission }
   | { kind: "job"; targetId: string; taskId: string; result: RelationsJob | null };
-type WindowSession = { csrfToken: string; windowId: string; proof: string | null; entries: Map<string, EntryWork> };
+type RelationsSession = { access: MaintenanceWindowSession; entries: Map<string, EntryWork> };
 type Issue = { message: string; blocksRequests?: boolean };
 
-let windowSession: WindowSession | undefined;
+let relationsSession: RelationsSession | undefined;
 
-function randomId() {
-  const bytes = window.crypto.getRandomValues(new Uint8Array(16));
-  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-}
-
-function sessionFor(csrfToken: string): WindowSession {
-  if (windowSession?.csrfToken !== csrfToken) {
-    windowSession = { csrfToken, windowId: randomId(), proof: null, entries: new Map() };
-  }
-  return windowSession;
+function sessionFor(csrfToken: string): RelationsSession {
+  const access = maintenanceWindowSession(csrfToken);
+  if (relationsSession?.access !== access) relationsSession = { access, entries: new Map() };
+  return relationsSession;
 }
 
 function errorCode(reason: unknown) {
   return (reason as { code?: string })?.code;
 }
 
-function blockingIssue(code: string | undefined, session: WindowSession): Issue | undefined {
+function blockingIssue(code: string | undefined, access: MaintenanceWindowSession): Issue | undefined {
   switch (code) {
     case "AUTH_REQUIRED":
     case "SESSION_EXPIRED":
-      session.proof = null;
+      access.proof = null;
       return { message: "登录已失效，请重新登录", blocksRequests: true };
     case "CSRF_REJECTED":
-      session.proof = null;
+      access.proof = null;
       return { message: "安全校验失败，请刷新页面后重试", blocksRequests: true };
     case "MAINTENANCE_WINDOW_CLOSED":
-      session.proof = null;
+      access.proof = null;
       return { message: "维护窗口已关闭", blocksRequests: true };
     case "ACCESS_DENIED":
       return { message: "当前服务器的数据库关系操作未获授权", blocksRequests: true };
@@ -91,6 +86,7 @@ export function MaintenanceRelationsPage(props: Props) {
 
 function RelationsWorkspace({ nodeId, csrfToken }: Props) {
   const [session] = useState(() => sessionFor(csrfToken));
+  const { access } = session;
   const [work, setWork] = useState<EntryWork | null>(() => session.entries.get(nodeId) ?? null);
   const [targets, setTargets] = useState<RelationsTarget[] | null>(null);
   const [selectedId, setSelectedId] = useState("");
@@ -130,12 +126,12 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
     void maintenanceRelationsApi.targets(nodeId, controller.signal).then(
       result => { if (!controller.signal.aborted) setTargets(result); },
       reason => {
-        if (!controller.signal.aborted) setTargetIssue(blockingIssue(errorCode(reason), session)
+        if (!controller.signal.aborted) setTargetIssue(blockingIssue(errorCode(reason), access)
           ?? { message: "数据库目标清单读取失败" });
       },
     );
     return () => controller.abort();
-  }, [nodeId, session, targetVersion]);
+  }, [nodeId, access, targetVersion]);
 
   useEffect(() => {
     if (!pollTaskId || !pollTarget) return;
@@ -152,7 +148,7 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
       } catch (reason) {
         if (controller.signal.aborted) return;
         const code = errorCode(reason);
-        setStatusIssue(blockingIssue(code, session) ?? {
+        setStatusIssue(blockingIssue(code, access) ?? {
           message: code === "TASK_NOT_FOUND" ? "该任务已不可查看" : "任务状态读取失败",
         });
       }
@@ -162,7 +158,7 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [nodeId, pollTaskId, pollTarget, session]);
+  }, [nodeId, pollTaskId, pollTarget, session, access]);
 
   function saveWork(next: EntryWork | null) {
     if (next) session.entries.set(nodeId, next);
@@ -187,24 +183,24 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
     setPending(phase);
     try {
       if (password !== undefined) {
-        const proof = await maintenanceRelationsApi.unlock(session.windowId, password, csrfToken, signal);
+        const proof = await maintenanceRelationsApi.unlock(access.windowId, password, csrfToken, signal);
         if (signal.aborted) return;
-        session.proof = proof;
+        access.proof = proof;
       }
-      if (!session.proof) return;
+      if (!access.proof) return;
       phase = "submit";
       setChallenge(false);
       setPending(phase);
-      const input = draft ?? { ...selection, requestKey: randomId(), windowId: session.windowId };
+      const input = draft ?? { ...selection, requestKey: maintenanceRequestId(), windowId: access.windowId };
       saveWork({ kind: "draft", request: input });
-      const taskId = await maintenanceRelationsApi.submit(nodeId, input, csrfToken, session.proof, signal);
+      const taskId = await maintenanceRelationsApi.submit(nodeId, input, csrfToken, access.proof, signal);
       if (signal.aborted) return;
       setStatusIssue(null);
       saveWork({ kind: "job", targetId: input.targetId, taskId, result: null });
     } catch (reason) {
       if (signal.aborted) return;
       const code = errorCode(reason);
-      const stop = blockingIssue(code, session);
+      const stop = blockingIssue(code, access);
       if (stop) {
         setChallenge(false);
         setActionIssue(stop);
@@ -214,7 +210,7 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
           : "解锁请求失败，请重试";
         setActionIssue({ message });
       } else if (code === "UNLOCK_DENIED") {
-        session.proof = null;
+        access.proof = null;
         setChallenge(true);
         setActionIssue({ message: "解锁已失效，请重新输入二级密码" });
       } else if (code === "TARGET_UNAVAILABLE" || code === "TARGET_BUSY" || code === "IDEMPOTENCY_CONFLICT") {
@@ -239,14 +235,14 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
     if (action.current) return;
     const controller = new AbortController();
     action.current = controller;
-    session.proof = null;
+    access.proof = null;
     setLockIssue(null);
     setPending("lock");
     try {
-      await maintenanceRelationsApi.lock(session.windowId, csrfToken, controller.signal);
+      await maintenanceRelationsApi.lock(access.windowId, csrfToken, controller.signal);
       if (!controller.signal.aborted) restoreFocus.current = true;
     } catch (reason) {
-      if (!controller.signal.aborted) setLockIssue(blockingIssue(errorCode(reason), session) ?? {
+      if (!controller.signal.aborted) setLockIssue(blockingIssue(errorCode(reason), access) ?? {
         message: "本页已锁定，服务端锁定结果未确认",
       });
     } finally {
@@ -260,7 +256,7 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
   function start() {
     setLockIssue(null);
     setActionIssue(null);
-    if (session.proof) void perform();
+    if (access.proof) void perform();
     else setChallenge(true);
   }
 
@@ -284,7 +280,7 @@ function RelationsWorkspace({ nodeId, csrfToken }: Props) {
   const targetId = draft?.targetId ?? target?.targetId;
   const unknownForTarget = job?.result?.status === "UNKNOWN" && job.targetId === targetId;
   const actionText = pending === "submit" ? "提交中" : draft ? "确认提交结果" : "读取表数量";
-  const canLock = !!session.proof || pending === "lock" || !!lockIssue;
+  const canLock = !!access.proof || pending === "lock" || !!lockIssue;
 
   return <div className="maintenance-relations">
     {!targets && !targetIssue && <p className="center-empty" role="status">正在读取数据库目标</p>}

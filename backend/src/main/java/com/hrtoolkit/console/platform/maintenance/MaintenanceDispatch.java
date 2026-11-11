@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 
 import java.util.UUID;
@@ -17,6 +19,7 @@ public final class MaintenanceDispatch {
     private final String centerEpoch;
     private final long leaseSequence;
     private final String scopeFingerprint;
+    private final ObjectNode update;
 
     public MaintenanceDispatch(String taskId, String dispatchId, String executorNodeId, long executorRevision,
                                String executorTargetId, String resourceId, Operation operation, String centerEpoch,
@@ -28,6 +31,13 @@ public final class MaintenanceDispatch {
     public MaintenanceDispatch(String taskId, String dispatchId, String executorNodeId, long executorRevision,
                                String executorTargetId, String resourceId, Operation operation, String centerEpoch,
                                long leaseSequence, String scopeFingerprint) {
+        this(taskId, dispatchId, executorNodeId, executorRevision, executorTargetId, resourceId, operation,
+                centerEpoch, leaseSequence, scopeFingerprint, null);
+    }
+
+    public MaintenanceDispatch(String taskId, String dispatchId, String executorNodeId, long executorRevision,
+                               String executorTargetId, String resourceId, Operation operation, String centerEpoch,
+                               long leaseSequence, String scopeFingerprint, JsonNode update) {
         this.taskId = canonicalUuid(taskId, "task ID");
         this.dispatchId = canonicalUuid(dispatchId, "dispatch ID");
         this.executorNodeId = MaintenanceTaskRequest.identifier(executorNodeId);
@@ -35,12 +45,16 @@ public final class MaintenanceDispatch {
         this.executorRevision = executorRevision;
         this.executorTargetId = MaintenanceTaskRequest.identifier(executorTargetId);
         this.resourceId = MaintenanceTaskRequest.identifier(resourceId);
-        if (operation != Operation.RELATIONS_OVERVIEW) throw new IllegalArgumentException("Unsupported maintenance operation");
+        if (operation == null) throw new IllegalArgumentException("Missing maintenance operation");
         this.operation = operation;
         this.centerEpoch = canonicalUuid(centerEpoch, "center epoch");
         if (leaseSequence < 1) throw new IllegalArgumentException("Invalid lease sequence");
         this.leaseSequence = leaseSequence;
         this.scopeFingerprint = canonicalScopeFingerprint(scopeFingerprint);
+        if (operation.isBackup() && this.scopeFingerprint == null) {
+            throw new IllegalArgumentException("Backup dispatch requires a bound scope");
+        }
+        this.update = MaintenanceTaskRequest.canonicalUpdate(operation, update);
     }
 
     static String canonicalUuid(String value, String field) {
@@ -67,4 +81,5 @@ public final class MaintenanceDispatch {
     public String getCenterEpoch() { return centerEpoch; }
     public long getLeaseSequence() { return leaseSequence; }
     public String getScopeFingerprint() { return scopeFingerprint; }
+    public ObjectNode getUpdate() { return update == null ? null : update.deepCopy(); }
 }

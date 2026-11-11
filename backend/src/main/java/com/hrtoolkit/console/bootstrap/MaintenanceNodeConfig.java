@@ -8,7 +8,9 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
+import com.hrtoolkit.console.platform.transport.NodeBackupMailbox;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -58,6 +60,7 @@ public final class MaintenanceNodeConfig {
     private static final int MAX_TARGETS = 256;
     private static final String H2_FILE_PREFIX = "jdbc:h2:file:";
     private static final String DATABASE_LOCK_DIRECTORY = "databaseLockDirectory";
+    private static final String BACKUP_TARGETS = "backupTargets";
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
     private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory())
@@ -66,14 +69,18 @@ public final class MaintenanceNodeConfig {
 
     private final MaintenanceNodeScope scope;
     private final Map<String, JdbcRelationOverview> readers;
+    private final Map<String, NodeBackupMailbox> backupMailboxes;
 
-    private MaintenanceNodeConfig(MaintenanceNodeScope scope, Map<String, JdbcRelationOverview> readers) {
+    private MaintenanceNodeConfig(MaintenanceNodeScope scope, Map<String, JdbcRelationOverview> readers,
+                                  Map<String, NodeBackupMailbox> backupMailboxes) {
         this.scope = scope;
         this.readers = Collections.unmodifiableMap(readers);
+        this.backupMailboxes = Collections.unmodifiableMap(backupMailboxes);
     }
 
     public MaintenanceNodeScope getScope() { return scope; }
     public Map<String, JdbcRelationOverview> getReaders() { return readers; }
+    public Map<String, NodeBackupMailbox> getBackupMailboxes() { return backupMailboxes; }
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {
         if (path == null) throw new IOException("Local maintenance inventory is required");
@@ -84,6 +91,7 @@ public final class MaintenanceNodeConfig {
             List<String> inventoryFields = new ArrayList<>(Arrays.asList("nodeId", "revision", "targets"));
             if (inventory != null && inventory.has("scopeKey")) inventoryFields.add("scopeKey");
             if (inventory != null && inventory.has(DATABASE_LOCK_DIRECTORY)) inventoryFields.add(DATABASE_LOCK_DIRECTORY);
+            if (inventory != null && inventory.has(BACKUP_TARGETS)) inventoryFields.add(BACKUP_TARGETS);
             requireFields(inventory, inventoryFields.toArray(new String[0]));
             if (inventory.has("scopeKey")) scopeKey = parseScopeKey(inventory.get("scopeKey"));
             Path lockDirectory = inventory.has(DATABASE_LOCK_DIRECTORY)
@@ -154,12 +162,52 @@ public final class MaintenanceNodeConfig {
                 }
                 executionTargets.add(new ExecutionTarget(targetId, RELATIONS_OVERVIEW, resourceId, fingerprint));
             }
-            return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets), readers);
+            Map<String, NodeBackupMailbox> backupMailboxes = backupMailboxes(inventory.get(BACKUP_TARGETS),
+                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
+            return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
+                    readers, backupMailboxes);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
         } finally {
             if (scopeKey != null) Arrays.fill(scopeKey, (byte) 0);
         }
+    }
+
+    private static Map<String, NodeBackupMailbox> backupMailboxes(JsonNode targets, String nodeId, long revision,
+                                                                  byte[] scopeKey, List<ExecutionTarget> executionTargets,
+                                                                  Set<String> targetIds) throws IOException {
+        Map<String, NodeBackupMailbox> mailboxes = new LinkedHashMap<>();
+        if (targets == null) return mailboxes;
+        if (!targets.isArray() || targets.size() > (MAX_TARGETS - executionTargets.size()) / 3) {
+            throw new IOException("Invalid local backup inventory");
+        }
+        if (!targets.isEmpty() && scopeKey == null) throw new IOException("A private maintenance scope key is required for backup targets");
+        Set<Path> directories = new HashSet<>();
+        Set<String> bindings = new HashSet<>();
+        for (JsonNode target : targets) {
+            requireFields(target, "targetId", "resourceId", "mailboxDirectory", "mailboxBinding");
+            String targetId = requiredText(target.get("targetId"), 128);
+            String resourceId = requiredText(target.get("resourceId"), 128);
+            String directory = requiredText(target.get("mailboxDirectory"), 4096);
+            Path mailbox = Paths.get(directory);
+            if (!mailbox.isAbsolute() || !mailbox.equals(mailbox.normalize()) || mailbox.getParent() == null
+                    || directory.startsWith("//") || !directory.equals(mailbox.toString().replace('\\', '/'))) {
+                throw new IOException("Invalid local backup mailbox directory");
+            }
+            String binding = requiredText(target.get("mailboxBinding"), 64);
+            if (!binding.matches("[0-9a-f]{64}")) throw new IOException("Invalid local backup mailbox binding");
+            if (!targetIds.add(targetId) || mailboxes.containsKey(resourceId)
+                    || !directories.add(mailbox) || !bindings.add(binding)) {
+                throw new IOException("Duplicate local backup target, resource or mailbox");
+            }
+            mailboxes.put(resourceId, new NodeBackupMailbox(mailbox, binding));
+            for (Operation operation : Arrays.asList(Operation.BACKUP_PLAN_READ, Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_HISTORY)) {
+                String fingerprint = scopeFingerprint(scopeKey, Arrays.asList(nodeId, Long.toString(revision),
+                        targetId, resourceId, operation.name(), directory, binding));
+                executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
+            }
+        }
+        return mailboxes;
     }
 
     private static Path parseDatabaseLockDirectory(JsonNode node) throws IOException {

@@ -43,17 +43,19 @@ describe("CenterApp", () => {
     mount(bootstrap(account));
     await screen.findByRole("heading", { name: "资源使用", level: 1 });
     const menu = within(screen.getByRole("navigation", { name: "主导航" }));
-    const modules = menu.getAllByRole("button").filter(button => button.getAttribute("title") === "节点执行通道尚未接入");
-    expect(modules.map(button => button.textContent)).toEqual([
-      "数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试",
+    const operations = menu.getByRole("heading", { name: "运维操作" }).parentElement!;
+    const modules = Array.from(operations.querySelectorAll("a, button"));
+    expect(modules.map(module => module.textContent)).toEqual([
+      "数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系",
     ]);
-    expect(modules.every(button => (button as HTMLButtonElement).disabled)).toBe(true);
+    expect(modules.filter(module => module.tagName === "BUTTON").every(button => (button as HTMLButtonElement).disabled)).toBe(true);
     expect(menu.queryByRole("button", { name: "应用日志清理" })).not.toBeInTheDocument();
     expect(menu.queryByRole("button", { name: "自动备份" })).not.toBeInTheDocument();
     expect(menu.queryByRole("button", { name: "单表还原" })).not.toBeInTheDocument();
     expect(menu.queryByRole("button", { name: "WAR 升级" })).not.toBeInTheDocument();
     expect(menu.getByRole("link", { name: "服务器状态" })).toHaveAttribute("href", "/server/status");
     expect(menu.getByRole("link", { name: "日志中心" })).toHaveAttribute("href", "/logs");
+    expect(menu.getByRole("link", { name: "数据库备份" })).toHaveAttribute("href", "/database/backup");
     expect(menu.getByRole("link", { name: "数据库关系" })).toHaveAttribute("href", "/database/relations");
     expect(fetchMock.mock.calls.every(([url]) => new URL(String(url)).pathname.startsWith("/api/nodes"))).toBe(true);
   });

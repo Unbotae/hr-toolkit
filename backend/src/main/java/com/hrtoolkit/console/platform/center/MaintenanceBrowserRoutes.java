@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskViews;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
@@ -25,12 +26,12 @@ import static com.hrtoolkit.console.platform.center.CenterRoutes.fields;
 import static com.hrtoolkit.console.platform.center.CenterRoutes.json;
 import static com.hrtoolkit.console.platform.center.CenterRoutes.text;
 
-/** The maintenance browser surface for the fixed database relations operation. */
+/** The browser surface for typed maintenance tasks on an authorized entry node. */
 public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExtension {
-    private static final String FEATURE = "db.relations";
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
-            "/api/maintenance/nodes/(" + ID + ")/(relations-targets|relations-jobs(?:/(" + ID + "))?)");
+            "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history)"
+                    + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private final AccountService accounts;
     private final MaintenanceTaskStore store;
@@ -57,7 +58,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     @Override public String allowedMethod(String path) {
         Matcher match = ROUTE.matcher(path);
         if (!match.matches()) return null;
-        return "relations-jobs".equals(match.group(2)) ? "POST" : "GET";
+        return "jobs".equals(match.group(3)) ? "POST" : "GET";
     }
 
     @Override public FullHttpResponse handle(String path, FullHttpRequest request,
@@ -67,53 +68,59 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         if (!match.matches()) return error(404, "NOT_FOUND", "接口不存在");
         if (request.uri().indexOf('?') >= 0) return error(400, "INVALID_QUERY", "该接口不接受查询参数");
         String entryNode = match.group(1);
-        String taskId = match.group(3);
+        Operation operation = operation(match.group(2));
+        String taskId = match.group(4);
         try {
-            if (!authorized(session, entryNode)) return taskId == null ? denied() : missingJob();
+            if (!authorized(session, entryNode, operation)) return taskId == null ? denied(operation) : missingJob();
             if (taskId != null) {
-                ObjectNode result = views.findRelationsJob(entryNode, session.getAccountId(), taskId);
-                return result != null && authorized(session, entryNode) ? json(200, result) : missingJob();
+                ObjectNode result = views.findJob(entryNode, session.getAccountId(), taskId, operation);
+                return result != null && authorized(session, entryNode, operation) ? json(200, result) : missingJob();
             }
-            if ("relations-targets".equals(match.group(2))) {
-                ObjectNode result = views.currentRelationsTargets(entryNode);
-                return authorized(session, entryNode) ? json(200, result) : denied();
+            if ("targets".equals(match.group(3))) {
+                ObjectNode result = views.currentTargets(entryNode, operation);
+                return authorized(session, entryNode, operation) ? json(200, result) : denied(operation);
             }
-            return submit(entryNode, request, session, body, unlocks);
+            return submit(entryNode, operation, request, session, body, unlocks);
         } catch (CenterRoutes.ApiFailure rejected) {
             return error(rejected.status, rejected.code, rejected.getMessage());
         } catch (SecurityException denied) {
-            return taskId == null ? denied() : missingJob();
+            return taskId == null ? denied(operation) : missingJob();
         } catch (SQLException | IllegalStateException unavailable) {
-            return error(503, "MAINTENANCE_UNAVAILABLE", "数据库关系任务暂不可用，请稍后重试");
+            return error(503, "MAINTENANCE_UNAVAILABLE", featureLabel(operation) + "任务暂不可用，请稍后重试");
         }
     }
 
-    private FullHttpResponse submit(String entryNode, FullHttpRequest request, CenterSessionService.Session session,
+    private FullHttpResponse submit(String entryNode, Operation operation, FullHttpRequest request,
+                                    CenterSessionService.Session session,
                                     JsonNode body, PersonalUnlockService unlocks) {
-        fields(body, "targetId", "settingsRevision", "requestKey", "windowId");
+        if (operation == Operation.BACKUP_PLAN_UPDATE) {
+            fields(body, "targetId", "settingsRevision", "requestKey", "windowId", "update");
+        } else {
+            fields(body, "targetId", "settingsRevision", "requestKey", "windowId");
+        }
         String targetId = text(body, "targetId", "目标标识");
         String requestKey = text(body, "requestKey", "请求标识");
         String windowId = window(text(body, "windowId", "浏览器窗口标识"));
         JsonNode revision = body.path("settingsRevision");
-        if (!revision.isIntegralNumber() || !revision.canConvertToLong()) throw invalidRequest();
-        MaintenanceTaskRequest operation;
+        if (!revision.isIntegralNumber() || !revision.canConvertToLong()) throw invalidRequest(operation);
+        MaintenanceTaskRequest task;
         try {
-            operation = new MaintenanceTaskRequest(entryNode, targetId, revision.longValue(), requestKey,
-                    MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW);
+            task = new MaintenanceTaskRequest(entryNode, targetId, revision.longValue(), requestKey, operation,
+                    body.get("update"));
         } catch (IllegalArgumentException invalid) {
-            throw invalidRequest();
+            throw invalidRequest(operation);
         }
         List<String> tokens = request.headers().getAll("X-Unlock-Token");
         if (tokens.size() != 1) return unlockDenied();
         Optional<PersonalUnlockService.VerifiedGrant> verified = unlocks.verifyGrant(
                 session.getAccountId(), session.getToken(), windowId, tokens.get(0),
-                ignored -> authorized(session, entryNode));
+                ignored -> authorized(session, entryNode, operation));
         if (!verified.isPresent()) return unlockDenied();
         PersonalUnlockService.VerifiedGrant grant = verified.get();
 
         MaintenanceTaskStore.Admission admission;
         try {
-            admission = store.admit(session.getAuthorization(), operation, windowOpen, grant.getSecurityRevision(),
+            admission = store.admit(session.getAuthorization(), task, windowOpen, grant.getSecurityRevision(),
                     () -> unlocks.isCurrent(grant), generation);
         } catch (IllegalStateException conflict) {
             switch (String.valueOf(conflict.getMessage())) {
@@ -137,8 +144,22 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                 Collections.singletonMap("taskId", admission.getTaskId()));
     }
 
-    private boolean authorized(CenterSessionService.Session session, String nodeId) {
-        return accounts.canPerformBusiness(session.getAuthorization(), nodeId, FEATURE);
+    private boolean authorized(CenterSessionService.Session session, String nodeId, Operation operation) {
+        return accounts.canPerformBusiness(session.getAuthorization(), nodeId, operation.getFeature());
+    }
+
+    private static Operation operation(String route) {
+        switch (route) {
+            case "relations": return Operation.RELATIONS_OVERVIEW;
+            case "backup-plan-read": return Operation.BACKUP_PLAN_READ;
+            case "backup-plan-update": return Operation.BACKUP_PLAN_UPDATE;
+            case "backup-history": return Operation.BACKUP_HISTORY;
+            default: throw new AssertionError(route);
+        }
+    }
+
+    private static String featureLabel(Operation operation) {
+        return operation.isBackup() ? "数据库备份" : "数据库关系";
     }
 
     private static String window(String value) {
@@ -148,8 +169,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         return value;
     }
 
-    private static CenterRoutes.ApiFailure invalidRequest() {
-        return failure(400, "INVALID_MAINTENANCE_REQUEST", "数据库关系任务参数无效");
+    private static CenterRoutes.ApiFailure invalidRequest(Operation operation) {
+        return failure(400, "INVALID_MAINTENANCE_REQUEST", featureLabel(operation) + "任务参数无效");
     }
 
     private static FullHttpResponse missingJob() {
@@ -160,7 +181,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         return error(403, "UNLOCK_DENIED", "请在当前窗口完成二级密码解锁");
     }
 
-    private static FullHttpResponse denied() {
-        return error(403, "ACCESS_DENIED", "数据库关系操作未获授权");
+    private static FullHttpResponse denied(Operation operation) {
+        return error(403, "ACCESS_DENIED", featureLabel(operation) + "操作未获授权");
     }
 }

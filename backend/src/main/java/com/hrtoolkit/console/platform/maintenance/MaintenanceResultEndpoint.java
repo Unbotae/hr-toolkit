@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.transport.MachineControlServer;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
@@ -21,24 +22,40 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
     @Override public String path() { return PATH; }
 
     @Override public boolean submit(String nodeId, JsonNode payload, BooleanSupplier leaseCurrent) {
-        JsonNode count = payload.path("tableCount");
+        return store.accept(nodeId, decode(payload), leaseCurrent);
+    }
+
+    static MaintenanceResult decode(JsonNode payload) {
+        if (payload == null || !payload.isObject()) throw new IllegalArgumentException("Invalid maintenance result");
         boolean hasReason = payload.has("reason");
-        if (!payload.isObject() || payload.size() != (hasReason ? 5 : 4) || !payload.has("tableCount")
+        Reason reason = hasReason ? Reason.valueOf(text(payload, "reason")) : null;
+        String task = text(payload, "taskId");
+        String dispatch = text(payload, "dispatchId");
+        MaintenanceResult.Outcome outcome = MaintenanceResult.Outcome.valueOf(text(payload, "outcome"));
+        if (payload.has("operation")) {
+            if (payload.size() != (hasReason ? 6 : 5) || !payload.has("data") || payload.has("tableCount")) {
+                throw new IllegalArgumentException("Invalid backup result");
+            }
+            JsonNode data = payload.get("data");
+            return MaintenanceResult.backup(task, dispatch, Operation.valueOf(text(payload, "operation")), outcome,
+                    data.isNull() ? null : data, reason);
+        }
+        JsonNode count = payload.path("tableCount");
+        if (payload.size() != (hasReason ? 5 : 4) || !payload.has("tableCount")
                 || !(count.isNull() || (count.isIntegralNumber() && count.canConvertToInt()))) {
             throw new IllegalArgumentException("Invalid maintenance result");
         }
-        Reason reason = hasReason ? Reason.valueOf(text(payload, "reason")) : null;
-        MaintenanceResult result = new MaintenanceResult(text(payload, "taskId"), text(payload, "dispatchId"),
-                MaintenanceResult.Outcome.valueOf(text(payload, "outcome")), count.isNull() ? null : count.intValue(),
-                reason);
-        return store.accept(nodeId, result, leaseCurrent);
+        return new MaintenanceResult(task, dispatch, outcome, count.isNull() ? null : count.intValue(), reason);
     }
 
     public static ObjectNode payload(MaintenanceResult result) {
         ObjectNode payload = JsonNodeFactory.instance.objectNode()
                 .put("taskId", result.getTaskId()).put("dispatchId", result.getDispatchId())
                 .put("outcome", result.getOutcome().name());
-        if (result.getTableCount() == null) payload.putNull("tableCount");
+        if (result.getOperation().isBackup()) {
+            payload.put("operation", result.getOperation().name());
+            payload.set("data", result.getData());
+        } else if (result.getTableCount() == null) payload.putNull("tableCount");
         else payload.put("tableCount", result.getTableCount().intValue());
         if (result.getReason() != null) payload.put("reason", result.getReason().name());
         return payload;

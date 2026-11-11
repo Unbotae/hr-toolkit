@@ -2,6 +2,7 @@ package com.hrtoolkit.console.bootstrap;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.registration.Invitation;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
@@ -53,6 +54,28 @@ class MaintenanceInventoryTest {
         assertThat(export("changed-user", inventory)).isNotEqualTo(exported);
         assertThatThrownBy(() -> export("missing-key", inventory.replace("\"scopeKey\":\"" + key + "\",", "")))
                 .hasMessageContaining("scope key");
+    }
+
+    @Test void bindsAllThreeBackupOperationsToThePrivateMailboxDirectoryAndPlan() throws Exception {
+        String scopeKey = "0f210487cd3a4a519a063e3afce0103c92fe9ee9f14c42e5447710170e3942a3";
+        String binding = "38b9bedbb8477bfe0a14096076c234bbdb847e48134c603678556e0f46b8444b";
+        String mailboxDirectory = root.resolve("local-backup-mailbox").toString().replace('\\', '/');
+        ObjectNode inventory = JSON.createObjectNode().put("nodeId", "node-a").put("revision", 1).put("scopeKey", scopeKey);
+        inventory.putArray("targets");
+        inventory.putArray("backupTargets").addObject().put("targetId", "plan").put("resourceId", "backup")
+                .put("mailboxDirectory", mailboxDirectory).put("mailboxBinding", binding);
+        String source = inventory.toString();
+        JsonNode original = export("original-backup", source);
+        JsonNode moved = export("changed-mailbox", source.replace("local-backup-mailbox", "other-mailbox"));
+        JsonNode rebound = export("changed-binding", source.replace(binding, scopeKey));
+        assertThat(original.toString()).doesNotContain(scopeKey, binding, mailboxDirectory, "mailboxDirectory", "mailboxBinding");
+        assertThat(original.path("targets")).hasSize(3);
+        for (int i = 0; i < original.path("targets").size(); i++) {
+            JsonNode pin = original.path("targets").get(i).path("scopeFingerprint");
+            assertThat(pin.textValue()).matches("[0-9a-f]{64}");
+            assertThat(pin).isNotEqualTo(moved.path("targets").get(i).path("scopeFingerprint"))
+                    .isNotEqualTo(rebound.path("targets").get(i).path("scopeFingerprint"));
+        }
     }
 
     private JsonNode export(String name, String inventory) throws Exception {

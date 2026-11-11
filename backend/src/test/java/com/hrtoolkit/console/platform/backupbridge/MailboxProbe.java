@@ -33,6 +33,9 @@ final class MailboxProbe {
                 expectFailure(() -> mailbox.postRequest(new byte[8193]));
                 mailbox.postRequest(bytes(8192));
                 break;
+            case "reject-ineligible-post":
+                require(!mailbox.postRequest(bytes(5), () -> false));
+                break;
             case "respond":
                 require(Arrays.equals(bytes(8192), mailbox.readRequest().get()));
                 require(!mailbox.readResponse().isPresent());

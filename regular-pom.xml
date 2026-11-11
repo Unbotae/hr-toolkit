@@ -308,7 +308,9 @@
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceRelationDrivers.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceWindow.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceWorkDirectory.java</include>
+                <include>com/hrtoolkit/console/platform/backupbridge/BackupMailbox.java</include>
                 <include>com/hrtoolkit/console/platform/center/MaintenanceBrowserRoutes.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/BackupTaskPayload.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceCenterRuntime.java</include>
@@ -327,6 +329,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/NodeMaintenanceJournal.java</include>
                 <include>com/hrtoolkit/console/platform/store/MaintenanceDatabase.java</include>
                 <include>com/hrtoolkit/console/platform/store/MaintenanceNodeDatabase.java</include>
+                <include>com/hrtoolkit/console/platform/transport/NodeBackupMailbox.java</include>
                 <include>com/hrtoolkit/console/platform/transport/NodeMaintenancePoller.java</include>
                 <include>com/hrtoolkit/console/platform/transport/NodeMaintenanceResultReporter.java</include>
                 <include>com/hrtoolkit/console/platform/transport/NodeMaintenanceRunner.java</include>

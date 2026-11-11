@@ -65,6 +65,37 @@ class MaintenanceNodeConfigTest {
         assertThat(config.getReaders().get("fixture-db").countTables(() -> true)).isEqualTo(1);
     }
 
+    @Test void exportsThreeDistinctPrivateBackupScopesWithoutOpeningTheMailbox() throws Exception {
+        String mailbox = directory.resolve("mailbox").toString().replace('\\', '/');
+        String binding = String.join("", Collections.nCopies(64, "a"));
+        writePrivate(configuration, "nodeId: test-node\nrevision: 1\ntargets: []\n"
+                + "scopeKey: '" + binding + "'\n" + backupTarget(mailbox, binding));
+        MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
+        assertThat(config.getScope().getTargets()).extracting(target -> target.getOperation().name())
+                .containsExactlyInAnyOrder("BACKUP_PLAN_READ", "BACKUP_PLAN_UPDATE", "BACKUP_HISTORY");
+        assertThat(config.getScope().getTargets()).extracting(target -> target.getScopeFingerprint())
+                .doesNotContainNull().doesNotHaveDuplicates();
+        assertThat(config.getReaders()).isEmpty();
+    }
+
+    @Test void refusesBackupTargetsWithoutPrivateKeyOrWithUnnormalizedDirectory() throws Exception {
+        String inventory = "nodeId: test-node\nrevision: 1\ntargets: []\n";
+        String mailbox = directory.resolve("mailbox").toString().replace('\\', '/');
+        String binding = String.join("", Collections.nCopies(64, "a"));
+        writePrivate(configuration, inventory + backupTarget(mailbox, binding));
+        assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration))
+                .isInstanceOf(IOException.class).hasMessageContaining("scope key");
+        writePrivate(configuration, inventory + "scopeKey: '" + binding + "'\n"
+                + backupTarget(mailbox + "/../other", binding));
+        assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration))
+                .isInstanceOf(IOException.class).hasMessageContaining("mailbox directory");
+    }
+
+    private static String backupTarget(String mailbox, String binding) {
+        return "backupTargets:\n  - targetId: backup\n    resourceId: fixed-plan\n"
+                + "    mailboxDirectory: '" + mailbox + "'\n    mailboxBinding: '" + binding + "'\n";
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"DM", "MYSQL"})
     void loadsNetworkTargetsAndUsesTheBundledDriverOnlyOnDemand(String driver) throws Exception {

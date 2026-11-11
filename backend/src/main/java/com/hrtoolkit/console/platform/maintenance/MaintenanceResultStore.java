@@ -1,5 +1,8 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
@@ -18,19 +21,25 @@ import java.util.function.BooleanSupplier;
 
 /** Durable completion for trusted machine callers that have authenticated the executor. */
 public final class MaintenanceResultStore {
-    private static final Operation SUPPORTED_OPERATION = Operation.RELATIONS_OVERVIEW;
+    private static final ObjectMapper JSON = new ObjectMapper();
     private static final String DISPATCH =
-            "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,r.outcome,r.table_count,r.reason,"
+            "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,COALESCE(r.outcome,br.outcome),r.table_count,"
+            + "COALESCE(r.reason,br.reason),"
             + "EXISTS (SELECT 1 FROM maintenance_resource_locks l "
             + "WHERE l.task_id=m.task_id AND l.node_id=m.node_id AND l.resource_id=m.resource_id),"
             + "EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id AND a.account_id=m.account_id),"
-            + "EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id) "
+            + "EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id),m.update_json,br.data_json "
             + "FROM maintenance_task_dispatches d "
             + "JOIN maintenance_tasks m ON m.task_id=d.task_id "
             + "JOIN maintenance_task_bindings b ON b.task_id=m.task_id AND b.node_id=m.node_id "
             + "AND b.resource_id=m.resource_id AND b.operation_id=m.operation_id "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
-            + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id "
+            + "JOIN maintenance_target_bindings p ON p.node_id=m.node_id AND p.settings_revision=m.settings_revision "
+            + "AND p.target_id=m.target_id AND p.operation_id=b.operation_id AND p.resource_id=b.resource_id "
+            + "AND p.executor_node_id=b.executor_node_id AND p.executor_revision=b.executor_revision "
+            + "AND p.executor_target_id=b.executor_target_id "
+            + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
+            + "LEFT JOIN maintenance_backup_task_results br ON br.task_id=m.task_id AND br.operation_id=m.operation_id "
             + "WHERE d.task_id=? AND d.dispatch_id=? AND b.executor_node_id=? "
             + "AND b.operation_id=? AND t.feature_id=?";
 
@@ -74,15 +83,19 @@ public final class MaintenanceResultStore {
         if (dispatch == null || !leaseCurrent.getAsBoolean()) return false;
         String outcome = result.getOutcome().name();
         boolean retainHolds = result.getOutcome() == Outcome.UNKNOWN;
+        ObjectNode data = result.getData();
+        String dataJson = data == null ? null : data.toString();
+        if (result.getOperation() == Operation.BACKUP_PLAN_UPDATE && result.getOutcome() == Outcome.SUCCEEDED
+                && !matchesAdmittedUpdate(dispatch.updateJson, data.path("plan"))) return false;
         if (dispatch.outcome != null) {
             return outcome.equals(dispatch.outcome) && Objects.equals(result.getTableCount(), dispatch.tableCount)
-                    && result.getReason() == dispatch.reason;
+                    && result.getReason() == dispatch.reason && Objects.equals(dataJson, dispatch.dataJson);
         }
         if (dispatch.queued || !"DISPATCHED".equals(dispatch.taskState) || !dispatch.resourceHeld || !dispatch.accountHeld) {
             return false;
         }
 
-        recordResult(c, result);
+        recordResult(c, result, dataJson);
         if (!retainHolds) {
             release(c, result.getTaskId(), dispatch);
             complete.accept(dispatch.accountId, result.getTaskId());
@@ -97,24 +110,50 @@ public final class MaintenanceResultStore {
             s.setString(1, result.getTaskId());
             s.setString(2, result.getDispatchId());
             s.setString(3, executor);
-            s.setString(4, SUPPORTED_OPERATION.name());
-            s.setString(5, SUPPORTED_OPERATION.feature);
+            s.setString(4, result.getOperation().name());
+            s.setString(5, result.getOperation().getFeature());
             try (ResultSet r = s.executeQuery()) {
                 return r.next() ? new Dispatch(r) : null;
             }
         }
     }
 
-    private static void recordResult(Connection c, MaintenanceResult result) throws SQLException {
+    private static boolean matchesAdmittedUpdate(String storedUpdate, JsonNode plan) throws SQLException {
+        if (storedUpdate == null) return false;
+        try {
+            ObjectNode update = BackupTaskPayload.update(JSON.readTree(storedUpdate));
+            return plan.path("revision").longValue() == update.path("expectedRevision").longValue() + 1
+                    && plan.path("enabled").equals(update.path("enabled"))
+                    && plan.path("zone").equals(update.path("zone"))
+                    && plan.path("time").equals(update.path("time"));
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
+            throw new SQLException("Invalid stored backup update");
+        }
+    }
+
+    private static void recordResult(Connection c, MaintenanceResult result, String dataJson) throws SQLException {
         String outcome = result.getOutcome().name();
-        try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_task_results "
-                + "(task_id,outcome,table_count,reason) VALUES (?,?,?,?)")) {
-            s.setString(1, result.getTaskId());
-            s.setString(2, outcome);
-            if (result.getTableCount() == null) s.setNull(3, Types.INTEGER);
-            else s.setInt(3, result.getTableCount());
-            s.setString(4, result.getReason() == null ? null : result.getReason().name());
-            s.executeUpdate();
+        String reason = result.getReason() == null ? null : result.getReason().name();
+        if (result.getOperation().isBackup()) {
+            try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_backup_task_results "
+                    + "(task_id,operation_id,outcome,data_json,reason) VALUES (?,?,?,?,?)")) {
+                s.setString(1, result.getTaskId());
+                s.setString(2, result.getOperation().name());
+                s.setString(3, outcome);
+                s.setString(4, dataJson);
+                s.setString(5, reason);
+                s.executeUpdate();
+            }
+        } else {
+            try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_task_results "
+                    + "(task_id,outcome,table_count,reason) VALUES (?,?,?,?)")) {
+                s.setString(1, result.getTaskId());
+                s.setString(2, outcome);
+                if (result.getTableCount() == null) s.setNull(3, Types.INTEGER);
+                else s.setInt(3, result.getTableCount());
+                s.setString(4, reason);
+                s.executeUpdate();
+            }
         }
         try (PreparedStatement s = c.prepareStatement("UPDATE tasks SET task_state=?, "
                 + "updated_at=CURRENT_TIMESTAMP WHERE id=? AND task_state='DISPATCHED'")) {
@@ -141,6 +180,7 @@ public final class MaintenanceResultStore {
                 .put("dispatchId", result.getDispatchId())
                 .put("executorNodeId", executor)
                 .put("outcome", result.getOutcome().name());
+        if (result.getOperation().isBackup()) details.put("operation", result.getOperation().name());
         if (result.getTableCount() != null) details.put("tableCount", result.getTableCount().intValue());
         if (result.getReason() != null) details.put("reason", result.getReason().name());
         String json = details.toString();
@@ -177,6 +217,8 @@ public final class MaintenanceResultStore {
         private final boolean resourceHeld;
         private final boolean accountHeld;
         private final boolean queued;
+        private final String updateJson;
+        private final String dataJson;
 
         private Dispatch(ResultSet row) throws SQLException {
             accountId = row.getString(1);
@@ -191,6 +233,8 @@ public final class MaintenanceResultStore {
             resourceHeld = row.getBoolean(8);
             accountHeld = row.getBoolean(9);
             queued = row.getBoolean(10);
+            updateJson = row.getString(11);
+            dataJson = row.getString(12);
         }
     }
 }

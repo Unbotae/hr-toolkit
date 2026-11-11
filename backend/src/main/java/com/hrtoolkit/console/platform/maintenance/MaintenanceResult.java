@@ -1,37 +1,59 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import java.util.Objects;
 
-/** Bounded terminal evidence for the fixed relation overview operation. */
+/** Bounded terminal evidence for a typed maintenance operation. */
 public final class MaintenanceResult {
     public static final int MAX_TABLES = 50000;
 
     public enum Outcome { SUCCEEDED, FAILED_SAFE, UNKNOWN }
-    public enum Reason { SCOPE_MISMATCH }
+    public enum Reason { SCOPE_MISMATCH, REVISION_CONFLICT, INVALID_ZONE }
 
     private final String taskId;
     private final String dispatchId;
     private final Outcome outcome;
     private final Integer tableCount;
     private final Reason reason;
+    private final Operation operation;
+    private final ObjectNode data;
 
     public MaintenanceResult(String taskId, String dispatchId, Outcome outcome, Integer tableCount) {
         this(taskId, dispatchId, outcome, tableCount, null);
     }
 
     public MaintenanceResult(String taskId, String dispatchId, Outcome outcome, Integer tableCount, Reason reason) {
+        this(taskId, dispatchId, Operation.RELATIONS_OVERVIEW, outcome, tableCount, null, reason);
+    }
+
+    public static MaintenanceResult backup(String taskId, String dispatchId, Operation operation, Outcome outcome,
+                                           JsonNode data, Reason reason) {
+        if (operation == null || !operation.isBackup()) throw new IllegalArgumentException("Expected a backup operation");
+        return new MaintenanceResult(taskId, dispatchId, operation, outcome, null, data, reason);
+    }
+
+    private MaintenanceResult(String taskId, String dispatchId, Operation operation, Outcome outcome, Integer tableCount,
+                              JsonNode data, Reason reason) {
         this.taskId = MaintenanceDispatch.canonicalUuid(taskId, "task ID");
         this.dispatchId = MaintenanceDispatch.canonicalUuid(dispatchId, "dispatch ID");
         this.outcome = Objects.requireNonNull(outcome, "outcome");
-        if (outcome == Outcome.SUCCEEDED ? tableCount == null || tableCount < 0 || tableCount > MAX_TABLES
-                : tableCount != null) {
+        boolean needsCount = outcome == Outcome.SUCCEEDED && operation == Operation.RELATIONS_OVERVIEW;
+        boolean needsData = outcome == Outcome.SUCCEEDED && operation.isBackup();
+        if ((needsCount ? tableCount == null || tableCount < 0 || tableCount > MAX_TABLES : tableCount != null)
+                || (!needsData && data != null)) {
             throw new IllegalArgumentException("Invalid maintenance result payload");
         }
-        if (reason != null && outcome != Outcome.FAILED_SAFE) {
+        if ((reason != null && outcome != Outcome.FAILED_SAFE)
+                || ((reason == Reason.REVISION_CONFLICT || reason == Reason.INVALID_ZONE)
+                    && operation != Operation.BACKUP_PLAN_UPDATE)) {
             throw new IllegalArgumentException("Invalid maintenance result reason");
         }
         this.tableCount = tableCount;
         this.reason = reason;
+        this.operation = operation;
+        this.data = needsData ? BackupTaskPayload.success(operation, data) : null;
     }
 
     public String getTaskId() { return taskId; }
@@ -39,15 +61,18 @@ public final class MaintenanceResult {
     public Outcome getOutcome() { return outcome; }
     public Integer getTableCount() { return tableCount; }
     public Reason getReason() { return reason; }
+    public Operation getOperation() { return operation; }
+    public ObjectNode getData() { return data == null ? null : data.deepCopy(); }
 
     @Override public boolean equals(Object other) {
         if (!(other instanceof MaintenanceResult)) return false;
         MaintenanceResult result = (MaintenanceResult) other;
         return taskId.equals(result.taskId) && dispatchId.equals(result.dispatchId) && outcome == result.outcome
-                && Objects.equals(tableCount, result.tableCount) && reason == result.reason;
+                && operation == result.operation && Objects.equals(tableCount, result.tableCount)
+                && reason == result.reason && Objects.equals(data, result.data);
     }
 
     @Override public int hashCode() {
-        return Objects.hash(taskId, dispatchId, outcome, tableCount, reason);
+        return Objects.hash(taskId, dispatchId, operation, outcome, tableCount, reason, data);
     }
 }

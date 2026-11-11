@@ -1,0 +1,469 @@
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { AlertCircle, Check, Clock, LockKeyhole, RefreshCw, X } from "lucide-react";
+import {
+  maintenanceBackupApi, type BackupHistory, type BackupJob, type BackupOperation, type BackupPlan,
+  type BackupSubmission, type BackupTarget, type BackupUpdate,
+} from "../../api/maintenanceBackup";
+import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession, type MaintenanceWindowSession } from "../../api/maintenanceRelations";
+import { AccessDialog } from "../../components/AccessDialog";
+import "./maintenance-backup.css";
+
+type Props = { nodeId: string; csrfToken: string; canSchedule: boolean; canReadHistory: boolean };
+type TargetLists = Partial<Record<BackupOperation, BackupTarget[]>>;
+type Work = { input: BackupSubmission; taskId?: string; job?: BackupJob };
+type ScopedResult<T> = { settingsRevision: number; value: T };
+type BackupSession = { access: MaintenanceWindowSession; byNode: Map<string, Map<string, Work>> };
+type Intent = { operation: "plan-read" | "history" } | { operation: "plan-update"; update: BackupUpdate };
+let backupSession: BackupSession | undefined;
+
+const codeOf = (error: unknown) => (error as { code?: string })?.code;
+const operationLabel = { "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史" };
+const live = (job: BackupJob | undefined) => !job || job.status === "QUEUED" || job.status === "DISPATCHED";
+
+function sessionFor(csrfToken: string): BackupSession {
+  const access = maintenanceWindowSession(csrfToken);
+  if (backupSession?.access !== access) backupSession = { access, byNode: new Map() };
+  return backupSession;
+}
+
+function sessionError(code: string | undefined, access: MaintenanceWindowSession) {
+  switch (code) {
+    case "AUTH_REQUIRED":
+    case "SESSION_EXPIRED":
+      access.proof = null;
+      return "登录已失效，请重新登录";
+    case "CSRF_REJECTED":
+      access.proof = null;
+      return "安全校验失败，请刷新页面后重试";
+    case "MAINTENANCE_WINDOW_CLOSED":
+      access.proof = null;
+      return "维护窗口已关闭";
+    default:
+      return undefined;
+  }
+}
+
+async function requestWithTimeout<T>(signal: AbortSignal, run: (requestSignal: AbortSignal) => Promise<T>): Promise<T> {
+  const request = new AbortController();
+  const abort = () => request.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  const timer = window.setTimeout(abort, 15_000);
+  try { return await run(request.signal); }
+  finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+export function MaintenanceBackupPage(props: Props) {
+  return <BackupTargets key={JSON.stringify([props.nodeId, props.csrfToken, props.canSchedule, props.canReadHistory])} {...props} />;
+}
+
+function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory }: Props) {
+  const [session] = useState(() => sessionFor(csrfToken));
+  const { access } = session;
+  const [workByTarget] = useState(() => {
+    const entries = session.byNode.get(nodeId) ?? new Map<string, Work>();
+    session.byNode.set(nodeId, entries);
+    return entries;
+  });
+  const [targets, setTargets] = useState<TargetLists | null>(null);
+  const [selected, setSelected] = useState("");
+  const [targetIssue, setTargetIssue] = useState("");
+  const [blocked, setBlocked] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const allowed = (operation: BackupOperation) => operation === "history" ? canReadHistory : canSchedule;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const operations: BackupOperation[] = [];
+    if (canSchedule) operations.push("plan-read", "plan-update");
+    if (canReadHistory) operations.push("history");
+    void Promise.allSettled(operations.map(operation => requestWithTimeout(controller.signal, signal =>
+      maintenanceBackupApi.targets(nodeId, operation, signal)))).then(results => {
+      if (controller.signal.aborted) return;
+      const next: TargetLists = {};
+      const failures: string[] = [];
+      for (const [index, result] of results.entries()) {
+        const operation = operations[index];
+        if (result.status === "fulfilled") next[operation] = result.value;
+        else {
+          const code = codeOf(result.reason);
+          const stop = sessionError(code, access);
+          if (stop) { setBlocked(stop); return; }
+          if (code !== "ACCESS_DENIED") failures.push(operationLabel[operation]);
+        }
+      }
+      setTargets(next);
+      if (failures.length) setTargetIssue(`读取数据库目标失败（${failures.join("、")}）`);
+    });
+    return () => controller.abort();
+  }, [nodeId, access, canSchedule, canReadHistory, refresh]);
+
+  const savedTargetIds = Array.from(workByTarget).filter(([, work]) => allowed(work.input.operation)).map(([id]) => id);
+  const options = Array.from(new Set([
+    ...savedTargetIds,
+    ...[...(targets?.["plan-read"] ?? []), ...(targets?.history ?? [])].map(target => target.targetId),
+  ]));
+  const targetId = options.includes(selected) ? selected : options[0] ?? "";
+  const targetFor = (operation: BackupOperation) => targets?.[operation]?.find(target => target.targetId === targetId);
+  const savedWork = workByTarget.get(targetId);
+  function refreshTargets() {
+    setTargets(null);
+    setTargetIssue("");
+    setRefresh(value => value + 1);
+  }
+
+  if (blocked) return <p className="center-error" role="alert">{blocked}</p>;
+  return <div className="maintenance-backup">
+    <div className="maintenance-backup-controls">
+      <label className="center-node-select maintenance-backup-target">数据库目标
+        <select value={targetId} disabled={!targets || !options.length} onChange={event => setSelected(event.target.value)}>
+          {!options.length && <option value="">{targets ? "暂无可用数据库目标" : "正在读取数据库目标"}</option>}
+          {options.map(id => <option key={id} value={id}>{id}</option>)}
+        </select>
+      </label>
+      <button type="button" className="icon-button" title="刷新数据库目标" aria-label="刷新数据库目标"
+        disabled={!targets} onClick={refreshTargets}><RefreshCw size={16} aria-hidden="true" /></button>
+    </div>
+    {targetIssue && <p className="center-error" role="alert">{targetIssue}</p>}
+    {!targets && <p className="center-empty" role="status">正在读取数据库目标</p>}
+    {targets && <BackupTargetWorkspace key={JSON.stringify([targetId, refresh])}
+      nodeId={nodeId} targetId={targetId} access={access} workByTarget={workByTarget}
+      readTarget={targetFor("plan-read")} updateTarget={targetFor("plan-update")} historyTarget={targetFor("history")}
+      allowSaved={!savedWork || allowed(savedWork.input.operation)} refreshTargets={refreshTargets} />}
+  </div>;
+}
+
+function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTarget, updateTarget, historyTarget,
+  allowSaved, refreshTargets }: {
+  nodeId: string; targetId: string; access: MaintenanceWindowSession; workByTarget: Map<string, Work>;
+  readTarget?: BackupTarget; updateTarget?: BackupTarget; historyTarget?: BackupTarget;
+  allowSaved: boolean; refreshTargets: () => void;
+}) {
+  const [work, setWork] = useState<Work | null>(() => allowSaved ? workByTarget.get(targetId) ?? null : null);
+  const [planResult, setPlanResult] = useState<ScopedResult<BackupPlan> | null>(null);
+  const [historyResult, setHistoryResult] = useState<ScopedResult<BackupHistory> | null>(null);
+  const [challenge, setChallenge] = useState<BackupSubmission | null>(null);
+  const [pending, setPending] = useState<"unlock" | "submit" | "lock" | null>(null);
+  const [actionIssue, setActionIssue] = useState("");
+  const [pollIssue, setPollIssue] = useState("");
+  const [targetStale, setTargetStale] = useState(false);
+  const [blocked, setBlocked] = useState("");
+  const [recheck, setRecheck] = useState(0);
+  const [lockUnconfirmed, setLockUnconfirmed] = useState(false);
+  const action = useRef<AbortController | null>(null);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const challengeId = useId();
+  const passwordId = useId();
+  const taskStatusId = useId();
+  const plan = planResult?.settingsRevision === readTarget?.settingsRevision ? planResult?.value : undefined;
+  const history = historyResult?.settingsRevision === historyTarget?.settingsRevision ? historyResult?.value : undefined;
+  const scopeCompatible = !!readTarget && !!updateTarget && readTarget.settingsRevision === updateTarget.settingsRevision;
+  const draft = work && !work.taskId ? work.input : null;
+  const checking = !!work?.taskId && !pollIssue && (live(work.job) || recheck > 0);
+  const unknown = work?.job?.status === "UNKNOWN";
+  const busy = !allowSaved || targetStale || !!pending || !!challenge || !!draft || (!!work?.taskId && live(work.job)) || unknown || checking;
+  const pollInput = checking && !blocked ? work?.input : undefined;
+  const taskId = pollInput ? work?.taskId : undefined;
+
+  useEffect(() => () => action.current?.abort(), []);
+
+  useEffect(() => {
+    if (!taskId || !pollInput) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    async function poll(taskId: string, input: BackupSubmission) {
+      try {
+        const job = await requestWithTimeout(signal, requestSignal => maintenanceBackupApi.job(nodeId, input.operation, taskId, requestSignal));
+        if (signal.aborted) return;
+        if (job.data && "plan" in job.data) {
+          const saved = job.data.plan;
+          if (input.operation === "plan-update" && (saved.revision !== input.update.expectedRevision + 1
+              || saved.enabled !== input.update.enabled || saved.zone !== input.update.zone || saved.time !== input.update.time)) {
+            setPollIssue("保存回执与提交内容不一致");
+            setRecheck(0);
+            return;
+          }
+          setPlanResult({ settingsRevision: input.settingsRevision, value: saved });
+        } else if (job.data && "attempts" in job.data) {
+          setHistoryResult({ settingsRevision: input.settingsRevision, value: job.data });
+        } else if ((job.reason === "SCOPE_MISMATCH" || job.reason === "REVISION_CONFLICT") && input.operation !== "history") {
+          setPlanResult(null);
+        }
+        if (job.reason === "SCOPE_MISMATCH") setTargetStale(true);
+        const next = { input, taskId, job };
+        if (live(job) || job.status === "UNKNOWN") workByTarget.set(targetId, next);
+        else workByTarget.delete(targetId);
+        setWork(next);
+        if (live(job)) timer = window.setTimeout(() => void poll(taskId, input), 1500);
+        else setRecheck(0);
+      } catch (error) {
+        if (signal.aborted) return;
+        const code = codeOf(error);
+        setBlocked(sessionError(code, access) ?? "");
+        setRecheck(0);
+        setPollIssue(code === "TASK_NOT_FOUND" ? "该任务已不可查看" : "任务状态读取失败");
+      }
+    }
+    void poll(taskId, pollInput);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [nodeId, pollInput, recheck, access, targetId, taskId, workByTarget]);
+
+  async function submit(input: BackupSubmission, password?: string) {
+    if (action.current || blocked) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    action.current = controller;
+    setActionIssue("");
+    const replaying = input === draft;
+    let unlocking = password !== undefined;
+    setPending(unlocking ? "unlock" : "submit");
+    try {
+      if (password !== undefined) {
+        const proof = await requestWithTimeout(signal, requestSignal => maintenanceWindowApi.unlock(access.windowId, password, access.csrfToken, requestSignal));
+        if (signal.aborted) return;
+        access.proof = proof;
+      }
+      if (!access.proof) return;
+      const proof = access.proof;
+      unlocking = false;
+      setChallenge(null);
+      setPending("submit");
+      if (input.operation === "plan-read") setPlanResult(null);
+      if (input.operation === "history") setHistoryResult(null);
+      const draft = { input };
+      workByTarget.set(targetId, draft);
+      setWork(draft);
+      const taskId = await requestWithTimeout(signal, requestSignal => maintenanceBackupApi.submit(nodeId, input, access.csrfToken, proof, requestSignal));
+      if (signal.aborted) return;
+      const next = { input, taskId };
+      workByTarget.set(targetId, next);
+      setPollIssue("");
+      setWork(next);
+    } catch (error) {
+      if (signal.aborted) return;
+      const code = codeOf(error);
+      const stop = sessionError(code, access);
+      if (stop) { setChallenge(null); setBlocked(stop); }
+      else if (unlocking) setActionIssue(code === "UNLOCK_DENIED" ? "二级密码校验失败，或解锁权限已变更"
+        : code === "UNLOCK_CAPACITY_REACHED" ? "当前解锁窗口数量已达上限" : "解锁请求失败，请重试");
+      else if (code === "UNLOCK_DENIED") {
+        access.proof = null;
+        setActionIssue("解锁已失效，请重新输入二级密码");
+        setChallenge(input);
+      } else if (replaying && (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE")) {
+        setActionIssue(code === "ACCESS_DENIED" ? "提交结果未确认，授权恢复后请继续确认" : "提交结果未确认，数据库目标恢复后请继续确认");
+      } else if (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE" || code === "TARGET_BUSY"
+          || code === "IDEMPOTENCY_CONFLICT" || code === "INVALID_MAINTENANCE_REQUEST") {
+        workByTarget.delete(targetId);
+        setWork(null);
+        if (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE" || code === "IDEMPOTENCY_CONFLICT") setPlanResult(null);
+        if (code === "TARGET_UNAVAILABLE") setTargetStale(true);
+        setActionIssue(code === "ACCESS_DENIED" ? "当前操作未获授权"
+          : code === "TARGET_UNAVAILABLE" ? "数据库目标已变更，请刷新数据库目标"
+          : code === "TARGET_BUSY" ? "数据库目标已有任务，请稍后重试"
+          : code === "IDEMPOTENCY_CONFLICT" ? "请求标识已用于其他任务，请重新读取当前状态" : "请求参数无效");
+      } else setActionIssue("提交结果未确认，请使用原请求确认");
+    } finally {
+      if (!signal.aborted) { action.current = null; setPending(null); }
+    }
+  }
+
+  function start(intent?: Intent) {
+    if (action.current || blocked || challenge) return;
+    let input = draft;
+    if (intent && !busy) {
+      const target = intent.operation === "history" ? historyTarget : intent.operation === "plan-read" ? readTarget : updateTarget;
+      if (!target || (intent.operation === "plan-update" && (!scopeCompatible || plan?.revision !== intent.update.expectedRevision))) return;
+      input = { ...target, requestKey: maintenanceRequestId(), windowId: access.windowId, ...intent };
+    }
+    if (!input) return;
+    setActionIssue("");
+    if (access.proof) void submit(input);
+    else setChallenge(input);
+  }
+
+  async function lock() {
+    if (action.current) return;
+    const controller = new AbortController();
+    action.current = controller;
+    access.proof = null;
+    setPending("lock");
+    setActionIssue("");
+    try {
+      await requestWithTimeout(controller.signal, signal => maintenanceWindowApi.lock(access.windowId, access.csrfToken, signal));
+      if (!controller.signal.aborted) setLockUnconfirmed(false);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setBlocked(sessionError(codeOf(error), access) ?? "");
+        setLockUnconfirmed(true);
+        setActionIssue("本页已锁定，服务端锁定结果未确认");
+      }
+    } finally {
+      if (!controller.signal.aborted) { action.current = null; setPending(null); }
+    }
+  }
+
+  function unlock(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const field = passwordInput.current;
+    if (!field?.value || !challenge) return;
+    const password = field.value;
+    field.value = "";
+    void submit(challenge, password);
+  }
+
+  function cancelChallenge() {
+    if (action.current) return;
+    setChallenge(null);
+    setActionIssue("");
+  }
+
+  if (blocked) return <p className="center-error" role="alert">{blocked}</p>;
+  const rejectedZone = work?.job?.reason === "INVALID_ZONE" && work.input.operation === "plan-update" ? work.input.update.zone : undefined;
+  const staleResult = work?.job?.status === "SUCCEEDED" && (work.input.operation === "history" ? !history : !plan);
+  const taskMessage = !allowSaved ? "当前数据库目标有未确认的任务"
+    : work?.job?.reason === "REVISION_CONFLICT" ? "计划版本已变更，请重新读取备份计划"
+    : work?.job?.reason === "SCOPE_MISMATCH" ? "数据库范围不一致，任务未执行"
+    : rejectedZone ? "备份执行器无法使用所选时区，请更换时区后重试"
+    : staleResult ? work.input.operation === "history" ? "数据库目标已变更，请重新读取备份历史" : "数据库目标已变更，请重新读取备份计划"
+    : work?.job?.status === "SUCCEEDED" ? { "plan-update": "计划已保存", "plan-read": "计划已读取", history: "历史已读取" }[work.input.operation]
+    : unknown ? work.input.operation === "plan-update" ? "保存结果未确认" : "读取结果未确认"
+    : work?.job?.status === "FAILED_SAFE" ? "任务执行失败"
+    : work?.job?.status === "EXPIRED_BEFORE_DISPATCH" ? "派发前已过期"
+    : work?.job?.status === "QUEUED" ? "等待派发"
+    : work?.job?.status === "DISPATCHED" ? "已派发"
+    : work?.taskId ? "正在查询任务状态" : pending === "submit" ? "正在提交任务" : draft ? "提交结果未确认" : null;
+  const TaskIcon = work?.job?.status === "SUCCEEDED" && !staleResult ? Check
+    : work?.job && !live(work.job) ? AlertCircle : Clock;
+
+  return <>
+    <div className="maintenance-backup-task">
+      {taskMessage && <span id={taskStatusId} className="maintenance-backup-state" role="status"><TaskIcon size={16} aria-hidden="true" />{taskMessage}</span>}
+      {draft && !challenge && <button className="center-button" type="button" disabled={!!pending} onClick={() => start()}>确认提交结果</button>}
+      {(pollIssue || unknown) && <button type="button" className="center-button" disabled={checking || !!pending}
+        onClick={() => { setPollIssue(""); setRecheck(value => value + 1); }}>重新查询任务</button>}
+      {targetStale && <button type="button" className="center-button" onClick={refreshTargets}>重新读取目标</button>}
+      {(access.proof || pending === "lock" || lockUnconfirmed) && <button type="button" className="center-button maintenance-backup-lock"
+        disabled={!!pending || !!challenge} onClick={() => void lock()}>
+        <LockKeyhole size={15} aria-hidden="true" />{pending === "lock" ? "正在锁定" : lockUnconfirmed ? "重试锁定" : "锁定当前窗口"}
+      </button>}
+    </div>
+    {!challenge && actionIssue && <p className="center-error" role="alert">{actionIssue}</p>}
+    {pollIssue && <p className="center-error" role="alert">{pollIssue}</p>}
+    {readTarget && <section className="maintenance-backup-section" aria-label="备份计划">
+      <div className="maintenance-backup-heading"><h2>备份计划</h2>
+        <button type="button" className="center-button" disabled={busy} onClick={() => start({ operation: "plan-read" })}>读取备份计划</button>
+      </div>
+      {plan && <PlanForm key={plan.revision} plan={plan} editable={scopeCompatible && plan.revision < Number.MAX_SAFE_INTEGER} busy={busy}
+        rejectedZone={rejectedZone} taskStatusId={taskStatusId} save={update => start({ operation: "plan-update", update })} />}
+    </section>}
+    {historyTarget && <section className="maintenance-backup-section" aria-label="执行历史">
+      <div className="maintenance-backup-heading"><h2>执行历史</h2>
+        <button type="button" className="center-button" disabled={busy} onClick={() => start({ operation: "history" })}>读取备份历史</button>
+      </div>
+      {history && <HistoryTable history={history} />}
+    </section>}
+    <AccessDialog open={!!challenge} labelledBy={challengeId} initialFocus={passwordInput} onClose={cancelChallenge}>
+      <div className="unlock-dialog__header">
+        <span className="unlock-dialog__icon"><LockKeyhole size={20} aria-hidden="true" /></span>
+        <div><h2 id={challengeId}>二级密码解锁</h2>
+          {challenge && <span>{operationLabel[challenge.operation]} · {challenge.targetId}</span>}
+        </div>
+        <button type="button" className="icon-button" aria-label="关闭解锁" disabled={!!pending} onClick={cancelChallenge}><X size={18} aria-hidden="true" /></button>
+      </div>
+      <form onSubmit={unlock}>
+        <label htmlFor={passwordId}>二级密码</label>
+        <input id={passwordId} ref={passwordInput} type="password" required autoComplete="off" disabled={!!pending}
+          aria-describedby={actionIssue ? passwordId + "-error" : undefined} />
+        {actionIssue && <p className="unlock-dialog__error" id={passwordId + "-error"} role="alert">{actionIssue}</p>}
+        <div className="center-form-actions">
+          <button type="button" className="center-button" disabled={!!pending} onClick={cancelChallenge}>取消</button>
+          <button type="submit" className="center-button center-button--primary" disabled={!!pending}>
+            {pending === "unlock" ? "解锁中" : draft ? "解锁并确认" : challenge?.operation === "plan-update" ? "解锁并保存" : "解锁并读取"}
+          </button>
+        </div>
+      </form>
+    </AccessDialog>
+  </>;
+}
+
+const commonZones = [
+  ["UTC", "协调世界时"],
+  ["Asia/Shanghai", "中国标准时间"],
+  ["Asia/Hong_Kong", "香港时间"],
+  ["Asia/Singapore", "新加坡时间"],
+  ["Asia/Tokyo", "日本标准时间"],
+];
+
+function PlanForm({ plan, editable, busy, rejectedZone, taskStatusId, save }: {
+  plan: BackupPlan; editable: boolean; busy: boolean; rejectedZone?: string; taskStatusId: string; save: (update: BackupUpdate) => void;
+}) {
+  const [enabled, setEnabled] = useState(plan.enabled);
+  const [zone, setZone] = useState(plan.zone);
+  const [time, setTime] = useState(plan.time);
+  const changed = enabled !== plan.enabled || zone !== plan.zone || time !== plan.time;
+  const valid = zone !== rejectedZone && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
+  return <form onSubmit={event => {
+    event.preventDefault();
+    if (editable && !busy && changed && valid) save({ expectedRevision: plan.revision, enabled, zone, time });
+  }}>
+    <fieldset className="maintenance-backup-plan" disabled={busy || !editable} aria-label="备份计划设置">
+      <label className="maintenance-backup-toggle"><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} />启用自动备份</label>
+      <label className="center-node-select">时区<select value={zone} aria-invalid={zone === rejectedZone || undefined}
+        aria-describedby={zone === rejectedZone ? taskStatusId : undefined} onChange={event => setZone(event.target.value)}>
+        {!commonZones.some(([id]) => id === plan.zone) && <option value={plan.zone}>{plan.zone}</option>}
+        {commonZones.map(([id, label]) => <option key={id} value={id}>{label}（{id}）</option>)}
+      </select></label>
+      <label className="center-node-select">每日执行时间<input type="time" required value={time} onChange={event => setTime(event.target.value)} /></label>
+      {editable && <button type="submit" className="center-button center-button--primary" disabled={!changed || !valid}>保存计划</button>}
+    </fieldset>
+    <p className="maintenance-backup-meta">当前版本 {plan.revision}{!editable && " · 当前数据库目标无法修改计划"}</p>
+  </form>;
+}
+
+const attemptReasons = {
+  DEXP_EXIT_ZERO: "导出进程正常退出",
+  SCHEDULE_CLAIM_UNCONFIRMED: "计划触发未确认",
+  DEXP_SETUP_FAILED: "导出准备失败",
+  DEXP_START_FAILED: "导出进程启动失败",
+  DEXP_TIMEOUT: "导出超时",
+  DEXP_INTERRUPTED: "导出中断",
+  DEXP_STDIN_CLOSE_FAILED: "导出进程输入关闭失败",
+  DEXP_EXIT_NONZERO: "导出进程异常退出",
+  ARTIFACT_MISSING_OR_EMPTY: "导出文件缺失或为空",
+};
+const timestamp = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC", hour12: false,
+});
+
+function formatSize(bytes: number) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** index).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} ${units[index]}`;
+}
+
+function HistoryTable({ history }: { history: BackupHistory }) {
+  if (!history.attempts.length) return <p className="center-empty" role="status">暂无备份执行记录</p>;
+  return <div className="center-table-wrap maintenance-backup-history" tabIndex={0} role="region" aria-label="备份执行记录">
+    <table aria-label="最近备份执行记录">
+      <thead><tr><th scope="col">状态</th><th scope="col">原因</th><th scope="col">开始时间（UTC）</th>
+        <th scope="col">结束时间（UTC）</th><th scope="col">文件大小</th><th scope="col">执行编号</th></tr></thead>
+      <tbody>{history.attempts.map(attempt => <tr key={attempt.attemptId}>
+        <td><span className={`maintenance-backup-state${attempt.state === "FAILED" ? " maintenance-backup-state--failed" : ""}`}><AlertCircle size={15} aria-hidden="true" />
+          {attempt.state === "ARTIFACT_UNVERIFIED" ? "文件待验证" : "备份失败"}
+        </span></td>
+        <td>{attemptReasons[attempt.reason]}</td>
+        <td><time dateTime={attempt.startedAt}>{timestamp.format(new Date(attempt.startedAt))}</time></td>
+        <td><time dateTime={attempt.finishedAt}>{timestamp.format(new Date(attempt.finishedAt))}</time></td>
+        <td>{attempt.sizeBytes === undefined ? "—" : formatSize(attempt.sizeBytes)}</td>
+        <td><span title={attempt.attemptId}>{attempt.attemptId}</span></td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
+}

@@ -77,6 +77,21 @@ public final class MaintenanceNodeDatabase {
                         + "acknowledged_at TIMESTAMP WITH TIME ZONE)",
                 "CREATE INDEX IF NOT EXISTS maintenance_node_refusal_pending_idx "
                         + "ON maintenance_node_refusal (acknowledged_at, task_id)"
+        ), c -> { }), new SchemaMigration(4, "maintenance node backup task parameters and results", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD COLUMN IF NOT EXISTS update_json VARCHAR(2048)",
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_update_shape "
+                        + "CHECK ((operation_id = 'BACKUP_PLAN_UPDATE') = (update_json IS NOT NULL))",
+                "CREATE TABLE IF NOT EXISTS maintenance_node_backup_result ("
+                        + "task_id VARCHAR(36) PRIMARY KEY REFERENCES maintenance_node_run(task_id), "
+                        + "outcome VARCHAR(16) NOT NULL, result_json VARCHAR(65536), reason VARCHAR(32), "
+                        + "finished_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+                        + "acknowledged_at TIMESTAMP WITH TIME ZONE, "
+                        + "CHECK ((outcome = 'SUCCEEDED' AND result_json IS NOT NULL AND reason IS NULL) "
+                        + "OR (outcome = 'FAILED_SAFE' AND result_json IS NULL "
+                        + "AND (reason IS NULL OR reason IN ('REVISION_CONFLICT','INVALID_ZONE'))) "
+                        + "OR (outcome = 'UNKNOWN' AND result_json IS NULL AND reason IS NULL)))",
+                "CREATE INDEX IF NOT EXISTS maintenance_node_backup_result_pending_idx "
+                        + "ON maintenance_node_backup_result (acknowledged_at, task_id)"
         ), c -> { }));
     }
 }

@@ -12,7 +12,7 @@ const regularSources = [
   /^assets\/login\/[\w-]+\.(?:svg|png|ttf)$/,
 ];
 const regularDependency = /(?:^|\/)(?:@remix-run\/router|lucide-react|react-dom|react-router-dom|react-router|react|scheduler)\//;
-const excludedCode = /api\/(?:auth\/recovery|initialization|host\/environment|metrics(?:\?|\/refresh)|terminal|files|database|maintenance|security\/(?:unlock|lock))|\/reference\/linux|\/server\/components|shell\.open|db\.backup\.mode|file\.browse/;
+const excludedCode = /api\/(?:auth\/recovery|initialization|host\/environment|metrics(?:\?|\/refresh)|terminal|files|database|maintenance|security\/(?:unlock|lock))|\/database\/backup|\/reference\/linux|\/server\/components|shell\.open|db\.backup\.(?:mode|schedule)|file\.browse/;
 
 function isRegularSource(path: string) {
   return regularSources.some(pattern => pattern.test(path));
@@ -20,7 +20,8 @@ function isRegularSource(path: string) {
 
 export function regularBuild(edition: "regular" | "maintenance" = "regular"): Plugin {
   let root: string;
-  const isAllowedSource = (path: string) => isRegularSource(path) || edition === "maintenance" && /^(?:main-maintenance\.tsx|api\/maintenanceRelations\.ts|app\/center\/(?:MaintenanceRelationsPage\.tsx|maintenance-relations\.css))$/.test(path);
+  const isAllowedSource = (path: string) => isRegularSource(path) || edition === "maintenance"
+    && /^(?:main-maintenance\.tsx|api\/maintenance(?:Relations|Backup)\.ts|app\/center\/(?:Maintenance(?:Relations|Backup)Page\.tsx|maintenance-(?:relations|backup)\.css))$/.test(path);
   const excluded = edition === "regular" ? excludedCode : /api\/(?:auth\/recovery|initialization|host\/environment|metrics(?:\?|\/refresh)|terminal|files|database)|\/reference\/linux|\/server\/components|db\.terminal|shell\.open|file\.(?:browse|write)/;
   return {
     name: edition + "-build",

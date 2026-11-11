@@ -35,8 +35,9 @@ if (!$allowed.Contains('com/hrtoolkit/console/bootstrap/MaintenanceApplication.c
 
 $inventory = @(Get-Content -Raw -LiteralPath (Join-Path $webRoot 'bundle-inventory.json') | ConvertFrom-Json)
 $modules = @($inventory | ForEach-Object { $_.modules } | Where-Object { $_ })
-if ($modules -cnotcontains 'src/main-maintenance.tsx' -or $modules -cnotcontains 'src/app/center/MaintenanceRelationsPage.tsx') {
-    throw 'Maintenance web inventory lacks the browser entry point or relations page'
+foreach ($required in @('src/main-maintenance.tsx', 'src/app/center/MaintenanceRelationsPage.tsx',
+        'src/app/center/MaintenanceBackupPage.tsx', 'src/api/maintenanceBackup.ts')) {
+    if ($modules -cnotcontains $required) { throw "Maintenance web inventory lacks $required" }
 }
 $forbiddenWebModules = $modules | Where-Object {
     $_ -match '(?i)(^|/)(?:@xterm|xterm)(/|$)' -or

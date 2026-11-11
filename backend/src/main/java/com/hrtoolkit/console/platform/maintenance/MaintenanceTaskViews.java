@@ -1,8 +1,11 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -12,22 +15,26 @@ import java.util.Objects;
 
 /** Browser projections for one authorized entry and its requesting account. */
 public final class MaintenanceTaskViews {
-    private static final MaintenanceTaskRequest.Operation RELATIONS =
-            MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final Operation RELATIONS = Operation.RELATIONS_OVERVIEW;
     private static final String CURRENT_TARGETS =
             "SELECT b.target_id,b.settings_revision FROM maintenance_target_bindings b "
             + "JOIN nodes a ON a.id=b.node_id AND a.deleted_at IS NULL "
             + "JOIN nodes d ON d.id=b.executor_node_id AND d.deleted_at IS NULL "
             + "JOIN node_enrollments ae ON ae.node_id=a.id AND ae.enrollment_state='PAIRED' "
             + "JOIN node_enrollments de ON de.node_id=d.id AND de.enrollment_state='PAIRED' "
-            + "WHERE b.node_id=? AND b.operation_id=? "
+            + "JOIN maintenance_execution_targets e ON e.node_id=b.executor_node_id AND e.revision=b.executor_revision "
+            + "AND e.target_id=b.executor_target_id AND e.operation_id=b.operation_id AND e.resource_id=b.resource_id "
+            + "WHERE b.node_id=? AND b.operation_id=? AND (? OR e.scope_fingerprint IS NOT NULL) "
             + "AND b.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=b.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id) ORDER BY b.target_id";
     private static final String OWN_JOB =
-            "SELECT t.task_state,r.outcome,r.table_count,r.reason FROM maintenance_tasks m "
+            "SELECT t.task_state,COALESCE(r.outcome,b.outcome),r.table_count,COALESCE(r.reason,b.reason),b.data_json "
+            + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
-            + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id "
+            + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
+            + "LEFT JOIN maintenance_backup_task_results b ON b.task_id=m.task_id AND b.operation_id=m.operation_id "
             + "WHERE m.task_id=? AND m.node_id=? AND m.account_id=? AND m.operation_id=? AND t.feature_id=?";
 
     private final ToolkitDatabase database;
@@ -37,11 +44,16 @@ public final class MaintenanceTaskViews {
     }
 
     public ObjectNode currentRelationsTargets(String entryNodeId) throws SQLException {
+        return currentTargets(entryNodeId, RELATIONS);
+    }
+
+    public ObjectNode currentTargets(String entryNodeId, Operation operation) throws SQLException {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode targets = response.putArray("targets");
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(CURRENT_TARGETS)) {
             s.setString(1, entryNodeId);
-            s.setString(2, RELATIONS.name());
+            s.setString(2, operation.name());
+            s.setBoolean(3, operation == RELATIONS);
             try (ResultSet r = s.executeQuery()) {
                 while (r.next()) {
                     targets.addObject().put("targetId", r.getString(1)).put("settingsRevision", r.getLong(2));
@@ -52,23 +64,41 @@ public final class MaintenanceTaskViews {
     }
 
     public ObjectNode findRelationsJob(String entryNodeId, String accountId, String taskId) throws SQLException {
+        return findJob(entryNodeId, accountId, taskId, RELATIONS);
+    }
+
+    public ObjectNode findJob(String entryNodeId, String accountId, String taskId, Operation operation)
+            throws SQLException {
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(OWN_JOB)) {
             s.setString(1, taskId);
             s.setString(2, entryNodeId);
             s.setString(3, accountId);
-            s.setString(4, RELATIONS.name());
-            s.setString(5, RELATIONS.feature);
+            s.setString(4, operation.name());
+            s.setString(5, operation.getFeature());
             try (ResultSet r = s.executeQuery()) {
                 if (!r.next()) return null;
                 ObjectNode response = JsonNodeFactory.instance.objectNode()
                         .put("taskId", taskId).put("status", r.getString(1)).put("outcome", r.getString(2));
-                int tableCount = r.getInt(3);
-                if (r.wasNull()) response.putNull("tableCount");
-                else response.put("tableCount", tableCount);
+                if (operation == RELATIONS) {
+                    int tableCount = r.getInt(3);
+                    if (r.wasNull()) response.putNull("tableCount");
+                    else response.put("tableCount", tableCount);
+                } else {
+                    response.set("data", backupData(operation, r.getString(5)));
+                }
                 String reason = r.getString(4);
                 if (reason != null) response.put("reason", reason);
                 return response;
             }
+        }
+    }
+
+    private static ObjectNode backupData(Operation operation, String json) throws SQLException {
+        if (json == null) return null;
+        try {
+            return BackupTaskPayload.success(operation, JSON.readTree(json));
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
+            throw new SQLException("Invalid stored backup result");
         }
     }
 }

@@ -65,7 +65,9 @@ public final class NodeMaintenancePoller {
             if (journal.record(dispatch, stillEligible) != NodeMaintenanceJournal.Acceptance.NEW) {
                 return Optional.empty();
             }
-            return stillEligible.getAsBoolean() ? Optional.of(dispatch) : Optional.empty();
+            // An accepted backup needs a terminal result even if eligibility expires before execution.
+            return dispatch.getOperation().isBackup() || stillEligible.getAsBoolean()
+                    ? Optional.of(dispatch) : Optional.empty();
         } finally {
             polling.set(false);
         }
@@ -83,16 +85,20 @@ public final class NodeMaintenancePoller {
         JsonNode claim = response.get("claim");
         if (claim.isNull()) return null;
         boolean pinned = claim.has(SCOPE_FINGERPRINT);
-        if (!claim.isObject() || claim.size() != (pinned ? 9 : 8)
-                || !receipt.centerEpoch.equals(text(claim, "centerEpoch"))) {
+        if (!claim.isObject() || !receipt.centerEpoch.equals(text(claim, "centerEpoch"))) {
             throw new IOException("Invalid maintenance dispatch response");
         }
         try {
+            Operation operation = Operation.valueOf(text(claim, "operation"));
+            boolean updating = operation == Operation.BACKUP_PLAN_UPDATE;
+            if (claim.size() != 8 + (pinned ? 1 : 0) + (updating ? 1 : 0) || claim.has("update") != updating) {
+                throw new IOException("Invalid maintenance dispatch response");
+            }
             return new MaintenanceDispatch(text(claim, "taskId"), text(claim, "dispatchId"),
                     text(claim, "executorNodeId"), number(claim, "executorRevision"),
                     text(claim, "executorTargetId"), text(claim, "resourceId"),
-                    Operation.valueOf(text(claim, "operation")), receipt.centerEpoch, receipt.sequence,
-                    pinned ? text(claim, SCOPE_FINGERPRINT) : null);
+                    operation, receipt.centerEpoch, receipt.sequence,
+                    pinned ? text(claim, SCOPE_FINGERPRINT) : null, claim.get("update"));
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Invalid maintenance dispatch response");
         }

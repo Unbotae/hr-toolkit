@@ -103,7 +103,7 @@ final class ScheduledBackupStore {
             throw new IllegalArgumentException("Expected a revision, time zone and minute of day");
         }
         return withLock(state -> {
-            if (!eligible.getAsBoolean()) throw new IOException("Backup schedule request expired");
+            requireEligible(eligible);
             Snapshot current = state.settings;
             long actual = current.revision;
             if (requestId != null && requestId.equals(state.lastManagementRequestId)) {
@@ -116,7 +116,7 @@ final class ScheduledBackupStore {
             if (expectedRevision != actual) throw new RevisionConflictException(expectedRevision, actual);
             if (actual == Long.MAX_VALUE) throw new IOException("Schedule revision exhausted");
             Snapshot replacement = new Snapshot(actual + 1, enabled, zone, time);
-            writeState(new State(replacement, state.lastClaimedDate, state.lastClaimedAt, requestId));
+            writeState(new State(replacement, state.lastClaimedDate, state.lastClaimedAt, requestId), eligible);
             return replacement;
         });
     }
@@ -130,7 +130,7 @@ final class ScheduledBackupStore {
             Instant now = clock.instant();
             LocalDate date = dueDate(state, now);
             if (date == null) return false;
-            writeState(new State(state.settings, date, now, state.lastManagementRequestId));
+            writeState(new State(state.settings, date, now, state.lastManagementRequestId), () -> true);
             return true;
         });
     }
@@ -235,7 +235,11 @@ final class ScheduledBackupStore {
         }
     }
 
-    private void writeState(State state) throws IOException {
+    private static void requireEligible(BooleanSupplier eligible) throws IOException {
+        if (!eligible.getAsBoolean()) throw new IOException("Backup schedule request expired");
+    }
+
+    private void writeState(State state, BooleanSupplier eligible) throws IOException {
         ObjectNode data = IndependentBackupPlan.JSON.createObjectNode();
         data.put("version", 1);
         data.put("planIdentity", planIdentity);
@@ -256,6 +260,7 @@ final class ScheduledBackupStore {
                 while (content.hasRemaining()) channel.write(content);
                 channel.force(true);
             }
+            requireEligible(eligible);
             Files.move(temporary, settings, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             BackupFiles.syncDirectory(directory);
         } finally {

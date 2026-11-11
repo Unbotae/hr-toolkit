@@ -90,13 +90,20 @@ public final class MaintenanceApplication {
     }
 
     private static void runNode(RuntimeOptions options, MaintenanceNodeConfig config, MaintenanceWindow window) throws Exception {
-        String nodeId = config.getScope().getNodeId();
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(
-                     options.getWorkDir().resolve("maintenance-journal"), nodeId);
-             NodeRuntime node = NodeRuntime.start(options.getConfigPath(), RuntimeEdition.MAINTENANCE,
-                     options.getScopeConfigPath(), options.getWorkDir(), nodeId);
+                options.getWorkDir().resolve("maintenance-journal"), config.getScope().getNodeId())) {
+            journal.settleAbandonedBackupRuns();
+            runNodeSession(options, config, window, journal);
+        }
+        Logging.LOG.info("Maintenance node window closed");
+    }
+
+    private static void runNodeSession(RuntimeOptions options, MaintenanceNodeConfig config,
+                                       MaintenanceWindow window, NodeMaintenanceJournal journal) throws Exception {
+        try (NodeRuntime node = NodeRuntime.start(options.getConfigPath(), RuntimeEdition.MAINTENANCE,
+                     options.getScopeConfigPath(), options.getWorkDir(), journal.getNodeId());
              NodeMaintenanceRunner runner = new NodeMaintenanceRunner(node.connector(), journal,
-                     config.getScope(), window::isOpen, config.getReaders())) {
+                     config.getScope(), window::isOpen, config.getReaders(), config.getBackupMailboxes())) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
                     journal, config.getScope(), window::isOpen);
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);
@@ -118,7 +125,6 @@ public final class MaintenanceApplication {
                 Thread.sleep(200);
             }
         }
-        Logging.LOG.info("Maintenance node window closed");
     }
 
     private static long seconds(Map<String, String> options, String name, long fallback, long max) {

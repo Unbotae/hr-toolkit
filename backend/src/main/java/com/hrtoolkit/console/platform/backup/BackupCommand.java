@@ -78,6 +78,14 @@ final class BackupCommand {
     }
 
     static Update parseUpdate(JsonNode update) {
+        return parseUpdate(update, false);
+    }
+
+    static Update parseManagementUpdate(JsonNode update) {
+        return parseUpdate(update, true);
+    }
+
+    private static Update parseUpdate(JsonNode update, boolean requireCanonicalZone) {
         IndependentBackupPlan.validateObject(update, Arrays.asList("expectedRevision", "enabled", "zone", "time"));
         JsonNode revision = update.path("expectedRevision");
         JsonNode enabled = update.path("enabled");
@@ -86,11 +94,21 @@ final class BackupCommand {
                 || !enabled.isBoolean() || !time.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]")) {
             throw new IllegalArgumentException("Invalid schedule update");
         }
+        String zoneText = IndependentBackupPlan.text(update, "zone");
+        if (requireCanonicalZone && zoneText.length() > 128) throw new InvalidZoneException(null);
+        ZoneId zone;
         try {
-            return new Update(revision.longValue(), enabled.booleanValue(),
-                    ZoneId.of(IndependentBackupPlan.text(update, "zone")), LocalTime.parse(time));
+            zone = ZoneId.of(zoneText);
         } catch (DateTimeException invalid) {
-            throw new IllegalArgumentException("Invalid schedule zone");
+            throw new InvalidZoneException(invalid);
+        }
+        if (requireCanonicalZone && !zone.getId().equals(zoneText)) throw new InvalidZoneException(null);
+        return new Update(revision.longValue(), enabled.booleanValue(), zone, LocalTime.parse(time));
+    }
+
+    static final class InvalidZoneException extends IllegalArgumentException {
+        private InvalidZoneException(Throwable cause) {
+            super("Invalid schedule zone", cause);
         }
     }
 

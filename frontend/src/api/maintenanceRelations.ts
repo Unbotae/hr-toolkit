@@ -12,6 +12,18 @@ export type RelationsJob = {
   reason?: "SCOPE_MISMATCH";
 };
 
+export type MaintenanceWindowSession = { csrfToken: string; windowId: string; proof: string | null };
+let browserWindow: MaintenanceWindowSession | undefined;
+
+export function maintenanceRequestId() {
+  return Array.from(window.crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+}
+
+export function maintenanceWindowSession(csrfToken: string): MaintenanceWindowSession {
+  if (browserWindow?.csrfToken !== csrfToken) browserWindow = { csrfToken, windowId: maintenanceRequestId(), proof: null };
+  return browserWindow;
+}
+
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const base = (nodeId: string) => `api/maintenance/nodes/${encodeURIComponent(nodeId)}`;
 const invalid = () => new Error("数据库关系响应格式无效");
@@ -20,7 +32,28 @@ function isId(value: unknown): value is string {
   return typeof value === "string" && identifier.test(value);
 }
 
+export const maintenanceWindowApi = {
+  async unlock(windowId: string, password: string, csrfToken: string, signal: AbortSignal): Promise<string> {
+    const response = await request<{ unlocked: true; unlockToken: string }>("api/security/unlock", {
+      method: "POST", headers: { "X-CSRF-Token": csrfToken },
+      body: JSON.stringify({ windowId, password }), signal,
+    });
+    if (response?.unlocked !== true || typeof response.unlockToken !== "string" || !response.unlockToken) {
+      throw new Error("维护窗口解锁响应格式无效");
+    }
+    return response.unlockToken;
+  },
+
+  async lock(windowId: string, csrfToken: string, signal: AbortSignal): Promise<void> {
+    await request<void>("api/security/lock", {
+      method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({ windowId }), signal,
+    });
+  },
+};
+
 export const maintenanceRelationsApi = {
+  ...maintenanceWindowApi,
+
   async targets(nodeId: string, signal: AbortSignal): Promise<RelationsTarget[]> {
     const response = await request<{ targets: RelationsTarget[] }>(`${base(nodeId)}/relations-targets`, { signal });
     if (!Array.isArray(response?.targets)) throw invalid();
@@ -29,21 +62,6 @@ export const maintenanceRelationsApi = {
         throw invalid();
       }
       return { targetId: target.targetId, settingsRevision: target.settingsRevision };
-    });
-  },
-
-  async unlock(windowId: string, password: string, csrfToken: string, signal: AbortSignal): Promise<string> {
-    const response = await request<{ unlocked: true; unlockToken: string }>("api/security/unlock", {
-      method: "POST", headers: { "X-CSRF-Token": csrfToken },
-      body: JSON.stringify({ windowId, password }), signal,
-    });
-    if (response?.unlocked !== true || typeof response.unlockToken !== "string" || !response.unlockToken) throw invalid();
-    return response.unlockToken;
-  },
-
-  async lock(windowId: string, csrfToken: string, signal: AbortSignal): Promise<void> {
-    await request<void>("api/security/lock", {
-      method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({ windowId }), signal,
     });
   },
 

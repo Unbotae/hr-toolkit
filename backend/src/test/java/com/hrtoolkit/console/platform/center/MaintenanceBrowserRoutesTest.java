@@ -33,7 +33,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.BACKUP_PLAN_READ;
+import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.BACKUP_PLAN_UPDATE;
+import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.BACKUP_HISTORY;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MaintenanceBrowserRoutesTest {
     private static final String INITIAL = "fixture-initial-123";
@@ -126,6 +130,63 @@ class MaintenanceBrowserRoutesTest {
         assertThat(activity.get()).isEqualTo(1);
     }
 
+    @Test void backupOperationsRequireTheirOwnFeatureAndExposeOnlyOwnedTypedJobs() throws Exception {
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Arrays.asList(
+                new ExecutionTarget("physical-plan", BACKUP_PLAN_READ, "backup-resource", fingerprint),
+                new ExecutionTarget("physical-plan", BACKUP_PLAN_UPDATE, "backup-resource", fingerprint),
+                new ExecutionTarget("physical-plan", BACKUP_HISTORY, "backup-resource", fingerprint)));
+        targets.publishEntry(entry, 1, Arrays.asList(
+                new EntryTarget("alias-plan", BACKUP_PLAN_READ, executor, 2, "physical-plan"),
+                new EntryTarget("alias-plan", BACKUP_PLAN_UPDATE, executor, 2, "physical-plan"),
+                new EntryTarget("alias-plan", BACKUP_HISTORY, executor, 2, "physical-plan")));
+        CenterSessionService.Session scheduler = operator("scheduler", "db.backup.schedule");
+        CenterSessionService.Session history = operator("historian", "db.backup.mode");
+        String edit = base + "/backup-plan-update-jobs";
+        String plan = base + "/backup-plan-read-jobs";
+        JsonNode visible = call(HttpMethod.GET, base + "/backup-plan-read-targets", scheduler, null, null, 200);
+        assertThat(visible.path("targets").get(0).path("targetId").asText()).isEqualTo("alias-plan");
+        call(HttpMethod.GET, base + "/backup-history-targets", scheduler, null, null, 403);
+        call(HttpMethod.GET, base + "/backup-history-targets", history, null, null, 200);
+        call(HttpMethod.GET, base + "/backup-plan-read-targets", owner, null, null, 403);
+
+        String proof = unlocks.issue(scheduler.getAccountId(), scheduler.getToken(), "window-b", SECONDARY,
+                ignored -> accounts.canPerformBusiness(scheduler.getAuthorization(), entry, "db.backup.schedule")).getSecret();
+        ObjectNode body = JSON.createObjectNode().put("targetId", "alias-plan").put("settingsRevision", 2)
+                .put("requestKey", "edit-1").put("windowId", "window-b");
+        body.putObject("update").put("expectedRevision", 0).put("enabled", true).put("zone", "UTC").put("time", "02:15");
+        ObjectNode injected = body.deepCopy();
+        ((ObjectNode) injected.path("update")).put("backupRoot", "/fixture");
+        call(HttpMethod.POST, edit, scheduler, injected, proof, 400);
+        call(HttpMethod.POST, edit, history, body, proof, 403);
+        call(HttpMethod.POST, edit, scheduler, body, null, 403);
+        String task = call(HttpMethod.POST, edit, scheduler, body, proof, 202).path("taskId").asText();
+        JsonNode job = call(HttpMethod.GET, edit + "/" + task, scheduler, null, null, 200);
+        assertThat(job).isEqualTo(JSON.createObjectNode().put("taskId", task).put("status", "QUEUED")
+                .putNull("outcome").putNull("data"));
+        call(HttpMethod.GET, plan + "/" + task, scheduler, null, null, 404);
+        call(HttpMethod.GET, edit + "/" + task, operator("another-scheduler", "db.backup.schedule"), null, null, 404);
+    }
+
+    @Test void rejectsBackupAliasesThatReadOnePlanAndWriteAnother() throws Exception {
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        String otherFingerprint = String.join("", Collections.nCopies(64, "b"));
+        assertThatThrownBy(() -> targets.publishExecution(executor, 1, Arrays.asList(
+                new ExecutionTarget("first", BACKUP_PLAN_READ, "resource-a", fingerprint),
+                new ExecutionTarget("first", BACKUP_PLAN_UPDATE, "resource-b", fingerprint))))
+                .isInstanceOf(IllegalArgumentException.class);
+        targets.publishExecution(executor, 1, Arrays.asList(
+                new ExecutionTarget("first", BACKUP_PLAN_READ, "resource-a", fingerprint),
+                new ExecutionTarget("second", BACKUP_PLAN_UPDATE, "resource-b", otherFingerprint)));
+        assertThatThrownBy(() -> targets.publishEntry(entry, 1, Arrays.asList(
+                new EntryTarget("alias-plan", BACKUP_PLAN_READ, executor, 2, "first"),
+                new EntryTarget("alias-plan", BACKUP_PLAN_UPDATE, executor, 2, "second"))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(targets.publishEntry(entry, 1, Arrays.asList(
+                new EntryTarget("first-alias", BACKUP_PLAN_READ, executor, 2, "first"),
+                new EntryTarget("second-alias", BACKUP_PLAN_UPDATE, executor, 2, "second")))).isEqualTo(2);
+    }
+
     private JsonNode call(HttpMethod method, String path, CenterSessionService.Session session,
                           JsonNode body, String token, int expected) throws Exception {
         assertThat(routes.allowedMethod(path)).isEqualTo(method.name());
@@ -151,8 +212,12 @@ class MaintenanceBrowserRoutesTest {
     }
 
     private CenterSessionService.Session operator(String name) {
+        return operator(name, "db.relations");
+    }
+
+    private CenterSessionService.Session operator(String name, String feature) {
         String id = accounts.createOperator(admin, name, INITIAL, Collections.singleton(entry),
-                Collections.singleton("db.relations")).getId();
+                Collections.singleton(feature)).getId();
         accounts.changeLoginPassword(id, INITIAL, LOGIN);
         accounts.setSecondaryPassword(id, LOGIN, SECONDARY);
         return sessions.login(name, LOGIN);

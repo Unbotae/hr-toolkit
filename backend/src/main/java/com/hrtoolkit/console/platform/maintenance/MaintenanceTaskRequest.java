@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -11,10 +13,17 @@ public final class MaintenanceTaskRequest {
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
 
     public enum Operation {
-        RELATIONS_OVERVIEW("db.relations");
+        RELATIONS_OVERVIEW("db.relations"),
+        BACKUP_PLAN_READ("db.backup.schedule"),
+        BACKUP_PLAN_UPDATE("db.backup.schedule"),
+        BACKUP_HISTORY("db.backup.mode");
 
         final String feature;
         Operation(String feature) { this.feature = feature; }
+        public String getFeature() { return feature; }
+        public boolean isBackup() {
+            return this == BACKUP_PLAN_READ || this == BACKUP_PLAN_UPDATE || this == BACKUP_HISTORY;
+        }
     }
 
     final String nodeId;
@@ -22,22 +31,38 @@ public final class MaintenanceTaskRequest {
     final long settingsRevision;
     final String requestKey;
     final Operation operation;
+    private final ObjectNode update;
 
     public MaintenanceTaskRequest(String nodeId, String targetId, long settingsRevision, String requestKey,
                                   Operation operation) {
+        this(nodeId, targetId, settingsRevision, requestKey, operation, null);
+    }
+
+    public MaintenanceTaskRequest(String nodeId, String targetId, long settingsRevision, String requestKey,
+                                  Operation operation, JsonNode update) {
         this.nodeId = identifier(nodeId);
         this.targetId = identifier(targetId);
         if (settingsRevision < 1) throw new IllegalArgumentException("Invalid settings revision");
         this.settingsRevision = settingsRevision;
         this.requestKey = identifier(requestKey);
         this.operation = Objects.requireNonNull(operation, "operation");
+        this.update = canonicalUpdate(operation, update);
+    }
+
+    public ObjectNode getUpdate() { return update == null ? null : update.deepCopy(); }
+
+    static ObjectNode canonicalUpdate(Operation operation, JsonNode value) {
+        if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
+        if (value != null) throw new IllegalArgumentException("Operation does not accept a backup plan update");
+        return null;
     }
 
     byte[] digest() {
         String canonical = "maintenance-request-v1\n" + nodeId + "\n" + targetId + "\n"
                 + settingsRevision + "\n" + operation.name();
+        if (update != null) canonical += "\n" + update.toString();
         try {
-            return MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.US_ASCII));
+            return MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 unavailable", impossible);
         }

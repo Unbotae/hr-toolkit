@@ -1,0 +1,112 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class BackupTaskContractTest {
+    private static final String TASK = "383339ee-71ca-4ea0-b46b-33918507b034";
+    private static final String DISPATCH = "495136bb-4113-46d4-bd0d-e2c6944f2d12";
+
+    @Test void backupUpdateDigestCoversAllNormalizedFields() {
+        ObjectNode first = object().put("time", "02:30").put("zone", "Asia/Shanghai")
+                .put("enabled", true).put("expectedRevision", 1);
+        ObjectNode reordered = object().put("expectedRevision", 1).put("enabled", true)
+                .put("zone", "Asia/Shanghai").put("time", "02:30");
+        MaintenanceTaskRequest request = update(first);
+        assertThat(request.digest()).containsExactly(update(reordered).digest());
+        byte[] original = request.digest();
+        first.put("enabled", false);
+        assertThat(update(first).digest()).isNotEqualTo(original);
+        request.getUpdate().put("time", "08:00");
+        assertThat(request.digest()).containsExactly(original);
+        assertThatThrownBy(() -> update(first.put("dexpPath", "/tmp/elsewhere")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new MaintenanceTaskRequest("entry", "plan", 2, "request", Operation.BACKUP_PLAN_UPDATE))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new MaintenanceTaskRequest("entry", "plan", 2, "request", Operation.BACKUP_HISTORY, reordered))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void validatesScopedTypedBackupResultsAndPreservesLegacyWire() {
+        ObjectNode body = object().set("plan", object().put("revision", 1).put("enabled", true)
+                .put("zone", "UTC").put("time", "03:45"));
+        MaintenanceResult result = MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE,
+                Outcome.SUCCEEDED, body, null);
+        ObjectNode encoded = MaintenanceResultEndpoint.payload(result);
+        assertThat(encoded.path("operation").asText()).isEqualTo("BACKUP_PLAN_UPDATE");
+        assertThat(MaintenanceResultEndpoint.decode(encoded)).isEqualTo(result);
+        assertThat(MaintenanceResultEndpoint.payload(new MaintenanceResult(TASK, DISPATCH, Outcome.SUCCEEDED, 2))
+                .has("operation")).isFalse();
+        assertThatThrownBy(() -> MaintenanceResultEndpoint.decode(encoded.deepCopy().put("operation", "BACKUP_HISTORY")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_READ,
+                Outcome.FAILED_SAFE, null, Reason.REVISION_CONFLICT)).isInstanceOf(IllegalArgumentException.class);
+        MaintenanceResult stale = MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE,
+                Outcome.FAILED_SAFE, null, Reason.REVISION_CONFLICT);
+        assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(stale))).isEqualTo(stale);
+        assertThatThrownBy(() -> MaintenanceResultEndpoint.decode(encoded.put("tableCount", 7)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void backupWirePreservesZoneIdsWithoutResolvingTheLocalTimezoneDatabase() {
+        ObjectNode fields = object().put("expectedRevision", 0).put("enabled", true).put("time", "03:45");
+        for (String zone : new String[] {"America/Future_City", "Etc/GMT+4", "UTC", "GMT-04:00",
+                "UT+00:00:15", "+08:00", "Z"}) {
+            assertThat(update(fields.put("zone", zone)).getUpdate().path("zone").textValue()).isEqualTo(zone);
+            ObjectNode plan = fields.deepCopy();
+            plan.remove("expectedRevision");
+            ObjectNode body = object().set("plan", plan.put("revision", 0L));
+            MaintenanceResult read = MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_READ,
+                    Outcome.SUCCEEDED, body, null);
+            assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(read)).getData()).isEqualTo(body);
+        }
+        for (String invalid : new String[] {"/Europe/Berlin", "Area/../Zone", "UTC+8", "+19:00",
+                "UTC-00:00", "America/Future City"}) {
+            assertThatThrownBy(() -> update(fields.put("zone", invalid))).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test void invalidZoneIsOnlyAcceptedAsASafePlanUpdateRejection() {
+        Reason invalid = Reason.valueOf("INVALID_ZONE");
+        MaintenanceResult rejection = MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE,
+                Outcome.FAILED_SAFE, null, invalid);
+        assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(rejection))).isEqualTo(rejection);
+        assertThatThrownBy(() -> MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_READ,
+                Outcome.FAILED_SAFE, null, invalid)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaintenanceResult.backup(TASK, DISPATCH, Operation.BACKUP_PLAN_UPDATE,
+                Outcome.UNKNOWN, null, invalid)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void historyDoesNotAdmitSourcePathsArbitraryDiagnosticTextOrDuplicateIds() {
+        ObjectNode row = object().put("attemptId", TASK).put("state", "ARTIFACT_UNVERIFIED")
+                .put("reason", "DEXP_EXIT_ZERO").put("startedAt", "2026-11-11T05:00:00Z")
+                .put("finishedAt", "2026-11-11T05:00:10Z").put("sizeBytes", 256L);
+        ObjectNode value = object().put("limit", 30);
+        value.putArray("attempts").add(row);
+        assertThat(BackupTaskPayload.success(Operation.BACKUP_HISTORY, value)).isEqualTo(value);
+        ObjectNode extra = value.deepCopy();
+        ((ObjectNode) extra.path("attempts").get(0)).put("path", "/var/lib/private/backup.dmp");
+        assertThatThrownBy(() -> BackupTaskPayload.success(Operation.BACKUP_HISTORY, extra))
+                .isInstanceOf(IllegalArgumentException.class);
+        row.put("reason", "could contain credentials");
+        assertThatThrownBy(() -> BackupTaskPayload.success(Operation.BACKUP_HISTORY, value))
+                .isInstanceOf(IllegalArgumentException.class);
+        row.put("reason", "DEXP_EXIT_ZERO");
+        value.withArray("attempts").add(row.deepCopy());
+        assertThatThrownBy(() -> BackupTaskPayload.success(Operation.BACKUP_HISTORY, value))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static MaintenanceTaskRequest update(ObjectNode update) {
+        return new MaintenanceTaskRequest("entry", "plan", 2, "request", Operation.BACKUP_PLAN_UPDATE, update);
+    }
+
+    private static ObjectNode object() { return JsonNodeFactory.instance.objectNode(); }
+}

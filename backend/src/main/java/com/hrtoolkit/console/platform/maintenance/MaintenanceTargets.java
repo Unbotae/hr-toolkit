@@ -9,8 +9,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
@@ -37,8 +39,15 @@ public final class MaintenanceTargets {
         requireExpectedRevision(expectedRevision);
         List<ExecutionTarget> inventory = copyInventory(targets);
         Set<String> keys = new HashSet<>();
+        Map<String, String> backupResources = new HashMap<>();
         for (ExecutionTarget target : inventory) {
             requireUnique(keys, target.targetId, target.operation);
+            if (target.operation.isBackup()) {
+                String existing = backupResources.putIfAbsent(target.targetId, target.resourceId);
+                if (existing != null && !existing.equals(target.resourceId)) {
+                    throw new IllegalArgumentException("Backup operations must share the same resource");
+                }
+            }
         }
         return database.transaction(c -> {
             requirePaired(c, nodeId);
@@ -70,10 +79,19 @@ public final class MaintenanceTargets {
         requireExpectedRevision(expectedRevision);
         List<EntryTarget> inventory = copyInventory(targets);
         Set<String> keys = new HashSet<>();
+        Map<String, EntryTarget> backupScopes = new HashMap<>();
         Set<String> nodes = new TreeSet<>();
         nodes.add(entryNodeId);
         for (EntryTarget target : inventory) {
             requireUnique(keys, target.targetId, target.operation);
+            if (target.operation.isBackup()) {
+                EntryTarget existing = backupScopes.putIfAbsent(target.targetId, target);
+                if (existing != null && (!existing.executorNodeId.equals(target.executorNodeId)
+                        || existing.executorRevision != target.executorRevision
+                        || !existing.executorTargetId.equals(target.executorTargetId))) {
+                    throw new IllegalArgumentException("Backup operations must share the same execution target");
+                }
+            }
             nodes.add(target.executorNodeId);
         }
         return database.transaction(c -> {
@@ -219,7 +237,7 @@ public final class MaintenanceTargets {
             this.targetId = identifier(targetId);
             this.operation = requireOperation(operation);
             this.resourceId = identifier(resourceId);
-            if (scopeFingerprint != null && !isScopeFingerprint(scopeFingerprint)) {
+            if ((scopeFingerprint != null || operation.isBackup()) && !isScopeFingerprint(scopeFingerprint)) {
                 throw new IllegalArgumentException("Invalid maintenance scope fingerprint");
             }
             this.scopeFingerprint = scopeFingerprint;

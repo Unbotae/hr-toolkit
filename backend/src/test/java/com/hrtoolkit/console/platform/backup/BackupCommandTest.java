@@ -63,6 +63,8 @@ class BackupCommandTest {
         assertThat(update.enabled).isTrue();
         assertThat(update.zone).isEqualTo(ZoneId.of("Asia/Shanghai"));
         assertThat(update.time).isEqualTo(LocalTime.of(2, 30));
+        assertThat(BackupCommand.readUpdate(input(settings.replace("Asia/Shanghai", "UTC+8"))).zone.getId())
+                .isEqualTo("UTC+08:00");
         assertThatThrownBy(() -> BackupCommand.readUpdate(input(settings.replace("\"02:30\"", "\"24:00\""))))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> BackupCommand.readUpdate(input(settings.replace("\"enabled\":true", "\"enabled\":1"))))

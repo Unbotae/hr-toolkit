@@ -56,6 +56,13 @@ class BackupMailboxLinuxTest {
         run(MAINTENANCE_UID, "read-response");
     }
 
+    @Test void deniedHandoffLeavesTheExistingRequestIntact() throws Exception {
+        provision();
+        run(MAINTENANCE_UID, "post-request");
+        run(MAINTENANCE_UID, "reject-ineligible-post");
+        run(BACKUP_UID, "respond");
+    }
+
     @Test void refusesSlotSymlinkHardlinkAndGroupWritePermissions() throws Exception {
         provision();
         Path reply = mailbox.resolve("response.slot");

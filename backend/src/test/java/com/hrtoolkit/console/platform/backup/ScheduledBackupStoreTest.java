@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -89,6 +91,21 @@ class ScheduledBackupStoreTest {
         assertThrows(IOException.class, () -> reloaded.replaceForRequest(
                 request, 0, true, UTC, LocalTime.NOON, () -> false));
         assertSnapshot(reloaded.read(), 1, true, UTC, LocalTime.NOON);
+    }
+
+    @Test void rechecksManagementExpiryBeforePublishingPreparedSchedule() throws Exception {
+        Path directory = privateDirectory();
+        ScheduledBackupStore store = store(directory, NOON);
+        AtomicInteger checks = new AtomicInteger();
+        UUID request = UUID.randomUUID();
+
+        assertThrows(IOException.class, () -> store.replaceForRequest(request, 0, true, UTC,
+                LocalTime.NOON, () -> checks.getAndIncrement() == 0));
+        assertEquals(2, checks.get());
+        assertSnapshot(store.read(), 0, false, UTC, LocalTime.MIDNIGHT);
+        try (DirectoryStream<Path> pending = Files.newDirectoryStream(directory, ".schedule-*.tmp")) {
+            assertFalse(pending.iterator().hasNext());
+        }
     }
 
     @Test void checksManagementRequestExpiryAfterWaitingForTheScheduleLock() throws Exception {

@@ -69,7 +69,14 @@ final class BackupManagementWorker {
         Operation operation = Operation.valueOf(IndependentBackupPlan.text(data, "operation"));
         boolean updating = operation == Operation.UPDATE_PLAN;
         if (data.has("update") != updating) throw new IllegalArgumentException("Unexpected management request payload");
-        BackupCommand.Update update = updating ? BackupCommand.parseUpdate(data.get("update")) : null;
+        BackupCommand.Update update = null;
+        if (updating) {
+            try {
+                update = BackupCommand.parseManagementUpdate(data.get("update"));
+            } catch (BackupCommand.InvalidZoneException unavailableZone) {
+                // The request has an identifiable update and can receive a bound refusal before any schedule access.
+            }
+        }
         return new Request(id, expiry, operation, update, digest(payload));
     }
 
@@ -82,6 +89,7 @@ final class BackupManagementWorker {
                     break;
                 case UPDATE_PLAN:
                     BackupCommand.Update update = request.update;
+                    if (update == null) return reply(request, "INVALID_ZONE");
                     response.set("plan", scheduleView(schedule.replaceForRequest(request.id, update.expectedRevision,
                             update.enabled, update.zone, update.time, () -> request.expiresAt.isAfter(clock.instant()))));
                     break;
@@ -118,7 +126,8 @@ final class BackupManagementWorker {
                     && reply.path("version").intValue() == 1
                     && request.id.toString().equals(reply.path("requestId").textValue())
                     && request.digest.equals(reply.path("requestSha256").textValue())
-                    && ("OK".equals(status) || "REVISION_CONFLICT".equals(status));
+                    && ("OK".equals(status) || (request.operation == Operation.UPDATE_PLAN
+                        && ("REVISION_CONFLICT".equals(status) || ("INVALID_ZONE".equals(status) && reply.size() == 4))));
         } catch (IOException malformed) {
             return false;
         }

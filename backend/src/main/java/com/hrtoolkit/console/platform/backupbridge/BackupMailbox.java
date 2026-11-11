@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
 /** Two bounded message slots and a worker lock in a root-provisioned Linux directory. */
@@ -74,8 +75,13 @@ public final class BackupMailbox {
     }
 
     public void postRequest(byte[] message) throws IOException {
+        postRequest(message, () -> true);
+    }
+
+    /** Authorizes the handoff under the slot lock immediately before any bytes are written. */
+    public boolean postRequest(byte[] message, BooleanSupplier authorize) throws IOException {
         requireSide(Side.MAINTENANCE);
-        writeFrame(request, message, REQUEST_LIMIT);
+        return writeFrame(request, message, REQUEST_LIMIT, authorize);
     }
 
     public Optional<byte[]> readRequest() throws IOException {
@@ -85,7 +91,7 @@ public final class BackupMailbox {
 
     public void postResponse(byte[] message) throws IOException {
         requireSide(Side.BACKUP);
-        writeFrame(response, message, RESPONSE_LIMIT);
+        writeFrame(response, message, RESPONSE_LIMIT, () -> true);
     }
 
     public Optional<byte[]> readResponse() throws IOException {
@@ -131,7 +137,7 @@ public final class BackupMailbox {
         if (side != expected) throw new IOException("Backup mailbox operation is unavailable to this role");
     }
 
-    private void writeFrame(Slot slot, byte[] message, int limit) throws IOException {
+    private boolean writeFrame(Slot slot, byte[] message, int limit, BooleanSupplier authorize) throws IOException {
         if (message == null || message.length > limit) throw new IOException("Backup mailbox message is too large or missing");
         byte[] snapshot = message.clone();
         ByteBuffer frame = ByteBuffer.allocate(FRAME_HEADER + snapshot.length);
@@ -139,10 +145,12 @@ public final class BackupMailbox {
 
         try (LockedSlot locked = tryLock(slot, false)) {
             if (locked == null) throw new IOException("Backup mailbox slot is busy");
+            if (!authorize.getAsBoolean()) return false;
             while (frame.hasRemaining()) locked.channel.write(frame);
             locked.channel.truncate(frame.limit());
             locked.channel.force(true);
             slot.verify();
+            return true;
         }
     }
 

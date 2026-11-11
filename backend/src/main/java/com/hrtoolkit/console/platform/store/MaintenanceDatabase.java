@@ -105,6 +105,29 @@ public final class MaintenanceDatabase {
                 "ALTER TABLE maintenance_task_results ADD CONSTRAINT IF NOT EXISTS maintenance_result_reason "
                         + "CHECK (reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH'))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(10, "typed backup maintenance payloads", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD COLUMN IF NOT EXISTS update_json CLOB",
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_typed_operation "
+                        + "UNIQUE (task_id, operation_id)",
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_backup_update "
+                        + "CHECK ((operation_id='BACKUP_PLAN_UPDATE' AND update_json IS NOT NULL "
+                        + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) "
+                        + "OR (operation_id<>'BACKUP_PLAN_UPDATE' AND update_json IS NULL))",
+                // Keep the original result checks and rows intact for the relation protocol.
+                "CREATE TABLE IF NOT EXISTS maintenance_backup_task_results ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
+                        + "operation_id VARCHAR(64) NOT NULL, outcome VARCHAR(40) NOT NULL, data_json CLOB, "
+                        + "reason VARCHAR(32), recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+                        + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id), "
+                        + "CONSTRAINT maintenance_backup_result_operation CHECK "
+                        + "(operation_id IN ('BACKUP_PLAN_READ','BACKUP_PLAN_UPDATE','BACKUP_HISTORY')), "
+                        + "CONSTRAINT maintenance_backup_result_data CHECK "
+                        + "((outcome='SUCCEEDED' AND data_json IS NOT NULL AND data_json IS JSON OBJECT WITH UNIQUE KEYS) "
+                        + "OR (outcome IN ('FAILED_SAFE','UNKNOWN') AND data_json IS NULL)), "
+                        + "CONSTRAINT maintenance_backup_result_reason CHECK (reason IS NULL OR "
+                        + "(outcome='FAILED_SAFE' AND (reason='SCOPE_MISMATCH' "
+                        + "OR (operation_id='BACKUP_PLAN_UPDATE' AND reason IN ('REVISION_CONFLICT','INVALID_ZONE'))))))"
+        ), c -> { }));
         return migrations;
     }
 }

@@ -1,0 +1,134 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/** The bounded plan and history projections allowed on the maintenance task wire. */
+public final class BackupTaskPayload {
+    private static final long MAX_BROWSER_INTEGER = 9007199254740991L;
+    private static final int HISTORY_LIMIT = 30;
+    private static final Pattern REGION_ZONE = Pattern.compile(
+            "(?!(?:UTC|GMT|UT)[+-])[A-Za-z][A-Za-z0-9_~.+-]*(?:/[A-Za-z0-9_~+-][A-Za-z0-9_~.+-]*)*");
+    private static final Pattern OFFSET_ZONE = Pattern.compile(
+            "(?:UTC|GMT|UT)?[+-](?!00:00$)(?:(?:0[0-9]|1[0-7]):[0-5][0-9](?::(?!00)[0-5][0-9])?|18:00)");
+    private static final Set<String> FAILURE_REASONS = new HashSet<>(Arrays.asList(
+            "SCHEDULE_CLAIM_UNCONFIRMED", "DEXP_SETUP_FAILED", "DEXP_START_FAILED", "DEXP_TIMEOUT",
+            "DEXP_INTERRUPTED", "DEXP_STDIN_CLOSE_FAILED", "DEXP_EXIT_NONZERO", "ARTIFACT_MISSING_OR_EMPTY"));
+    private static final JsonNodeFactory JSON = JsonNodeFactory.instance;
+
+    private BackupTaskPayload() { }
+
+    public static ObjectNode update(JsonNode value) {
+        return schedule(value, "expectedRevision", MAX_BROWSER_INTEGER - 1);
+    }
+
+    public static ObjectNode success(Operation operation, JsonNode value) {
+        ObjectNode normalized = JSON.objectNode();
+        switch (operation) {
+            case BACKUP_PLAN_READ:
+            case BACKUP_PLAN_UPDATE:
+                exact(value, "plan");
+                ObjectNode plan = schedule(value.get("plan"), "revision", MAX_BROWSER_INTEGER);
+                if (operation == Operation.BACKUP_PLAN_UPDATE && plan.path("revision").longValue() == 0) throw invalid();
+                normalized.set("plan", plan);
+                return normalized;
+            case BACKUP_HISTORY:
+                exact(value, "attempts", "limit");
+                JsonNode attempts = value.path("attempts");
+                number(value, "limit", HISTORY_LIMIT, HISTORY_LIMIT);
+                if (!attempts.isArray() || attempts.size() > HISTORY_LIMIT) throw invalid();
+                ArrayNode history = normalized.putArray("attempts");
+                Set<String> unique = new HashSet<>();
+                for (JsonNode attempt : attempts) {
+                    ObjectNode row = historyRow(attempt);
+                    if (!unique.add(row.path("attemptId").textValue())) throw invalid();
+                    history.add(row);
+                }
+                return normalized.put("limit", HISTORY_LIMIT);
+            default:
+                throw invalid();
+        }
+    }
+
+    private static ObjectNode schedule(JsonNode value, String revision, long maximum) {
+        exact(value, revision, "enabled", "zone", "time");
+        String zone = text(value, "zone");
+        String time = text(value, "time");
+        if (!value.path("enabled").isBoolean() || !time.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+                || !wireZone(zone)) {
+            throw invalid();
+        }
+        return JSON.objectNode().put(revision, number(value, revision, 0, maximum))
+                .put("enabled", value.path("enabled").booleanValue()).put("zone", zone).put("time", time);
+    }
+
+    private static boolean wireZone(String zone) {
+        // Region availability belongs to the backup JVM. Relay the exact ID across different tzdb versions.
+        return zone.length() <= 128 && ("Z".equals(zone) || OFFSET_ZONE.matcher(zone).matches()
+                || (zone.length() > 1 && REGION_ZONE.matcher(zone).matches()));
+    }
+
+    private static ObjectNode historyRow(JsonNode value) {
+        String state = text(value, "state");
+        boolean artifact = "ARTIFACT_UNVERIFIED".equals(state);
+        if (artifact) {
+            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes");
+        } else if ("FAILED".equals(state)) {
+            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt");
+        } else {
+            throw invalid();
+        }
+        String reason = text(value, "reason");
+        if (artifact ? !"DEXP_EXIT_ZERO".equals(reason) : !FAILURE_REASONS.contains(reason)) throw invalid();
+        String attemptId = MaintenanceDispatch.canonicalUuid(text(value, "attemptId"), "backup attempt ID");
+        Instant started = instant(text(value, "startedAt"));
+        Instant finished = instant(text(value, "finishedAt"));
+        if (finished.isBefore(started)) throw invalid();
+        ObjectNode row = JSON.objectNode().put("attemptId", attemptId).put("state", state).put("reason", reason)
+                .put("startedAt", started.toString()).put("finishedAt", finished.toString());
+        if (artifact) row.put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER));
+        return row;
+    }
+
+    private static Instant instant(String value) {
+        try {
+            Instant parsed = Instant.parse(value);
+            if (!parsed.toString().equals(value)) throw invalid();
+            return parsed;
+        } catch (DateTimeException badTime) {
+            throw invalid();
+        }
+    }
+
+    private static void exact(JsonNode value, String... fields) {
+        if (value == null || !value.isObject() || value.size() != fields.length) throw invalid();
+        for (String field : fields) if (!value.has(field)) throw invalid();
+    }
+
+    private static String text(JsonNode value, String key) {
+        JsonNode field = value == null ? null : value.get(key);
+        if (field == null || !field.isTextual() || field.textValue().isEmpty()) throw invalid();
+        return field.textValue();
+    }
+
+    private static long number(JsonNode value, String key, long minimum, long maximum) {
+        JsonNode field = value.path(key);
+        if (!field.isIntegralNumber() || !field.canConvertToLong()
+                || field.longValue() < minimum || field.longValue() > maximum) throw invalid();
+        return field.longValue();
+    }
+
+    private static IllegalArgumentException invalid() {
+        return new IllegalArgumentException("Invalid backup task payload");
+    }
+}

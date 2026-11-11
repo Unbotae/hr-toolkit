@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.AccountService.SessionAuthorization;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
@@ -48,7 +49,7 @@ public final class MaintenanceTaskStore {
         Objects.requireNonNull(request, "request");
         if (generation != null) MaintenanceDispatch.canonicalUuid(generation, "window generation");
         byte[] digest = request.digest();
-        return accounts.withTaskAdmission(login, request.nodeId, request.operation.feature, securityRevision,
+        return accounts.withTaskAdmission(login, request.nodeId, request.operation.getFeature(), securityRevision,
                 (session, register) -> repository.withConnection(session,
                         c -> admit(c, login, request, digest, register, windowOpen, unlockCurrent, generation)));
     }
@@ -74,12 +75,12 @@ public final class MaintenanceTaskStore {
             s.setString(1, taskId);
             s.setString(2, request.nodeId);
             s.setString(3, accountId);
-            s.setString(4, request.operation.feature);
+            s.setString(4, request.operation.getFeature());
             s.executeUpdate();
         }
         try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_tasks "
                 + "(task_id,account_id,node_id,settings_revision,target_id,operation_id,resource_id,"
-                + "request_key,request_hash,login_revision) VALUES (?,?,?,?,?,?,?,?,?,?)")) {
+                + "request_key,request_hash,login_revision,update_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)")) {
             s.setString(1, taskId);
             s.setString(2, accountId);
             s.setString(3, request.nodeId);
@@ -90,6 +91,8 @@ public final class MaintenanceTaskStore {
             s.setString(8, request.requestKey);
             s.setBytes(9, digest);
             s.setLong(10, login.getLoginRevision());
+            ObjectNode update = request.getUpdate();
+            s.setString(11, update == null ? null : update.toString());
             s.executeUpdate();
         }
         try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_resource_locks "
@@ -183,13 +186,17 @@ public final class MaintenanceTaskStore {
 
     private static TargetBinding findBinding(Connection c, MaintenanceTaskRequest request) throws SQLException {
         try (PreparedStatement s = c.prepareStatement(
-                "SELECT resource_id,executor_node_id,executor_revision,executor_target_id "
-                + "FROM maintenance_target_bindings WHERE node_id=? AND settings_revision=? "
-                + "AND target_id=? AND operation_id=?")) {
+                "SELECT b.resource_id,b.executor_node_id,b.executor_revision,b.executor_target_id "
+                + "FROM maintenance_target_bindings b JOIN maintenance_execution_targets e "
+                + "ON e.node_id=b.executor_node_id AND e.revision=b.executor_revision "
+                + "AND e.target_id=b.executor_target_id AND e.operation_id=b.operation_id AND e.resource_id=b.resource_id "
+                + "WHERE b.node_id=? AND b.settings_revision=? AND b.target_id=? AND b.operation_id=? "
+                + "AND (? OR e.scope_fingerprint IS NOT NULL)")) {
             s.setString(1, request.nodeId);
             s.setLong(2, request.settingsRevision);
             s.setString(3, request.targetId);
             s.setString(4, request.operation.name());
+            s.setBoolean(5, !request.operation.isBackup());
             try (ResultSet r = s.executeQuery()) {
                 return r.next() ? new TargetBinding(r.getString(1), r.getString(2), r.getLong(3), r.getString(4)) : null;
             }

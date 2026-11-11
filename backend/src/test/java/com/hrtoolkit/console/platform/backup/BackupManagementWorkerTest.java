@@ -54,6 +54,19 @@ class BackupManagementWorkerTest {
         assertThat(BackupManagementWorker.isCompletedReply(bytes("{bad"), first)).isFalse();
     }
 
+    @Test void unavailableOrNoncanonicalZoneIsAnExactTerminalRefusalBeforeOpeningTheSchedule() throws Exception {
+        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        for (String zone : new String[] {"America/Future_City", "UTC+8"}) {
+            BackupManagementWorker.Request update = parse("UPDATE_PLAN", ",\"update\":{\"expectedRevision\":0,\"enabled\":true,"
+                    + "\"zone\":\"" + zone + "\",\"time\":\"01:30\"}");
+            JsonNode result = BackupManagementWorker.respond(update, null, null, clock);
+            assertThat(result.path("status").textValue()).isEqualTo("INVALID_ZONE");
+            assertThat(result.size()).isEqualTo(4);
+            assertThat(BackupManagementWorker.isCompletedReply(IndependentBackupPlan.JSON.writeValueAsBytes(result), update))
+                    .isTrue();
+        }
+    }
+
     @Test void mailboxBindingDistinguishesPlanFilesWithSeparateScheduleState() throws Exception {
         String planJson = IndependentBackupPlan.JSON.createObjectNode()
                 .put("version", 1).put("taskId", "fixture-backup").put("schema", "FIXTURE").put("port", 5236)
@@ -72,6 +85,12 @@ class BackupManagementWorkerTest {
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
         ScheduledBackupStore store = new ScheduledBackupStore(schedule, clock, "fixture-binding");
+        BackupManagementWorker.Request invalid = parse("UPDATE_PLAN", ",\"update\":{\"expectedRevision\":0,\"enabled\":true,"
+                + "\"zone\":\"America/Future_City\",\"time\":\"01:30\"}");
+        assertThat(BackupManagementWorker.respond(invalid, store, null, clock).path("status").textValue())
+                .isEqualTo("INVALID_ZONE");
+        assertThat(store.read().revision).isZero();
+        assertThat(store.read().enabled).isFalse();
         BackupManagementWorker.Request update = parse("UPDATE_PLAN", ",\"update\":{\"expectedRevision\":0,\"enabled\":true,"
                 + "\"zone\":\"Asia/Shanghai\",\"time\":\"01:30\"}");
         JsonNode applied = BackupManagementWorker.respond(update, store, null, clock);
