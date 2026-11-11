@@ -174,5 +174,7 @@ backupTargets:
 
 本阶段 Java 8 定向回归发现 192 项用例，Windows 执行 156 项全部通过，36 项依平台条件跳过。本机隔离 Linux 下，独立备份包非 root 测试 59 项全部通过，另有 7 项测试通过真实文件属主与两个执行身份验证管理通道。Java 8 三种发行包通过内容裁剪检查。常驻发行包没有备份页面、节点管理通道或备份执行器。Edge 用成品维护包和本地 H2 夹具回归数据库关系的三个窗口尺寸。全量前端测试 704 项中 692 项通过，其余 12 项在实验起点 `9888365` 同样失败，涉及旧密码恢复页面和节点邀请文件断言。
 
+成品备份工作台在隔离 Ubuntu x86_64 中以三个不同的非 root 身份尝试端到端联调。浏览器完成登录、入口选择、二级解锁和提交，中心持久记录派发。两次运行均停在「已派发」，执行节点没有持久接收记录，备份请求与回执文件为空。第二次浏览器等待 140 秒，中控仍有一项资源占用及一项账号占用。仅据此能确认中控落盘至节点落盘之间存在失联窗口。尚未确定是回包超时、续租竞态还是其他传输错误。证据为 `s6d-linux-dispatch-gap.log` 和 `s6d-backup-linux-z0scPs/browser-failure.json`。计划保存与关闭维护端后的历史回读没有完成这次端到端验收。
+
 [达梦 dexp 文档](https://eco.dameng.com/document/dm/zh-cn/pm/dexp-logical-export.html)
 [systemd 定时器](https://freedesktop.org/software/systemd/man/latest/systemd.timer.html)
