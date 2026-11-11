@@ -42,6 +42,10 @@ public final class RuntimeOptions {
         return parse(args, applicationDirectory, RuntimeEdition.REGULAR, "127.0.0.1");
     }
 
+    static RuntimeOptions parseMaintenance(String[] args, Path applicationDirectory) {
+        return parse(args, applicationDirectory, RuntimeEdition.MAINTENANCE, "127.0.0.1");
+    }
+
     private static RuntimeOptions parse(String[] args, Path applicationDirectory, RuntimeEdition fixedEdition,
                                         String defaultNodeHost) {
         Map<String, String> values = new HashMap<String, String>();
@@ -70,7 +74,7 @@ public final class RuntimeOptions {
             throw new IllegalArgumentException("legacy role is not available in the security experiment");
         RuntimeEdition edition = RuntimeEdition.parse(valueOrDefault(values, "edition", "regular"));
         if (fixedEdition != null && edition != fixedEdition)
-            throw new IllegalArgumentException("this distribution supports only the regular edition");
+            throw new IllegalArgumentException("this distribution supports only the " + fixedEdition.name().toLowerCase(java.util.Locale.ROOT) + " edition");
         String nodeHost = valueOrDefault(values, "node-host", defaultNodeHost).trim();
         if (nodeHost.isEmpty()) throw new IllegalArgumentException("node-host must not be empty");
         int nodePort = parsePort(valueOrDefault(values, "node-port", "18081"));

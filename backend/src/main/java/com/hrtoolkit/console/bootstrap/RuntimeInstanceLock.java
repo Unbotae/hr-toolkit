@@ -8,6 +8,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
@@ -27,27 +28,26 @@ final class RuntimeInstanceLock implements AutoCloseable {
         Path work = workDirectory.toAbsolutePath().normalize();
         Files.createDirectories(work);
         Path lockFile = work.resolve(".instance.lock");
-        FileChannel channel = FileChannel.open(lockFile,
-                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
-        applyPrivatePermissions(lockFile);
-        FileLock lock = null;
+        FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.READ,
+                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
         try {
-            lock = channel.tryLock();
-        } catch (OverlappingFileLockException ignored) {
-            // The same JVM already owns this work directory.
+            FileLock lock;
+            try { lock = channel.tryLock(); }
+            catch (OverlappingFileLockException alreadyLocked) { lock = null; }
+            if (lock == null) throw new IllegalStateException("工作目录正在使用，不能重复启动工作台：" + work);
+            applyPrivatePermissions(lockFile);
+            String owner = "runtime=" + ManagementFactory.getRuntimeMXBean().getName()
+                    + System.lineSeparator() + "startedAt=" + Instant.now() + System.lineSeparator();
+            channel.truncate(0L);
+            channel.position(0L);
+            ByteBuffer bytes = StandardCharsets.UTF_8.encode(owner);
+            while (bytes.hasRemaining()) channel.write(bytes);
+            channel.force(true);
+            return new RuntimeInstanceLock(channel, lock);
+        } catch (IOException | RuntimeException | Error failure) {
+            try { channel.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
         }
-        if (lock == null) {
-            channel.close();
-            throw new IllegalStateException("工作目录正在使用，不能重复启动工作台：" + work);
-        }
-        String owner = "runtime=" + ManagementFactory.getRuntimeMXBean().getName()
-                + System.lineSeparator() + "startedAt=" + Instant.now() + System.lineSeparator();
-        channel.truncate(0L);
-        channel.position(0L);
-        ByteBuffer bytes = StandardCharsets.UTF_8.encode(owner);
-        while (bytes.hasRemaining()) channel.write(bytes);
-        channel.force(true);
-        return new RuntimeInstanceLock(channel, lock);
     }
 
     private static void applyPrivatePermissions(Path path) throws IOException {

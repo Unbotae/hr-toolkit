@@ -13,6 +13,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Claims one typed task and records acceptance. The window supplier belongs to one local
@@ -39,12 +40,16 @@ public final class NodeMaintenancePoller {
     }
 
     public Optional<MaintenanceDispatch> pollOnce() throws IOException, SQLException {
+        return pollOnce(() -> Long.MAX_VALUE);
+    }
+
+    public Optional<MaintenanceDispatch> pollOnce(LongSupplier remainingNanos) throws IOException, SQLException {
         if (!windowOpen.getAsBoolean() || !polling.compareAndSet(false, true)) return Optional.empty();
         try {
             Optional<NodeConnector.LeaseReceipt> lease = connector.currentLeaseReceipt();
             if (!lease.isPresent() || !windowOpen.getAsBoolean()) return Optional.empty();
             NodeConnector.LeaseReceipt receipt = lease.get();
-            Optional<JsonNode> reply = connector.postLeased(receipt, MaintenanceClaimEndpoint.PATH);
+            Optional<JsonNode> reply = connector.postLeased(receipt, MaintenanceClaimEndpoint.PATH, null, remainingNanos);
             if (!reply.isPresent()) return Optional.empty();
             MaintenanceDispatch dispatch = parse(reply.get(), receipt);
             if (dispatch == null || !scope.allows(dispatch) || !canAccept(receipt)) return Optional.empty();

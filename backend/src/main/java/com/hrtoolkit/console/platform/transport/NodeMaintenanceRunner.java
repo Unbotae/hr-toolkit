@@ -25,6 +25,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /** Local execution of the fixed metadata read. No caller-provided SQL or path is accepted. */
 public final class NodeMaintenanceRunner implements AutoCloseable {
@@ -70,9 +71,19 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         worker.allowCoreThreadTimeOut(true);
     }
 
+    /** A detached driver must finish before the runtime claims more work. */
+    public boolean isAvailable() {
+        return !closed.get() && !running.get() && worker.getActiveCount() == 0;
+    }
+
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch) throws SQLException {
+        return execute(dispatch, () -> Long.MAX_VALUE);
+    }
+
+    public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos)
+            throws SQLException {
         JdbcRelationOverview reader = readers.get(dispatch.getResourceId());
-        if (closed.get() || !windowOpen.getAsBoolean() || !scope.allows(dispatch)
+        if (closed.get() || remainingNanos.getAsLong() <= 0 || !windowOpen.getAsBoolean() || !scope.allows(dispatch)
                 || dispatch.getOperation() != Operation.RELATIONS_OVERVIEW || reader == null
                 || !running.compareAndSet(false, true)) return Optional.empty();
         boolean interrupted = false;
@@ -80,12 +91,13 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             Optional<NodeConnector.LeaseReceipt> current = connector.currentLeaseReceipt();
             if (!current.isPresent()) return Optional.empty();
             NodeConnector.LeaseReceipt receipt = current.get();
-            BooleanSupplier eligible = () -> !closed.get() && windowOpen.getAsBoolean() && connector.isCurrent(receipt);
+            BooleanSupplier eligible = () -> !closed.get() && remainingNanos.getAsLong() > 0
+                    && windowOpen.getAsBoolean() && connector.isCurrent(receipt);
             if (!dispatch.getCenterEpoch().equals(receipt.centerEpoch) || dispatch.getLeaseSequence() != receipt.sequence
                     || !journal.begin(dispatch, eligible)) return Optional.empty();
             MaintenanceResult result;
             try {
-                result = run(dispatch, reader, receipt);
+                result = run(dispatch, reader, receipt, remainingNanos);
             } catch (InterruptedException stop) {
                 interrupted = true;
                 result = result(dispatch, Outcome.UNKNOWN, null);
@@ -99,7 +111,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     }
 
     private MaintenanceResult run(MaintenanceDispatch dispatch, JdbcRelationOverview reader,
-                                  NodeConnector.LeaseReceipt receipt) throws InterruptedException {
+                                  NodeConnector.LeaseReceipt receipt, LongSupplier remainingNanos)
+            throws InterruptedException {
         NodeLeaseCoordinator gate = connector.gate();
         String id = dispatch.getDispatchId();
         ReadAttempt attempt = new ReadAttempt(dispatch, reader, receipt, gate);
@@ -107,7 +120,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         boolean registered = false;
         boolean succeeded = false;
         try {
-            if (closed.get()) return result(dispatch, Outcome.FAILED_SAFE, null);
+            if (closed.get() || remainingNanos.getAsLong() <= 0) return result(dispatch, Outcome.FAILED_SAFE, null);
             try {
                 gate.register(receipt.lease, id, attempt::cancel);
                 registered = true;
@@ -117,7 +130,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 return result(dispatch, Outcome.FAILED_SAFE, null);
             }
             try {
-                MaintenanceResult observed = attempt.future.get(deadlineNanos, TimeUnit.NANOSECONDS);
+                long wait = Math.min(deadlineNanos, Math.max(0, remainingNanos.getAsLong()));
+                MaintenanceResult observed = attempt.future.get(wait, TimeUnit.NANOSECONDS);
                 if (observed.getOutcome() != Outcome.SUCCEEDED) return observed;
                 succeeded = attempt.eligibleDuringRead() && gate.complete(receipt.lease, id);
                 return succeeded ? observed : result(dispatch, Outcome.UNKNOWN, null);

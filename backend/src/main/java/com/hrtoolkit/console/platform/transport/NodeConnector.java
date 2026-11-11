@@ -152,15 +152,22 @@ public final class NodeConnector implements AutoCloseable {
     }
 
     Optional<JsonNode> postLeased(LeaseReceipt expected, String path, JsonNode payload) throws IOException {
+        return postLeased(expected, path, payload, () -> Long.MAX_VALUE);
+    }
+
+    Optional<JsonNode> postLeased(LeaseReceipt expected, String path, JsonNode payload, LongSupplier remainingNanos)
+            throws IOException {
         if (path == null || !path.matches("/v1/[a-z]+(?:/[a-z]+)*")) {
             throw new IllegalArgumentException("Invalid machine path");
         }
-        if (!isCurrent(expected)) return Optional.empty();
+        long remaining = remainingNanos.getAsLong();
+        if (remaining < TimeUnit.MILLISECONDS.toNanos(4) || !isCurrent(expected)) return Optional.empty();
+        int timeout = (int) Math.min(ioTimeoutMillis, TimeUnit.NANOSECONDS.toMillis(remaining) / 4);
         ObjectNode request = json.createObjectNode().put("nodeId", nodeId)
                 .put("centerSessionId", expected.centerEpoch).put("sequence", expected.sequence);
         if (payload != null) request.set("payload", payload);
         byte[] body = json.writeValueAsBytes(request);
-        HttpsURLConnection connection = openPost(new URL(heartbeatUrl, path), body.length);
+        HttpsURLConnection connection = openPost(new URL(heartbeatUrl, path), body.length, timeout);
         try {
             try (OutputStream output = connection.getOutputStream()) { output.write(body); }
             int status = connection.getResponseCode();
@@ -172,9 +179,10 @@ public final class NodeConnector implements AutoCloseable {
             }
             if (status == 409 || !isCurrent(expected)) return Optional.empty();
             if (status != 200) throw new IOException("Machine operation unavailable");
-            JsonNode result = json.readTree(readResponse(connection));
+            if (remainingNanos.getAsLong() <= 0) return Optional.empty();
+            JsonNode result = json.readTree(readResponse(connection, timeout, remainingNanos));
             if (result == null) throw new IOException("Missing machine response");
-            return isCurrent(expected) ? Optional.of(result) : Optional.empty();
+            return remainingNanos.getAsLong() > 0 && isCurrent(expected) ? Optional.of(result) : Optional.empty();
         } finally {
             connection.disconnect();
         }
@@ -266,14 +274,18 @@ public final class NodeConnector implements AutoCloseable {
     }
 
     private HttpsURLConnection openPost(URL url, int length) throws IOException {
+        return openPost(url, length, ioTimeoutMillis);
+    }
+
+    private HttpsURLConnection openPost(URL url, int length, int timeoutMillis) throws IOException {
         HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
         connection.setSSLSocketFactory(pinnedSockets);
         // The strict certificate fingerprint, not public DNS, is the machine identity.
         connection.setHostnameVerifier((host, session) -> true);
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
-        connection.setConnectTimeout(ioTimeoutMillis);
-        connection.setReadTimeout(ioTimeoutMillis);
+        connection.setConnectTimeout(timeoutMillis);
+        connection.setReadTimeout(timeoutMillis);
         connection.setRequestMethod("POST");
         connection.setDoOutput(true);
         connection.setFixedLengthStreamingMode(length);
@@ -285,6 +297,11 @@ public final class NodeConnector implements AutoCloseable {
     }
 
     private byte[] readResponse(HttpsURLConnection connection) throws IOException {
+        return readResponse(connection, ioTimeoutMillis, () -> Long.MAX_VALUE);
+    }
+
+    private byte[] readResponse(HttpsURLConnection connection, int timeoutMillis, LongSupplier remainingNanos)
+            throws IOException {
         String encoding = connection.getContentEncoding();
         if (encoding != null && !"identity".equalsIgnoreCase(encoding)) {
             throw new IOException("Invalid machine response encoding");
@@ -292,7 +309,7 @@ public final class NodeConnector implements AutoCloseable {
         if (connection.getContentLengthLong() > MAX_RESPONSE_BYTES) {
             throw new IOException("Machine response exceeds size limit");
         }
-        try (InputStream input = connection.getInputStream()) { return readBounded(input); }
+        try (InputStream input = connection.getInputStream()) { return readBounded(input, timeoutMillis, remainingNanos); }
     }
 
     private Reply parse(byte[] body) throws IOException {
@@ -312,12 +329,13 @@ public final class NodeConnector implements AutoCloseable {
         return new Reply(uuid.toString(), root.path("sequence").longValue());
     }
 
-    private byte[] readBounded(InputStream input) throws IOException {
+    private byte[] readBounded(InputStream input, int timeoutMillis, LongSupplier remainingNanos) throws IOException {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         byte[] buffer = new byte[4096];
         long started = System.nanoTime();
         for (;;) {
-            if (System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(ioTimeoutMillis)) {
+            if (remainingNanos.getAsLong() <= 0
+                    || System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(timeoutMillis)) {
                 throw new IOException("Machine response read deadline exceeded");
             }
             int count = input.read(buffer, 0, Math.min(buffer.length, MAX_RESPONSE_BYTES + 1 - output.size()));

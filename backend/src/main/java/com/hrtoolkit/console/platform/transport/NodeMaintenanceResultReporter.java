@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /** Retries already durable results while the machine channel is authenticated. */
 public final class NodeMaintenanceResultReporter {
@@ -29,17 +30,23 @@ public final class NodeMaintenanceResultReporter {
     }
 
     public int flushOnce() throws IOException, SQLException {
+        return flushOnce(() -> Long.MAX_VALUE);
+    }
+
+    public int flushOnce(LongSupplier remainingNanos) throws IOException, SQLException {
+        if (remainingNanos.getAsLong() <= 0) return 0;
         if (!flushing.compareAndSet(false, true)) return 0;
         try {
             int acknowledged = 0;
             List<MaintenanceResult> pending = journal.pendingResultsAfter(cursor, BATCH_SIZE);
             if (pending.isEmpty()) cursor = null;
             for (MaintenanceResult result : pending) {
+                if (remainingNanos.getAsLong() <= 0) break;
                 Optional<NodeConnector.LeaseReceipt> active = connector.currentLeaseReceipt();
                 if (!active.isPresent()) break;
                 NodeConnector.LeaseReceipt receipt = active.get();
                 Optional<JsonNode> response = connector.postLeased(receipt, MaintenanceResultEndpoint.PATH,
-                        MaintenanceResultEndpoint.payload(result));
+                        MaintenanceResultEndpoint.payload(result), remainingNanos);
                 if (!response.isPresent()) break;
                 JsonNode body = response.get();
                 JsonNode sequence = body.path("leaseSequence");

@@ -19,7 +19,12 @@ final class RuntimeBootstrap {
     }
 
     static void run(RuntimeOptions options) throws Exception {
+        if (options.getEdition() != com.hrtoolkit.console.platform.security.RuntimeEdition.REGULAR) {
+            throw new IllegalArgumentException("Start maintenance using its dedicated entry point");
+        }
+        requireRegularDirectory(options.getWorkDir());
         try (RuntimeInstanceLock lock = RuntimeInstanceLock.acquire(options.getWorkDir())) {
+            requireRegularDirectory(options.getWorkDir());
             switch (options.getRole()) {
                 case NODE:
                     runNode(options);
@@ -30,6 +35,13 @@ final class RuntimeBootstrap {
                 default:
                     throw new IllegalArgumentException("runtime role must be center or node");
             }
+        }
+    }
+
+    private static void requireRegularDirectory(Path work) {
+        if (Files.exists(work.resolve(".maintenance-role"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(work.resolve(".maintenance-role.pending"), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Regular runtime cannot use a maintenance work directory");
         }
     }
 

@@ -7,17 +7,29 @@ import com.hrtoolkit.console.platform.registration.*;
 import com.hrtoolkit.console.platform.transport.MachineControlServer;
 import com.hrtoolkit.console.platform.transport.TlsIdentity;
 import com.hrtoolkit.console.platform.transport.NodeProbeBroker;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.concurrent.*;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 
 /** Composition root for the control plane. Deliberately constructs no business executor. */
 public final class CenterRuntime implements AutoCloseable {
+    /** Storage and machine listener supplied by the maintenance distribution. */
+    public interface Assembly {
+        ToolkitDatabase openDatabase(Path directory) throws IOException, SQLException;
+
+        MachineControlServer createMachine(TlsIdentity identity, NodeRegistrationService registration,
+                                           NodeProbeBroker probes, ToolkitDatabase database,
+                                           AccountService accounts, JdbcAccountRepository repository);
+    }
+
     private ToolkitDatabase database;
     private CenterHttpServer browser;
     private MachineControlServer machine;
@@ -36,25 +48,43 @@ public final class CenterRuntime implements AutoCloseable {
 
     public static CenterRuntime start(Path work, InetSocketAddress browserAddress,
                                       InetSocketAddress machineAddress, String basePath) throws Exception {
-        return start(work,browserAddress,machineAddress,basePath,RuntimeEdition.REGULAR);
+        return start(work, browserAddress, machineAddress, basePath, RuntimeEdition.REGULAR);
     }
 
     public static CenterRuntime start(Path work, InetSocketAddress browserAddress,
                                       InetSocketAddress machineAddress, String basePath, RuntimeEdition edition) throws Exception {
-        java.util.Objects.requireNonNull(edition,"edition");
+        if (Objects.requireNonNull(edition, "edition") != RuntimeEdition.REGULAR) {
+            throw new IllegalArgumentException("The maintenance edition requires its own center assembly");
+        }
+        return start(work, browserAddress, machineAddress, basePath, edition, null);
+    }
+
+    public static CenterRuntime startMaintenance(Path work, InetSocketAddress browserAddress,
+                                                 InetSocketAddress machineAddress, String basePath,
+                                                 Assembly assembly) throws Exception {
+        return start(work, browserAddress, machineAddress, basePath, RuntimeEdition.MAINTENANCE,
+                Objects.requireNonNull(assembly, "assembly"));
+    }
+
+    private static CenterRuntime start(Path work, InetSocketAddress browserAddress,
+                                       InetSocketAddress machineAddress, String basePath, RuntimeEdition edition,
+                                       Assembly assembly) throws Exception {
         CenterRuntime runtime = new CenterRuntime();
         try {
-            runtime.database = new ToolkitDatabase(work.resolve("data"));
+            Path data = work.resolve("data");
+            runtime.database = assembly == null ? new ToolkitDatabase(data) : assembly.openDatabase(data);
             // The control plane has no terminal sessions to disconnect.
-            AccountService accounts = new AccountService(new JdbcAccountRepository(runtime.database),
-                    new SecretHasher(), accountId -> { });
+            JdbcAccountRepository repository = new JdbcAccountRepository(runtime.database);
+            AccountService accounts = new AccountService(repository, new SecretHasher(), accountId -> { });
             CenterBootstrap bootstrap = new CenterBootstrap(runtime.database, accounts, work);
             bootstrap.initialize();
             CenterSessionService sessions = CenterSessionService.accountBacked(accounts, Duration.ofMinutes(30), Instant::now);
             NodeRegistrationService registration = new NodeRegistrationService(runtime.database);
             runtime.identity = TlsIdentity.loadOrCreate(work.resolve("machine-identity"));
             runtime.probes = new NodeProbeBroker(System::nanoTime);
-            runtime.machine = new MachineControlServer(runtime.identity, registration, runtime.probes);
+            runtime.machine = assembly == null ? new MachineControlServer(runtime.identity, registration, runtime.probes)
+                    : Objects.requireNonNull(assembly.createMachine(runtime.identity, registration, runtime.probes,
+                            runtime.database, accounts, repository), "machine");
             runtime.browser = new CenterHttpServer(accounts, sessions,
                     new CenterStaticAssets(CenterRuntime.class.getClassLoader(), "web"), () -> {
                         List<CenterNodeDirectory.Node> nodes = new ArrayList<>();
@@ -88,6 +118,7 @@ public final class CenterRuntime implements AutoCloseable {
     }
 
     public int browserPort() { return browser.port(); }
+    public void closeBrowser() { browser.close(); }
     public int machinePort() { return machine.port(); }
     public String machineFingerprint() throws java.security.GeneralSecurityException { return identity.fingerprint(); }
     public void awaitClose() throws InterruptedException { closed.await(); }

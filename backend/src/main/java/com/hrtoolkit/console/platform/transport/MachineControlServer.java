@@ -54,6 +54,7 @@ public final class MachineControlServer implements AutoCloseable {
     private LongSupplier nanoTime = System::nanoTime;
     private LeasedEndpoint leasedEndpoint;
     private LeasedSubmission leasedSubmission;
+    private BooleanSupplier enrollmentOpen = () -> true;
     private final ObjectMapper json = new ObjectMapper()
             .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -93,6 +94,15 @@ public final class MachineControlServer implements AutoCloseable {
             NodeProbeBroker probes, LeasedEndpoint endpoint) {
         this(identity, registration, endpoint, System::nanoTime);
         this.probes = Objects.requireNonNull(probes, "probes");
+    }
+
+    public MachineControlServer(TlsIdentity identity,
+            com.hrtoolkit.console.platform.registration.NodeRegistrationService registration,
+            NodeProbeBroker probes, LeasedEndpoint endpoint, LeasedSubmission submission,
+            BooleanSupplier enrollmentOpen) {
+        this(identity, registration, endpoint, submission, System::nanoTime);
+        this.probes = Objects.requireNonNull(probes, "probes");
+        this.enrollmentOpen = Objects.requireNonNull(enrollmentOpen, "enrollmentOpen");
     }
 
     MachineControlServer(TlsIdentity identity,
@@ -153,6 +163,8 @@ public final class MachineControlServer implements AutoCloseable {
         try {
             if (!request.decoderResult().isSuccess() || request.method() != HttpMethod.POST) {
                 status = 400; result.put("message", "Invalid machine request");
+            } else if ("/v1/pair".equals(request.uri()) && registration != null && !enrollmentOpen.getAsBoolean()) {
+                status = 409; result.put("message", "Machine enrollment is closed");
             } else if ("/v1/pair".equals(request.uri()) && registration != null) {
                 JsonNode body = json.readTree(request.content().toString(StandardCharsets.UTF_8));
                 if (body == null || !body.isObject() || body.size() != 2

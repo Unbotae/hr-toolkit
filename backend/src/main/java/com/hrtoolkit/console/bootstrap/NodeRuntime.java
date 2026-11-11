@@ -38,17 +38,31 @@ public final class NodeRuntime implements AutoCloseable {
     }
 
     public static NodeRuntime start(Path config, RuntimeEdition edition, Path scopeConfig, Path workDir) throws Exception {
+        return start(config, edition, scopeConfig, workDir, null);
+    }
+
+    static NodeRuntime start(Path config, RuntimeEdition edition, Path scopeConfig, Path workDir,
+                             String expectedNodeId) throws Exception {
         Objects.requireNonNull(edition, "edition");
         Map<String, Path> logRoots = NodeReadPolicy.load(scopeConfig);
         Path file = config.toAbsolutePath().normalize();
         if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 16384)
             throw new IOException("A valid node enrollment configuration is required");
-        restrict(file);
         JsonNode source;
         try { source = YAML.readTree(Files.readAllBytes(file)); }
         catch (IOException invalid) { throw new IOException("节点配置文件格式无效，请检查字段和缩进"); }
         if (source == null || !source.isObject()) throw new IOException("Invalid node configuration");
         Set<String> allowed = new HashSet<>(Arrays.asList("centerUrl", "centerFingerprint", "nodeId", "pairingCode", "credential"));
+        boolean dedicatedMaintenance = expectedNodeId != null && edition == RuntimeEdition.MAINTENANCE;
+        if (dedicatedMaintenance) {
+            allowed.add("edition");
+            if (!"maintenance".equals(text(source, "edition")))
+                throw new IOException("Maintenance node requires a dedicated enrollment file");
+            if (Files.getFileStore(file).supportsFileAttributeView("posix")
+                    && !PosixFilePermissions.fromString("rw-------").containsAll(Files.getPosixFilePermissions(file))) {
+                throw new IOException("Maintenance enrollment file must be private");
+            }
+        }
         Iterator<String> fields = source.fieldNames();
         while (fields.hasNext()) if (!allowed.contains(fields.next())) throw new IOException("Unknown node configuration field");
         URI center;
@@ -61,7 +75,10 @@ public final class NodeRuntime implements AutoCloseable {
         String pin = text(source, "centerFingerprint");
         TlsIdentity.pinnedClient(pin);
         String node = text(source, "nodeId");
+        if (expectedNodeId != null && !expectedNodeId.equals(node))
+            throw new IOException("Node enrollment does not match the local maintenance identity");
         if (!node.matches("[A-Za-z0-9_-]{1,128}")) throw new IOException("Invalid node identity");
+        if (!dedicatedMaintenance) restrict(file);
         String credential;
         if (source.has("credential")) {
             if (source.has("pairingCode")) throw new IOException("Node credentials and invitation must not be combined");
@@ -74,6 +91,7 @@ public final class NodeRuntime implements AutoCloseable {
             Map<String, String> saved = new LinkedHashMap<>();
             saved.put("centerUrl", center.toString()); saved.put("centerFingerprint", pin);
             saved.put("nodeId", node); saved.put("credential", credential);
+            if (dedicatedMaintenance) saved.put("edition", "maintenance");
             persist(file, saved);
         }
         if (!credential.matches("[A-Za-z0-9_-]{43}")) throw new IOException("Invalid machine credential");
