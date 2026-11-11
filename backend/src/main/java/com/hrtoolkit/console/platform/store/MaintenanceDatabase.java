@@ -76,6 +76,12 @@ public final class MaintenanceDatabase {
                         + "FOREIGN KEY (executor_node_id, executor_revision, executor_target_id, operation_id, resource_id) "
                         + "REFERENCES maintenance_execution_targets(node_id, revision, target_id, operation_id, resource_id))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(5, "durable maintenance dispatch", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_task_dispatches ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_bindings(task_id), "
+                        + "dispatch_id VARCHAR(36) NOT NULL UNIQUE, center_epoch VARCHAR(128) NOT NULL, "
+                        + "dispatched_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
+        ), c -> { }));
         return migrations;
     }
 }

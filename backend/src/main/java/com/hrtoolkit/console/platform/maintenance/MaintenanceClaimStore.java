@@ -1,0 +1,212 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+
+/** Durable dispatch for trusted machine callers that have authenticated the executor. */
+public final class MaintenanceClaimStore {
+    private static final Operation SUPPORTED_OPERATION = Operation.RELATIONS_OVERVIEW;
+
+    private static final String ELIGIBLE_TASKS =
+            "SELECT m.task_id,m.node_id,m.account_id,m.resource_id,b.executor_revision,b.executor_target_id "
+            + "FROM maintenance_task_outbox o "
+            + "JOIN maintenance_tasks m ON m.task_id=o.task_id "
+            + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
+            + "JOIN maintenance_task_bindings b ON b.task_id=m.task_id AND b.node_id=m.node_id "
+            + "AND b.resource_id=m.resource_id AND b.operation_id=m.operation_id "
+            + "JOIN maintenance_target_bindings p ON p.node_id=m.node_id AND p.settings_revision=m.settings_revision "
+            + "AND p.target_id=m.target_id AND p.operation_id=b.operation_id AND p.resource_id=b.resource_id "
+            + "AND p.executor_node_id=b.executor_node_id AND p.executor_revision=b.executor_revision "
+            + "AND p.executor_target_id=b.executor_target_id "
+            + "JOIN node_enrollments a ON a.node_id=m.node_id AND a.enrollment_state='PAIRED' "
+            + "JOIN node_enrollments d ON d.node_id=b.executor_node_id AND d.enrollment_state='PAIRED' "
+            + "JOIN account_active_tasks active ON active.task_id=m.task_id AND active.account_id=m.account_id "
+            + "JOIN maintenance_resource_locks l ON l.task_id=m.task_id "
+            + "AND l.node_id=m.node_id AND l.resource_id=m.resource_id "
+            + "WHERE b.executor_node_id=? AND b.operation_id=? AND t.feature_id=? AND t.task_state='QUEUED' "
+            + "AND m.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=m.node_id) "
+            + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
+            + "WHERE node_id=b.executor_node_id) "
+            + "AND NOT EXISTS (SELECT 1 FROM maintenance_task_dispatches WHERE task_id=m.task_id)";
+
+    private final ToolkitDatabase database;
+
+    public MaintenanceClaimStore(ToolkitDatabase database) {
+        this.database = Objects.requireNonNull(database, "database");
+    }
+
+    /**
+     * Claims at most one task, committing dispatch before the caller sends the response. A lost
+     * response leaves the dispatch and resource lock in place. The lease check must be local and
+     * safe to call while holding database locks.
+     */
+    public Optional<Claim> claim(String authenticatedExecutorNodeId, String centerEpoch, BooleanSupplier leaseCurrent)
+            throws SQLException {
+        MaintenanceTaskRequest.identifier(authenticatedExecutorNodeId);
+        MaintenanceTaskRequest.identifier(centerEpoch);
+        Objects.requireNonNull(leaseCurrent, "leaseCurrent");
+        try {
+            return database.transaction(c -> {
+                lockRegistry(c);
+                Candidate candidate = candidate(c, authenticatedExecutorNodeId, null);
+                if (candidate == null || !lockPaired(c, candidate.entryNodeId, authenticatedExecutorNodeId)) {
+                    return Optional.empty();
+                }
+                // Enrollment locks serialize with publication and revocation. Re-read after taking them.
+                Candidate current = candidate(c, authenticatedExecutorNodeId, candidate.taskId);
+                if (current == null || !candidate.entryNodeId.equals(current.entryNodeId)
+                        || !leaseCurrent.getAsBoolean()) {
+                    return Optional.empty();
+                }
+                Claim claim = new Claim(current, authenticatedExecutorNodeId, centerEpoch);
+                dispatch(c, current, claim);
+                if (!leaseCurrent.getAsBoolean()) throw new LeaseExpired();
+                return Optional.of(claim);
+            });
+        } catch (LeaseExpired expired) {
+            if (expired.getSuppressed().length > 0) throw expired;
+            return Optional.empty();
+        }
+    }
+
+    private static void lockRegistry(Connection c) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement("SELECT id FROM account_registry_lock WHERE id=1 FOR UPDATE");
+             ResultSet r = s.executeQuery()) {
+            if (!r.next()) throw new SQLException("Account registry lock missing");
+        }
+    }
+
+    private static boolean lockPaired(Connection c, String entry, String executor) throws SQLException {
+        String first = entry.compareTo(executor) <= 0 ? entry : executor;
+        String second = first.equals(entry) ? executor : entry;
+        try {
+            MaintenanceTargets.requirePaired(c, first);
+            if (!first.equals(second)) MaintenanceTargets.requirePaired(c, second);
+            return true;
+        } catch (IllegalStateException unavailable) {
+            return false;
+        }
+    }
+
+    private static Candidate candidate(Connection c, String executor, String taskId) throws SQLException {
+        String limit = taskId == null ? " ORDER BY o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY" : " AND m.task_id=?";
+        try (PreparedStatement s = c.prepareStatement(ELIGIBLE_TASKS + limit)) {
+            s.setString(1, executor);
+            s.setString(2, SUPPORTED_OPERATION.name());
+            s.setString(3, SUPPORTED_OPERATION.feature);
+            if (taskId != null) s.setString(4, taskId);
+            try (ResultSet r = s.executeQuery()) {
+                return r.next() ? new Candidate(r) : null;
+            }
+        }
+    }
+
+    private static void dispatch(Connection c, Candidate candidate, Claim claim) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_task_dispatches "
+                + "(task_id,dispatch_id,center_epoch) VALUES (?,?,?)")) {
+            s.setString(1, claim.taskId);
+            s.setString(2, claim.dispatchId);
+            s.setString(3, claim.centerEpoch);
+            s.executeUpdate();
+        }
+        try (PreparedStatement s = c.prepareStatement("UPDATE tasks SET task_state='DISPATCHED', "
+                + "updated_at=CURRENT_TIMESTAMP WHERE id=? AND task_state='QUEUED'")) {
+            s.setString(1, claim.taskId);
+            if (s.executeUpdate() != 1) throw new SQLException("Maintenance task state changed during dispatch");
+        }
+        try (PreparedStatement s = c.prepareStatement("DELETE FROM maintenance_task_outbox WHERE task_id=?")) {
+            s.setString(1, claim.taskId);
+            if (s.executeUpdate() != 1) throw new SQLException("Maintenance outbox changed during dispatch");
+        }
+
+        String details = JsonNodeFactory.instance.objectNode()
+                .put("taskId", claim.taskId)
+                .put("dispatchId", claim.dispatchId)
+                .put("executorNodeId", claim.executorNodeId)
+                .put("executorRevision", claim.executorRevision)
+                .put("executorTargetId", claim.executorTargetId)
+                .put("resourceId", claim.resourceId)
+                .put("operation", claim.getOperation().name())
+                .put("centerEpoch", claim.centerEpoch)
+                .toString();
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
+                + "(task_id,event_sequence,event_type,details_json) VALUES (?,"
+                + "(SELECT COALESCE(MAX(event_sequence),0)+1 FROM task_events WHERE task_id=?),'DISPATCHED',?)")) {
+            s.setString(1, claim.taskId);
+            s.setString(2, claim.taskId);
+            s.setString(3, details);
+            s.executeUpdate();
+        }
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO audit_events "
+                + "(account_id,node_id,event_type,details_json) VALUES (?,?,'MAINTENANCE_TASK_DISPATCHED',?)")) {
+            s.setString(1, candidate.accountId);
+            s.setString(2, candidate.entryNodeId);
+            s.setString(3, details);
+            s.executeUpdate();
+        }
+    }
+
+    private static final class LeaseExpired extends SQLException {
+        private static final long serialVersionUID = 1L;
+
+        private LeaseExpired() {
+            super("Node lease expired during dispatch");
+        }
+    }
+
+    private static final class Candidate {
+        private final String taskId;
+        private final String entryNodeId;
+        private final String accountId;
+        private final String resourceId;
+        private final long executorRevision;
+        private final String executorTargetId;
+
+        private Candidate(ResultSet row) throws SQLException {
+            taskId = row.getString(1);
+            entryNodeId = row.getString(2);
+            accountId = row.getString(3);
+            resourceId = row.getString(4);
+            executorRevision = row.getLong(5);
+            executorTargetId = row.getString(6);
+        }
+    }
+
+    public static final class Claim {
+        private final String taskId;
+        private final String dispatchId;
+        private final String executorNodeId;
+        private final long executorRevision;
+        private final String executorTargetId;
+        private final String resourceId;
+        private final String centerEpoch;
+
+        private Claim(Candidate task, String executorNodeId, String centerEpoch) {
+            taskId = task.taskId;
+            dispatchId = UUID.randomUUID().toString();
+            this.executorNodeId = executorNodeId;
+            executorRevision = task.executorRevision;
+            executorTargetId = task.executorTargetId;
+            resourceId = task.resourceId;
+            this.centerEpoch = centerEpoch;
+        }
+
+        public String getTaskId() { return taskId; }
+        public String getDispatchId() { return dispatchId; }
+        public String getExecutorNodeId() { return executorNodeId; }
+        public long getExecutorRevision() { return executorRevision; }
+        public String getExecutorTargetId() { return executorTargetId; }
+        public String getResourceId() { return resourceId; }
+        public Operation getOperation() { return SUPPORTED_OPERATION; }
+        public String getCenterEpoch() { return centerEpoch; }
+    }
+}

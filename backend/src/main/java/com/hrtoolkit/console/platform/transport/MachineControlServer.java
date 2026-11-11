@@ -21,20 +21,33 @@ import io.netty.util.concurrent.RejectedExecutionHandlers;
 import javax.net.ssl.SSLEngine;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.BiPredicate;
+import java.util.function.LongSupplier;
 
 /** Dedicated TLS machine listener. Browser cookies never authorize this channel. */
 public final class MachineControlServer implements AutoCloseable {
+    private static final long LEASE_SECONDS = 30;
+
+    /** Optional trusted machine operation, present only when supplied by a separate runtime. */
+    public interface LeasedEndpoint {
+        String path();
+        JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent) throws SQLException;
+    }
+
     private final TlsIdentity identity;
     private final BiPredicate<String, String> authenticate;
     private com.hrtoolkit.console.platform.registration.NodeRegistrationService registration;
     private NodeProbeBroker probes;
     private final String session = UUID.randomUUID().toString();
-    private final ConcurrentHashMap<String, AtomicLong> sequences = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Heartbeat> heartbeats = new ConcurrentHashMap<>();
+    private LongSupplier nanoTime = System::nanoTime;
+    private LeasedEndpoint leasedEndpoint;
     private final ObjectMapper json = new ObjectMapper()
             .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -67,6 +80,21 @@ public final class MachineControlServer implements AutoCloseable {
             com.hrtoolkit.console.platform.registration.NodeRegistrationService registration, NodeProbeBroker probes) {
         this(identity, registration);
         this.probes = java.util.Objects.requireNonNull(probes, "probes");
+    }
+
+    public MachineControlServer(TlsIdentity identity,
+            com.hrtoolkit.console.platform.registration.NodeRegistrationService registration,
+            NodeProbeBroker probes, LeasedEndpoint endpoint) {
+        this(identity, registration, endpoint, System::nanoTime);
+        this.probes = Objects.requireNonNull(probes, "probes");
+    }
+
+    MachineControlServer(TlsIdentity identity,
+            com.hrtoolkit.console.platform.registration.NodeRegistrationService registration,
+            LeasedEndpoint endpoint, LongSupplier nanoTime) {
+        this(identity, registration);
+        this.leasedEndpoint = Objects.requireNonNull(endpoint, "endpoint");
+        this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     }
 
     public synchronized void start(InetSocketAddress address) throws Exception {
@@ -105,6 +133,7 @@ public final class MachineControlServer implements AutoCloseable {
     private void respond(ChannelHandlerContext ctx, FullHttpRequest request) {
         int status = 200;
         ObjectNode result = json.createObjectNode();
+        boolean leasedPoll = leasedEndpoint != null && leasedEndpoint.path().equals(request.uri());
         try {
             if (!request.decoderResult().isSuccess() || request.method() != HttpMethod.POST) {
                 status = 400; result.put("message", "Invalid machine request");
@@ -119,7 +148,7 @@ public final class MachineControlServer implements AutoCloseable {
                     result.put("nodeId", credential.getNodeId());
                     result.put("credential", credential.getCredential());
                 }
-            } else if (!"/v1/heartbeat".equals(request.uri())
+            } else if (!leasedPoll && !"/v1/heartbeat".equals(request.uri())
                     && !(probes != null && ("/v1/probe/poll".equals(request.uri()) || "/v1/probe/result".equals(request.uri())))) {
                 status = 404; result.put("message", "Unknown machine operation");
             } else {
@@ -127,15 +156,19 @@ public final class MachineControlServer implements AutoCloseable {
                 JsonNode body = json.readTree(request.content().toString(StandardCharsets.UTF_8));
                 String node = body != null && body.path("nodeId").isTextual() ? body.path("nodeId").asText() : "";
                 if (node.isEmpty() || node.length() > 128 || !header.startsWith("Bearer ") || header.length() > 1024
+                        || (leasedPoll && request.headers().getAll(HttpHeaderNames.AUTHORIZATION).size() != 1)
                         || !authenticate.test(node, header.substring(7))) {
                     status = 401; result.put("message", "Node authentication required");
                 } else if ("/v1/heartbeat".equals(request.uri())) {
                     if (registration != null && !registration.recordHeartbeat(node))
                         throw new SecurityException("Node revoked before heartbeat renewal");
-                    AtomicLong sequence = sequences.computeIfAbsent(node, ignored -> new AtomicLong());
+                    Heartbeat heartbeat = heartbeats.compute(node, (ignored, previous) -> new Heartbeat(
+                            previous == null ? 1 : Math.addExact(previous.sequence, 1), nanoTime.getAsLong()));
                     result.put("centerSessionId", session);
-                    result.put("sequence", sequence.incrementAndGet());
-                    result.put("leaseTimeoutSeconds", 30);
+                    result.put("sequence", heartbeat.sequence);
+                    result.put("leaseTimeoutSeconds", LEASE_SECONDS);
+                } else if (leasedPoll) {
+                    status = pollLeased(node, body, result);
                 } else if (!session.equals(body.path("centerSessionId").asText())) {
                     status = 409; result.put("message", "Center epoch changed");
                 } else if ("/v1/probe/poll".equals(request.uri())) {
@@ -173,6 +206,46 @@ public final class MachineControlServer implements AutoCloseable {
         response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
         response.headers().set(HttpHeaderNames.CONNECTION, "close");
         ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private int pollLeased(String node, JsonNode body, ObjectNode result) throws SQLException {
+        JsonNode sequence = body.path("sequence");
+        if (body.size() != 3 || !body.path("centerSessionId").isTextual()
+                || !sequence.isIntegralNumber() || !sequence.canConvertToLong() || sequence.asLong() < 1) {
+            result.put("message", "Invalid lease request");
+            return 400;
+        }
+        Heartbeat issued = heartbeats.get(node);
+        if (!session.equals(body.path("centerSessionId").asText()) || issued == null
+                || issued.sequence != sequence.asLong() || !leaseCurrent(node, issued)) {
+            result.put("message", "Node lease is no longer current");
+            return 409;
+        }
+        JsonNode claim = leasedEndpoint.poll(node, session, () -> leaseCurrent(node, issued));
+        if (!leaseCurrent(node, issued)) {
+            // The endpoint may have committed a dispatch. Do not expose it on an expired
+            // lease or compensate by putting it back in the queue.
+            result.put("message", "Node lease is no longer current");
+            return 409;
+        }
+        result.put("leaseSequence", issued.sequence);
+        result.set("claim", claim);
+        return 200;
+    }
+
+    private boolean leaseCurrent(String node, Heartbeat issued) {
+        long elapsed = nanoTime.getAsLong() - issued.issuedAt;
+        return heartbeats.get(node) == issued && elapsed >= 0 && elapsed < TimeUnit.SECONDS.toNanos(LEASE_SECONDS);
+    }
+
+    private static final class Heartbeat {
+        private final long sequence;
+        private final long issuedAt;
+
+        private Heartbeat(long sequence, long issuedAt) {
+            this.sequence = sequence;
+            this.issuedAt = issuedAt;
+        }
     }
 
     public synchronized int port() {

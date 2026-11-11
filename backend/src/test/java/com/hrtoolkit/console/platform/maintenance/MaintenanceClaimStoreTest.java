@@ -1,0 +1,230 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import com.hrtoolkit.console.features.initialization.SecretHasher;
+import com.hrtoolkit.console.platform.accounts.AccountService;
+import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.EntryTarget;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
+import com.hrtoolkit.console.platform.registration.Invitation;
+import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
+import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
+import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class MaintenanceClaimStoreTest {
+    @TempDir Path directory;
+
+    @Test void skipsStaleAndSnapshotlessRowsAndPersistsTheOnlyDispatchAcrossReopen() throws Exception {
+        String executor;
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            executor = f.executor;
+            f.admit("legacy", 1);
+            sql(db, "DELETE FROM maintenance_task_bindings");
+            f.admit("stale", 1);
+            sql(db, "UPDATE maintenance_task_outbox SET queued_at = "
+                    + "TIMESTAMP WITH TIME ZONE '2000-01-01 00:00:00+00:00'");
+            f.publishEntry(1);
+            String current = f.admit("current", 2);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db);
+
+            assertThat(store.claim(f.entry, "epoch-one", () -> true)).isEmpty();
+            assertThat(store.claim(executor, "epoch-one", () -> false)).isEmpty();
+            assertCount(db, "maintenance_task_outbox", 3);
+
+            MaintenanceClaimStore.Claim claim = store.claim(executor, "epoch-one", () -> true).get();
+            assertThat(claim.getTaskId()).isEqualTo(current);
+            assertThat(claim.getExecutorNodeId()).isEqualTo(executor);
+            assertThat(claim.getExecutorRevision()).isEqualTo(1);
+            assertThat(claim.getExecutorTargetId()).isEqualTo("current");
+            assertThat(claim.getResourceId()).isEqualTo("resource-current");
+            assertThat(claim.getOperation()).isEqualTo(Operation.RELATIONS_OVERVIEW);
+            assertThat(claim.getCenterEpoch()).isEqualTo("epoch-one");
+            assertThat(claim.getDispatchId()).matches("[0-9a-f-]{36}");
+            assertCount(db, "maintenance_task_dispatches", 1);
+            assertCount(db, "maintenance_task_outbox", 2);
+            assertCount(db, "maintenance_resource_locks", 3);
+            assertCount(db, "account_active_tasks", 3);
+        }
+
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            assertThat(new MaintenanceClaimStore(db).claim(executor, "epoch-two", () -> true)).isEmpty();
+            assertCount(db, "maintenance_task_dispatches", 1);
+            assertCount(db, "tasks WHERE task_state='DISPATCHED'", 1);
+            assertCount(db, "task_events WHERE event_type='DISPATCHED'", 1);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_TASK_DISPATCHED'", 1);
+        }
+    }
+
+    @Test void simultaneousClaimsCreateOnlyOneDispatch() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String taskId = f.admit("current", 1);
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch start = new CountDownLatch(1);
+            Callable<Optional<MaintenanceClaimStore.Claim>> claim = () -> {
+                MaintenanceClaimStore store = new MaintenanceClaimStore(db);
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Claims did not start");
+                return store.claim(f.executor, "epoch", () -> true);
+            };
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                Future<Optional<MaintenanceClaimStore.Claim>> first = pool.submit(claim);
+                Future<Optional<MaintenanceClaimStore.Claim>> second = pool.submit(claim);
+                assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+                start.countDown();
+                Optional<MaintenanceClaimStore.Claim> a = first.get(15, TimeUnit.SECONDS);
+                Optional<MaintenanceClaimStore.Claim> b = second.get(15, TimeUnit.SECONDS);
+                assertThat(a.isPresent() ^ b.isPresent()).isTrue();
+                assertThat(a.orElseGet(b::get).getTaskId()).isEqualTo(taskId);
+                assertCount(db, "maintenance_task_dispatches", 1);
+                assertCount(db, "task_events WHERE event_type='DISPATCHED'", 1);
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    @Test void leaseExpiryAfterDispatchWritesRollsBackTheTransaction() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String taskId = f.admit("current", 1);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db);
+            AtomicInteger checks = new AtomicInteger();
+
+            assertThat(store.claim(f.executor, "epoch", () -> checks.incrementAndGet() == 1)).isEmpty();
+            assertThat(checks).hasValue(2);
+            assertCount(db, "maintenance_task_dispatches", 0);
+            assertCount(db, "maintenance_task_outbox", 1);
+            assertCount(db, "tasks WHERE task_state='QUEUED'", 1);
+            assertCount(db, "task_events WHERE event_type='DISPATCHED'", 0);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_TASK_DISPATCHED'", 0);
+            assertThat(store.claim(f.executor, "epoch", () -> true).get().getTaskId()).isEqualTo(taskId);
+        }
+    }
+
+    @Test void queuedTasksWithoutTheirResourceOrAccountHoldAreIneligible() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            f.admit("legacy", 1);
+            f.admit("stale", 1);
+            sql(db, "DELETE FROM maintenance_resource_locks WHERE resource_id='resource-legacy'");
+            sql(db, "DELETE FROM account_active_tasks WHERE task_id IN "
+                    + "(SELECT task_id FROM maintenance_tasks WHERE resource_id='resource-stale')");
+
+            assertThat(new MaintenanceClaimStore(db).claim(f.executor, "epoch", () -> true)).isEmpty();
+            assertCount(db, "maintenance_task_outbox", 2);
+            assertCount(db, "maintenance_task_dispatches", 0);
+        }
+    }
+
+    @Test void auditFailureRollsBackDispatchAndLeavesTheTaskClaimable() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String taskId = f.admit("current", 1);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db);
+            sql(db, "ALTER TABLE audit_events ADD CONSTRAINT reject_dispatch "
+                    + "CHECK (event_type <> 'MAINTENANCE_TASK_DISPATCHED')");
+
+            assertThatThrownBy(() -> store.claim(f.executor, "epoch", () -> true)).isInstanceOf(SQLException.class);
+            assertCount(db, "maintenance_task_dispatches", 0);
+            assertCount(db, "maintenance_task_outbox", 1);
+            assertCount(db, "tasks WHERE task_state='QUEUED'", 1);
+            assertCount(db, "task_events WHERE event_type='DISPATCHED'", 0);
+
+            sql(db, "ALTER TABLE audit_events DROP CONSTRAINT reject_dispatch");
+            assertThat(store.claim(f.executor, "epoch", () -> true).get().getTaskId()).isEqualTo(taskId);
+        }
+    }
+
+    private static void sql(ToolkitDatabase db, String sql) throws SQLException {
+        try (Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            s.execute(sql);
+        }
+    }
+
+    private static void assertCount(ToolkitDatabase db, String tableAndCondition, int count) throws SQLException {
+        try (Connection c = db.openConnection(); Statement s = c.createStatement();
+             ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + tableAndCondition)) {
+            assertThat(r.next()).isTrue();
+            assertThat(r.getInt(1)).as(tableAndCondition).isEqualTo(count);
+        }
+    }
+
+    private static final class Fixture {
+        private final String entry;
+        private final String executor;
+        private final MaintenanceTargets targets;
+        private final MaintenanceTaskStore tasks;
+        private final AccountService.SessionAuthorization login;
+
+        private Fixture(ToolkitDatabase db) throws Exception {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            entry = pair(registration, "entry");
+            executor = pair(registration, "executor");
+            targets = new MaintenanceTargets(db);
+            targets.publishExecution(executor, 0, Arrays.asList(
+                    target("legacy"), target("stale"), target("current")));
+            publishEntry(0);
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
+            String initial = "fixture-initial-password";
+            String password = "fixture-login-password";
+            String secondary = "fixture-secondary-password";
+            String admin = accounts.initializeAdministrator("administrator", initial).getId();
+            accounts.changeLoginPassword(admin, initial, password);
+            accounts.setSecondaryPassword(admin, password, secondary);
+            String operator = accounts.createOperator(admin, "operator", initial, Collections.singleton(entry),
+                    Collections.singleton("db.relations")).getId();
+            accounts.changeLoginPassword(operator, initial, password);
+            accounts.setSecondaryPassword(operator, password, secondary);
+            login = accounts.authenticateForSession("operator", password);
+            tasks = new MaintenanceTaskStore(accounts, repository);
+        }
+
+        private void publishEntry(long expectedRevision) throws SQLException {
+            targets.publishEntry(entry, expectedRevision, Arrays.asList(
+                    binding("legacy"), binding("stale"), binding("current")));
+        }
+
+        private String admit(String target, long revision) {
+            return tasks.admit(login, new MaintenanceTaskRequest(entry, target, revision,
+                    "request-" + target, Operation.RELATIONS_OVERVIEW)).getTaskId();
+        }
+
+        private EntryTarget binding(String target) {
+            return new EntryTarget(target, Operation.RELATIONS_OVERVIEW, executor, 1, target);
+        }
+
+        private static ExecutionTarget target(String target) {
+            return new ExecutionTarget(target, Operation.RELATIONS_OVERVIEW, "resource-" + target);
+        }
+
+        private static String pair(NodeRegistrationService registration, String name) throws SQLException {
+            Invitation invitation = registration.createInvitation(name, Duration.ofMinutes(5));
+            registration.pair(invitation.getNodeId(), invitation.getCode());
+            return invitation.getNodeId();
+        }
+    }
+}
