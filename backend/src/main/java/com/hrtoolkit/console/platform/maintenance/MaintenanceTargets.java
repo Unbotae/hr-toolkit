@@ -187,9 +187,9 @@ public final class MaintenanceTargets {
     }
 
     public static final class ExecutionTarget {
-        private final String targetId;
-        private final Operation operation;
-        private final String resourceId;
+        final String targetId;
+        final Operation operation;
+        final String resourceId;
 
         public ExecutionTarget(String targetId, Operation operation, String resourceId) {
             this.targetId = identifier(targetId);

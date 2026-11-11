@@ -9,6 +9,8 @@ import java.util.function.BooleanSupplier;
 
 /** Serializes only the fixed task dispatch envelope on the authenticated machine listener. */
 public final class MaintenanceClaimEndpoint implements MachineControlServer.LeasedEndpoint {
+    public static final String PATH = "/v1/maintenance/claim";
+
     private final MaintenanceClaimStore store;
 
     public MaintenanceClaimEndpoint(MaintenanceClaimStore store) {
@@ -16,7 +18,7 @@ public final class MaintenanceClaimEndpoint implements MachineControlServer.Leas
     }
 
     @Override public String path() {
-        return "/v1/maintenance/claim";
+        return PATH;
     }
 
     @Override public JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent) throws SQLException {

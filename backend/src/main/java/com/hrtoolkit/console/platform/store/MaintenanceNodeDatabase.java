@@ -1,0 +1,60 @@
+package com.hrtoolkit.console.platform.store;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+
+/** Dedicated maintenance node schema. Its migration history begins independently of center stores. */
+public final class MaintenanceNodeDatabase {
+    private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rwx------");
+
+    private MaintenanceNodeDatabase() { }
+
+    /** The caller supplies a journal directory inside a trusted private work directory. */
+    public static ToolkitDatabase open(Path directory) throws IOException, SQLException {
+        Path absolute = directory.toAbsolutePath().normalize();
+        boolean posix = Files.getFileAttributeView(absolute, PosixFileAttributeView.class,
+                LinkOption.NOFOLLOW_LINKS) != null;
+        if (posix) {
+            Files.createDirectories(absolute, PosixFilePermissions.asFileAttribute(OWNER_ONLY));
+        } else {
+            Files.createDirectories(absolute);
+        }
+        if (!Files.isDirectory(absolute, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Maintenance journal path must be a real directory");
+        }
+        if (posix && !OWNER_ONLY.containsAll(Files.getPosixFilePermissions(absolute, LinkOption.NOFOLLOW_LINKS))) {
+            throw new IOException("Maintenance journal directory must be accessible only to its owner");
+        }
+        return new ToolkitDatabase(absolute, migrations());
+    }
+
+    static List<SchemaMigration> migrations() {
+        return Collections.singletonList(new SchemaMigration(1, "maintenance node acceptance journal", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_node_identity ("
+                        + "lock_id INT PRIMARY KEY CHECK(lock_id = 1), node_id VARCHAR(128) UNIQUE)",
+                "CREATE TABLE IF NOT EXISTS maintenance_node_acceptance ("
+                        + "task_id VARCHAR(36) PRIMARY KEY, dispatch_id VARCHAR(36) NOT NULL UNIQUE, "
+                        + "executor_node_id VARCHAR(128) NOT NULL REFERENCES maintenance_node_identity(node_id), "
+                        + "executor_revision BIGINT NOT NULL CHECK(executor_revision > 0), "
+                        + "executor_target_id VARCHAR(128) NOT NULL, resource_id VARCHAR(128) NOT NULL, "
+                        + "operation_id VARCHAR(64) NOT NULL, center_epoch VARCHAR(36) NOT NULL, "
+                        + "lease_sequence BIGINT NOT NULL CHECK(lease_sequence > 0), "
+                        + "accepted_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
+        ), c -> {
+            try (Statement s = c.createStatement()) {
+                s.executeUpdate("INSERT INTO maintenance_node_identity (lock_id) VALUES (1)");
+            }
+        }));
+    }
+}

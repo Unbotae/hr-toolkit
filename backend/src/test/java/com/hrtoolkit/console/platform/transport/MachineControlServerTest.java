@@ -8,6 +8,10 @@ import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimEndpoint;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
+import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
+import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskStore;
@@ -18,7 +22,14 @@ import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.net.URI;
 import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
@@ -210,6 +221,178 @@ class MachineControlServerTest {
                 assertThat(replay.path("status").asInt()).isEqualTo(200);
                 assertThat(replay.path("claim").isNull()).isTrue();
             }
+        }
+    }
+
+    @Test void maintenanceNodeAcceptsOnlyAnOpenWindowAndDurablyRecordsTheScopedClaim() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        Path state = directory.resolve("node-state");
+        AtomicLong clock = new AtomicLong();
+        AtomicBoolean window = new AtomicBoolean();
+        MaintenanceDispatch accepted;
+        String executorId;
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential app = enroll(registration, "app");
+            NodeCredential executor = enroll(registration, "executor");
+            executorId = executor.getNodeId();
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, app, executor, operation);
+            String taskId = queueTask(db, app.getNodeId(), operation);
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(executorId, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a")));
+            try (MachineControlServer server = claimServer(identity, registration, db, clock);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, executorId)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        executorId, executor.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThatThrownBy(() -> new NodeMaintenancePoller(connector, RuntimeEdition.REGULAR,
+                            journal, scope, window::get)).isInstanceOf(IllegalArgumentException.class);
+                    NodeMaintenancePoller node = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, window::get);
+                    assertThat(node.pollOnce()).isEmpty();
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    assertThat(node.pollOnce()).isEmpty();
+                    window.set(true);
+                    accepted = node.pollOnce().get();
+                    assertThat(accepted.getTaskId()).isEqualTo(taskId);
+                    assertThat(accepted.getExecutorNodeId()).isEqualTo(executorId);
+                    assertThat(accepted.getLeaseSequence()).isEqualTo(1);
+                    assertThat(journal.record(accepted)).isEqualTo(NodeMaintenanceJournal.Acceptance.DUPLICATE);
+                    assertThat(node.pollOnce()).isEmpty();
+                }
+            }
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(state, executorId)) {
+            assertThat(reopened.record(accepted)).isEqualTo(NodeMaintenanceJournal.Acceptance.DUPLICATE);
+        }
+    }
+
+    @Test void maintenanceNodeRejectsACenterResourceOutsideItsLocalScope() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        AtomicLong clock = new AtomicLong();
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential app = enroll(registration, "app");
+            NodeCredential executor = enroll(registration, "executor");
+            String executorId = executor.getNodeId();
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, app, executor, operation);
+            queueTask(db, app.getNodeId(), operation);
+            MaintenanceNodeScope local = new MaintenanceNodeScope(executorId, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "different-resource")));
+            Path state = directory.resolve("node-state");
+            try (MachineControlServer server = claimServer(identity, registration, db, clock);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, executorId)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        executorId, executor.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenancePoller node = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, local, () -> true);
+                    assertThat(node.pollOnce()).isEmpty();
+                    assertThat(connector.isCurrent(connector.currentLeaseReceipt().get())).isTrue();
+                }
+            }
+            try (ToolkitDatabase nodeDb = com.hrtoolkit.console.platform.store.MaintenanceNodeDatabase.open(state);
+                 java.sql.Connection c = nodeDb.openConnection(); java.sql.Statement s = c.createStatement();
+                 java.sql.ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_node_acceptance")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isZero();
+            }
+        }
+    }
+
+    @Test void maintenanceNodeDropsAReplyThatCrossedItsLocalLeaseDeadline() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        AtomicLong nodeClock = new AtomicLong();
+        AtomicLong centerClock = new AtomicLong();
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential app = enroll(registration, "app");
+            NodeCredential executor = enroll(registration, "executor");
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, app, executor, operation);
+            String taskId = queueTask(db, app.getNodeId(), operation);
+            MaintenanceClaimEndpoint actual = new MaintenanceClaimEndpoint(new MaintenanceClaimStore(db));
+            AtomicBoolean claimSent = new AtomicBoolean();
+            MachineControlServer.LeasedEndpoint endpoint = new MachineControlServer.LeasedEndpoint() {
+                @Override public String path() { return actual.path(); }
+
+                @Override public JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent)
+                        throws SQLException {
+                    JsonNode claim = actual.poll(nodeId, centerEpoch, leaseCurrent);
+                    if (!claim.isNull()) {
+                        assertThat(claim.path("taskId").asText()).isEqualTo(taskId);
+                        claimSent.set(true);
+                        nodeClock.set(Duration.ofSeconds(30).toNanos());
+                    }
+                    return claim;
+                }
+            };
+            String executorId = executor.getNodeId();
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(executorId, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a")));
+            try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, centerClock::get);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("node-state"), executorId)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        executorId, executor.getCredential(), identity.fingerprint(), nodeClock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenancePoller node = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, () -> true);
+                    assertThat(node.pollOnce()).isEmpty();
+                    assertThat(claimSent).isTrue();
+                    assertThat(connector.currentLease()).isEmpty();
+                }
+            }
+        }
+    }
+
+    @Test void delayedCredentialRejectionRevokesTheSameLeaseGenerationAfterRenewal() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        AtomicLong clock = new AtomicLong();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch reject = new CountDownLatch(1);
+        MachineControlServer.LeasedEndpoint endpoint = new MachineControlServer.LeasedEndpoint() {
+            @Override public String path() { return MaintenanceClaimEndpoint.PATH; }
+
+            @Override public JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent)
+                    throws SQLException {
+                entered.countDown();
+                try {
+                    if (!reject.await(5, TimeUnit.SECONDS)) throw new SQLException("Missing test release");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new SQLException("Interrupted test release", interrupted);
+                }
+                throw new SecurityException("Fixture credential denied");
+            }
+        };
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential executor = enroll(registration, "executor");
+            try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, clock::get)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        executor.getNodeId(), executor.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeConnector.LeaseReceipt first = connector.currentLeaseReceipt().get();
+                    Future<Boolean> claimed = worker.submit(() -> connector.postLeased(first, endpoint.path()).isPresent());
+                    try {
+                        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                        assertThat(connector.heartbeatOnce()).isTrue();
+                        assertThat(connector.currentLeaseReceipt().get().sequence).isGreaterThan(first.sequence);
+                    } finally {
+                        reject.countDown();
+                    }
+                    assertThat(claimed.get(5, TimeUnit.SECONDS)).isFalse();
+                    assertThat(connector.currentLease()).isEmpty();
+                }
+            }
+        } finally {
+            worker.shutdownNow();
         }
     }
 

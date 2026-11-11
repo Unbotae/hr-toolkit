@@ -39,6 +39,7 @@ public final class NodeConnector implements AutoCloseable {
 
     private final Object lifecycle = new Object();
     private final URL heartbeatUrl;
+    private final String nodeId;
     private final String bearerToken;
     private final byte[] requestBody;
     private final SSLSocketFactory pinnedSockets;
@@ -54,6 +55,7 @@ public final class NodeConnector implements AutoCloseable {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private NodeLeaseCoordinator.Lease lease;
+    private LeaseReceipt receipt;
     private String lastCenterSession;
     private long lastSequence;
     private long lifecycleVersion;
@@ -94,6 +96,7 @@ public final class NodeConnector implements AutoCloseable {
             throw new IllegalArgumentException("Machine channel timing exceeds safe bounds");
         }
         pinnedSockets = TlsIdentity.pinnedClient(fingerprint).getSocketFactory();
+        this.nodeId = nodeId;
         this.bearerToken = bearerToken;
         this.ioTimeoutMillis = ioTimeoutMillis;
         heartbeatIntervalNanos = heartbeatInterval.toNanos();
@@ -126,6 +129,51 @@ public final class NodeConnector implements AutoCloseable {
         }
     }
 
+    String nodeId() { return nodeId; }
+
+    /** The last successfully installed heartbeat. Superseded receipts cannot authorize polling. */
+    Optional<LeaseReceipt> currentLeaseReceipt() {
+        synchronized (lifecycle) {
+            pollLeaseLocked();
+            return Optional.ofNullable(receipt);
+        }
+    }
+
+    boolean isCurrent(LeaseReceipt expected) {
+        synchronized (lifecycle) {
+            pollLeaseLocked();
+            return expected != null && receipt == expected;
+        }
+    }
+
+    Optional<JsonNode> postLeased(LeaseReceipt expected, String path) throws IOException {
+        if (path == null || !path.matches("/v1/[a-z]+(?:/[a-z]+)*")) {
+            throw new IllegalArgumentException("Invalid machine path");
+        }
+        if (!isCurrent(expected)) return Optional.empty();
+        byte[] body = json.createObjectNode().put("nodeId", nodeId)
+                .put("centerSessionId", expected.centerEpoch).put("sequence", expected.sequence)
+                .toString().getBytes(StandardCharsets.UTF_8);
+        HttpsURLConnection connection = openPost(new URL(heartbeatUrl, path), body.length);
+        try {
+            try (OutputStream output = connection.getOutputStream()) { output.write(body); }
+            int status = connection.getResponseCode();
+            if (status == 401) {
+                synchronized (lifecycle) {
+                    if (lease == expected.lease) revokeLocked();
+                }
+                return Optional.empty();
+            }
+            if (status == 409 || !isCurrent(expected)) return Optional.empty();
+            if (status != 200) throw new IOException("Machine operation unavailable");
+            JsonNode result = json.readTree(readResponse(connection));
+            if (result == null) throw new IOException("Missing machine response");
+            return isCurrent(expected) ? Optional.of(result) : Optional.empty();
+        } finally {
+            connection.disconnect();
+        }
+    }
+
     void pollLease() {
         synchronized (lifecycle) { pollLeaseLocked(); }
     }
@@ -135,6 +183,7 @@ public final class NodeConnector implements AutoCloseable {
         if (lease != null && !gate.isActive(lease)) {
             authenticatedSession.set(null);
             lease = null;
+            receipt = null;
             lifecycleVersion++;
         }
     }
@@ -149,21 +198,7 @@ public final class NodeConnector implements AutoCloseable {
                 pollLeaseLocked();
                 attemptVersion = lifecycleVersion;
             }
-            connection = (HttpsURLConnection) heartbeatUrl.openConnection();
-            connection.setSSLSocketFactory(pinnedSockets);
-            // The strict certificate fingerprint, not public DNS, is the machine identity.
-            connection.setHostnameVerifier((host, session) -> true);
-            connection.setInstanceFollowRedirects(false);
-            connection.setUseCaches(false);
-            connection.setConnectTimeout(ioTimeoutMillis);
-            connection.setReadTimeout(ioTimeoutMillis);
-            connection.setRequestMethod("POST");
-            connection.setDoOutput(true);
-            connection.setFixedLengthStreamingMode(requestBody.length);
-            connection.setRequestProperty("Authorization", "Bearer " + bearerToken);
-            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("Connection", "close");
+            connection = openPost(heartbeatUrl, requestBody.length);
             try (OutputStream output = connection.getOutputStream()) { output.write(requestBody); }
             int status = connection.getResponseCode();
             if (status == 401) {
@@ -173,11 +208,7 @@ public final class NodeConnector implements AutoCloseable {
                 return false;
             }
             if (status != 200) { return false; }
-            String encoding = connection.getContentEncoding();
-            if (encoding != null && !"identity".equalsIgnoreCase(encoding)) { return false; }
-            if (connection.getContentLengthLong() > MAX_RESPONSE_BYTES) { return false; }
-            Reply reply;
-            try (InputStream input = connection.getInputStream()) { reply = parse(readBounded(input)); }
+            Reply reply = parse(readResponse(connection));
             return accept(reply, attemptVersion);
         } catch (IOException | RuntimeException unavailableOrInvalid) {
             // Do not log credential-bearing transport exceptions. Failure never renews a lease.
@@ -212,6 +243,7 @@ public final class NodeConnector implements AutoCloseable {
                 pollLeaseLocked();
                 return false;
             }
+            receipt = new LeaseReceipt(lease, reply.sequence);
             lastCenterSession = reply.session;
             lastSequence = reply.sequence;
             if (newEpoch) { lifecycleVersion++; }
@@ -223,7 +255,38 @@ public final class NodeConnector implements AutoCloseable {
         authenticatedSession.set(null);
         gate.poll();
         lease = null;
+        receipt = null;
         lifecycleVersion++;
+    }
+
+    private HttpsURLConnection openPost(URL url, int length) throws IOException {
+        HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
+        connection.setSSLSocketFactory(pinnedSockets);
+        // The strict certificate fingerprint, not public DNS, is the machine identity.
+        connection.setHostnameVerifier((host, session) -> true);
+        connection.setInstanceFollowRedirects(false);
+        connection.setUseCaches(false);
+        connection.setConnectTimeout(ioTimeoutMillis);
+        connection.setReadTimeout(ioTimeoutMillis);
+        connection.setRequestMethod("POST");
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(length);
+        connection.setRequestProperty("Authorization", "Bearer " + bearerToken);
+        connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        connection.setRequestProperty("Accept", "application/json");
+        connection.setRequestProperty("Connection", "close");
+        return connection;
+    }
+
+    private byte[] readResponse(HttpsURLConnection connection) throws IOException {
+        String encoding = connection.getContentEncoding();
+        if (encoding != null && !"identity".equalsIgnoreCase(encoding)) {
+            throw new IOException("Invalid machine response encoding");
+        }
+        if (connection.getContentLengthLong() > MAX_RESPONSE_BYTES) {
+            throw new IOException("Machine response exceeds size limit");
+        }
+        try (InputStream input = connection.getInputStream()) { return readBounded(input); }
     }
 
     private Reply parse(byte[] body) throws IOException {
@@ -287,6 +350,18 @@ public final class NodeConnector implements AutoCloseable {
         executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         executor.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
         return executor;
+    }
+
+    static final class LeaseReceipt {
+        private final NodeLeaseCoordinator.Lease lease;
+        final String centerEpoch;
+        final long sequence;
+
+        private LeaseReceipt(NodeLeaseCoordinator.Lease lease, long sequence) {
+            this.lease = lease;
+            this.centerEpoch = lease.getCenterSessionId();
+            this.sequence = sequence;
+        }
     }
 
     private static final class Reply {
