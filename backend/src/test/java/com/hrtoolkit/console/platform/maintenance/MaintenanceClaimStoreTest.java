@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -33,6 +34,82 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MaintenanceClaimStoreTest {
     @TempDir Path directory;
+
+    @Test void scopedClaimOnlyDispatchesTasksAdmittedInItsWindow() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            f.admit("legacy", 1);
+            registerWindow(db, f.admit("stale", 1), UUID.randomUUID().toString());
+            String current = f.admit("current", 1);
+            registerWindow(db, current, window);
+            MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
+
+            assertThat(store.claim(f.executor, "epoch", () -> true).get().getTaskId()).isEqualTo(current);
+            assertThat(store.claim(f.executor, "epoch", () -> true)).isEmpty();
+            assertThatThrownBy(() -> new MaintenanceClaimStore(db, "1-1-1-1-1"))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertCount(db, "maintenance_task_outbox", 2);
+        }
+    }
+
+    @Test void retiresPriorAndCurrentQueuesWhileKeepingDispatchedHolds() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            String oldWindow = UUID.randomUUID().toString();
+            String dispatched = f.admit("legacy", 1);
+            registerWindow(db, dispatched, oldWindow);
+            assertThat(new MaintenanceClaimStore(db, oldWindow).claim(f.executor, "old-epoch", () -> true))
+                    .isPresent();
+            String prior = f.admit("stale", 1);
+            String current = f.admit("current", 1);
+            registerWindow(db, current, window);
+
+            assertThat(f.retirement.retirePrior(window)).isEqualTo(1);
+            assertCount(db, "tasks WHERE task_state='EXPIRED_BEFORE_DISPATCH' AND id='" + prior + "'", 1);
+            assertCount(db, "maintenance_task_outbox WHERE task_id='" + current + "'", 1);
+            assertThat(f.retirement.retirePrior(window)).isZero();
+            assertThat(f.retirement.retireCurrent(window)).isEqualTo(1);
+            assertThat(f.retirement.retireCurrent(window)).isZero();
+
+            assertCount(db, "tasks WHERE task_state='EXPIRED_BEFORE_DISPATCH'", 2);
+            assertCount(db, "task_events WHERE event_type='EXPIRED_BEFORE_DISPATCH'", 2);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_TASK_EXPIRED_BEFORE_DISPATCH'", 2);
+            assertCount(db, "maintenance_task_outbox", 0);
+            assertCount(db, "maintenance_task_dispatches WHERE task_id='" + dispatched + "'", 1);
+            assertCount(db, "account_active_tasks WHERE task_id='" + dispatched + "'", 1);
+            assertCount(db, "maintenance_resource_locks WHERE task_id='" + dispatched + "'", 1);
+            assertCount(db, "account_active_tasks", 1);
+            assertCount(db, "maintenance_resource_locks", 1);
+        }
+    }
+
+    @Test void retirementRollsBackTheWholeBatchWhenAuditFails() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String window = UUID.randomUUID().toString();
+            f.admit("legacy", 1);
+            registerWindow(db, f.admit("stale", 1), UUID.randomUUID().toString());
+            registerWindow(db, f.admit("current", 1), window);
+            sql(db, "ALTER TABLE audit_events ADD CONSTRAINT reject_retirement "
+                    + "CHECK (event_type <> 'MAINTENANCE_TASK_EXPIRED_BEFORE_DISPATCH')");
+
+            assertThatThrownBy(() -> f.retirement.retirePrior(window)).isInstanceOf(IllegalStateException.class);
+            assertCount(db, "tasks WHERE task_state='QUEUED'", 3);
+            assertCount(db, "task_events WHERE event_type='EXPIRED_BEFORE_DISPATCH'", 0);
+            assertCount(db, "maintenance_task_outbox", 3);
+            assertCount(db, "account_active_tasks", 3);
+            assertCount(db, "maintenance_resource_locks", 3);
+
+            sql(db, "ALTER TABLE audit_events DROP CONSTRAINT reject_retirement");
+            assertThat(f.retirement.retirePrior(window)).isEqualTo(2);
+            assertCount(db, "tasks WHERE task_state='QUEUED'", 1);
+            assertCount(db, "maintenance_task_outbox", 1);
+            assertCount(db, "account_active_tasks", 1);
+            assertCount(db, "maintenance_resource_locks", 1);
+        }
+    }
 
     @Test void skipsStaleAndSnapshotlessRowsAndPersistsTheOnlyDispatchAcrossReopen() throws Exception {
         String executor;
@@ -164,6 +241,11 @@ class MaintenanceClaimStoreTest {
         }
     }
 
+    private static void registerWindow(ToolkitDatabase db, String taskId, String windowId) throws SQLException {
+        sql(db, "INSERT INTO maintenance_browser_admissions(task_id,window_id) VALUES ('"
+                + taskId + "','" + windowId + "')");
+    }
+
     private static void assertCount(ToolkitDatabase db, String tableAndCondition, int count) throws SQLException {
         try (Connection c = db.openConnection(); Statement s = c.createStatement();
              ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + tableAndCondition)) {
@@ -177,6 +259,7 @@ class MaintenanceClaimStoreTest {
         private final String executor;
         private final MaintenanceTargets targets;
         private final MaintenanceTaskStore tasks;
+        private final MaintenanceQueueRetirement retirement;
         private final AccountService.SessionAuthorization login;
 
         private Fixture(ToolkitDatabase db) throws Exception {
@@ -201,6 +284,7 @@ class MaintenanceClaimStoreTest {
             accounts.setSecondaryPassword(operator, password, secondary);
             login = accounts.authenticateForSession("operator", password);
             tasks = new MaintenanceTaskStore(accounts, repository);
+            retirement = new MaintenanceQueueRetirement(accounts, repository);
         }
 
         private void publishEntry(long expectedRevision) throws SQLException {

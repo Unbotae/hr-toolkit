@@ -39,7 +39,7 @@ class MaintenanceDatabaseTest {
 
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(6);
+            assertThat(db.schemaVersion()).isEqualTo(7);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state FROM tasks t "
                     + "JOIN maintenance_task_outbox o ON o.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -48,6 +48,10 @@ class MaintenanceDatabaseTest {
                 assertThat(rows.getString(1)).isEqualTo("QUEUED");
             }
             try (ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_task_bindings")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isZero();
+            }
+            try (ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_browser_admissions")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getInt(1)).isZero();
             }

@@ -279,11 +279,21 @@ public final class AccountService {
      */
     public <T> T withTaskAdmission(SessionAuthorization authorization, String nodeId, String feature,
                                    BiFunction<AccountRepository.Session, Consumer<String>, T> work) {
+        return withTaskAdmission(authorization, nodeId, feature, null, work);
+    }
+
+    /** For proof-gated admission, verifies the proof's account security revision under the account lock. */
+    public <T> T withTaskAdmission(SessionAuthorization authorization, String nodeId, String feature,
+                                   Long expectedSecurityRevision,
+                                   BiFunction<AccountRepository.Session, Consumer<String>, T> work) {
         Objects.requireNonNull(work, "work");
         return repository.transact(tx -> {
             if (!issuedHere(authorization)) throw new SecurityException("Business action denied");
             Account account = tx.findById(authorization.accountId);
-            if (!permitted(account, authorization, nodeId, feature)) throw new SecurityException("Business action denied");
+            if (!permitted(account, authorization, nodeId, feature)
+                    || (expectedSecurityRevision != null && account.securityRevision != expectedSecurityRevision)) {
+                throw new SecurityException("Business action denied");
+            }
 
             Thread owner = Thread.currentThread();
             class Registration implements Consumer<String> {

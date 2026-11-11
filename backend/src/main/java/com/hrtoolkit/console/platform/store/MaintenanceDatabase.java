@@ -90,6 +90,11 @@ public final class MaintenanceDatabase {
                         + "CHECK ((outcome='SUCCEEDED' AND table_count IS NOT NULL AND table_count BETWEEN 0 AND 50000) OR "
                         + "(outcome IN ('FAILED_SAFE','UNKNOWN') AND table_count IS NULL)))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(7, "maintenance browser admission window", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_browser_admissions ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_tasks(task_id), "
+                        + "window_id VARCHAR(36) NOT NULL)"
+        ), c -> { }));
         return migrations;
     }
 }

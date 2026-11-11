@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.bootstrap;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
@@ -42,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MaintenanceApplicationTest {
     @TempDir Path root;
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test void requiresExplicitEditionAndRejectsAnOccupiedOrWrongRoleDirectory() throws Exception {
         assertThatThrownBy(() -> MaintenanceApplication.main(new String[] { "--work-dir=" + root.resolve("missing-edition") }))
@@ -91,17 +94,22 @@ class MaintenanceApplicationTest {
             assertThat(centerWork.resolve(".maintenance-role")).exists();
         }
         NodeCredential executor;
+        String entryNodeId;
         try (ToolkitDatabase db = MaintenanceDatabase.open(centerWork.resolve("data"))) {
             NodeRegistrationService registration = new NodeRegistrationService(db);
-            NodeCredential entry = pair(registration, "entry");
+            entryNodeId = pair(registration, "entry").getNodeId();
             executor = pair(registration, "executor");
+            NodeCredential offline = pair(registration, "offline");
             MaintenanceTargets targets = new MaintenanceTargets(db);
             MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
             targets.publishExecution(executor.getNodeId(), 0, Collections.singletonList(
                     new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a")));
-            targets.publishEntry(entry.getNodeId(), 0, Collections.singletonList(
-                    new MaintenanceTargets.EntryTarget("db", operation, executor.getNodeId(), 1, "local-db")));
-            queue(db, entry.getNodeId(), operation);
+            targets.publishExecution(offline.getNodeId(), 0, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-offline", operation, "resource-offline")));
+            targets.publishEntry(entryNodeId, 0, Arrays.asList(
+                    new MaintenanceTargets.EntryTarget("db", operation, executor.getNodeId(), 1, "local-db"),
+                    new MaintenanceTargets.EntryTarget("offline-db", operation, offline.getNodeId(), 1, "local-offline")));
+            initializeOperatorAndQueuePreviousJob(db, entryNodeId, operation);
         }
         String fingerprint = TlsIdentity.loadOrCreate(centerWork.resolve("machine-identity")).fingerprint();
         Path configDir = root.resolve("private-config");
@@ -135,16 +143,61 @@ class MaintenanceApplicationTest {
         Path centerLog = root.resolve("center.log");
         Path nodeLog = root.resolve("node.log");
         Process center = start(centerLog, "--role=center", "--work-dir=" + centerWork, "--port=" + browserPort,
-                "--node-port=" + machinePort, "--window-seconds=16", "--drain-seconds=2");
+                "--node-port=" + machinePort, "--window-seconds=20", "--idle-seconds=8", "--drain-seconds=2");
         Process node = null;
         try {
             awaitListen(center, browserPort);
             awaitListen(center, machinePort);
+            BrowserReply login = browser(browserPort, "POST", "/api/auth/login",
+                    "{\"username\":\"operator\",\"password\":\"fixture-operator-password\"}", null, null, null);
+            assertThat(login.status).isEqualTo(200);
+            String cookie = login.cookie.split(";", 2)[0];
+            String csrf = login.body.path("csrfToken").asText();
+            String entryPath = "/api/maintenance/nodes/" + entryNodeId;
+            BrowserReply targetReply = browser(browserPort, "GET", entryPath + "/relations-targets",
+                    null, cookie, null, null);
+            assertThat(targetReply.status).isEqualTo(200);
+            assertThat(targetReply.body.path("targets").get(0).path("targetId").asText()).isEqualTo("db");
+            assertThat(targetReply.body.toString()).doesNotContain(executor.getNodeId(), "resource-a", "local-db");
+            String submission = "{\"targetId\":\"db\",\"settingsRevision\":1,"
+                    + "\"requestKey\":\"startup-fixture\",\"windowId\":\"fixture-window\"}";
+            String jobs = entryPath + "/relations-jobs";
+            assertThat(browser(browserPort, "POST", jobs, submission, cookie, csrf, null).status).isEqualTo(403);
+            BrowserReply unlocked = browser(browserPort, "POST", "/api/security/unlock",
+                    "{\"windowId\":\"fixture-window\",\"password\":\"fixture-secondary-password\"}", cookie, csrf, null);
+            assertThat(unlocked.status).isEqualTo(200);
+            String proof = unlocked.body.path("unlockToken").asText();
+            assertThat(browser(browserPort, "POST", jobs, submission, cookie, null, proof).status).isEqualTo(403);
+            BrowserReply queued = browser(browserPort, "POST", jobs, submission, cookie, csrf, proof);
+            assertThat(queued.status).isEqualTo(202);
+            String task = queued.body.path("taskId").asText();
+            BrowserReply replay = browser(browserPort, "POST", jobs, submission, cookie, csrf, proof);
+            assertThat(replay.status).isEqualTo(200);
+            assertThat(replay.body.path("taskId").asText()).isEqualTo(task);
+            BrowserReply notDispatched = browser(browserPort, "POST", jobs,
+                    submission.replace("\"db\"", "\"offline-db\"").replace("startup-fixture", "offline-fixture"),
+                    cookie, csrf, proof);
+            assertThat(notDispatched.status).isEqualTo(202);
+            long pollingUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(14);
             node = start(nodeLog, "--role=node", "--work-dir=" + nodeWork, "--config=" + enrollment,
                     "--targets-config=" + targets, "--window-seconds=3", "--drain-seconds=1");
-            assertThat(node.waitFor(17, TimeUnit.SECONDS)).isTrue();
+            boolean completed = false;
+            while (center.isAlive() && System.nanoTime() < pollingUntil) {
+                try {
+                    BrowserReply status = browser(browserPort, "GET", jobs + "/" + task, null, cookie, null, null);
+                    if (status.status == 200 && "SUCCEEDED".equals(status.body.path("status").asText())) {
+                        assertThat(status.body.path("tableCount").asInt()).isEqualTo(1);
+                        completed = true;
+                    }
+                } catch (java.io.IOException closing) {
+                    // The idle window closes the browser before the result-reporting grace ends.
+                }
+                Thread.sleep(100);
+            }
+            assertThat(completed).isTrue();
+            assertThat(node.waitFor(7, TimeUnit.SECONDS)).isTrue();
             assertThat(node.exitValue()).withFailMessage(() -> log(nodeLog)).isZero();
-            assertThat(center.waitFor(25, TimeUnit.SECONDS)).isTrue();
+            assertThat(center.isAlive()).as("Status polling must not extend the maintenance idle window").isFalse();
             assertThat(center.exitValue()).withFailMessage(() -> log(centerLog)).isZero();
             assertThat(listening(browserPort)).isFalse();
             assertThat(listening(machinePort)).isFalse();
@@ -160,8 +213,53 @@ class MaintenanceApplicationTest {
             assertThat(rows.getInt(2)).isEqualTo(1);
             assertThat(rows.next()).isFalse();
         }
+        try (ToolkitDatabase db = MaintenanceDatabase.open(centerWork.resolve("data"));
+             Connection c = db.openConnection(); Statement s = c.createStatement();
+             ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM tasks WHERE task_state='EXPIRED_BEFORE_DISPATCH'")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getInt(1)).isEqualTo(2);
+        }
         assertThat(log(nodeLog)).contains("Maintenance node window closed").doesNotContain("fixture-jdbc-password", executor.getCredential());
         assertThat(log(centerLog)).contains("Maintenance center window closed").doesNotContain("fixture-jdbc-password", executor.getCredential());
+    }
+
+    private static BrowserReply browser(int port, String method, String path, String body, String cookie, String csrf,
+                                        String unlock) throws Exception {
+        java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new java.net.URL(
+                "http://127.0.0.1:" + port + path).openConnection();
+        try {
+            connection.setRequestMethod(method);
+            connection.setConnectTimeout(600);
+            connection.setReadTimeout(1500);
+            if (cookie != null) connection.setRequestProperty("Cookie", cookie);
+            if (csrf != null) connection.setRequestProperty("X-CSRF-Token", csrf);
+            if (unlock != null) connection.setRequestProperty("X-Unlock-Token", unlock);
+            if (body != null) {
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json");
+                try (java.io.OutputStream stream = connection.getOutputStream()) {
+                    stream.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int status = connection.getResponseCode();
+            try (java.io.InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
+                return new BrowserReply(status, connection.getHeaderField("Set-Cookie"), JSON.readTree(stream));
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static final class BrowserReply {
+        final int status;
+        final String cookie;
+        final JsonNode body;
+
+        BrowserReply(int status, String cookie, JsonNode body) {
+            this.status = status;
+            this.cookie = cookie;
+            this.body = body;
+        }
     }
 
     private static Process start(Path log, String... args) throws Exception {
@@ -219,7 +317,8 @@ class MaintenanceApplicationTest {
         return registration.pair(invitation.getNodeId(), invitation.getCode());
     }
 
-    private static void queue(ToolkitDatabase db, String entry, MaintenanceTaskRequest.Operation operation) {
+    private static void initializeOperatorAndQueuePreviousJob(ToolkitDatabase db, String entry,
+                                                               MaintenanceTaskRequest.Operation operation) {
         JdbcAccountRepository repository = new JdbcAccountRepository(db);
         AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
         String admin = accounts.initializeAdministrator("administrator", "fixture-initial-password").getId();
@@ -230,6 +329,6 @@ class MaintenanceApplicationTest {
         accounts.changeLoginPassword(operator, "fixture-initial-password", "fixture-operator-password");
         accounts.setSecondaryPassword(operator, "fixture-operator-password", "fixture-secondary-password");
         new MaintenanceTaskStore(accounts, repository).admit(accounts.authenticateForSession("operator", "fixture-operator-password"),
-                new MaintenanceTaskRequest(entry, "db", 1, "startup-fixture", operation));
+                new MaintenanceTaskRequest(entry, "db", 1, "prior-window-fixture", operation));
     }
 }

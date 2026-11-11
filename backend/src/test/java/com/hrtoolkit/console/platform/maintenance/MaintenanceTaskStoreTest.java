@@ -36,6 +36,44 @@ class MaintenanceTaskStoreTest {
     private static final String LOGIN = "fixture-login-password";
     private static final String SECONDARY = "fixture-secondary-password";
 
+    @Test void invalidatedUnlockEvidenceCannotAuthorizeOrSurviveAdmission() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String account = f.login.getAccountId();
+            long priorRevision = f.accounts.get(account).getSecurityRevision();
+            f.accounts.resetSecondaryPassword(f.admin, account);
+            f.accounts.setSecondaryPassword(account, LOGIN, SECONDARY);
+            long currentRevision = f.accounts.get(account).getSecurityRevision();
+            assertThat(currentRevision).isGreaterThan(priorRevision);
+
+            MaintenanceTaskRequest request = request(f.nodeId, "primary", 1, "unlock-race");
+            assertThatThrownBy(() -> f.store.admit(f.login, request, () -> true, priorRevision, () -> true, null))
+                    .isInstanceOf(SecurityException.class);
+            java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+            assertThatThrownBy(() -> f.store.admit(f.login, request, () -> true,
+                    currentRevision, () -> checks.incrementAndGet() == 1, null))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("UNLOCK_DENIED");
+            assertThat(checks).hasValue(2);
+            assertRecords(db, 0);
+        }
+    }
+
+    @Test void windowExpirationDuringAdmissionRollsBackEveryRecord() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            MaintenanceTaskRequest request = request(f.nodeId, "primary", 1, "window");
+            java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+            assertThatThrownBy(() -> f.store.admit(f.login, request, () -> checks.incrementAndGet() == 1))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("MAINTENANCE_WINDOW_CLOSED");
+            assertThat(checks).hasValue(2);
+            assertRecords(db, 0);
+            assertThat(f.store.admit(f.login, request, () -> true).isNewlyQueued()).isTrue();
+            assertThatThrownBy(() -> f.store.admit(f.login, request, () -> false))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("MAINTENANCE_WINDOW_CLOSED");
+            assertRecords(db, 1);
+        }
+    }
+
     @Test void admissionSurvivesReopenAndReplaysOnlyAnIdenticalRequest() throws Exception {
         String taskId;
         String nodeId;
@@ -173,8 +211,8 @@ class MaintenanceTaskStoreTest {
             nodeId = f.nodeId;
             db.transaction(c -> {
                 try (Statement s = c.createStatement()) {
-                    s.executeUpdate("DELETE FROM schema_migrations WHERE version=6");
-                    s.executeUpdate("UPDATE migration_journal SET migration_state='STARTED' WHERE version=6");
+                    s.executeUpdate("DELETE FROM schema_migrations WHERE version=7");
+                    s.executeUpdate("UPDATE migration_journal SET migration_state='STARTED' WHERE version=7");
                 }
                 return null;
             });
@@ -182,7 +220,7 @@ class MaintenanceTaskStoreTest {
         assertThatThrownBy(() -> MaintenanceDatabase.open(directory)).isInstanceOf(SQLException.class)
                 .hasMessageContaining("explicit recovery required");
         try (ToolkitDatabase db = MaintenanceDatabase.recover(directory)) {
-            assertThat(db.schemaVersion()).isEqualTo(6);
+            assertThat(db.schemaVersion()).isEqualTo(7);
             JdbcAccountRepository repository = new JdbcAccountRepository(db);
             AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
             AccountService.SessionAuthorization login = accounts.authenticateForSession("operator", LOGIN);

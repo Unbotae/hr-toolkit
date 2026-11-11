@@ -15,8 +15,8 @@ import java.util.function.Supplier;
 
 /**
  * Short-lived personal proof, not an account/session-wide unlocked flag or a business
- * authorization. Every call must supply a trusted, current action-authorization predicate.
- * External callbacks run outside the cache monitor. No route/session service is modified.
+ * authorization. Issuance and verification require a trusted action-authorization predicate.
+ * Account and session checks run outside the cache monitor.
  */
 public final class PersonalUnlockService {
     /** Sensitive response: deliver only to its requesting window; never log or persist it. */
@@ -26,6 +26,19 @@ public final class PersonalUnlockService {
         private Grant(String secret, Instant expiresAt) { this.secret = secret; this.expiresAt = expiresAt; }
         public String getSecret() { return secret; }
         public Instant getExpiresAt() { return expiresAt; }
+    }
+
+    /** Internal proof of the exact cached grant, bound to its account security revision. */
+    static final class VerifiedGrant {
+        private final String key;
+        private final Record record;
+
+        private VerifiedGrant(String key, Record record) {
+            this.key = key;
+            this.record = record;
+        }
+
+        long getSecurityRevision() { return record.revision; }
     }
 
     private static final class Record {
@@ -126,18 +139,31 @@ public final class PersonalUnlockService {
      */
     public boolean verify(String accountId, String sessionToken, String windowId, String grantSecret,
                           Predicate<String> authorized) {
+        return verifyGrant(accountId, sessionToken, windowId, grantSecret, authorized).isPresent();
+    }
+
+    Optional<VerifiedGrant> verifyGrant(String accountId, String sessionToken, String windowId, String grantSecret,
+                                        Predicate<String> authorized) {
         Objects.requireNonNull(authorized, "authorized");
         if (!identifier(accountId) || !identifier(sessionToken) || !identifier(windowId)
-                || grantSecret == null || grantSecret.length() != 43) return false;
+                || grantSecret == null || grantSecret.length() != 43) return Optional.empty();
         String key = fingerprint(grantSecret);
         Record record;
         synchronized (this) { cleanupExpired(); record = grants.get(key); }
-        if (record == null || !record.contextMatches(accountId, fingerprint(sessionToken), windowId)) return false;
+        if (record == null || !record.contextMatches(accountId, fingerprint(sessionToken), windowId)) {
+            return Optional.empty();
+        }
         if (!current(accountId, sessionToken, record.revision, authorized)) {
             remove(key, record);
-            return false;
+            return Optional.empty();
         }
-        synchronized (this) { return grants.get(key) == record && !expired(record, clock.get()); }
+        VerifiedGrant verified = new VerifiedGrant(key, record);
+        return isCurrent(verified) ? Optional.of(verified) : Optional.empty();
+    }
+
+    /** Cache-only check for a caller already checking security revision under the account lock. */
+    synchronized boolean isCurrent(VerifiedGrant verified) {
+        return grants.get(verified.key) == verified.record && !expired(verified.record, clock.get());
     }
 
     /** Absolute expiry; cleanup deliberately does NOT touch sessions and refresh their idle timers. */

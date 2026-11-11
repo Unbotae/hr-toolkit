@@ -37,6 +37,15 @@ import io.netty.handler.codec.http.cookie.ServerCookieDecoder;
  * not authorization for any particular business action, and is never returned by bootstrap.
  */
 public final class CenterRoutes {
+    public interface BrowserExtension {
+        /** Returns "GET", "POST", or "GET, POST" for an exact path, or null if unhandled. */
+        String allowedMethod(String path);
+
+        /** Handles an authenticated request. Body is null on GET and a validated JSON object on POST. */
+        FullHttpResponse handle(String path, FullHttpRequest request, CenterSessionService.Session session,
+                                JsonNode body, PersonalUnlockService unlocks);
+    }
+
     public static final String SESSION_COOKIE = "HR_TOOLKIT_CENTER_SESSION";
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
@@ -52,6 +61,7 @@ public final class CenterRoutes {
     private final CenterHostProbes hostProbes;
     private final boolean operationalNodes;
     private final RuntimeEdition edition;
+    private final BrowserExtension browserExtension;
     private final Semaphore pendingProbeResponses = new Semaphore(256);
     public CenterRoutes(AccountService accounts, CenterSessionService sessions,
                         CenterStaticAssets assets, CenterNodeDirectory nodes) {
@@ -78,7 +88,15 @@ public final class CenterRoutes {
                         CenterStaticAssets assets, CenterNodeDirectory nodes, String basePath,
                         CenterNodeManagement management, NodeRegistrationService registration, CenterHostProbes hostProbes,
                         RuntimeEdition edition) {
+        this(accounts, sessions, assets, nodes, basePath, management, registration, hostProbes, edition, null);
+    }
+
+    public CenterRoutes(AccountService accounts, CenterSessionService sessions,
+                        CenterStaticAssets assets, CenterNodeDirectory nodes, String basePath,
+                        CenterNodeManagement management, NodeRegistrationService registration, CenterHostProbes hostProbes,
+                        RuntimeEdition edition, BrowserExtension browserExtension) {
         this.edition = Objects.requireNonNull(edition, "edition");
+        this.browserExtension = edition == RuntimeEdition.MAINTENANCE ? browserExtension : null;
         this.accounts = Objects.requireNonNull(accounts, "accounts");
         this.sessions = Objects.requireNonNull(sessions, "sessions");
         this.assets = Objects.requireNonNull(assets, "assets");
@@ -170,10 +188,24 @@ public final class CenterRoutes {
             checkOrigin(request);
             String method = request.method().name();
             String allowed = allowedMethod(path);
+            boolean extensionRoute = allowed == null && browserExtension != null && !CenterReadTarget.matches(path);
+            if (extensionRoute) {
+                allowed = browserExtension.allowedMethod(path);
+                if (!"GET".equals(allowed) && !"POST".equals(allowed) && !"GET, POST".equals(allowed))
+                    return error(404, "NOT_FOUND", "接口不存在");
+            }
             if (allowed == null) return error(404, "NOT_FOUND", "接口不存在");
             if (!Arrays.asList(allowed.split(", ")).contains(method)) return methodNotAllowed(allowed);
             CenterSessionService.Session session = session(request);
             if (method.equals("GET")) {
+                if (extensionRoute) {
+                    requireSession(session);
+                    if (path.startsWith("/api/admin/")) requireManager(session);
+                    FullHttpResponse response = browserExtension.handle(path, request, session, null, personalUnlocks);
+                    if (sessions.find(session.getToken()).filter(current -> current == session).isPresent()) return response;
+                    response.release();
+                    return expiredSession(session);
+                }
                 if (path.equals("/api/bootstrap")) return json(200, bootstrap(session));
                 if (path.equals("/api/security/unlock")) {
                     requireSession(session);
@@ -191,14 +223,15 @@ public final class CenterRoutes {
             if (!path.equals("/api/auth/login")) requireSession(session);
             if (path.startsWith("/api/admin/")) requireManager(session);
             JsonNode body = body(request);
+            if (extensionRoute) return browserExtension.handle(path, request, session, body, personalUnlocks);
             if (path.equals("/api/auth/login")) {
                 fields(body, "username", "password");
                 CenterSessionService.Session created;
                 try { created = sessions.login(text(body, "username", "用户名"), text(body, "password", "登录密码")); }
                 catch (SecurityException denied) { return error(401, "INVALID_CREDENTIALS", "用户名、密码不正确或账号不可用"); }
                 if (session != null) {
-                    personalUnlocks.revokeSession(session.getToken());
                     sessions.logout(session.getToken());
+                    personalUnlocks.revokeSession(session.getToken());
                 }
                 FullHttpResponse response = json(200, bootstrap(created));
                 response.headers().set(HttpHeaderNames.SET_COOKIE, cookie(created.getToken(), false));
@@ -206,8 +239,8 @@ public final class CenterRoutes {
             }
             if (path.equals("/api/auth/logout")) {
                 fields(body);
-                personalUnlocks.revokeSession(session.getToken());
                 sessions.logout(session.getToken());
+                personalUnlocks.revokeSession(session.getToken());
                 FullHttpResponse response = empty(204);
                 response.headers().set(HttpHeaderNames.SET_COOKIE, cookie("", true));
                 return response;
@@ -300,8 +333,8 @@ public final class CenterRoutes {
     }
 
     private FullHttpResponse expiredSession(CenterSessionService.Session session) {
-        personalUnlocks.revokeSession(session.getToken());
         sessions.logout(session.getToken());
+        personalUnlocks.revokeSession(session.getToken());
         FullHttpResponse response = error(401, "SESSION_EXPIRED", "登录已失效，请重新登录");
         response.headers().set(HttpHeaderNames.SET_COOKIE, cookie("", true));
         return response;

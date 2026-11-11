@@ -39,9 +39,17 @@ public final class MaintenanceClaimStore {
             + "AND NOT EXISTS (SELECT 1 FROM maintenance_task_dispatches WHERE task_id=m.task_id)";
 
     private final ToolkitDatabase database;
+    private final String windowId;
 
+    /** Unscoped claims are for isolated store fixtures. */
     public MaintenanceClaimStore(ToolkitDatabase database) {
         this.database = Objects.requireNonNull(database, "database");
+        this.windowId = null;
+    }
+
+    public MaintenanceClaimStore(ToolkitDatabase database, String windowId) {
+        this.database = Objects.requireNonNull(database, "database");
+        this.windowId = MaintenanceQueueRetirement.requireWindowId(windowId);
     }
 
     /**
@@ -97,13 +105,17 @@ public final class MaintenanceClaimStore {
         }
     }
 
-    private static Candidate candidate(Connection c, String executor, String taskId) throws SQLException {
+    private Candidate candidate(Connection c, String executor, String taskId) throws SQLException {
+        String window = windowId == null ? "" : " AND EXISTS (SELECT 1 FROM maintenance_browser_admissions a "
+                + "WHERE a.task_id=m.task_id AND a.window_id=?)";
         String limit = taskId == null ? " ORDER BY o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY" : " AND m.task_id=?";
-        try (PreparedStatement s = c.prepareStatement(ELIGIBLE_TASKS + limit)) {
+        try (PreparedStatement s = c.prepareStatement(ELIGIBLE_TASKS + window + limit)) {
             s.setString(1, executor);
             s.setString(2, SUPPORTED_OPERATION.name());
             s.setString(3, SUPPORTED_OPERATION.feature);
-            if (taskId != null) s.setString(4, taskId);
+            int parameter = 4;
+            if (windowId != null) s.setString(parameter++, windowId);
+            if (taskId != null) s.setString(parameter, taskId);
             try (ResultSet r = s.executeQuery()) {
                 return r.next() ? new Candidate(r) : null;
             }

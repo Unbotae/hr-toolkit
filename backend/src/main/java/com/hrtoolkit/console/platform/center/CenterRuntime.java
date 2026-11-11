@@ -21,13 +21,18 @@ import com.hrtoolkit.console.platform.security.RuntimeEdition;
 
 /** Composition root for the control plane. Deliberately constructs no business executor. */
 public final class CenterRuntime implements AutoCloseable {
-    /** Storage and machine listener supplied by the maintenance distribution. */
+    /** Storage and listeners supplied by the maintenance distribution. */
     public interface Assembly {
         ToolkitDatabase openDatabase(Path directory) throws IOException, SQLException;
 
         MachineControlServer createMachine(TlsIdentity identity, NodeRegistrationService registration,
                                            NodeProbeBroker probes, ToolkitDatabase database,
                                            AccountService accounts, JdbcAccountRepository repository);
+
+        default CenterRoutes.BrowserExtension createBrowserExtension(ToolkitDatabase database, AccountService accounts,
+                                                                    JdbcAccountRepository repository) {
+            return null;
+        }
     }
 
     private ToolkitDatabase database;
@@ -85,6 +90,8 @@ public final class CenterRuntime implements AutoCloseable {
             runtime.machine = assembly == null ? new MachineControlServer(runtime.identity, registration, runtime.probes)
                     : Objects.requireNonNull(assembly.createMachine(runtime.identity, registration, runtime.probes,
                             runtime.database, accounts, repository), "machine");
+            CenterRoutes.BrowserExtension browserExtension = assembly == null ? null
+                    : assembly.createBrowserExtension(runtime.database, accounts, repository);
             runtime.browser = new CenterHttpServer(accounts, sessions,
                     new CenterStaticAssets(CenterRuntime.class.getClassLoader(), "web"), () -> {
                         List<CenterNodeDirectory.Node> nodes = new ArrayList<>();
@@ -96,7 +103,8 @@ public final class CenterRuntime implements AutoCloseable {
                         } catch (java.sql.SQLException failure) { throw new IllegalStateException("Node inventory unavailable"); }
                         return nodes;
                     }, basePath, new CenterNodeManagement(accounts, registration, runtime.identity.fingerprint()),
-                    registration, new CenterHostProbes(accounts, registration, runtime.probes, Instant::now),edition);
+                    registration, new CenterHostProbes(accounts, registration, runtime.probes, Instant::now), edition,
+                    browserExtension);
             runtime.browser.start(browserAddress);
             runtime.machine.start(machineAddress);
             runtime.housekeeping = Executors.newSingleThreadScheduledExecutor(runnable -> {

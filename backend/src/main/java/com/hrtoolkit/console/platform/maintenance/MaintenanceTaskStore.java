@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -27,18 +28,41 @@ public final class MaintenanceTaskStore {
     }
 
     public Admission admit(SessionAuthorization login, MaintenanceTaskRequest request) {
+        return admit(login, request, () -> true);
+    }
+
+    /** Window predicate is local and safe to call while holding the admission locks. */
+    public Admission admit(SessionAuthorization login, MaintenanceTaskRequest request, BooleanSupplier windowOpen) {
+        return admit(login, request, windowOpen, null, () -> true, null);
+    }
+
+    public Admission admit(SessionAuthorization login, MaintenanceTaskRequest request, BooleanSupplier windowOpen,
+                           long securityRevision, BooleanSupplier unlockCurrent, String generation) {
+        return admit(login, request, windowOpen, Long.valueOf(securityRevision), unlockCurrent, generation);
+    }
+
+    private Admission admit(SessionAuthorization login, MaintenanceTaskRequest request, BooleanSupplier windowOpen,
+                            Long securityRevision, BooleanSupplier unlockCurrent, String generation) {
+        Objects.requireNonNull(windowOpen, "windowOpen");
+        Objects.requireNonNull(unlockCurrent, "unlockCurrent");
         Objects.requireNonNull(request, "request");
+        if (generation != null) MaintenanceDispatch.canonicalUuid(generation, "window generation");
         byte[] digest = request.digest();
-        return accounts.withTaskAdmission(login, request.nodeId, request.operation.feature,
+        return accounts.withTaskAdmission(login, request.nodeId, request.operation.feature, securityRevision,
                 (session, register) -> repository.withConnection(session,
-                        c -> admit(c, login, request, digest, register)));
+                        c -> admit(c, login, request, digest, register, windowOpen, unlockCurrent, generation)));
     }
 
     private static Admission admit(Connection c, SessionAuthorization login, MaintenanceTaskRequest request,
-                                   byte[] digest, Consumer<String> register) throws SQLException {
+                                   byte[] digest, Consumer<String> register, BooleanSupplier windowOpen,
+                                   BooleanSupplier unlockCurrent, String generation) throws SQLException {
+        requireOpen(windowOpen, unlockCurrent);
         String accountId = login.getAccountId();
         String existing = findRetry(c, accountId, request, digest);
-        if (existing != null) return new Admission(existing, false);
+        if (existing != null) {
+            requireOpen(windowOpen, unlockCurrent);
+            return new Admission(existing, false);
+        }
 
         TargetBinding binding = currentTarget(c, request);
         String resourceId = binding.resourceId;
@@ -92,7 +116,21 @@ public final class MaintenanceTaskStore {
             s.setString(1, taskId);
             s.executeUpdate();
         }
+        if (generation != null) {
+            try (PreparedStatement s = c.prepareStatement(
+                    "INSERT INTO maintenance_browser_admissions(task_id,window_id) VALUES (?,?)")) {
+                s.setString(1, taskId);
+                s.setString(2, generation);
+                s.executeUpdate();
+            }
+        }
+        requireOpen(windowOpen, unlockCurrent);
         return new Admission(taskId, true);
+    }
+
+    private static void requireOpen(BooleanSupplier windowOpen, BooleanSupplier unlockCurrent) {
+        if (!windowOpen.getAsBoolean()) throw new IllegalStateException("MAINTENANCE_WINDOW_CLOSED");
+        if (!unlockCurrent.getAsBoolean()) throw new IllegalStateException("UNLOCK_DENIED");
     }
 
     private static String findRetry(Connection c, String accountId, MaintenanceTaskRequest request,

@@ -57,7 +57,16 @@ public final class CenterHttpServer implements AutoCloseable {
                             CenterNodeManagement management,
                             com.hrtoolkit.console.platform.registration.NodeRegistrationService registration,
                             CenterHostProbes probes, RuntimeEdition edition) {
-        routes = new CenterRoutes(accounts, sessions, assets, nodes, basePath, management, registration, probes, edition);
+        this(accounts, sessions, assets, nodes, basePath, management, registration, probes, edition, null);
+    }
+
+    public CenterHttpServer(AccountService accounts, CenterSessionService sessions,
+                            CenterStaticAssets assets, CenterNodeDirectory nodes, String basePath,
+                            CenterNodeManagement management,
+                            com.hrtoolkit.console.platform.registration.NodeRegistrationService registration,
+                            CenterHostProbes probes, RuntimeEdition edition, CenterRoutes.BrowserExtension browserExtension) {
+        routes = new CenterRoutes(accounts, sessions, assets, nodes, basePath, management, registration, probes, edition,
+                browserExtension);
     }
 
     public void awaitClose() throws InterruptedException {
