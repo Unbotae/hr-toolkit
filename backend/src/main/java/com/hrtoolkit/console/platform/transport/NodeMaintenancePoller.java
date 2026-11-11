@@ -54,11 +54,18 @@ public final class NodeMaintenancePoller {
             Optional<JsonNode> reply = connector.postLeased(receipt, MaintenanceClaimEndpoint.PATH, null, remainingNanos);
             if (!reply.isPresent()) return Optional.empty();
             MaintenanceDispatch dispatch = parse(reply.get(), receipt);
-            if (dispatch == null || !scope.allows(dispatch) || !canAccept(receipt)) return Optional.empty();
-            if (journal.record(dispatch, () -> canAccept(receipt)) != NodeMaintenanceJournal.Acceptance.NEW) {
+            if (dispatch == null || !connector.nodeId().equals(dispatch.getExecutorNodeId()) || !canAccept(receipt)) {
                 return Optional.empty();
             }
-            return canAccept(receipt) ? Optional.of(dispatch) : Optional.empty();
+            BooleanSupplier stillEligible = () -> canAccept(receipt);
+            if (!scope.allows(dispatch)) {
+                journal.refuseScopeMismatch(dispatch, stillEligible);
+                return Optional.empty();
+            }
+            if (journal.record(dispatch, stillEligible) != NodeMaintenanceJournal.Acceptance.NEW) {
+                return Optional.empty();
+            }
+            return stillEligible.getAsBoolean() ? Optional.of(dispatch) : Optional.empty();
         } finally {
             polling.set(false);
         }

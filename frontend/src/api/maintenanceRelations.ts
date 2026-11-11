@@ -9,6 +9,7 @@ export type RelationsJob = {
   status: RelationsJobStatus;
   outcome: "SUCCEEDED" | "FAILED_SAFE" | "UNKNOWN" | null;
   tableCount: number | null;
+  reason?: "SCOPE_MISMATCH";
 };
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -59,7 +60,8 @@ export const maintenanceRelationsApi = {
   async job(nodeId: string, taskId: string, signal: AbortSignal): Promise<RelationsJob> {
     const response = await request<RelationsJob>(`${base(nodeId)}/relations-jobs/${encodeURIComponent(taskId)}`, { signal });
     if (response?.taskId !== taskId) throw invalid();
-    const { status, outcome, tableCount } = response;
+    const { status, outcome, tableCount, reason } = response;
+    if (reason !== undefined && (status !== "FAILED_SAFE" || reason !== "SCOPE_MISMATCH")) throw invalid();
     switch (status) {
       case "SUCCEEDED":
         if (outcome !== status || tableCount === null || !Number.isSafeInteger(tableCount) || tableCount < 0 || tableCount > 50000) {
@@ -78,6 +80,6 @@ export const maintenanceRelationsApi = {
       default:
         throw invalid();
     }
-    return { taskId, status, outcome, tableCount };
+    return reason ? { taskId, status, outcome, tableCount, reason } : { taskId, status, outcome, tableCount };
   },
 };

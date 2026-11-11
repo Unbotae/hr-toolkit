@@ -1,10 +1,14 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.AccountState;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.registration.Invitation;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
@@ -39,6 +43,90 @@ class MaintenanceResultStoreTest {
     }
 
     @TempDir Path directory;
+
+    @Test void recordsScopeMismatchAndReleasesBothHoldsOnce() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(fixture.results);
+            MaintenanceResult legacyResult = fixture.result(Outcome.FAILED_SAFE, null);
+            ObjectNode legacy = MaintenanceResultEndpoint.payload(legacyResult);
+            ObjectNode refusal = legacy.deepCopy().put("reason", "SCOPE_MISMATCH");
+            MaintenanceResult typedResult = new MaintenanceResult(legacyResult.getTaskId(),
+                    legacyResult.getDispatchId(), Outcome.FAILED_SAFE, null, Reason.SCOPE_MISMATCH);
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+
+            assertThat(typedResult).isNotEqualTo(legacyResult);
+            assertThat(MaintenanceResultEndpoint.payload(typedResult)).isEqualTo(refusal);
+            assertThat(legacy.has("reason")).isFalse();
+            assertThat(views.findRelationsJob(fixture.entry, fixture.account, legacyResult.getTaskId()).has("reason"))
+                    .isFalse();
+            assertThat(endpoint.submit(fixture.entry, refusal, () -> true)).isFalse();
+            assertThat(endpoint.submit(fixture.executor, refusal, () -> false)).isFalse();
+            assertThat(endpoint.submit(fixture.executor, refusal, () -> true)).isTrue();
+            assertThat(endpoint.submit(fixture.executor, refusal, () -> true)).isTrue();
+            assertThat(endpoint.submit(fixture.executor, legacy, () -> true)).isFalse();
+
+            assertCount(db, "maintenance_task_results WHERE outcome='FAILED_SAFE' AND table_count IS NULL "
+                    + "AND reason='SCOPE_MISMATCH'", 1);
+            assertCount(db, "tasks WHERE task_state='FAILED_SAFE'", 1);
+            assertCount(db, "task_events WHERE event_type='FAILED_SAFE'", 1);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_TASK_RESULT_RECORDED'", 1);
+            assertCount(db, "maintenance_resource_locks", 0);
+            assertCount(db, "account_active_tasks", 0);
+
+            JsonNode view = views.findRelationsJob(fixture.entry, fixture.account, legacyResult.getTaskId());
+            assertThat(view.path("status").textValue()).isEqualTo("FAILED_SAFE");
+            assertThat(view.path("outcome").textValue()).isEqualTo("FAILED_SAFE");
+            assertThat(view.path("tableCount").isNull()).isTrue();
+            assertThat(view.path("reason").textValue()).isEqualTo("SCOPE_MISMATCH");
+            assertThat(views.findRelationsJob(fixture.entry, fixture.admin, legacyResult.getTaskId())).isNull();
+            assertThat(resultDetails(db, "task_events WHERE event_type='FAILED_SAFE'").path("reason").textValue())
+                    .isEqualTo("SCOPE_MISMATCH");
+            assertThat(resultDetails(db, "audit_events WHERE event_type='MAINTENANCE_TASK_RESULT_RECORDED'")
+                    .path("reason").textValue()).isEqualTo("SCOPE_MISMATCH");
+        }
+    }
+
+    @Test void rejectsInvalidScopeMismatchPayloadsBeforeCompletingTask() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(fixture.results);
+            ObjectNode valid = MaintenanceResultEndpoint.payload(fixture.result(Outcome.FAILED_SAFE, null))
+                    .put("reason", "SCOPE_MISMATCH");
+            ObjectNode withoutCount = valid.deepCopy();
+            withoutCount.remove("tableCount");
+            ObjectNode withoutOutcome = valid.deepCopy();
+            withoutOutcome.remove("outcome");
+            ObjectNode unrelatedField = valid.deepCopy();
+            unrelatedField.remove("reason");
+            unrelatedField.put("details", "SCOPE_MISMATCH");
+            for (ObjectNode payload : new ObjectNode[] {
+                    valid.deepCopy().put("reason", "OTHER"),
+                    valid.deepCopy().put("reason", 1),
+                    valid.deepCopy().putNull("reason"),
+                    valid.deepCopy().put("outcome", "SUCCEEDED").put("tableCount", 0),
+                    valid.deepCopy().put("outcome", "UNKNOWN"),
+                    valid.deepCopy().put("tableCount", 0),
+                    valid.deepCopy().put("extra", true),
+                    withoutCount, withoutOutcome, unrelatedField
+            }) {
+                assertThatThrownBy(() -> endpoint.submit(fixture.executor, payload, () -> true))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertCount(db, "maintenance_task_results", 0);
+            assertCount(db, "tasks WHERE task_state='DISPATCHED'", 1);
+            assertCount(db, "maintenance_resource_locks", 1);
+            assertCount(db, "account_active_tasks", 1);
+
+            ObjectNode legacy = valid.deepCopy();
+            legacy.remove("reason");
+            assertThat(endpoint.submit(fixture.executor, legacy, () -> true)).isTrue();
+            assertThat(endpoint.submit(fixture.executor, valid, () -> true)).isFalse();
+            assertCount(db, "maintenance_task_results WHERE outcome='FAILED_SAFE' AND reason IS NULL", 1);
+            assertThat(new MaintenanceTaskViews(db).findRelationsJob(fixture.entry, fixture.account,
+                    legacy.path("taskId").textValue()).has("reason")).isFalse();
+        }
+    }
 
     @Test void acceptsOldDispatchAfterReopenAndEntryRevocationAndSettlesPendingDeletion() throws Exception {
         String executor;
@@ -80,7 +168,8 @@ class MaintenanceResultStoreTest {
             assertThat(fixture.results.accept(fixture.executor, result)).isTrue();
             assertThat(fixture.results.accept(fixture.executor, result)).isTrue();
             assertThat(fixture.results.accept(fixture.executor, fixture.result(Outcome.FAILED_SAFE, null))).isFalse();
-            assertCount(db, "maintenance_task_results WHERE outcome='UNKNOWN' AND table_count IS NULL", 1);
+            assertCount(db, "maintenance_task_results WHERE outcome='UNKNOWN' AND table_count IS NULL "
+                    + "AND reason IS NULL", 1);
             assertCount(db, "tasks WHERE task_state='UNKNOWN'", 1);
             assertCount(db, "task_events WHERE event_type='UNKNOWN'", 1);
             assertCount(db, "maintenance_resource_locks", 1);
@@ -148,6 +237,14 @@ class MaintenanceResultStoreTest {
              ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + tableAndCondition)) {
             assertThat(r.next()).isTrue();
             assertThat(r.getInt(1)).as(tableAndCondition).isEqualTo(count);
+        }
+    }
+
+    private static JsonNode resultDetails(ToolkitDatabase db, String tableAndCondition) throws Exception {
+        try (Connection c = db.openConnection(); Statement s = c.createStatement();
+             ResultSet r = s.executeQuery("SELECT details_json FROM " + tableAndCondition)) {
+            assertThat(r.next()).isTrue();
+            return new ObjectMapper().readTree(r.getString(1));
         }
     }
 

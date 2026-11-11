@@ -66,6 +66,17 @@ public final class MaintenanceNodeDatabase {
                         + "AND table_count >= 0) OR (outcome IN ('FAILED_SAFE', 'UNKNOWN') AND table_count IS NULL)))))",
                 "CREATE INDEX IF NOT EXISTS maintenance_node_pending_idx "
                         + "ON maintenance_node_run (acknowledged_at, finished_at, task_id)"
+        ), c -> { }), new SchemaMigration(3, "maintenance node scope refusal outbox", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD COLUMN IF NOT EXISTS scope_fingerprint VARCHAR(64)",
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_scope_fingerprint "
+                        + "CHECK (scope_fingerprint IS NULL OR REGEXP_LIKE(scope_fingerprint,'^[0-9a-f]{64}$','c'))",
+                "CREATE TABLE IF NOT EXISTS maintenance_node_refusal ("
+                        + "task_id VARCHAR(36) PRIMARY KEY REFERENCES maintenance_node_acceptance(task_id), "
+                        + "reason VARCHAR(32) NOT NULL CHECK(reason = 'SCOPE_MISMATCH'), "
+                        + "refused_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+                        + "acknowledged_at TIMESTAMP WITH TIME ZONE)",
+                "CREATE INDEX IF NOT EXISTS maintenance_node_refusal_pending_idx "
+                        + "ON maintenance_node_refusal (acknowledged_at, task_id)"
         ), c -> { }));
     }
 }

@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.maintenance;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.transport.MachineControlServer;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
@@ -21,12 +22,15 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
 
     @Override public boolean submit(String nodeId, JsonNode payload, BooleanSupplier leaseCurrent) {
         JsonNode count = payload.path("tableCount");
-        if (!payload.isObject() || payload.size() != 4 || !payload.has("tableCount")
+        boolean hasReason = payload.has("reason");
+        if (!payload.isObject() || payload.size() != (hasReason ? 5 : 4) || !payload.has("tableCount")
                 || !(count.isNull() || (count.isIntegralNumber() && count.canConvertToInt()))) {
             throw new IllegalArgumentException("Invalid maintenance result");
         }
+        Reason reason = hasReason ? Reason.valueOf(text(payload, "reason")) : null;
         MaintenanceResult result = new MaintenanceResult(text(payload, "taskId"), text(payload, "dispatchId"),
-                MaintenanceResult.Outcome.valueOf(text(payload, "outcome")), count.isNull() ? null : count.intValue());
+                MaintenanceResult.Outcome.valueOf(text(payload, "outcome")), count.isNull() ? null : count.intValue(),
+                reason);
         return store.accept(nodeId, result, leaseCurrent);
     }
 
@@ -34,8 +38,10 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         ObjectNode payload = JsonNodeFactory.instance.objectNode()
                 .put("taskId", result.getTaskId()).put("dispatchId", result.getDispatchId())
                 .put("outcome", result.getOutcome().name());
-        if (result.getTableCount() == null) return payload.putNull("tableCount");
-        return payload.put("tableCount", result.getTableCount().intValue());
+        if (result.getTableCount() == null) payload.putNull("tableCount");
+        else payload.put("tableCount", result.getTableCount().intValue());
+        if (result.getReason() != null) payload.put("reason", result.getReason().name());
+        return payload;
     }
 
     private static String text(JsonNode payload, String key) {

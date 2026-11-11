@@ -25,7 +25,7 @@ public final class MaintenanceTaskViews {
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id) ORDER BY b.target_id";
     private static final String OWN_JOB =
-            "SELECT t.task_state,r.outcome,r.table_count FROM maintenance_tasks m "
+            "SELECT t.task_state,r.outcome,r.table_count,r.reason FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id "
             + "WHERE m.task_id=? AND m.node_id=? AND m.account_id=? AND m.operation_id=? AND t.feature_id=?";
@@ -65,6 +65,8 @@ public final class MaintenanceTaskViews {
                 int tableCount = r.getInt(3);
                 if (r.wasNull()) response.putNull("tableCount");
                 else response.put("tableCount", tableCount);
+                String reason = r.getString(4);
+                if (reason != null) response.put("reason", reason);
                 return response;
             }
         }

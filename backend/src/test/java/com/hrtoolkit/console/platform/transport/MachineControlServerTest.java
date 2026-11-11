@@ -287,7 +287,7 @@ class MachineControlServerTest {
         }
     }
 
-    @Test void maintenanceNodeRejectsACenterResourceOutsideItsLocalScope() throws Exception {
+    @Test void maintenanceNodeDurablyRefusesACenterResourceOutsideItsLocalScope() throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
         AtomicLong clock = new AtomicLong();
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
@@ -297,7 +297,9 @@ class MachineControlServerTest {
             String executorId = executor.getNodeId();
             MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
             publishRelationTarget(db, app, executor, operation);
-            queueTask(db, app.getNodeId(), operation);
+            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
+            String taskId = queueTask(accounts, repository, app.getNodeId(), operation);
             MaintenanceNodeScope local = new MaintenanceNodeScope(executorId, 1, Collections.singletonList(
                     new MaintenanceTargets.ExecutionTarget("local-db", operation, "different-resource")));
             Path state = directory.resolve("node-state");
@@ -313,16 +315,49 @@ class MachineControlServerTest {
                     assertThat(connector.isCurrent(connector.currentLeaseReceipt().get())).isTrue();
                 }
             }
-            try (ToolkitDatabase nodeDb = com.hrtoolkit.console.platform.store.MaintenanceNodeDatabase.open(state);
-                 java.sql.Connection c = nodeDb.openConnection(); java.sql.Statement s = c.createStatement();
-                 java.sql.ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_node_acceptance")) {
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(new MaintenanceResultStore(accounts, repository));
+            try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(state, executorId);
+                 MachineControlServer restarted = new MachineControlServer(identity, registration,
+                         new MaintenanceClaimEndpoint(new MaintenanceClaimStore(db)), endpoint, clock::get)) {
+                assertThat(reopened.pendingResults(1)).singleElement().satisfies(result -> {
+                    assertThat(result.getTaskId()).isEqualTo(taskId);
+                    assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+                    assertThat(result.getReason()).isEqualTo(MaintenanceResult.Reason.SCOPE_MISMATCH);
+                    assertThat(result.getTableCount()).isNull();
+                });
+                restarted.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + restarted.port()),
+                        executorId, executor.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(connector, reopened);
+                    assertThat(reporter.flushOnce()).isEqualTo(1);
+                    assertThat(reporter.flushOnce()).isZero();
+                    assertThat(reopened.pendingResults(1)).isEmpty();
+                }
+            }
+            try (Connection c = db.openConnection(); Statement s = c.createStatement();
+                 ResultSet rows = s.executeQuery("SELECT task_id, outcome, table_count, reason, "
+                         + "(SELECT COUNT(*) FROM maintenance_resource_locks), "
+                         + "(SELECT COUNT(*) FROM account_active_tasks) FROM maintenance_task_results")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(taskId);
+                assertThat(rows.getString(2)).isEqualTo("FAILED_SAFE");
+                assertThat(rows.getObject(3)).isNull();
+                assertThat(rows.getString(4)).isEqualTo("SCOPE_MISMATCH");
+                assertThat(rows.getInt(5)).isZero();
+                assertThat(rows.getInt(6)).isZero();
+                assertThat(rows.next()).isFalse();
+            }
+            try (ToolkitDatabase nodeDb = MaintenanceNodeDatabase.open(state);
+                 Connection c = nodeDb.openConnection(); Statement s = c.createStatement();
+                 ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_node_run")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getInt(1)).isZero();
             }
         }
     }
 
-    private enum ScopeDecision { ACCEPTED, REFUSED, INVALID }
+    private enum ScopeDecision { ACCEPTED, REFUSED, FOREIGN, INVALID }
 
     private static Stream<Arguments> maintenanceScopeClaims() {
         String fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -337,6 +372,8 @@ class MachineControlServerTest {
                 Arguments.of("center only", null, json.objectNode().put("scopeFingerprint", fingerprint),
                         ScopeDecision.REFUSED),
                 Arguments.of("node only", fingerprint, json.objectNode(), ScopeDecision.REFUSED),
+                Arguments.of("foreign executor", null, json.objectNode().put("executorNodeId", "other-node"),
+                        ScopeDecision.FOREIGN),
                 Arguments.of("uppercase fingerprint", fingerprint, json.objectNode().put("scopeFingerprint", uppercase),
                         ScopeDecision.INVALID),
                 Arguments.of("explicit null fingerprint", null, json.objectNode().putNull("scopeFingerprint"),
@@ -392,13 +429,15 @@ class MachineControlServerTest {
                             assertThat(claim).isEmpty();
                         }
                     }
+                    assertThat(journal.pendingResults(1)).hasSize(decision == ScopeDecision.REFUSED ? 1 : 0);
                 }
             }
             try (ToolkitDatabase nodeDb = MaintenanceNodeDatabase.open(state);
                  Connection c = nodeDb.openConnection(); Statement s = c.createStatement();
                  ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_node_acceptance")) {
                 assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isEqualTo(decision == ScopeDecision.ACCEPTED ? 1 : 0);
+                assertThat(rows.getInt(1)).isEqualTo(
+                        decision == ScopeDecision.ACCEPTED || decision == ScopeDecision.REFUSED ? 1 : 0);
             }
         }
     }
@@ -444,6 +483,7 @@ class MachineControlServerTest {
                     assertThat(node.pollOnce()).isEmpty();
                     assertThat(claimSent).isTrue();
                     assertThat(connector.currentLease()).isEmpty();
+                    assertThat(journal.pendingResults(1)).isEmpty();
                 }
             }
         }

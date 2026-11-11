@@ -1,0 +1,277 @@
+package com.hrtoolkit.console.platform.backup;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+
+final class IndependentBackupRunner {
+    enum Outcome { ARTIFACT_UNVERIFIED, FAILED, BUSY, RECOVERY_REQUIRED }
+
+    private enum NativeExit {
+        EXITED, DEXP_TIMEOUT, DEXP_INTERRUPTED, DEXP_STDIN_CLOSE_FAILED, UNCONFIRMED, INTERRUPTED_UNCONFIRMED
+    }
+
+    @FunctionalInterface
+    interface Launcher {
+        Process start(ProcessBuilder builder) throws IOException;
+    }
+
+    private static final String NATIVE_CONFIG = "dexp.conf";
+    private static final String NATIVE_LOG = "dexp.log";
+    private static final String PROCESS_LOG = "process.log";
+    private static final String ARTIFACT = "backup.dmp";
+    private static final int STOP_WAIT_SECONDS = 5;
+    private static final Set<Path> LOCAL_LOCKS = Collections.newSetFromMap(new ConcurrentHashMap<Path, Boolean>());
+    private final Clock clock;
+    private final Launcher launcher;
+
+    IndependentBackupRunner(Clock clock, Launcher launcher) {
+        this.clock = clock;
+        this.launcher = launcher;
+    }
+
+    Outcome run(IndependentBackupPlan plan) throws IOException {
+        UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
+        BackupFiles.requireEffectiveOwner(plan.backupRoot);
+        Path locks = BackupFiles.ensureDirectory(plan.backupRoot.resolve("locks"), owner);
+        String target = "dm-" + plan.port + "-" + plan.schema;
+        Path lockPath = locks.resolve(target + ".lock");
+        Path pending = locks.resolve(target + ".pending.json");
+        // On POSIX, closing another descriptor for this inode can release the JVM's existing file lock.
+        if (!LOCAL_LOCKS.add(lockPath)) return Outcome.BUSY;
+        try {
+            try {
+                BackupFiles.createPrivateFile(lockPath, new byte[0]);
+                BackupFiles.syncDirectory(locks);
+            } catch (FileAlreadyExistsException existing) {
+                // The lock has a stable inode and is never removed by the runner.
+            }
+            BackupFiles.requirePrivateFile(lockPath, owner);
+            try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                try (FileLock lock = channel.tryLock()) {
+                    if (lock == null) return Outcome.BUSY;
+                    if (Files.exists(pending, LinkOption.NOFOLLOW_LINKS)) return Outcome.RECOVERY_REQUIRED;
+                    return runLocked(plan, owner, target, pending);
+                } catch (OverlappingFileLockException busy) {
+                    return Outcome.BUSY;
+                }
+            }
+        } finally {
+            LOCAL_LOCKS.remove(lockPath);
+        }
+    }
+
+    private Outcome runLocked(IndependentBackupPlan plan, UserPrincipal owner, String target, Path pending)
+            throws IOException {
+        requireExecutable(plan.executable);
+        JsonNode credential = IndependentBackupPlan.object(
+                BackupFiles.readPrivateFile(plan.credential, owner), Arrays.asList("username", "password"));
+        String config = connectionConfig(IndependentBackupPlan.text(credential, "username"),
+                IndependentBackupPlan.text(credential, "password"), plan.port);
+
+        Path tasks = BackupFiles.ensureDirectory(plan.backupRoot.resolve("tasks"), owner);
+        Path task = BackupFiles.ensureDirectory(tasks.resolve(plan.taskId), owner);
+        bindTaskToTarget(task, owner, target);
+        Path unverified = BackupFiles.ensureDirectory(task.resolve("unverified"), owner);
+        Path failed = BackupFiles.ensureDirectory(task.resolve("failed"), owner);
+        String attemptId = UUID.randomUUID().toString();
+        Path attempt = task.resolve(".attempt-" + attemptId);
+        List<String> command = command(plan.executable, attempt, plan.schema, plan.fileVersion);
+        BackupFiles.ensureDirectory(attempt, owner);
+        BackupFiles.createPrivateFile(attempt.resolve(PROCESS_LOG), new byte[0]);
+
+        ObjectNode status = IndependentBackupPlan.JSON.createObjectNode();
+        status.put("version", 1);
+        status.put("taskId", plan.taskId);
+        status.put("attemptId", attemptId);
+        status.put("schema", plan.schema);
+        status.put("port", plan.port);
+        status.put("maxRuntimeSeconds", plan.maxRuntimeSeconds);
+        if (plan.fileVersion != null) status.put("fileVersion", plan.fileVersion);
+        status.put("startedAt", clock.instant().toString());
+        status.put("state", "PENDING");
+        BackupFiles.createPrivateFile(pending, IndependentBackupPlan.JSON.writeValueAsBytes(status));
+        BackupFiles.syncDirectory(pending.getParent());
+
+        Path configFile = attempt.resolve(NATIVE_CONFIG);
+        try {
+            BackupFiles.createPrivateFile(configFile, config.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException setupFailure) {
+            Files.deleteIfExists(configFile);
+            return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, "DEXP_SETUP_FAILED");
+        }
+        Process process;
+        try {
+            process = launcher.start(processBuilder(command, plan.executable, attempt));
+        } catch (IOException startupFailure) {
+            Files.delete(configFile);
+            return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, "DEXP_START_FAILED");
+        }
+
+        NativeExit nativeExit = awaitExit(process, plan.maxRuntimeSeconds);
+        try {
+            if (nativeExit == NativeExit.UNCONFIRMED || nativeExit == NativeExit.INTERRUPTED_UNCONFIRMED) {
+                return Outcome.RECOVERY_REQUIRED;
+            }
+            return finish(status, pending, attempt, failed.resolve(attemptId), unverified.resolve(attemptId),
+                    owner, process.exitValue(), nativeExit);
+        } catch (IOException cleanupFailure) {
+            // The pending marker remains when cleanup or publication could not be confirmed.
+            return Outcome.RECOVERY_REQUIRED;
+        } finally {
+            if (nativeExit == NativeExit.DEXP_INTERRUPTED || nativeExit == NativeExit.INTERRUPTED_UNCONFIRMED) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private Outcome finish(ObjectNode status, Path pending, Path attempt, Path failed, Path unverified,
+                           UserPrincipal owner, int exitCode, NativeExit nativeExit) throws IOException {
+        Files.delete(attempt.resolve(NATIVE_CONFIG));
+        status.put("nativeExitCode", exitCode);
+        protectLogs(attempt, owner);
+        Path artifact = attempt.resolve(ARTIFACT);
+        long bytes = Files.isRegularFile(artifact, LinkOption.NOFOLLOW_LINKS)
+                ? BackupFiles.protectAndSyncFile(artifact, owner) : 0;
+        if (nativeExit != NativeExit.EXITED) {
+            return publish(status, pending, attempt, failed, Outcome.FAILED, nativeExit.name());
+        }
+        if (exitCode != 0 || bytes == 0) {
+            return publish(status, pending, attempt, failed, Outcome.FAILED,
+                    exitCode != 0 ? "DEXP_EXIT_NONZERO" : "ARTIFACT_MISSING_OR_EMPTY");
+        }
+        status.put("artifact", ARTIFACT);
+        status.put("sizeBytes", bytes);
+        return publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED, "DEXP_EXIT_ZERO");
+    }
+
+    private static NativeExit awaitExit(Process process, int maxRuntimeSeconds) {
+        try {
+            process.getOutputStream().close();
+        } catch (IOException stdinFailure) {
+            return stop(process, NativeExit.DEXP_STDIN_CLOSE_FAILED);
+        }
+        try {
+            if (process.waitFor(maxRuntimeSeconds, TimeUnit.SECONDS)) return NativeExit.EXITED;
+        } catch (InterruptedException interrupted) {
+            return stop(process, NativeExit.DEXP_INTERRUPTED);
+        }
+        return stop(process, NativeExit.DEXP_TIMEOUT);
+    }
+
+    private static NativeExit stop(Process process, NativeExit reason) {
+        try {
+            process.destroy();
+            try {
+                if (process.waitFor(STOP_WAIT_SECONDS, TimeUnit.SECONDS)) return reason;
+            } catch (InterruptedException interrupted) {
+                reason = NativeExit.DEXP_INTERRUPTED;
+            }
+            process.destroyForcibly();
+            try {
+                if (process.waitFor(STOP_WAIT_SECONDS, TimeUnit.SECONDS)) return reason;
+            } catch (InterruptedException interrupted) {
+                reason = NativeExit.DEXP_INTERRUPTED;
+            }
+        } catch (SecurityException | UnsupportedOperationException stopFailure) {
+            // The process exit has not been observed.
+        }
+        return reason == NativeExit.DEXP_INTERRUPTED ? NativeExit.INTERRUPTED_UNCONFIRMED : NativeExit.UNCONFIRMED;
+    }
+
+    private Outcome publish(ObjectNode status, Path pending, Path attempt, Path destination,
+                            Outcome outcome, String reason) throws IOException {
+        status.put("finishedAt", clock.instant().toString());
+        status.put("state", outcome.name());
+        status.put("reason", reason);
+        BackupFiles.createPrivateFile(attempt.resolve("status.json"), IndependentBackupPlan.JSON.writeValueAsBytes(status));
+        BackupFiles.syncDirectory(attempt);
+        Files.move(attempt, destination, StandardCopyOption.ATOMIC_MOVE);
+        BackupFiles.syncDirectory(destination.getParent());
+        BackupFiles.syncDirectory(attempt.getParent());
+        Files.delete(pending);
+        BackupFiles.syncDirectory(pending.getParent());
+        return outcome;
+    }
+
+    private static void protectLogs(Path attempt, UserPrincipal owner) throws IOException {
+        BackupFiles.protectAndSyncFile(attempt.resolve(PROCESS_LOG), owner);
+        Path nativeLog = attempt.resolve(NATIVE_LOG);
+        if (Files.exists(nativeLog, LinkOption.NOFOLLOW_LINKS)) BackupFiles.protectAndSyncFile(nativeLog, owner);
+    }
+
+    private static void bindTaskToTarget(Path task, UserPrincipal owner, String target) throws IOException {
+        Path identity = task.resolve("target.identity");
+        try {
+            BackupFiles.createPrivateFile(identity, target.getBytes(StandardCharsets.UTF_8));
+            BackupFiles.syncDirectory(task);
+        } catch (FileAlreadyExistsException existing) {
+            if (!target.equals(BackupFiles.readPrivateFile(identity, owner))) {
+                throw new IOException("Task ID is bound to a different database target");
+            }
+        }
+    }
+
+    private static void requireExecutable(Path executable) throws IOException {
+        BackupFiles.requireRegularFile(executable, null);
+        Set<PosixFilePermission> mode = Files.getPosixFilePermissions(executable, LinkOption.NOFOLLOW_LINKS);
+        if (!Files.isExecutable(executable) || mode.contains(PosixFilePermission.GROUP_WRITE)
+                || mode.contains(PosixFilePermission.OTHERS_WRITE)) {
+            throw new IOException("Expected a trusted executable dexp");
+        }
+    }
+
+    static List<String> command(Path executable, Path attempt, String schema, Integer fileVersion) {
+        String configPath = attempt.resolve(NATIVE_CONFIG).toString();
+        if (configPath.getBytes(StandardCharsets.UTF_8).length > 256) {
+            throw new IllegalArgumentException("Native export path exceeds dexp length limit");
+        }
+        List<String> args = new ArrayList<>(Arrays.asList(executable.toString(), "CONFIG_FILE=" + configPath,
+                "FILE=" + ARTIFACT, "DIRECTORY=" + attempt, "LOG=" + NATIVE_LOG,
+                "SCHEMAS=" + IndependentBackupPlan.identifier(schema), "DUMMY=N", "PARALLEL=1", "TABLE_PARALLEL=1"));
+        if (fileVersion != null) args.add("FILE_VERSION=" + fileVersion);
+        return args;
+    }
+
+    static String connectionConfig(String username, String password, int port) {
+        IndependentBackupPlan.identifier(username);
+        if (!password.matches("[ -~]{1,128}") || password.indexOf('(') >= 0 || password.indexOf(')') >= 0) {
+            throw new IllegalArgumentException("Unsupported character or length in backup credential");
+        }
+        String encoded = password.matches("[a-zA-Z0-9_]+") ? password : "\"" + password.replace("\"", "\"\"") + "\"";
+        return "DUMP_CONN_STR=(" + username + "/" + encoded + "@127.0.0.1:" + port + ")\n";
+    }
+
+    private static ProcessBuilder processBuilder(List<String> command, Path executable, Path attempt) {
+        ProcessBuilder builder = new ProcessBuilder(command).directory(attempt.toFile())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(attempt.resolve(PROCESS_LOG).toFile()));
+        Map<String, String> environment = builder.environment();
+        environment.clear();
+        environment.put("LC_ALL", "C");
+        environment.put("LD_LIBRARY_PATH", executable.getParent().toString());
+        return builder;
+    }
+}

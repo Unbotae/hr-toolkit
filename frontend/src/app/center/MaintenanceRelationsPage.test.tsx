@@ -22,6 +22,23 @@ async function enterPassword() {
 }
 
 describe("maintenance database relations", () => {
+  it("shows a scope refusal as an operation that never started and can be retried", async () => {
+    vi.spyOn(window, "fetch").mockImplementation(async url => {
+      switch (path(url)) {
+        case entry + "/relations-targets": return json({ targets: [target] });
+        case "/api/security/unlock": return json({ unlocked: true, unlockToken: "proof" });
+        case entry + "/relations-jobs": return json({ taskId: jobId }, 202);
+        case entry + "/relations-jobs/" + jobId:
+          return json({ taskId: jobId, status: "FAILED_SAFE", outcome: "FAILED_SAFE", tableCount: null, reason: "SCOPE_MISMATCH" });
+        default: throw new Error("Unexpected path " + path(url));
+      }
+    });
+    render(<MaintenanceRelationsPage nodeId="a" csrfToken="scope-refusal" />);
+    await enterPassword();
+    expect(await screen.findByText("数据库范围不一致，任务未执行")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "读取表数量" })).toBeEnabled();
+  });
+
   it("locks the current window and requires the secondary password for another task", async () => {
     const fetch = vi.spyOn(window, "fetch").mockImplementation(async url => {
       switch (path(url)) {

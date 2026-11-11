@@ -62,6 +62,7 @@ function TaskStatus({ job, issue, retry }: {
   job: Extract<EntryWork, { kind: "job" }>; issue: Issue | null; retry: () => void;
 }) {
   const status = job.result?.status;
+  const label = job.result?.reason === "SCOPE_MISMATCH" ? "数据库范围不一致，任务未执行" : status && labels[status];
   const live = isLive(status);
   const tone = issue ? "warning" : live ? "pending" : status === "SUCCEEDED" ? "success" : "warning";
   const Icon = { pending: Clock, success: Check, warning: AlertCircle }[tone];
@@ -72,7 +73,7 @@ function TaskStatus({ job, issue, retry }: {
       <div><dt>状态</dt><dd>
         <span className={`maintenance-relations-state maintenance-relations-state--${tone}`} role="status">
           <Icon size={16} aria-hidden="true" />
-          {status ? labels[status] : issue ? "状态待查询" : "正在查询任务状态"}
+          {label ?? (issue ? "状态待查询" : "正在查询任务状态")}
         </span>
       </dd></div>
       {status === "SUCCEEDED" && <div><dt>可见表数量</dt><dd>{job.result?.tableCount?.toLocaleString("zh-CN")} 张</dd></div>}

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -19,7 +20,7 @@ import java.util.function.BooleanSupplier;
 public final class MaintenanceResultStore {
     private static final Operation SUPPORTED_OPERATION = Operation.RELATIONS_OVERVIEW;
     private static final String DISPATCH =
-            "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,r.outcome,r.table_count,"
+            "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,r.outcome,r.table_count,r.reason,"
             + "EXISTS (SELECT 1 FROM maintenance_resource_locks l "
             + "WHERE l.task_id=m.task_id AND l.node_id=m.node_id AND l.resource_id=m.resource_id),"
             + "EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id AND a.account_id=m.account_id),"
@@ -74,7 +75,8 @@ public final class MaintenanceResultStore {
         String outcome = result.getOutcome().name();
         boolean retainHolds = result.getOutcome() == Outcome.UNKNOWN;
         if (dispatch.outcome != null) {
-            return outcome.equals(dispatch.outcome) && Objects.equals(result.getTableCount(), dispatch.tableCount);
+            return outcome.equals(dispatch.outcome) && Objects.equals(result.getTableCount(), dispatch.tableCount)
+                    && result.getReason() == dispatch.reason;
         }
         if (dispatch.queued || !"DISPATCHED".equals(dispatch.taskState) || !dispatch.resourceHeld || !dispatch.accountHeld) {
             return false;
@@ -106,11 +108,12 @@ public final class MaintenanceResultStore {
     private static void recordResult(Connection c, MaintenanceResult result) throws SQLException {
         String outcome = result.getOutcome().name();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_task_results "
-                + "(task_id,outcome,table_count) VALUES (?,?,?)")) {
+                + "(task_id,outcome,table_count,reason) VALUES (?,?,?,?)")) {
             s.setString(1, result.getTaskId());
             s.setString(2, outcome);
             if (result.getTableCount() == null) s.setNull(3, Types.INTEGER);
             else s.setInt(3, result.getTableCount());
+            s.setString(4, result.getReason() == null ? null : result.getReason().name());
             s.executeUpdate();
         }
         try (PreparedStatement s = c.prepareStatement("UPDATE tasks SET task_state=?, "
@@ -139,6 +142,7 @@ public final class MaintenanceResultStore {
                 .put("executorNodeId", executor)
                 .put("outcome", result.getOutcome().name());
         if (result.getTableCount() != null) details.put("tableCount", result.getTableCount().intValue());
+        if (result.getReason() != null) details.put("reason", result.getReason().name());
         String json = details.toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,"
@@ -169,6 +173,7 @@ public final class MaintenanceResultStore {
         private final String taskState;
         private final String outcome;
         private final Integer tableCount;
+        private final Reason reason;
         private final boolean resourceHeld;
         private final boolean accountHeld;
         private final boolean queued;
@@ -181,9 +186,11 @@ public final class MaintenanceResultStore {
             outcome = row.getString(5);
             int count = row.getInt(6);
             tableCount = row.wasNull() ? null : count;
-            resourceHeld = row.getBoolean(7);
-            accountHeld = row.getBoolean(8);
-            queued = row.getBoolean(9);
+            String recordedReason = row.getString(7);
+            reason = recordedReason == null ? null : Reason.valueOf(recordedReason);
+            resourceHeld = row.getBoolean(8);
+            accountHeld = row.getBoolean(9);
+            queued = row.getBoolean(10);
         }
     }
 }

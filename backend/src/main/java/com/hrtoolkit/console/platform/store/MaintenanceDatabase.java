@@ -100,6 +100,11 @@ public final class MaintenanceDatabase {
                 "ALTER TABLE maintenance_execution_targets ADD CONSTRAINT IF NOT EXISTS maintenance_execution_scope_fingerprint "
                         + "CHECK (scope_fingerprint IS NULL OR REGEXP_LIKE(scope_fingerprint,'^[0-9a-f]{64}$','c'))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(9, "maintenance result reason", Arrays.asList(
+                "ALTER TABLE maintenance_task_results ADD COLUMN IF NOT EXISTS reason VARCHAR(32)",
+                "ALTER TABLE maintenance_task_results ADD CONSTRAINT IF NOT EXISTS maintenance_result_reason "
+                        + "CHECK (reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH'))"
+        ), c -> { }));
         return migrations;
     }
 }

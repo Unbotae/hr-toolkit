@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.store.MaintenanceNodeDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
@@ -34,6 +35,7 @@ class NodeMaintenanceJournalTest {
     private static final String TASK = "a2345678-abcd-1234-9876-abcdef123456";
     private static final String DISPATCH = "b2345678-abcd-1234-9876-abcdef123456";
     private static final String EPOCH = "c2345678-abcd-1234-9876-abcdef123456";
+    private static final String FINGERPRINT = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     @TempDir Path directory;
 
@@ -68,6 +70,19 @@ class NodeMaintenanceJournalTest {
                     .isEqualTo(CONFLICT);
             assertThat(journal.record(dispatch(secondTask, uuid(), NODE, 1, TARGET, RESOURCE, EPOCH, 1)))
                     .isEqualTo(NEW);
+        }
+    }
+
+    @Test void includesTheScopeFingerprintInDispatchIdentityAcrossRestart() throws Exception {
+        MaintenanceDispatch pinned = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
+                Operation.RELATIONS_OVERVIEW, EPOCH, 1, FINGERPRINT);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(pinned)).isEqualTo(NEW);
+            assertThat(journal.begin(dispatch(), () -> true)).isFalse();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.record(pinned)).isEqualTo(DUPLICATE);
+            assertThat(reopened.record(dispatch())).isEqualTo(CONFLICT);
         }
     }
 
@@ -124,6 +139,71 @@ class NodeMaintenanceJournalTest {
             assertThat(journal.record(dispatch())).isEqualTo(NEW);
             assertThat(journal.record(dispatch(), () -> false)).isEqualTo(INACTIVE);
             assertThat(journal.record(dispatch())).isEqualTo(DUPLICATE);
+        }
+    }
+
+    @Test void refusalSurvivesRestartAndNeverGetsAnExecutionHandle() throws Exception {
+        MaintenanceDispatch refused = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
+                Operation.RELATIONS_OVERVIEW, EPOCH, 1, FINGERPRINT);
+        MaintenanceResult refusal = new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null, Reason.SCOPE_MISMATCH);
+        MaintenanceResult ordinaryFailure = new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null);
+        MaintenanceDispatch second = dispatch("d2345678-abcd-1234-9876-abcdef123456", uuid(), NODE, 1,
+                TARGET, RESOURCE, EPOCH, 1);
+        MaintenanceResult completed = new MaintenanceResult(second.getTaskId(), second.getDispatchId(), Outcome.SUCCEEDED, 4);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.refuseScopeMismatch(refused, () -> true)).isEqualTo(NEW);
+            assertThat(journal.begin(refused, () -> true)).isFalse();
+            assertThat(journal.finish(refused, ordinaryFailure)).isFalse();
+            assertThat(journal.record(second)).isEqualTo(NEW);
+            assertThat(journal.begin(second, () -> true)).isTrue();
+            assertThat(journal.finish(second, completed)).isTrue();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.refuseScopeMismatch(refused, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(reopened.refuseScopeMismatch(dispatch(), () -> true)).isEqualTo(CONFLICT);
+            assertThat(reopened.record(refused)).isEqualTo(DUPLICATE);
+            assertThat(reopened.begin(refused, () -> true)).isFalse();
+            assertThat(reopened.pendingResults(2)).containsExactly(refusal, completed);
+            assertThat(reopened.pendingResultsAfter(TASK, 1)).containsExactly(completed);
+            assertThat(reopened.acknowledge(ordinaryFailure)).isFalse();
+            assertThat(reopened.acknowledge(refusal)).isTrue();
+            assertThat(reopened.acknowledge(refusal)).isTrue();
+            assertThat(reopened.refuseScopeMismatch(refused, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(reopened.pendingResults(2)).containsExactly(completed);
+        }
+    }
+
+    @Test void scopeRefusalCannotReplaceAnExistingAcceptanceOrUnknownResult() throws Exception {
+        MaintenanceDispatch accepted = dispatch();
+        MaintenanceDispatch changed = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
+                Operation.RELATIONS_OVERVIEW, EPOCH, 1, FINGERPRINT);
+        MaintenanceResult unknown = new MaintenanceResult(TASK, DISPATCH, Outcome.UNKNOWN, null);
+        MaintenanceResult refusal = new MaintenanceResult(TASK, DISPATCH, Outcome.FAILED_SAFE, null, Reason.SCOPE_MISMATCH);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(accepted)).isEqualTo(NEW);
+            assertThat(journal.refuseScopeMismatch(accepted, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(journal.refuseScopeMismatch(changed, () -> true)).isEqualTo(CONFLICT);
+            assertThat(journal.begin(accepted, () -> true)).isTrue();
+            assertThat(journal.refuseScopeMismatch(accepted, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(journal.pendingResults(1)).isEmpty();
+            assertThat(journal.finish(accepted, refusal)).isFalse();
+            assertThat(journal.finish(accepted, unknown)).isTrue();
+            assertThat(journal.refuseScopeMismatch(accepted, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(journal.acknowledge(refusal)).isFalse();
+            assertThat(journal.pendingResults(1)).containsExactly(unknown);
+        }
+    }
+
+    @Test void rollsBackTheRefusalAndItsIdentityWhenEligibilityExpiresBeforeCommit() throws Exception {
+        AtomicInteger checks = new AtomicInteger();
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.refuseScopeMismatch(dispatch(), () -> false)).isEqualTo(INACTIVE);
+            assertThat(journal.refuseScopeMismatch(dispatch(), () -> checks.incrementAndGet() == 1)).isEqualTo(INACTIVE);
+            assertThat(checks).hasValue(2);
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.pendingResults(1)).isEmpty();
+            assertThat(reopened.record(dispatch())).isEqualTo(NEW);
         }
     }
 
@@ -249,9 +329,12 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_refusal");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version = 2")).isEqualTo(1);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version = 2")).isEqualTo(1);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(2);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(2);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {
