@@ -52,6 +52,10 @@ public final class MaintenanceApplication {
             throw new IllegalArgumentException("Maintenance requires an explicit center or node role");
         }
         boolean isNode = options.getRole() == RuntimeRole.NODE;
+        InetSocketAddress browser = isNode ? null : new InetSocketAddress(options.getHost(), options.getPort());
+        if (browser != null && (browser.isUnresolved() || !browser.getAddress().isLoopbackAddress())) {
+            throw new IllegalArgumentException("Maintenance browser HTTP requires a loopback address");
+        }
         String targetPath = own.get(TARGETS);
         if (isNode ? targetPath == null || targetPath.trim().isEmpty() : targetPath != null) {
             throw new IllegalArgumentException("Maintenance node requires --targets-config; center does not use it");
@@ -64,13 +68,13 @@ public final class MaintenanceApplication {
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(options.getWorkDir(), options.getRole())) {
             MaintenanceWindow window = new MaintenanceWindow(duration, idle, grace, System::nanoTime);
             if (isNode) runNode(options, nodeConfig, window);
-            else runCenter(options, window);
+            else runCenter(options, browser, window);
         }
     }
 
-    private static void runCenter(RuntimeOptions options, MaintenanceWindow window) throws Exception {
+    private static void runCenter(RuntimeOptions options, InetSocketAddress browser, MaintenanceWindow window) throws Exception {
         try (MaintenanceCenterRuntime center = MaintenanceCenterRuntime.start(options.getWorkDir(),
-                new InetSocketAddress(options.getHost(), options.getPort()),
+                browser,
                 new InetSocketAddress(options.getNodeHost(), options.getNodePort()),
                 options.getBasePath(), window::isOpen, window::recordAcceptedActivity)) {
             window.arm();

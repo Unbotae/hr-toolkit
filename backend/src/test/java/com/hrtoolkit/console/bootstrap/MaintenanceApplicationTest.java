@@ -69,6 +69,14 @@ class MaintenanceApplicationTest {
                 .isInstanceOf(java.io.IOException.class);
     }
 
+    @Test void rejectsDirectNonLoopbackBrowserListenerBeforeCreatingState() {
+        Path work = root.resolve("non-loopback");
+        assertThatThrownBy(() -> MaintenanceApplication.main(new String[] { "--edition=maintenance", "--role=center",
+                "--work-dir=" + work, "--host=0.0.0.0" })).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("loopback");
+        assertThat(work).doesNotExist();
+    }
+
     @Test void recoversInterruptedOwnershipBeforeAnyStateWasCreated() throws Exception {
         Path work = root.resolve("interrupted");
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE)) {

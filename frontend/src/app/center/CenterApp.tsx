@@ -11,8 +11,11 @@ import { OperatorWorkspace } from "./OperatorWorkspace";
 import { operatorNavigation } from "./operatorNavigation";
 import { editionFeatures } from "./runtimeEdition";
 
-const LinuxReferencePage = import.meta.env.MODE === "regular" ? null : lazy(() =>
+const LinuxReferencePage = (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? null : lazy(() =>
   import("../../pages/LinuxReferencePage").then(module => ({ default: module.LinuxReferencePage })));
+
+const MaintenanceRelationsPage = import.meta.env.MODE === "regular" ? null : lazy(() =>
+  import("./MaintenanceRelationsPage").then(module => ({ default: module.MaintenanceRelationsPage })));
 
 const adminItems: CenterNavigationItem[] = [
   { id: "nodes", label: "服务器", icon: Server, path: "/admin/nodes" },
@@ -48,11 +51,13 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const secondaryRequired = bootstrap.secondaryResetRequired === true || account?.secondaryResetRequired === true;
   const onboarding = loginRequired || secondaryRequired;
   const administrator = bootstrap.role === "ADMINISTRATOR";
-  const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }] : operatorNavigation(account.features);
+  const maintenance = import.meta.env.MODE !== "regular" && bootstrap.runtimeEdition === "MAINTENANCE";
+  const relations = maintenance && !!MaintenanceRelationsPage && account?.features.includes("db.relations");
+  const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }] : operatorNavigation(account.features, relations);
   const previousNode = account ? nodeSelections.get(account.id) : undefined;
   const selectedNode = previousNode ?? "";
   const defaultPath = account?.features.includes("metrics.read") ? "/server/status" : account?.features.includes("host.read") ? "/server/environment"
-    : account?.features.includes("logs.read") ? "/logs" : "/workspace";
+    : account?.features.includes("logs.read") ? "/logs" : relations ? "/database/relations" : "/workspace";
   function selectNode(nodeId: string) {
     if (!account) return;
     setNodeSelections(previous => new Map(previous).set(account.id, nodeId));
@@ -72,13 +77,19 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
       : onboarding ? <FirstLoginPage key={`${account.id}:${loginRequired ? "login" : "secondary"}`} step={loginRequired ? "login" : "secondary"} api={api} onRefresh={onRefresh} />
       : administrator ? <Routes>
         <Route path="/admin/accounts" element={<AccountsPage api={api.accounts} availableFeatures={availableFeatures} />} />
-        <Route path="/admin/nodes" element={<CenterNodesPage api={api.nodes} creation={nodeCreation} onCreationChange={updateNodeCreation} />} />
+        <Route path="/admin/nodes" element={<CenterNodesPage maintenance={maintenance} api={api.nodes} creation={nodeCreation} onCreationChange={updateNodeCreation} />} />
         <Route path="*" element={<Navigate to="/admin/accounts" replace />} />
       </Routes> : <Routes>
         <Route path="/workspace" element={defaultPath !== "/workspace" ? <Navigate to={defaultPath} replace /> : <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures={!!account.features.length} />} />
         {account.features.includes("host.read") && <Route path="/server/environment" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} environment />} />}
         {account.features.includes("metrics.read") && <Route path="/server/status" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="metrics" />} />}
         {account.features.includes("logs.read") && <Route path="/logs" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="logs" />} />}
+        {relations && MaintenanceRelationsPage && <Route path="/database/relations" element={
+          <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
+            hasFeatures features={account.features} renderRelations={nodeId => <Suspense fallback={<p role="status">正在加载数据库关系</p>}>
+              <MaintenanceRelationsPage key={nodeId} nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} />
+            </Suspense>} />
+        } />}
         {LinuxReferencePage && bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<Suspense fallback={null}><LinuxReferencePage /></Suspense>} />}
         <Route path="*" element={<Navigate to={defaultPath} replace />} />
       </Routes>}

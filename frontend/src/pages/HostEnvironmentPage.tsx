@@ -81,7 +81,7 @@ export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJv
   useEffect(() => {
     const current = ++generation.current;
     setData(null); setError(null); setLoading(true);
-    void (source ? source.load() : import.meta.env.MODE === "regular" ? Promise.reject(new Error("未配置节点采集源")) : api.hostEnvironment())
+    void (source ? source.load() : (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? Promise.reject(new Error("未配置节点采集源")) : api.hostEnvironment())
       .then((result) => { if (current === generation.current) setData(result); })
       .catch((reason) => { if (current === generation.current) setError(reason instanceof Error ? reason.message : "主机环境读取失败"); })
       .finally(() => { if (current === generation.current) setLoading(false); });
@@ -108,7 +108,7 @@ export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJv
     setError(null);
     setLoading(true);
     try {
-      const result = await (source ? source.refresh() : import.meta.env.MODE === "regular" ? Promise.reject(new Error("未配置节点采集源")) : api.refreshHostEnvironment(csrfToken));
+      const result = await (source ? source.refresh() : (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? Promise.reject(new Error("未配置节点采集源")) : api.refreshHostEnvironment(csrfToken));
       if (current === generation.current) setData(result);
     } catch (reason) {
       if (current === generation.current) setError(reason instanceof Error ? reason.message : "重新识别失败");
@@ -129,7 +129,7 @@ export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJv
   return (
     <div className="host-environment-page">
       <header className="page-heading"><div><h1>主机环境</h1></div></header>
-      {navigation ?? (import.meta.env.MODE !== "regular" && showTabs && <ServerPageTabs />)}
+      {navigation ?? (import.meta.env.MODE !== "regular" && import.meta.env.MODE !== "maintenance" && showTabs && <ServerPageTabs />)}
       <div className="environment-toolbar">
         {data && <span>上次采集时间 <time dateTime={data.collectedAt}>{formatTime(data.collectedAt)}</time></span>}
         {copyError && <span className="environment-copy-error" role="alert">复制失败，请重试</span>}
@@ -186,7 +186,7 @@ export function HostEnvironmentPage({ csrfToken, source, showTabs = true, showJv
                   <Fact label="供应商" value={valueOrDash(data.javaRuntime.vendor)} />
                   <Fact label="Java Home" value={valueOrDash(data.javaRuntime.home)} />
                   <Fact label="JVM" value={valueOrDash(data.javaRuntime.virtualMachine)} />
-                  {import.meta.env.MODE !== "regular" && showJvmArguments && <Fact label="启动参数" value={valueOrDash(data.javaRuntime.inputArguments)} />}
+                  {import.meta.env.MODE !== "regular" && import.meta.env.MODE !== "maintenance" && showJvmArguments && <Fact label="启动参数" value={valueOrDash(data.javaRuntime.inputArguments)} />}
                 </dl>}
               </section>
             </div>

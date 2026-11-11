@@ -18,14 +18,16 @@ function isRegularSource(path: string) {
   return regularSources.some(pattern => pattern.test(path));
 }
 
-export function regularBuild(): Plugin {
+export function regularBuild(edition: "regular" | "maintenance" = "regular"): Plugin {
   let root: string;
+  const isAllowedSource = (path: string) => isRegularSource(path) || edition === "maintenance" && /^(?:main-maintenance\.tsx|api\/maintenanceRelations\.ts|app\/center\/(?:MaintenanceRelationsPage\.tsx|maintenance-relations\.css))$/.test(path);
+  const excluded = edition === "regular" ? excludedCode : /api\/(?:auth\/recovery|initialization|host\/environment|metrics(?:\?|\/refresh)|terminal|files|database)|\/reference\/linux|\/server\/components|db\.terminal|shell\.open|file\.(?:browse|write)/;
   return {
-    name: "regular-build",
+    name: edition + "-build",
     configResolved(config) { root = config.root.replace(/\\/g, "/") + "/"; },
     transformIndexHtml: {
       order: "pre",
-      handler: html => html.replace("/src/main.tsx", "/src/main-regular.tsx"),
+      handler: html => html.replace("/src/main.tsx", `/src/main-${edition}.tsx`),
     },
     generateBundle: {
       order: "post",
@@ -33,33 +35,34 @@ export function regularBuild(): Plugin {
         const files = Object.values(bundle).map(output => {
           if (output.type === "asset") {
             if (output.fileName.endsWith(".css") && /\.login-recovery|\.xterm/.test(String(output.source))) {
-              this.error("Unexpected recovery or terminal styles in regular frontend asset: " + output.fileName);
+              this.error(`Unexpected recovery or terminal styles in ${edition} frontend asset: ${output.fileName}`);
             }
             const sources = Array.from(new Set(output.originalFileNames.map(source => {
               const normalized = source.replace(/\\/g, "/");
               return normalized.startsWith(root) ? normalized.slice(root.length) : normalized;
             }))).sort();
             for (const source of sources) {
-              if (source !== "index.html" && !(source.startsWith("src/") && isRegularSource(source.slice(4)))) {
-                this.error("Unexpected regular frontend asset: " + source);
+              if (source !== "index.html" && !(source.startsWith("src/") && isAllowedSource(source.slice(4)))) {
+                this.error(`Unexpected ${edition} frontend asset: ${source}`);
               }
             }
             return { file: output.fileName, sources };
           }
 
-          const forbidden = output.code.match(excludedCode)?.[0];
-          if (forbidden) this.error("Unexpected code in regular frontend bundle: " + forbidden);
+          const forbidden = output.code.match(excluded)?.[0];
+          if (forbidden) this.error(`Unexpected code in ${edition} frontend bundle: ${forbidden}`);
 
           const modules = Object.entries(output.modules)
             .filter(([id, module]) => module.renderedLength > 0 || id.endsWith(".css"))
             .map(([id]) => {
               const normalized = id.replace(/\\/g, "/");
-              if (normalized === "\0vite/modulepreload-polyfill.js" || normalized === "\0commonjsHelpers.js") return normalized.slice(1);
+              if (normalized === "\0vite/modulepreload-polyfill.js" || normalized === "\0commonjsHelpers.js" ||
+                  edition === "maintenance" && normalized === "\0vite/preload-helper.js") return normalized.slice(1);
               const dependency = normalized.slice(normalized.lastIndexOf("/node_modules/") + "/node_modules/".length);
               if (normalized.includes("/node_modules/") && regularDependency.test(dependency)) return "node_modules/" + dependency;
               const source = normalized.slice(normalized.lastIndexOf("/src/") + "/src/".length);
-              if (normalized.includes("/src/") && isRegularSource(source)) return "src/" + source;
-              return this.error("Unexpected regular frontend module: " + id);
+              if (normalized.includes("/src/") && isAllowedSource(source)) return "src/" + source;
+              return this.error(`Unexpected ${edition} frontend module: ${id}`);
             }).sort();
           return { file: output.fileName, modules };
         });

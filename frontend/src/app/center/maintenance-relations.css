@@ -1,0 +1,94 @@
+.maintenance-relations {
+  max-width: 760px;
+  min-width: 0;
+}
+
+.maintenance-relations-controls,
+.maintenance-relations-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+}
+
+.maintenance-relations-empty {
+  align-items: center;
+}
+
+.maintenance-relations-controls label {
+  flex: 1 1 224px;
+  min-width: 0;
+  max-width: 400px;
+}
+
+.maintenance-relations-challenge {
+  margin-block-start: 16px;
+}
+
+.maintenance-relations-challenge label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  max-width: 280px;
+}
+
+.maintenance-relations-challenge input {
+  height: 36px;
+  min-width: 0;
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-control);
+  color: var(--color-text);
+  background: var(--color-surface);
+  caret-color: var(--color-primary);
+}
+
+.maintenance-relations-challenge input:hover:not(:disabled) {
+  border-color: var(--color-primary);
+}
+
+.maintenance-relations-task {
+  margin-block-start: 24px;
+  padding-block-start: 16px;
+  border-top: 1px solid var(--color-border);
+}
+
+.maintenance-relations-task h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.maintenance-relations-details {
+  display: grid;
+  gap: 12px;
+  margin: 16px 0 0;
+}
+
+.maintenance-relations-details div {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+}
+
+.maintenance-relations-details dt {
+  color: var(--color-text-secondary);
+}
+
+.maintenance-relations-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.maintenance-relations-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.maintenance-relations-state--pending svg { color: var(--color-primary); }
+.maintenance-relations-state--success svg { color: var(--color-success); }
+.maintenance-relations-state--warning svg { color: var(--color-warning); }

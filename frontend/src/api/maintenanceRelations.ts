@@ -1,0 +1,83 @@
+import { request } from "./client";
+
+export type RelationsTarget = { targetId: string; settingsRevision: number };
+export type RelationsSubmission = RelationsTarget & { requestKey: string; windowId: string };
+export type RelationsJobStatus =
+  | "QUEUED" | "DISPATCHED" | "SUCCEEDED" | "FAILED_SAFE" | "UNKNOWN" | "EXPIRED_BEFORE_DISPATCH";
+export type RelationsJob = {
+  taskId: string;
+  status: RelationsJobStatus;
+  outcome: "SUCCEEDED" | "FAILED_SAFE" | "UNKNOWN" | null;
+  tableCount: number | null;
+};
+
+const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const base = (nodeId: string) => `api/maintenance/nodes/${encodeURIComponent(nodeId)}`;
+const invalid = () => new Error("数据库关系响应格式无效");
+
+function isId(value: unknown): value is string {
+  return typeof value === "string" && identifier.test(value);
+}
+
+export const maintenanceRelationsApi = {
+  async targets(nodeId: string, signal: AbortSignal): Promise<RelationsTarget[]> {
+    const response = await request<{ targets: RelationsTarget[] }>(`${base(nodeId)}/relations-targets`, { signal });
+    if (!Array.isArray(response?.targets)) throw invalid();
+    return response.targets.map(target => {
+      if (!isId(target?.targetId) || !Number.isSafeInteger(target.settingsRevision) || target.settingsRevision < 1) {
+        throw invalid();
+      }
+      return { targetId: target.targetId, settingsRevision: target.settingsRevision };
+    });
+  },
+
+  async unlock(windowId: string, password: string, csrfToken: string, signal: AbortSignal): Promise<string> {
+    const response = await request<{ unlocked: true; unlockToken: string }>("api/security/unlock", {
+      method: "POST", headers: { "X-CSRF-Token": csrfToken },
+      body: JSON.stringify({ windowId, password }), signal,
+    });
+    if (response?.unlocked !== true || typeof response.unlockToken !== "string" || !response.unlockToken) throw invalid();
+    return response.unlockToken;
+  },
+
+  async lock(windowId: string, csrfToken: string, signal: AbortSignal): Promise<void> {
+    await request<void>("api/security/lock", {
+      method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({ windowId }), signal,
+    });
+  },
+
+  async submit(nodeId: string, input: RelationsSubmission, csrfToken: string, proof: string, signal: AbortSignal): Promise<string> {
+    const { targetId, settingsRevision, requestKey, windowId } = input;
+    const response = await request<{ taskId: string }>(`${base(nodeId)}/relations-jobs`, {
+      method: "POST", headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": proof },
+      body: JSON.stringify({ targetId, settingsRevision, requestKey, windowId }), signal,
+    });
+    if (!isId(response?.taskId)) throw invalid();
+    return response.taskId;
+  },
+
+  async job(nodeId: string, taskId: string, signal: AbortSignal): Promise<RelationsJob> {
+    const response = await request<RelationsJob>(`${base(nodeId)}/relations-jobs/${encodeURIComponent(taskId)}`, { signal });
+    if (response?.taskId !== taskId) throw invalid();
+    const { status, outcome, tableCount } = response;
+    switch (status) {
+      case "SUCCEEDED":
+        if (outcome !== status || tableCount === null || !Number.isSafeInteger(tableCount) || tableCount < 0 || tableCount > 50000) {
+          throw invalid();
+        }
+        break;
+      case "FAILED_SAFE":
+      case "UNKNOWN":
+        if (outcome !== status || tableCount !== null) throw invalid();
+        break;
+      case "QUEUED":
+      case "DISPATCHED":
+      case "EXPIRED_BEFORE_DISPATCH":
+        if (outcome !== null || tableCount !== null) throw invalid();
+        break;
+      default:
+        throw invalid();
+    }
+    return { taskId, status, outcome, tableCount };
+  },
+};

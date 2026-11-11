@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SESSION_EXPIRED_EVENT } from "../api/client";
-import { RegularRootApp } from "./RegularRootApp";
+import { CenterRootApp, RegularRootApp } from "./RegularRootApp";
 
 const anonymous = { authenticated: false, runtimeRole: "CENTER", runtimeEdition: "REGULAR", initializationState: "READY" };
 const account = { id: "admin", username: "administrator", displayName: "管理员", role: "ADMINISTRATOR",
@@ -19,6 +19,13 @@ function mount() {
 
 describe("regular center entry", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("rejects a regular center when booting the maintenance browser", async () => {
+    vi.spyOn(window, "fetch").mockResolvedValue(reply(anonymous));
+    render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><CenterRootApp edition="MAINTENANCE" /></MemoryRouter>);
+    expect(await screen.findByRole("alert")).toHaveTextContent("当前实例不是维护中控");
+    expect(screen.queryByRole("heading", { name: "登录工作台" })).toBeNull();
+  });
 
   it.each([{}, { runtimeRole: "NODE", runtimeEdition: "REGULAR" }, { runtimeRole: "CENTER", runtimeEdition: "MAINTENANCE" }])(
     "rejects a non-regular-center bootstrap %j", async runtime => {

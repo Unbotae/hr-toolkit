@@ -1,6 +1,7 @@
 /frontend/node_modules/
 /frontend/dist/
 /frontend/dist-regular/
+/frontend/dist-maintenance/
 /frontend/*.tsbuildinfo
 /frontend/vite.config.js
 /frontend/vite.config.d.ts

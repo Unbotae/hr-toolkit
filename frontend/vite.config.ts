@@ -5,8 +5,8 @@ import { regularBuild } from "./regularBuild";
 
 export default defineConfig(({ mode }) => ({
   base: "./",
-  plugins: mode === "regular" ? [react(), regularBuild()] : [react()],
-  build: mode === "regular" ? { outDir: "dist-regular" } : undefined,
+  plugins: mode === "regular" || mode === "maintenance" ? [react(), regularBuild(mode)] : [react()],
+  build: mode === "regular" || mode === "maintenance" ? { outDir: `dist-${mode}` } : undefined,
   test: {
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",

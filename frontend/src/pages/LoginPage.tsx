@@ -3,7 +3,7 @@ import { CircleAlert, Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { login, type BootstrapState } from "../api/client";
 import { lazy, Suspense } from "react";
 
-const LoginPasswordRecovery = import.meta.env.MODE === "regular" ? null : lazy(() =>
+const LoginPasswordRecovery = (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? null : lazy(() =>
   import("./LoginPasswordRecovery").then(module => ({ default: module.LoginPasswordRecovery })));
 import "./login.css";
 

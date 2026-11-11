@@ -21,7 +21,7 @@ export function CenterShell({ username, groupLabel, groups, reference, children,
   const sidebar = useRef<HTMLElement | null>(null);
   const wasMobileOpen = useRef(false);
   const location = useLocation();
-  const current = import.meta.env.MODE !== "regular" && location.pathname === "/reference/linux" ? "Linux 语句速查"
+  const current = import.meta.env.MODE !== "regular" && import.meta.env.MODE !== "maintenance" && location.pathname === "/reference/linux" ? "Linux 语句速查"
     : groups.flatMap(group => group.items).find(item => item.path === location.pathname)?.label ?? groupLabel;
   useEffect(() => { document.title = "HR控制台"; }, []);
   useEffect(() => {
@@ -70,7 +70,7 @@ export function CenterShell({ username, groupLabel, groups, reference, children,
           : <button key={item.id} type="button" className="nav-item nav-item--disabled" disabled title={item.disabledReason} aria-label={item.label}>
               <item.icon size={18} /><span>{item.label}</span></button>)}
       </section>)}</div><div className="nav-footer">
-        {import.meta.env.MODE !== "regular" && reference && <NavLink to="/reference/linux" title="Linux 语句速查" className={({ isActive }) => `nav-item${isActive ? " nav-item--active" : ""}`}
+        {import.meta.env.MODE !== "regular" && import.meta.env.MODE !== "maintenance" && reference && <NavLink to="/reference/linux" title="Linux 语句速查" className={({ isActive }) => `nav-item${isActive ? " nav-item--active" : ""}`}
           onClick={() => { if (mobileOpen) closeNavigation(); }}><BookOpen size={18} /><span>Linux 语句速查</span></NavLink>}
         <button className="sidebar-toggle" type="button" aria-label={collapsed ? "展开侧栏" : "折叠侧栏"} title={collapsed ? "展开侧栏" : "折叠侧栏"}
           onClick={() => setCollapsed(value => !value)}>{collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}<span>{collapsed ? "展开侧栏" : "折叠侧栏"}</span></button>

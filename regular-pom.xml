@@ -16,6 +16,8 @@
     <maven.compiler.release>8</maven.compiler.release>
     <netty.version>4.1.115.Final</netty.version>
     <jackson.version>2.17.3</jackson.version>
+    <distribution.edition>regular</distribution.edition>
+    <distribution.mainClass>com.hrtoolkit.console.bootstrap.RegularApplication</distribution.mainClass>
   </properties>
 
   <repositories>
@@ -74,16 +76,16 @@
   </dependencies>
 
   <build>
-    <directory>${project.basedir}/target/regular</directory>
+    <directory>${project.basedir}/target/${distribution.edition}</directory>
     <sourceDirectory>backend/src/main/java</sourceDirectory>
-    <testSourceDirectory>backend/src/regular-test/java</testSourceDirectory>
+    <testSourceDirectory>backend/src/${distribution.edition}-test/java</testSourceDirectory>
     <resources>
       <resource>
         <directory>backend/src/main/resources</directory>
         <includes><include>logback.xml</include></includes>
       </resource>
       <resource>
-        <directory>frontend/dist-regular</directory>
+        <directory>frontend/dist-${distribution.edition}</directory>
         <targetPath>web</targetPath>
         <includes>
           <include>index.html</include>
@@ -202,13 +204,13 @@
         <version>3.1.0</version>
         <executions>
           <execution>
-            <id>require-regular-web-bundle</id>
+            <id>require-edition-web-bundle</id>
             <phase>prepare-package</phase>
             <goals><goal>run</goal></goals>
             <configuration>
               <target>
-                <available file="frontend/dist-regular/index.html" property="regular.web.index"/>
-                <fail unless="regular.web.index" message="Build frontend/dist-regular with npm run build:regular before packaging"/>
+                <available file="frontend/dist-${distribution.edition}/index.html" property="distribution.web.index"/>
+                <fail unless="distribution.web.index" message="Build frontend/dist-${distribution.edition} before packaging"/>
               </target>
             </configuration>
           </execution>
@@ -229,7 +231,7 @@
             <goals><goal>shade</goal></goals>
             <configuration>
               <createDependencyReducedPom>false</createDependencyReducedPom>
-              <finalName>hr-toolkit-regular</finalName>
+              <finalName>hr-toolkit-${distribution.edition}</finalName>
               <artifactSet>
                 <includes>
                   <include>com.h2database:h2</include>
@@ -268,7 +270,7 @@
               </filters>
               <transformers>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
-                  <mainClass>com.hrtoolkit.console.bootstrap.RegularApplication</mainClass>
+                  <mainClass>${distribution.mainClass}</mainClass>
                 </transformer>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
               </transformers>
@@ -278,4 +280,54 @@
       </plugin>
     </plugins>
   </build>
+  <profiles>
+    <profile>
+      <id>maintenance</id>
+      <properties>
+        <distribution.edition>maintenance</distribution.edition>
+        <distribution.mainClass>com.hrtoolkit.console.bootstrap.MaintenanceApplication</distribution.mainClass>
+      </properties>
+      <build>
+        <finalName>hr-toolkit-maintenance-thin</finalName>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-compiler-plugin</artifactId>
+            <configuration>
+              <includes combine.children="append">
+                <include>com/hrtoolkit/console/bootstrap/MaintenanceApplication.java</include>
+                <include>com/hrtoolkit/console/bootstrap/MaintenanceNodeConfig.java</include>
+                <include>com/hrtoolkit/console/bootstrap/MaintenanceWindow.java</include>
+                <include>com/hrtoolkit/console/bootstrap/MaintenanceWorkDirectory.java</include>
+                <include>com/hrtoolkit/console/platform/center/MaintenanceBrowserRoutes.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceCenterRuntime.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceClaimEndpoint.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceClaimStore.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceDispatch.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceNodeScope.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceQueueRetirement.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResult.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResultEndpoint.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResultStore.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTargets.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskRequest.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskStore.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskViews.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/NodeMaintenanceJournal.java</include>
+                <include>com/hrtoolkit/console/platform/store/MaintenanceDatabase.java</include>
+                <include>com/hrtoolkit/console/platform/store/MaintenanceNodeDatabase.java</include>
+                <include>com/hrtoolkit/console/platform/transport/NodeMaintenancePoller.java</include>
+                <include>com/hrtoolkit/console/platform/transport/NodeMaintenanceResultReporter.java</include>
+                <include>com/hrtoolkit/console/platform/transport/NodeMaintenanceRunner.java</include>
+              </includes>
+              <excludes>
+                <exclude>com/hrtoolkit/console/bootstrap/RegularApplication.java</exclude>
+              </excludes>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

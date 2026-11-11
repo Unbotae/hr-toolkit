@@ -31,7 +31,7 @@ function RevokeDialog({ node, api, onClose, onRevoked }: { node: CenterNode; api
     <div className="center-form-actions"><button ref={cancel} className="center-button" disabled={busy} onClick={onClose}>取消</button><button className="center-button center-button--danger" disabled={busy} onClick={() => void revoke()}>确认撤销</button></div>
   </AccessDialog>;
 }
-export function CenterNodesPage({ api, creation, onCreationChange }: { api: NodeManagementApi; creation: NodeCreationState; onCreationChange: (value: NodeCreationState) => void }) {
+export function CenterNodesPage({ api, creation, onCreationChange, maintenance = false }: { maintenance?: boolean; api: NodeManagementApi; creation: NodeCreationState; onCreationChange: (value: NodeCreationState) => void }) {
   const [nodes, setNodes] = useState<CenterNode[] | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState(false);
   const [busy, setBusy] = useState(false), [actionError, setActionError] = useState<string | null>(null), [revoke, setRevoke] = useState<CenterNode | null>(null);
   const generation = useRef(0), locked = useRef(false), active = useRef(true);
@@ -71,7 +71,7 @@ export function CenterNodesPage({ api, creation, onCreationChange }: { api: Node
     try {
       const result = await api.enrollment(invitation.nodeId, centerUrl, invitation.code);
       if (!active.current) return;
-      const url = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2)], { type: "application/json" }));
+      const url = URL.createObjectURL(new Blob([JSON.stringify(maintenance ? { ...result, edition: "maintenance" } : result, null, 2)], { type: "application/json" }));
       const anchor = document.createElement("a");
       anchor.href = url; anchor.download = `node-${invitation.name.replace(/[^\p{L}\p{N}_-]/gu, "_").slice(0, 48) || "connection"}.json`;
       document.body.appendChild(anchor);

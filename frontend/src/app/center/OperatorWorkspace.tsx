@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import type { CenterApi, CenterNode } from "../../api/center";
 import { HostEnvironmentPage } from "../../pages/HostEnvironmentPage";
@@ -26,8 +26,8 @@ function NodeEnvironment({ nodeId, api, features }: { nodeId: string; api: Cente
   }, [api, nodeId]);
   return <HostEnvironmentPage csrfToken="" source={source} showTabs={false} showJvmArguments={false} navigation={<NodeServerTabs features={features} />} />;
 }
-export function OperatorWorkspace({ api, selectedNode, onSelectNode, environment = false, view, hasFeatures, features = [] }: {
-  api: CenterApi; selectedNode: string; onSelectNode: (nodeId: string) => void; environment?: boolean; view?: "metrics" | "logs"; hasFeatures: boolean; features?: readonly AccountFeature[];
+export function OperatorWorkspace({ api, selectedNode, onSelectNode, environment = false, view, hasFeatures, features = [], renderRelations }: {
+  api: CenterApi; selectedNode: string; onSelectNode: (nodeId: string) => void; environment?: boolean; view?: "metrics" | "logs"; hasFeatures: boolean; features?: readonly AccountFeature[]; renderRelations?: (nodeId: string) => ReactNode;
 }) {
   const [nodes, setNodes] = useState<CenterNode[] | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState(false);
   const generation = useRef(0);
@@ -42,15 +42,17 @@ export function OperatorWorkspace({ api, selectedNode, onSelectNode, environment
   const selected = nodes?.find(node => node.id === selectedNode) ?? nodes?.[0];
   useEffect(() => { if (nodes && selectedNode !== (selected?.id ?? "")) onSelectNode(selected?.id ?? ""); }, [nodes, selected, selectedNode, onSelectNode]);
   const reading = environment || !!view;
-  return <section className="center-operator" aria-label={environment ? "服务器环境工作区" : view === "logs" ? "节点日志工作区" : view === "metrics" ? "节点资源工作区" : "运维工作区"}>
-    {!reading && <header className="center-page-header"><h1>运维工作区</h1></header>}
-    <div className="center-operator-target"><label className="center-node-select">服务器<select aria-label="服务器" value={selected?.id ?? ""} disabled={!nodes?.length || loading} onChange={event => onSelectNode(event.target.value)}>
-      {!nodes?.length && <option value="">暂无获授权服务器</option>}{nodes?.map(node => <option value={node.id} key={node.id}>{node.name} · {nodeState(node)}</option>)}
+  const serverLabel = renderRelations ? "应用服务器" : "服务器";
+  return <section className="center-operator" aria-label={renderRelations ? "数据库关系工作区" : environment ? "服务器环境工作区" : view === "logs" ? "节点日志工作区" : view === "metrics" ? "节点资源工作区" : "运维工作区"}>
+    {!reading && <header className="center-page-header"><h1>{renderRelations ? "数据库关系" : "运维工作区"}</h1></header>}
+    <div className="center-operator-target"><label className="center-node-select">{serverLabel}<select aria-label={serverLabel} value={selected?.id ?? ""} disabled={!nodes?.length || loading} onChange={event => onSelectNode(event.target.value)}>
+      {!nodes?.length && <option value="">暂无获授权服务器</option>}{nodes?.map(node => <option value={node.id} key={node.id}>{renderRelations ? node.name : `${node.name} · ${nodeState(node)}`}</option>)}
     </select></label><button className="icon-button" type="button" aria-label="刷新服务器" title="刷新服务器" disabled={loading} onClick={() => void load()}><RefreshCw size={16} /></button></div>
     {loading && <p role="status">正在读取服务器清单</p>}
     {error && <p className="center-error" role="alert">服务器清单读取失败。{nodes && "清单未更新。"}<button className="center-button" onClick={() => void load()}>重试</button></p>}
     {!loading && !error && !nodes?.length && <p className="center-empty">暂无获授权服务器</p>}
-    {reading ? !loading && !error && selected && (selected.lifecycle === "PAIRED" && selected.online
+    {renderRelations ? !loading && !error && selected && renderRelations(selected.id)
+      : reading ? !loading && !error && selected && (selected.lifecycle === "PAIRED" && selected.online
       ? environment ? <NodeEnvironment key={selected.id} nodeId={selected.id} api={api} features={features} />
         : view === "logs" ? <NodeLogsPanel key={selected.id} nodeId={selected.id} api={api} />
           : <NodeMetricsPanel key={selected.id} nodeId={selected.id} api={api} navigation={<NodeServerTabs features={features} />} />

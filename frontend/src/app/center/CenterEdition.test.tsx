@@ -31,8 +31,9 @@ describe("center edition interface", () => {
   it("maintenance retains the six intended modules and never renders removed generic functions", async () => {
     mount("MAINTENANCE", operator);
     await screen.findByRole("combobox", { name: "服务器" });
-    for (const label of ["数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系"])
+    for (const label of ["数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试"])
       expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "数据库关系" })).toHaveAttribute("href", "/database/relations");
     for (const label of ["数据库终端", "命令行终端", "文件传输"])
       expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
   });

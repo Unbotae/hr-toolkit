@@ -5,14 +5,18 @@ import { CenterApp } from "./center/CenterApp";
 
 type State = { kind: "loading" } | { kind: "error"; message: string } | { kind: "ready"; bootstrap: BootstrapState };
 
-function centerBootstrap(bootstrap: BootstrapState): State {
-  if (bootstrap.runtimeRole !== "CENTER" || bootstrap.runtimeEdition !== "REGULAR") {
-    return { kind: "error", message: "当前实例不是常规中控" };
+function centerBootstrap(bootstrap: BootstrapState, edition: "REGULAR" | "MAINTENANCE"): State {
+  if (bootstrap.runtimeRole !== "CENTER" || bootstrap.runtimeEdition !== edition) {
+    return { kind: "error", message: edition === "REGULAR" ? "当前实例不是常规中控" : "当前实例不是维护中控" };
   }
   return { kind: "ready", bootstrap };
 }
 
 export function RegularRootApp() {
+  return <CenterRootApp edition="REGULAR" />;
+}
+
+export function CenterRootApp({ edition }: { edition: "REGULAR" | "MAINTENANCE" }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const generation = useRef(0);
 
@@ -21,11 +25,11 @@ export function RegularRootApp() {
     setState({ kind: "loading" });
     try {
       const bootstrap = await fetchBootstrap(false);
-      if (current === generation.current) setState(centerBootstrap(bootstrap));
+      if (current === generation.current) setState(centerBootstrap(bootstrap, edition));
     } catch (error) {
       if (current === generation.current) setState({ kind: "error", message: error instanceof Error ? error.message : "工作台暂时无法连接" });
     }
-  }, []);
+  }, [edition]);
 
   useEffect(() => {
     window.addEventListener(SESSION_EXPIRED_EVENT, loadBootstrap);
@@ -46,7 +50,7 @@ export function RegularRootApp() {
     </div>;
   }
   if (!state.bootstrap.authenticated) {
-    return <LoginPage runtimeRole="CENTER" onAuthenticated={bootstrap => { ++generation.current; setState(centerBootstrap(bootstrap)); }} />;
+    return <LoginPage runtimeRole="CENTER" onAuthenticated={bootstrap => { ++generation.current; setState(centerBootstrap(bootstrap, edition)); }} />;
   }
   return <CenterApp bootstrap={state.bootstrap} onRefresh={loadBootstrap} onLoggedOut={loadBootstrap} />;
 }
