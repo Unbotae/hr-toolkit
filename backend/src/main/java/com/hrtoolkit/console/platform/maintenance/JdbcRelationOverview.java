@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -23,6 +25,11 @@ public final class JdbcRelationOverview {
         Connection open(BooleanSupplier eligible) throws SQLException;
     }
 
+    @FunctionalInterface
+    interface ReadGuard {
+        Closeable acquire() throws IOException;
+    }
+
     /** The connection never opened, or JDBC confirmed the operation failed and the connection closed. */
     public static final class ConfirmedReadFailure extends SQLException {
         private static final long serialVersionUID = 1L;
@@ -44,9 +51,10 @@ public final class JdbcRelationOverview {
     private final Scope scope;
     private final String catalog;
     private final String schema;
+    private final ReadGuard readGuard;
 
     public JdbcRelationOverview(DataSource source, String catalog, String schema) {
-        this(fixtureSource(source), Scope.H2_SCHEMA, catalog, schema);
+        this(fixtureSource(source), Scope.H2_SCHEMA, catalog, schema, null);
     }
 
     private static ConnectionFactory fixtureSource(DataSource source) {
@@ -55,14 +63,37 @@ public final class JdbcRelationOverview {
     }
 
     public static JdbcRelationOverview forDameng(ConnectionFactory source, String schema) {
-        return new JdbcRelationOverview(source, Scope.DM_SCHEMA, null, schema);
+        return new JdbcRelationOverview(source, Scope.DM_SCHEMA, null, schema, null);
     }
 
     public static JdbcRelationOverview forMysql(ConnectionFactory source, String catalog) {
-        return new JdbcRelationOverview(source, Scope.MYSQL_CATALOG, catalog, catalog);
+        return new JdbcRelationOverview(source, Scope.MYSQL_CATALOG, catalog, catalog, null);
     }
 
-    private JdbcRelationOverview(ConnectionFactory source, Scope scope, String catalog, String schema) {
+    public JdbcRelationOverview withDatabaseLock(LocalDatabaseLock lock, int port) {
+        Objects.requireNonNull(lock, "lock");
+        return withReadGuard(() -> {
+            LocalDatabaseLock.Lease lease = lock.tryAcquire(port, schema)
+                    .orElseThrow(() -> new IOException("Local Dameng maintenance lock is busy"));
+            boolean ready = false;
+            try {
+                if (lease.hasPending()) throw new IOException("Local Dameng backup has a pending result");
+                ready = true;
+                return lease::close;
+            } finally {
+                if (!ready) lease.close();
+            }
+        });
+    }
+
+    JdbcRelationOverview withReadGuard(ReadGuard guard) {
+        if (scope != Scope.DM_SCHEMA || readGuard != null) {
+            throw new IllegalStateException("A lock can only be attached to an unguarded Dameng reader");
+        }
+        return new JdbcRelationOverview(source, scope, catalog, schema, Objects.requireNonNull(guard, "guard"));
+    }
+
+    private JdbcRelationOverview(ConnectionFactory source, Scope scope, String catalog, String schema, ReadGuard readGuard) {
         this.source = Objects.requireNonNull(source, "source");
         if (schema == null || schema.trim().isEmpty() || schema.length() > 128
                 || (catalog != null && (catalog.trim().isEmpty() || catalog.length() > 128))) {
@@ -71,11 +102,15 @@ public final class JdbcRelationOverview {
         this.scope = scope;
         this.catalog = catalog;
         this.schema = schema;
+        this.readGuard = readGuard;
     }
 
     public int countTables(BooleanSupplier eligible) throws SQLException {
         requireEligible(eligible);
-        try {
+        // This method runs on the JDBC worker. The caller can time out before the driver returns.
+        Closeable held = acquireReadGuard();
+        try (Closeable lease = held) {
+            if (lease != null) requireEligible(eligible);
             try (Connection connection = open(eligible)) {
                 try {
                     return readTables(connection, eligible);
@@ -84,18 +119,30 @@ public final class JdbcRelationOverview {
                 }
             }
         } catch (ConfirmedReadFailure failure) {
-            // try-with-resources suppresses connection-close failures under a read failure.
+            // try-with-resources suppresses connection-close and lock-release failures under a read failure.
             if (failure.getSuppressed().length != 0) {
-                throw new SQLException("Local database connection close was not confirmed");
+                throw new SQLException(held == null ? "Local database connection close was not confirmed"
+                        : "Local database connection close or lock release was not confirmed");
             }
             if (Thread.currentThread().isInterrupted()) {
                 throw new SQLException("Local database metadata read was interrupted");
             }
             throw failure;
+        } catch (IOException failure) {
+            throw new SQLException("Local database lock release was not confirmed");
         } catch (SQLException | RuntimeException | LinkageError failure) {
             if (scope == Scope.H2_SCHEMA) throw failure;
             // Driver exceptions can contain connection details, SQL parameters and server-supplied text.
             throw new SQLException("Local database metadata read failed");
+        }
+    }
+
+    private Closeable acquireReadGuard() throws ConfirmedReadFailure {
+        if (readGuard == null) return null;
+        try {
+            return Objects.requireNonNull(readGuard.acquire(), "lease");
+        } catch (IOException | RuntimeException unavailable) {
+            throw new ConfirmedReadFailure();
         }
     }
 

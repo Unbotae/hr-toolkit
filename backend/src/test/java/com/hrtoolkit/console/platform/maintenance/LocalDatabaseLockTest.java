@@ -1,0 +1,221 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+class LocalDatabaseLockTest {
+    private static final int PORT = 5236;
+    private static final String SCHEMA = "GD";
+    private static final int BACKUP_UID = 65534;
+
+    @TempDir
+    Path tempDir;
+    private Path registry;
+    private Path target;
+    private Path state;
+    private Path lockFile;
+
+    @AfterEach
+    void cleanRegistry() throws IOException {
+        if (registry == null) return;
+        try (Stream<Path> files = Files.walk(registry)) {
+            Iterator<Path> paths = files.sorted(Comparator.reverseOrder()).iterator();
+            while (paths.hasNext()) Files.delete(paths.next());
+        }
+    }
+
+    @Test
+    void rejectsAmbiguousRootsAndInvalidTargetNamesBeforeResolving() {
+        assertThatIllegalArgumentException().isThrownBy(() -> new LocalDatabaseLock(Paths.get("registry")));
+        assertThatIllegalArgumentException().isThrownBy(() -> new LocalDatabaseLock(tempDir.resolve("../registry")));
+
+        LocalDatabaseLock lock = new LocalDatabaseLock(tempDir);
+        assertThatIllegalArgumentException().isThrownBy(() -> lock.tryAcquire(0, SCHEMA));
+        assertThatIllegalArgumentException().isThrownBy(() -> lock.tryAcquire(65536, SCHEMA));
+        assertThatIllegalArgumentException().isThrownBy(() -> lock.tryAcquire(PORT, "../GD"));
+        assertThatIllegalArgumentException().isThrownBy(() -> lock.tryAcquire(PORT, "GD "));
+        assertThatIllegalArgumentException().isThrownBy(() -> lock.tryAcquire(PORT, "ß"));
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void failsClosedOnAFileSystemWithoutUnixOwnership() {
+        LocalDatabaseLock lock = new LocalDatabaseLock(tempDir);
+        assertThatThrownBy(() -> lock.verifyTarget(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        assertThat(Files.exists(tempDir.resolve("dm-5236-GD"))).isFalse();
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void excludesOtherJvmProcessesAfterSameJvmContentionAndReleasesOnClose() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        lock.verifyTarget(PORT, SCHEMA);
+
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, "gd").get()) {
+            assertThat(lease.pendingMarker()).isEqualTo(state.resolve("backup.pending.json"));
+            assertThat(new LocalDatabaseLock(registry).tryAcquire(PORT, SCHEMA)).isEmpty();
+            assertThat(runChild()).isEqualTo(2);
+        }
+        assertThat(runChild()).isEqualTo(0);
+        assertThat(Files.isRegularFile(lockFile)).isTrue();
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void preventsASecondAcquisitionFromBeingReleasedByClosingAnOldLease() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        LocalDatabaseLock.Lease first = lock.tryAcquire(PORT, SCHEMA).get();
+        first.close();
+
+        try (LocalDatabaseLock.Lease second = lock.tryAcquire(PORT, SCHEMA).get()) {
+            first.close();
+            assertThat(lock.tryAcquire(PORT, SCHEMA)).isEmpty();
+            assertThat(runChild()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void treatsEveryMarkerTypeAndAnUnavailableStateDirectoryAsPending() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            Path marker = lease.pendingMarker();
+            assertThat(lease.hasPending()).isFalse();
+
+            Files.createFile(marker);
+            assertThat(lease.hasPending()).isTrue();
+            Files.delete(marker);
+            assertThat(lease.hasPending()).isFalse();
+
+            Files.createSymbolicLink(marker, Paths.get("missing"));
+            assertThat(lease.hasPending()).isTrue();
+            Files.delete(marker);
+            Files.createDirectory(marker);
+            assertThat(lease.hasPending()).isTrue();
+            Files.delete(marker);
+            Files.delete(state);
+            assertThat(lease.hasPending()).isTrue();
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void rejectsWritableAndSymbolicRegistryComponents() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        setMode(registry, 0775);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        setMode(registry, 0755);
+
+        Path alias = Files.createSymbolicLink(registry.resolve("alias"), registry);
+        assertThatThrownBy(() -> new LocalDatabaseLock(alias).tryAcquire(PORT, SCHEMA))
+                .isInstanceOf(IOException.class);
+
+        setMode(target, 0770);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        setMode(target, 0750);
+        Files.setAttribute(target, "unix:uid", BACKUP_UID);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void validatesThePreProvisionedLockFileWithoutCreatingOrReplacingIt() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        Path extraLink = Files.createLink(target.resolve("extra"), lockFile);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        Files.delete(extraLink);
+
+        setMode(lockFile, 0666);
+        assertThatThrownBy(() -> lock.verifyTarget(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        setMode(lockFile, 0660);
+        Files.setAttribute(lockFile, "unix:gid", 65534);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+
+        Files.delete(lockFile);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        assertThat(Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)).isFalse();
+        Files.createSymbolicLink(lockFile, Paths.get("missing"));
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        assertThat(Files.isSymbolicLink(lockFile)).isTrue();
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void requiresASeparateBackupOwnedStateDirectoryWithTheSharedGroup() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        setMode(state, 0770);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        setMode(state, 0750);
+        Files.setAttribute(state, "unix:gid", 65534);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+        Files.setAttribute(state, "unix:gid", 0);
+        Files.setAttribute(state, "unix:uid", 0);
+        assertThatThrownBy(() -> lock.tryAcquire(PORT, SCHEMA)).isInstanceOf(IOException.class);
+
+        Files.setAttribute(state, "unix:uid", BACKUP_UID);
+        setMode(state, 02750);
+        lock.verifyTarget(PORT, SCHEMA);
+    }
+
+    private LocalDatabaseLock provisionRegistry() throws IOException {
+        Path parent = Paths.get(System.getProperty("hrtoolkit.test.lockProvisioningParent", "/var/lib"));
+        assumeTrue(Files.isWritable(parent), "Provisioning fixture requires a trusted writable test parent");
+        registry = Files.createTempDirectory(parent, "hrtoolkit-lock-test-");
+        assumeTrue(Files.getAttribute(registry, "unix:uid").equals(0), "Provisioning fixture requires root");
+        setMode(registry, 0755);
+        target = Files.createDirectory(registry.resolve("dm-5236-GD"));
+        Files.setAttribute(target, "unix:gid", 0);
+        setMode(target, 0750);
+        state = Files.createDirectory(target.resolve("state"));
+        Files.setAttribute(state, "unix:uid", BACKUP_UID);
+        Files.setAttribute(state, "unix:gid", 0);
+        setMode(state, 0750);
+        lockFile = Files.createFile(target.resolve("operation.lock"));
+        Files.setAttribute(lockFile, "unix:gid", 0);
+        setMode(lockFile, 0660);
+        return new LocalDatabaseLock(registry);
+    }
+
+    private static void setMode(Path path, int mode) throws IOException {
+        Files.setAttribute(path, "unix:mode", mode, LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private int runChild() throws Exception {
+        String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        Process child = new ProcessBuilder(java, "-cp", System.getProperty("java.class.path"),
+                Child.class.getName(), registry.toString()).inheritIO().start();
+        try {
+            assertThat(child.waitFor(10, TimeUnit.SECONDS)).isTrue();
+            return child.exitValue();
+        } finally {
+            if (child.isAlive()) child.destroyForcibly();
+        }
+    }
+
+    public static class Child {
+        public static void main(String[] args) throws IOException {
+            LocalDatabaseLock lock = new LocalDatabaseLock(Paths.get(args[0]));
+            try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).orElse(null)) {
+                if (lease == null) System.exit(2);
+            }
+        }
+    }
+}

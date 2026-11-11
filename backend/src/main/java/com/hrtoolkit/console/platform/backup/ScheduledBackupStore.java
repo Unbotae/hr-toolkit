@@ -1,0 +1,268 @@
+package com.hrtoolkit.console.platform.backup;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
+import java.time.Clock;
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
+import java.time.zone.ZoneRules;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+
+final class ScheduledBackupStore {
+    private static final Object LOCAL_LOCK = new Object();
+    private static final int MAX_PLAN_IDENTITY_JSON_BYTES = 6 * 1024;
+    private static final List<String> FIELDS = Arrays.asList(
+            "version", "planIdentity", "revision", "enabled", "zone", "time", "lastClaimedDate", "lastClaimedAt");
+    private static final DateTimeFormatter MINUTE = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
+    private static final State DISABLED = new State(new Snapshot(0, false, ZoneId.of("UTC"), LocalTime.MIDNIGHT),
+            null, null);
+
+    private final Path directory;
+    private final Path settings;
+    private final Path lockPath;
+    private final Clock clock;
+    private final String planIdentity;
+
+    ScheduledBackupStore(Path directory, Clock clock, String planIdentity) {
+        this.directory = IndependentBackupPlan.absolute(directory.toString());
+        this.settings = this.directory.resolve("schedule.json");
+        this.lockPath = this.directory.resolve("schedule.lock");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.planIdentity = requirePlanIdentity(planIdentity);
+    }
+
+    private static String requirePlanIdentity(String identity) {
+        if (identity == null || identity.isEmpty() || identity.length() > MAX_PLAN_IDENTITY_JSON_BYTES
+                || !StandardCharsets.UTF_8.newEncoder().canEncode(identity)) {
+            throw new IllegalArgumentException("Invalid backup plan identity");
+        }
+        // Leave space for the schedule fields in the 8 KiB configuration limit, including JSON escaping.
+        try {
+            if (IndependentBackupPlan.JSON.writeValueAsBytes(identity).length > MAX_PLAN_IDENTITY_JSON_BYTES) {
+                throw new IllegalArgumentException("Backup plan identity is too large");
+            }
+        } catch (IOException invalid) {
+            throw new IllegalArgumentException("Invalid backup plan identity", invalid);
+        }
+        return identity;
+    }
+
+    Snapshot read() throws IOException {
+        return withLock(state -> state.settings);
+    }
+
+    Snapshot replace(long expectedRevision, boolean enabled, ZoneId zone, LocalTime time) throws IOException {
+        if (expectedRevision < 0 || zone == null || time == null || time.getSecond() != 0 || time.getNano() != 0) {
+            throw new IllegalArgumentException("Expected a revision, time zone and minute of day");
+        }
+        return withLock(state -> {
+            long actual = state.settings.revision;
+            if (expectedRevision != actual) throw new RevisionConflictException(expectedRevision, actual);
+            if (actual == Long.MAX_VALUE) throw new IOException("Schedule revision exhausted");
+            Snapshot replacement = new Snapshot(actual + 1, enabled, zone, time);
+            writeState(new State(replacement, state.lastClaimedDate, state.lastClaimedAt));
+            return replacement;
+        });
+    }
+
+    boolean isDue() throws IOException {
+        return withLock(state -> dueDate(state, clock.instant()) != null);
+    }
+
+    boolean claimDue() throws IOException {
+        return withLock(state -> {
+            Instant now = clock.instant();
+            LocalDate date = dueDate(state, now);
+            if (date == null) return false;
+            writeState(new State(state.settings, date, now));
+            return true;
+        });
+    }
+
+    private static LocalDate dueDate(State state, Instant now) throws IOException {
+        if (!state.settings.enabled || (state.lastClaimedAt != null && !now.isAfter(state.lastClaimedAt))) {
+            return null;
+        }
+        try {
+            ZoneId zone = state.settings.zone;
+            LocalDate date = now.atZone(zone).toLocalDate();
+            // Keep the date watermark across time-zone and wall-time changes.
+            if (state.lastClaimedDate != null && !date.isAfter(state.lastClaimedDate)) return null;
+            LocalDateTime wallTime = date.atTime(state.settings.time);
+            ZoneRules rules = zone.getRules();
+            List<ZoneOffset> offsets = rules.getValidOffsets(wallTime);
+            // In an overlap use the first occurrence. A gap becomes due at its first valid instant.
+            Instant due = offsets.isEmpty() ? rules.getTransition(wallTime).getInstant()
+                    : wallTime.toInstant(offsets.get(0));
+            return now.isBefore(due) ? null : date;
+        } catch (DateTimeException invalid) {
+            throw new IOException("Cannot determine the current schedule date", invalid);
+        }
+    }
+
+    private <T> T withLock(LockedOperation<T> operation) throws IOException {
+        // On Linux, closing another descriptor for this inode can release this JVM's fcntl lock.
+        synchronized (LOCAL_LOCK) {
+            UserPrincipal owner = BackupFiles.requireDirectory(directory, null);
+            BackupFiles.requireEffectiveOwner(directory);
+            ensureLock();
+            BackupFiles.requirePrivateFile(lockPath, owner);
+            Object identity = BackupFiles.attributes(lockPath).fileKey();
+            try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+                 FileLock lock = channel.lock()) {
+                BackupFiles.requirePrivateFile(lockPath, owner);
+                if (identity == null || !identity.equals(BackupFiles.attributes(lockPath).fileKey())) {
+                    throw new IOException("Schedule lock identity changed");
+                }
+                return operation.apply(readState(owner));
+            }
+        }
+    }
+
+    private void ensureLock() throws IOException {
+        if (isMissing(lockPath)) {
+            if (!isMissing(settings) && isMissing(lockPath)) throw new IOException("Schedule lock is missing");
+            try {
+                BackupFiles.createPrivateFile(lockPath, new byte[0]);
+                BackupFiles.syncDirectory(directory);
+            } catch (FileAlreadyExistsException concurrentCreation) {
+                // Another process created the stable inode. It is validated before use.
+            }
+        }
+    }
+
+    private static boolean isMissing(Path path) throws IOException {
+        try {
+            Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return false;
+        } catch (NoSuchFileException missing) {
+            return true;
+        }
+    }
+
+    private State readState(UserPrincipal owner) throws IOException {
+        if (isMissing(settings)) return DISABLED;
+        try {
+            JsonNode data = IndependentBackupPlan.object(BackupFiles.readPrivateFile(settings, owner), FIELDS);
+            if (!planIdentity.equals(IndependentBackupPlan.text(data, "planIdentity"))) {
+                throw new IOException("Backup schedule belongs to a different plan");
+            }
+            JsonNode version = data.path("version");
+            JsonNode revision = data.path("revision");
+            JsonNode enabled = data.path("enabled");
+            JsonNode date = data.path("lastClaimedDate");
+            JsonNode instant = data.path("lastClaimedAt");
+            if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() != 1
+                    || !revision.isIntegralNumber() || !revision.canConvertToLong() || revision.longValue() < 1
+                    || !enabled.isBoolean() || date.isMissingNode() || instant.isMissingNode()
+                    || date.isNull() != instant.isNull()) {
+                throw new IllegalArgumentException("Invalid schedule fields");
+            }
+            ZoneId zone = ZoneId.of(IndependentBackupPlan.text(data, "zone"));
+            LocalTime time = LocalTime.parse(IndependentBackupPlan.text(data, "time"), MINUTE);
+            Snapshot snapshot = new Snapshot(revision.longValue(), enabled.booleanValue(), zone, time);
+            LocalDate lastClaimedDate = date.isNull() ? null : LocalDate.parse(IndependentBackupPlan.text(data,
+                    "lastClaimedDate"));
+            Instant lastClaimedAt = instant.isNull() ? null : Instant.parse(IndependentBackupPlan.text(data,
+                    "lastClaimedAt"));
+            return new State(snapshot, lastClaimedDate, lastClaimedAt);
+        } catch (IllegalArgumentException | DateTimeException corrupt) {
+            throw new IOException("Invalid backup schedule", corrupt);
+        }
+    }
+
+    private void writeState(State state) throws IOException {
+        ObjectNode data = IndependentBackupPlan.JSON.createObjectNode();
+        data.put("version", 1);
+        data.put("planIdentity", planIdentity);
+        data.put("revision", state.settings.revision);
+        data.put("enabled", state.settings.enabled);
+        data.put("zone", state.settings.zone.getId());
+        data.put("time", MINUTE.format(state.settings.time));
+        data.put("lastClaimedDate", Objects.toString(state.lastClaimedDate, null));
+        data.put("lastClaimedAt", Objects.toString(state.lastClaimedAt, null));
+        ByteBuffer content = ByteBuffer.wrap(IndependentBackupPlan.JSON.writeValueAsBytes(data));
+        Path temporary = Files.createTempFile(directory, ".schedule-", ".tmp",
+                PosixFilePermissions.asFileAttribute(BackupFiles.PRIVATE_FILE));
+        try {
+            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                while (content.hasRemaining()) channel.write(content);
+                channel.force(true);
+            }
+            Files.move(temporary, settings, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            BackupFiles.syncDirectory(directory);
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
+    }
+
+    static final class Snapshot {
+        final long revision;
+        final boolean enabled;
+        final ZoneId zone;
+        final LocalTime time;
+
+        private Snapshot(long revision, boolean enabled, ZoneId zone, LocalTime time) {
+            this.revision = revision;
+            this.enabled = enabled;
+            this.zone = zone;
+            this.time = time;
+        }
+    }
+
+    static final class RevisionConflictException extends IOException {
+        private static final long serialVersionUID = 1L;
+        final long expectedRevision;
+        final long actualRevision;
+
+        private RevisionConflictException(long expectedRevision, long actualRevision) {
+            super("Backup schedule revision conflict");
+            this.expectedRevision = expectedRevision;
+            this.actualRevision = actualRevision;
+        }
+    }
+
+    private static final class State {
+        final Snapshot settings;
+        final LocalDate lastClaimedDate;
+        final Instant lastClaimedAt;
+
+        State(Snapshot settings, LocalDate lastClaimedDate, Instant lastClaimedAt) {
+            this.settings = settings;
+            this.lastClaimedDate = lastClaimedDate;
+            this.lastClaimedAt = lastClaimedAt;
+        }
+    }
+
+    @FunctionalInterface
+    private interface LockedOperation<T> {
+        T apply(State state) throws IOException;
+    }
+}

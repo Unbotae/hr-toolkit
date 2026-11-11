@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
@@ -7,15 +8,89 @@ import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.function.BiFunction;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcRelationOverviewTest {
+    @Test void lockFailureIsConfirmedBeforeOpeningDamengJdbc() {
+        JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> {
+            throw new AssertionError("JDBC opened without a lease");
+        }, "HR_LOCAL").withReadGuard(() -> {
+            throw new IOException("private registry detail");
+        });
+
+        assertThatThrownBy(() -> reader.countTables(() -> true))
+                .isExactlyInstanceOf(JdbcRelationOverview.ConfirmedReadFailure.class)
+                .hasMessage("Local database metadata read failed")
+                .hasNoCause();
+    }
+
+    @Test void workerKeepsTheDamengLeaseUntilJdbcReturnsAfterCancellation() throws Exception {
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        CountDownLatch jdbcStarted = new CountDownLatch(1);
+        CountDownLatch jdbcInterrupted = new CountDownLatch(1);
+        CountDownLatch jdbcCanReturn = new CountDownLatch(1);
+        CountDownLatch leaseReleased = new CountDownLatch(1);
+        AtomicBoolean leased = new AtomicBoolean();
+        AtomicBoolean closed = new AtomicBoolean();
+        Connection connection = fixture(Connection.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "setReadOnly":
+                    assertThat(leased).isTrue();
+                    jdbcStarted.countDown();
+                    while (true) {
+                        try {
+                            if (!jdbcCanReturn.await(5, TimeUnit.SECONDS)) throw new AssertionError("Test did not release JDBC");
+                            throw new SQLException("End of fixture read");
+                        } catch (InterruptedException cancelled) {
+                            jdbcInterrupted.countDown();
+                        }
+                    }
+                case "close":
+                    assertThat(leased).isTrue();
+                    closed.set(true);
+                    return null;
+                default: throw new AssertionError(method.getName());
+            }
+        });
+        JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> {
+            assertThat(leased).isTrue();
+            return connection;
+        }, "HR_LOCAL").withReadGuard(() -> {
+            leased.set(true);
+            return () -> {
+                assertThat(closed).isTrue();
+                leased.set(false);
+                leaseReleased.countDown();
+            };
+        });
+
+        try {
+            Future<Integer> read = worker.submit(() -> reader.countTables(() -> true));
+            assertThat(jdbcStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(read.cancel(true)).isTrue();
+            assertThat(jdbcInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(leased).isTrue();
+            assertThat(leaseReleased.getCount()).isEqualTo(1);
+
+            jdbcCanReturn.countDown();
+            assertThat(leaseReleased.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            jdbcCanReturn.countDown();
+            worker.shutdownNow();
+        }
+    }
+
     @Test void damengCountsOnlyBaseTablesInTheExactEscapedSchema() throws SQLException {
         String schema = "HR_LOCAL";
         DatabaseMetaData metadata = fixture(DatabaseMetaData.class, (proxy, method, args) -> {

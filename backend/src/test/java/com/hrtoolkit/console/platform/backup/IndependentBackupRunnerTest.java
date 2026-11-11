@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -66,10 +67,62 @@ class IndependentBackupRunnerTest {
     }
 
     @Test @EnabledOnOs(OS.LINUX)
+    void refusesAnAlreadyClaimedScheduleWithoutStartingNativeProgramOrLeavingPending() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path pending = directory.resolve("backup.pending.json");
+        AtomicInteger claims = new AtomicInteger();
+        IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> {
+            throw new AssertionError("native program started without a schedule claim");
+        });
+        assertThat(runner.runLocked(plan, pending, () -> {
+            claims.incrementAndGet();
+            assertThat(pending).isRegularFile();
+            return false;
+        }).name()).isEqualTo("NOT_DUE");
+        assertThat(claims).hasValue(1);
+        assertThat(pending).doesNotExist();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void recordsAnUnconfirmedScheduleClaimWithoutLaunching() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> {
+            throw new AssertionError("native program started with an unconfirmed schedule claim");
+        });
+        assertThat(runner.runLocked(plan, pending(), () -> {
+            throw new java.io.IOException("simulated claim storage error");
+        })).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
+        assertThat(pending()).doesNotExist();
+        try (Stream<Path> entries = Files.list(directory.resolve("tasks/js-backup/failed"))) {
+            assertThat(entries.findFirst().get().resolve("status.json")).content()
+                    .contains("\"reason\":\"SCHEDULE_CLAIM_UNCONFIRMED\"");
+        }
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void disablingTheScheduleLetsItsClaimedBackupFinish() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path schedulePath = Files.createDirectory(directory.resolve("schedule"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        ScheduledBackupStore schedule = new ScheduledBackupStore(schedulePath, CLOCK, "fixture-target");
+        schedule.replace(0, true, ZoneOffset.UTC, LocalTime.MIDNIGHT);
+        IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> {
+            schedule.replace(1, false, ZoneOffset.UTC, LocalTime.MIDNIGHT);
+            Files.write(builder.directory().toPath().resolve("backup.dmp"), new byte[] {1});
+            return exited(0);
+        });
+        assertThat(runner.runLocked(plan, pending(), schedule::claimDue))
+                .isEqualTo(IndependentBackupRunner.Outcome.ARTIFACT_UNVERIFIED);
+        assertThat(schedule.read().enabled).isFalse();
+        assertThat(schedule.claimDue()).isFalse();
+        assertThat(children(directory.resolve("tasks/js-backup/unverified"))).isOne();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
     void publishesArtifactAndStatusTogetherAndOnlyAfterExit() throws Exception {
         IndependentBackupPlan plan = linuxPlan();
         Path unverified = directory.resolve("tasks/js-backup/unverified");
-        Path pending = directory.resolve("locks/dm-5236-JS.pending.json");
+        Path pending = pending();
         IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> {
             Path attempt = builder.directory().toPath();
             Path config = attempt.resolve("dexp.conf");
@@ -81,7 +134,7 @@ class IndependentBackupRunnerTest {
             assertThat(children(unverified)).isZero();
             return exited(0);
         });
-        assertThat(runner.run(plan).name()).isEqualTo("ARTIFACT_UNVERIFIED");
+        assertThat(runAttempt(runner, plan)).isEqualTo(IndependentBackupRunner.Outcome.ARTIFACT_UNVERIFIED);
         Path result;
         try (Stream<Path> entries = Files.list(unverified)) { result = entries.findFirst().get(); }
         assertThat(result.resolve("backup.dmp")).hasBinaryContent(new byte[] {1, 2, 3});
@@ -99,11 +152,11 @@ class IndependentBackupRunnerTest {
             return exited(7);
         });
         IndependentBackupRunner missing = new IndependentBackupRunner(CLOCK, builder -> exited(0));
-        assertThat(partial.run(plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
-        assertThat(missing.run(plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
+        assertThat(runAttempt(partial, plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
+        assertThat(runAttempt(missing, plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
         assertThat(children(directory.resolve("tasks/js-backup/unverified"))).isZero();
         assertThat(children(directory.resolve("tasks/js-backup/failed"))).isEqualTo(2);
-        assertThat(directory.resolve("locks/dm-5236-JS.pending.json")).doesNotExist();
+        assertThat(pending()).doesNotExist();
     }
 
     @Test @EnabledOnOs(OS.LINUX)
@@ -122,7 +175,7 @@ class IndependentBackupRunnerTest {
                 @Override public Process destroyForcibly() { calls.add("force"); return this; }
             };
         });
-        assertThat(runner.run(plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
+        assertThat(runAttempt(runner, plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
         assertThat(calls).containsExactly("wait-1", "terminate", "wait-5", "force", "wait-5");
         Path result;
         try (Stream<Path> entries = Files.list(directory.resolve("tasks/js-backup/failed"))) {
@@ -130,7 +183,7 @@ class IndependentBackupRunnerTest {
         }
         assertThat(result.resolve("status.json")).content().contains("\"reason\":\"DEXP_TIMEOUT\"");
         assertThat(result.resolve("dexp.conf")).doesNotExist();
-        assertThat(directory.resolve("locks/dm-5236-JS.pending.json")).doesNotExist();
+        assertThat(pending()).doesNotExist();
         assertThat(children(directory.resolve("tasks/js-backup/unverified"))).isZero();
     }
 
@@ -141,8 +194,8 @@ class IndependentBackupRunnerTest {
         IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> new FakeProcess(0) {
             @Override public boolean waitFor(long time, TimeUnit unit) { return false; }
         });
-        assertThat(runner.run(plan)).isEqualTo(IndependentBackupRunner.Outcome.RECOVERY_REQUIRED);
-        assertThat(directory.resolve("locks/dm-5236-JS.pending.json")).isRegularFile();
+        assertThat(runAttempt(runner, plan)).isEqualTo(IndependentBackupRunner.Outcome.RECOVERY_REQUIRED);
+        assertThat(pending()).isRegularFile();
         assertThat(children(directory.resolve("tasks/js-backup/failed"))).isZero();
     }
 
@@ -156,7 +209,7 @@ class IndependentBackupRunnerTest {
             }
         });
         try {
-            assertThat(runner.run(plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
+            assertThat(runAttempt(runner, plan)).isEqualTo(IndependentBackupRunner.Outcome.FAILED);
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
         } finally {
             Thread.interrupted();
@@ -167,21 +220,14 @@ class IndependentBackupRunnerTest {
         }
         assertThat(result.resolve("status.json")).content().contains("\"reason\":\"DEXP_INTERRUPTED\"");
         assertThat(result.resolve("dexp.conf")).doesNotExist();
-        assertThat(directory.resolve("locks/dm-5236-JS.pending.json")).doesNotExist();
+        assertThat(pending()).doesNotExist();
     }
 
     @Test @EnabledOnOs(OS.LINUX)
-    void sameDatabaseTargetCannotRunTwiceAndInterruptedWaitKeepsGuard() throws Exception {
+    void interruptedWaitKeepsGuardAndRecordsAttemptLocation() throws Exception {
         IndependentBackupPlan plan = linuxPlan();
-        IndependentBackupPlan second = IndependentBackupPlan.parse(
-                planJson("JS").replace("js-backup", "js-other"), directory.resolve("plan.json"));
-        AtomicInteger launches = new AtomicInteger();
-        IndependentBackupRunner contender = new IndependentBackupRunner(CLOCK, builder -> {
-            launches.incrementAndGet();
-            return exited(0);
-        });
         IndependentBackupRunner first = new IndependentBackupRunner(CLOCK, builder -> {
-            assertThat(contender.run(second)).isEqualTo(IndependentBackupRunner.Outcome.BUSY);
+            assertThat(pending()).content().contains(builder.directory().getAbsolutePath());
             return new FakeProcess(0) {
                 @Override public boolean waitFor(long time, TimeUnit unit) throws InterruptedException {
                     if (unit.toSeconds(time) == 43200) throw new InterruptedException();
@@ -190,14 +236,12 @@ class IndependentBackupRunnerTest {
             };
         });
         try {
-            assertThat(first.run(plan)).isEqualTo(IndependentBackupRunner.Outcome.RECOVERY_REQUIRED);
+            assertThat(runAttempt(first, plan)).isEqualTo(IndependentBackupRunner.Outcome.RECOVERY_REQUIRED);
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
         } finally {
             Thread.interrupted();
         }
-        assertThat(directory.resolve("locks/dm-5236-JS.pending.json")).isRegularFile();
-        assertThat(contender.run(second)).isEqualTo(IndependentBackupRunner.Outcome.RECOVERY_REQUIRED);
-        assertThat(launches).hasValue(0);
+        assertThat(pending()).isRegularFile();
     }
 
     @Test @EnabledOnOs(OS.LINUX)
@@ -209,7 +253,16 @@ class IndependentBackupRunnerTest {
         IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> {
             throw new AssertionError("native program started despite symlink");
         });
-        assertThatThrownBy(() -> runner.run(plan)).isInstanceOf(java.io.IOException.class);
+        assertThatThrownBy(() -> runAttempt(runner, plan)).isInstanceOf(java.io.IOException.class);
+    }
+
+    private Path pending() {
+        return directory.resolve("backup.pending.json");
+    }
+
+    private IndependentBackupRunner.Outcome runAttempt(IndependentBackupRunner runner, IndependentBackupPlan plan)
+            throws java.io.IOException {
+        return runner.runLocked(plan, pending(), () -> true);
     }
 
     private IndependentBackupPlan linuxPlan() throws Exception {

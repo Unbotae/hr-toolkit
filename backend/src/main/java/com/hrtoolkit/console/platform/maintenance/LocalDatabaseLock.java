@@ -1,0 +1,197 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Collections;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
+
+/** Coordinates local Dameng operations across the maintenance and backup processes. */
+public final class LocalDatabaseLock {
+    private static final Pattern SCHEMA = Pattern.compile("[A-Za-z][A-Za-z0-9_]{0,127}");
+    private static final String UNIX_ATTRIBUTES = "unix:uid,gid,mode,nlink,fileKey,isDirectory,isRegularFile";
+    private static final Set<Object> ACTIVE_INODES = Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    private final Path root;
+
+    public LocalDatabaseLock(Path root) {
+        if (root == null || !root.isAbsolute() || root.getParent() == null || !root.equals(root.normalize())) {
+            throw new IllegalArgumentException("Expected a normalized absolute database lock registry path");
+        }
+        this.root = root;
+    }
+
+    /** Checks the provisioned layout and the current service's access without opening the lock file. */
+    public void verifyTarget(int port, String schema) throws IOException {
+        inspect(targetDirectory(port, schema));
+    }
+
+    public Optional<Lease> tryAcquire(int port, String schema) throws IOException {
+        Path directory = targetDirectory(port, schema);
+        Target target = inspect(directory);
+        Object inode = target.lockAttributes.get("fileKey");
+        // Closing any descriptor for an inode can release this JVM's POSIX locks on it.
+        if (!ACTIVE_INODES.add(inode)) return Optional.empty();
+
+        boolean handedOff = false;
+        try {
+            FileChannel channel = FileChannel.open(target.lockFile, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+            try {
+                FileLock lock = channel.tryLock();
+                if (lock != null) {
+                    Target checked = inspect(directory);
+                    if (!target.lockAttributes.equals(checked.lockAttributes)
+                            || !target.stateAttributes.equals(checked.stateAttributes)) {
+                        throw new IOException("Database lock target changed during acquisition: " + directory);
+                    }
+                    Lease lease = new Lease(channel, lock, inode, target);
+                    handedOff = true;
+                    return Optional.of(lease);
+                }
+            } catch (IOException | RuntimeException | Error failure) {
+                try { channel.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
+            }
+            channel.close();
+            return Optional.empty();
+        } finally {
+            if (!handedOff) ACTIVE_INODES.remove(inode);
+        }
+    }
+
+    private Path targetDirectory(int port, String schema) {
+        if (port < 1 || port > 65535 || schema == null || !SCHEMA.matcher(schema).matches()) {
+            throw new IllegalArgumentException("Invalid database lock port or schema");
+        }
+        return root.resolve("dm-" + port + "-" + schema.toUpperCase(Locale.ROOT));
+    }
+
+    private Target inspect(Path directory) throws IOException {
+        Path ancestor = root.getRoot();
+        requireTrustedDirectory(ancestor);
+        for (Path component : root) {
+            ancestor = ancestor.resolve(component);
+            requireTrustedDirectory(ancestor);
+        }
+
+        Map<String, Object> target = requireTrustedDirectory(directory);
+        int targetMode = permissions(target);
+        if (targetMode != 0750 && targetMode != 0755) {
+            throw new IOException("Invalid database lock target directory mode: " + directory);
+        }
+        int group = number(target, "gid");
+
+        Path lockFile = directory.resolve("operation.lock");
+        Map<String, Object> lock = attributes(lockFile);
+        if (!Boolean.TRUE.equals(lock.get("isRegularFile")) || number(lock, "uid") != 0
+                || number(lock, "gid") != group || permissions(lock) != 0660 || number(lock, "nlink") != 1
+                || !Files.isWritable(lockFile)) {
+            throw new IOException("Invalid or inaccessible pre-provisioned database lock file: " + lockFile);
+        }
+
+        Path state = directory.resolve("state");
+        Map<String, Object> stateAttributes = attributes(state);
+        int stateMode = permissions(stateAttributes);
+        if (!Boolean.TRUE.equals(stateAttributes.get("isDirectory")) || number(stateAttributes, "uid") == 0
+                || number(stateAttributes, "gid") != group || (stateMode != 0750 && stateMode != 02750)
+                || !Files.isExecutable(state) || !Files.isReadable(state)) {
+            throw new IOException("Invalid or inaccessible database lock state directory: " + state);
+        }
+        return new Target(lockFile, lock, state, stateAttributes);
+    }
+
+    private static Map<String, Object> requireTrustedDirectory(Path directory) throws IOException {
+        Map<String, Object> attributes = attributes(directory);
+        if (!Boolean.TRUE.equals(attributes.get("isDirectory")) || number(attributes, "uid") != 0
+                || (permissions(attributes) & 0022) != 0) {
+            throw new IOException("Expected a trusted root-owned database lock directory: " + directory);
+        }
+        return attributes;
+    }
+
+    private static Map<String, Object> attributes(Path path) throws IOException {
+        try {
+            Map<String, Object> attributes = Files.readAttributes(path, UNIX_ATTRIBUTES, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.get("fileKey") == null) {
+                throw new IOException("Database lock path has no stable file identity: " + path);
+            }
+            return attributes;
+        } catch (UnsupportedOperationException | IllegalArgumentException | SecurityException unsupported) {
+            throw new IOException("Cannot validate Linux database lock path: " + path, unsupported);
+        }
+    }
+
+    private static int permissions(Map<String, Object> attributes) {
+        return number(attributes, "mode") & 07777;
+    }
+
+    private static int number(Map<String, Object> attributes, String name) {
+        return ((Number) attributes.get(name)).intValue();
+    }
+
+    private static final class Target {
+        private final Path lockFile;
+        private final Map<String, Object> lockAttributes;
+        private final Path state;
+        private final Map<String, Object> stateAttributes;
+
+        private Target(Path lockFile, Map<String, Object> lockAttributes, Path state,
+                       Map<String, Object> stateAttributes) {
+            this.lockFile = lockFile;
+            this.lockAttributes = lockAttributes;
+            this.state = state;
+            this.stateAttributes = stateAttributes;
+        }
+    }
+
+    public static final class Lease implements AutoCloseable {
+        private final FileChannel channel;
+        private final FileLock lock;
+        private final Object inode;
+        private final Target target;
+        private boolean closed;
+
+        private Lease(FileChannel channel, FileLock lock, Object inode, Target target) {
+            this.channel = channel;
+            this.lock = lock;
+            this.inode = inode;
+            this.target = target;
+        }
+
+        public Path pendingMarker() {
+            return target.state.resolve("backup.pending.json");
+        }
+
+        /** Any entry at the marker path, or an indeterminate lookup, is treated as pending. */
+        public synchronized boolean hasPending() {
+            if (closed) return true;
+            try {
+                // An absent path can also mean a missing ancestor. Recheck the provisioned state directory.
+                return !Files.notExists(pendingMarker(), LinkOption.NOFOLLOW_LINKS)
+                        || !target.stateAttributes.equals(attributes(target.state));
+            } catch (IOException | SecurityException unavailable) {
+                return true;
+            }
+        }
+
+        @Override
+        public synchronized void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            try (FileChannel ignored = channel) {
+                lock.release();
+            } finally {
+                ACTIVE_INODES.remove(inode);
+            }
+        }
+    }
+}

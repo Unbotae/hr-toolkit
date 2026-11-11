@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
+import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
 import java.io.ByteArrayInputStream;
@@ -56,6 +57,7 @@ public final class MaintenanceNodeConfig {
     private static final int CREDENTIAL_LIMIT = 8 * 1024;
     private static final int MAX_TARGETS = 256;
     private static final String H2_FILE_PREFIX = "jdbc:h2:file:";
+    private static final String DATABASE_LOCK_DIRECTORY = "databaseLockDirectory";
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
     private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory())
@@ -79,12 +81,14 @@ public final class MaintenanceNodeConfig {
         try {
             Path config = path.toAbsolutePath().normalize();
             JsonNode inventory = readYaml(config, CONFIG_LIMIT);
-            if (inventory != null && inventory.has("scopeKey")) {
-                requireFields(inventory, "nodeId", "revision", "scopeKey", "targets");
-                scopeKey = parseScopeKey(inventory.get("scopeKey"));
-            } else {
-                requireFields(inventory, "nodeId", "revision", "targets");
-            }
+            List<String> inventoryFields = new ArrayList<>(Arrays.asList("nodeId", "revision", "targets"));
+            if (inventory != null && inventory.has("scopeKey")) inventoryFields.add("scopeKey");
+            if (inventory != null && inventory.has(DATABASE_LOCK_DIRECTORY)) inventoryFields.add(DATABASE_LOCK_DIRECTORY);
+            requireFields(inventory, inventoryFields.toArray(new String[0]));
+            if (inventory.has("scopeKey")) scopeKey = parseScopeKey(inventory.get("scopeKey"));
+            Path lockDirectory = inventory.has(DATABASE_LOCK_DIRECTORY)
+                    ? parseDatabaseLockDirectory(inventory.get(DATABASE_LOCK_DIRECTORY)) : null;
+            LocalDatabaseLock databaseLock = lockDirectory == null ? null : new LocalDatabaseLock(lockDirectory);
             String nodeId = requiredText(inventory.get("nodeId"), 128);
             JsonNode revision = inventory.get("revision");
             JsonNode targets = inventory.get("targets");
@@ -117,6 +121,7 @@ public final class MaintenanceNodeConfig {
                 String schema = requiredText(target.get("schema"), "MYSQL".equals(driver) ? 64 : 128);
                 String endpoint;
                 String catalog = null;
+                boolean guarded = false;
                 if (fixture) {
                     Path database = h2Database(target);
                     if (!databases.add(database)) throw new IOException("Local maintenance fixture is already configured");
@@ -125,12 +130,28 @@ public final class MaintenanceNodeConfig {
                     readers.put(resourceId, new JdbcRelationOverview(h2Source(endpoint, username, credential), catalog, schema));
                 } else {
                     endpoint = networkEndpoint(target, driver, schema, networkDatabases);
-                    readers.put(resourceId, MaintenanceRelationDrivers.reader(driver, endpoint, schema, username,
-                            requiredText(credential.get("password"), 1024)));
+                    JdbcRelationOverview reader = MaintenanceRelationDrivers.reader(driver, endpoint, schema, username,
+                            requiredText(credential.get("password"), 1024));
+                    guarded = "DM".equals(driver) && guardedDamengHost(target.get("host").textValue(), databaseLock != null);
+                    if (guarded) {
+                        int port = target.get("port").intValue();
+                        try {
+                            databaseLock.verifyTarget(port, schema);
+                        } catch (IOException | IllegalArgumentException | SecurityException unavailable) {
+                            throw new IOException("Local Dameng maintenance lock is unavailable");
+                        }
+                        reader = reader.withDatabaseLock(databaseLock, port);
+                    }
+                    readers.put(resourceId, reader);
                 }
-                String fingerprint = scopeKey == null ? null : scopeFingerprint(scopeKey, nodeId,
-                        Long.toString(revision.longValue()), targetId, resourceId, RELATIONS_OVERVIEW.name(),
-                        driver, endpoint, catalog == null ? "" : catalog, schema, username);
+                String fingerprint = null;
+                if (scopeKey != null) {
+                    List<String> fields = new ArrayList<>(Arrays.asList(nodeId, Long.toString(revision.longValue()),
+                            targetId, resourceId, RELATIONS_OVERVIEW.name(), driver, endpoint,
+                            catalog == null ? "" : catalog, schema, username));
+                    if (guarded) fields.add(lockDirectory.toString());
+                    fingerprint = scopeFingerprint(scopeKey, fields);
+                }
                 executionTargets.add(new ExecutionTarget(targetId, RELATIONS_OVERVIEW, resourceId, fingerprint));
             }
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets), readers);
@@ -141,6 +162,30 @@ public final class MaintenanceNodeConfig {
         }
     }
 
+    private static Path parseDatabaseLockDirectory(JsonNode node) throws IOException {
+        String configured = requiredText(node, 4096);
+        Path path = Paths.get(configured);
+        if (!configured.equals(path.toString().replace('\\', '/'))) {
+            throw new IOException("Invalid local database lock directory");
+        }
+        return path;
+    }
+
+    private static boolean guardedDamengHost(String configured, boolean registryConfigured) throws IOException {
+        String host = configured.toLowerCase(Locale.ROOT);
+        if ("127.0.0.1".equals(host)) {
+            if (!registryConfigured) throw new IOException("Local Dameng maintenance requires databaseLockDirectory");
+            return true;
+        }
+        // A registry binds this inventory's Dameng targets to the local IPv4 listener.
+        boolean loopbackAlias = (host.startsWith("127.") && host.matches("[0-9.]+"))
+                || "0.0.0.0".equals(host) || "localhost".equals(host) || host.endsWith(".localhost");
+        if (registryConfigured || loopbackAlias) {
+            throw new IOException("Guarded local Dameng targets must use 127.0.0.1");
+        }
+        return false;
+    }
+
     private static byte[] parseScopeKey(JsonNode node) throws IOException {
         String encoded = requiredText(node, 64);
         if (!encoded.matches("[0-9a-f]{64}")) throw new IOException("Invalid private maintenance scope key");
@@ -149,7 +194,7 @@ public final class MaintenanceNodeConfig {
         return key;
     }
 
-    private static String scopeFingerprint(byte[] key, String... fields) throws IOException {
+    private static String scopeFingerprint(byte[] key, List<String> fields) throws IOException {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key, "HmacSHA256"));

@@ -51,6 +51,7 @@
           </compilerArgs>
           <includes>
             <include>com/hrtoolkit/console/platform/backup/*.java</include>
+            <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>
           </includes>
           <testIncludes>
             <testInclude>com/hrtoolkit/console/platform/backup/*.java</testInclude>

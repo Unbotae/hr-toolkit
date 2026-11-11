@@ -2,33 +2,29 @@ package com.hrtoolkit.console.platform.backup;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 
 import java.io.IOException;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 final class IndependentBackupRunner {
-    enum Outcome { ARTIFACT_UNVERIFIED, FAILED, BUSY, RECOVERY_REQUIRED }
+    enum Outcome { ARTIFACT_UNVERIFIED, FAILED, BUSY, RECOVERY_REQUIRED, NOT_DUE }
 
     private enum NativeExit {
         EXITED, DEXP_TIMEOUT, DEXP_INTERRUPTED, DEXP_STDIN_CLOSE_FAILED, UNCONFIRMED, INTERRUPTED_UNCONFIRMED
@@ -39,12 +35,16 @@ final class IndependentBackupRunner {
         Process start(ProcessBuilder builder) throws IOException;
     }
 
+    @FunctionalInterface
+    interface Permit {
+        boolean claim() throws IOException;
+    }
+
     private static final String NATIVE_CONFIG = "dexp.conf";
     private static final String NATIVE_LOG = "dexp.log";
     private static final String PROCESS_LOG = "process.log";
     private static final String ARTIFACT = "backup.dmp";
     private static final int STOP_WAIT_SECONDS = 5;
-    private static final Set<Path> LOCAL_LOCKS = Collections.newSetFromMap(new ConcurrentHashMap<Path, Boolean>());
     private final Clock clock;
     private final Launcher launcher;
 
@@ -53,39 +53,22 @@ final class IndependentBackupRunner {
         this.launcher = launcher;
     }
 
-    Outcome run(IndependentBackupPlan plan) throws IOException {
-        UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
-        BackupFiles.requireEffectiveOwner(plan.backupRoot);
-        Path locks = BackupFiles.ensureDirectory(plan.backupRoot.resolve("locks"), owner);
-        String target = "dm-" + plan.port + "-" + plan.schema;
-        Path lockPath = locks.resolve(target + ".lock");
-        Path pending = locks.resolve(target + ".pending.json");
-        // On POSIX, closing another descriptor for this inode can release the JVM's existing file lock.
-        if (!LOCAL_LOCKS.add(lockPath)) return Outcome.BUSY;
-        try {
-            try {
-                BackupFiles.createPrivateFile(lockPath, new byte[0]);
-                BackupFiles.syncDirectory(locks);
-            } catch (FileAlreadyExistsException existing) {
-                // The lock has a stable inode and is never removed by the runner.
+    Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit) throws IOException {
+        Optional<LocalDatabaseLock.Lease> acquired = registry.tryAcquire(plan.port, plan.schema);
+        if (!acquired.isPresent()) return Outcome.BUSY;
+        try (LocalDatabaseLock.Lease lease = acquired.get()) {
+            Path oldPending = plan.backupRoot.resolve("locks").resolve(targetName(plan) + ".pending.json");
+            if (lease.hasPending() || !Files.notExists(oldPending, LinkOption.NOFOLLOW_LINKS)) {
+                return Outcome.RECOVERY_REQUIRED;
             }
-            BackupFiles.requirePrivateFile(lockPath, owner);
-            try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                try (FileLock lock = channel.tryLock()) {
-                    if (lock == null) return Outcome.BUSY;
-                    if (Files.exists(pending, LinkOption.NOFOLLOW_LINKS)) return Outcome.RECOVERY_REQUIRED;
-                    return runLocked(plan, owner, target, pending);
-                } catch (OverlappingFileLockException busy) {
-                    return Outcome.BUSY;
-                }
-            }
-        } finally {
-            LOCAL_LOCKS.remove(lockPath);
+            return runLocked(plan, lease.pendingMarker(), permit);
         }
     }
 
-    private Outcome runLocked(IndependentBackupPlan plan, UserPrincipal owner, String target, Path pending)
-            throws IOException {
+    Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit) throws IOException {
+        UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
+        BackupFiles.requireEffectiveOwner(plan.backupRoot);
+        BackupFiles.requireEffectiveOwner(pending.getParent());
         requireExecutable(plan.executable);
         JsonNode credential = IndependentBackupPlan.object(
                 BackupFiles.readPrivateFile(plan.credential, owner), Arrays.asList("username", "password"));
@@ -94,7 +77,7 @@ final class IndependentBackupRunner {
 
         Path tasks = BackupFiles.ensureDirectory(plan.backupRoot.resolve("tasks"), owner);
         Path task = BackupFiles.ensureDirectory(tasks.resolve(plan.taskId), owner);
-        bindTaskToTarget(task, owner, target);
+        bindTaskToTarget(task, owner, targetName(plan));
         Path unverified = BackupFiles.ensureDirectory(task.resolve("unverified"), owner);
         Path failed = BackupFiles.ensureDirectory(task.resolve("failed"), owner);
         String attemptId = UUID.randomUUID().toString();
@@ -102,6 +85,7 @@ final class IndependentBackupRunner {
         List<String> command = command(plan.executable, attempt, plan.schema, plan.fileVersion);
         BackupFiles.ensureDirectory(attempt, owner);
         BackupFiles.createPrivateFile(attempt.resolve(PROCESS_LOG), new byte[0]);
+        BackupFiles.syncDirectory(attempt);
 
         ObjectNode status = IndependentBackupPlan.JSON.createObjectNode();
         status.put("version", 1);
@@ -113,8 +97,25 @@ final class IndependentBackupRunner {
         if (plan.fileVersion != null) status.put("fileVersion", plan.fileVersion);
         status.put("startedAt", clock.instant().toString());
         status.put("state", "PENDING");
-        BackupFiles.createPrivateFile(pending, IndependentBackupPlan.JSON.writeValueAsBytes(status));
+        ObjectNode pendingStatus = status.deepCopy().put("attemptDirectory", attempt.toString());
+        BackupFiles.createPrivateFile(pending, IndependentBackupPlan.JSON.writeValueAsBytes(pendingStatus));
         BackupFiles.syncDirectory(pending.getParent());
+
+        boolean claimed;
+        try {
+            claimed = permit.claim();
+        } catch (IOException claimFailure) {
+            return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED,
+                    "SCHEDULE_CLAIM_UNCONFIRMED");
+        }
+        if (!claimed) {
+            Files.delete(attempt.resolve(PROCESS_LOG));
+            Files.delete(attempt);
+            BackupFiles.syncDirectory(attempt.getParent());
+            Files.delete(pending);
+            BackupFiles.syncDirectory(pending.getParent());
+            return Outcome.NOT_DUE;
+        }
 
         Path configFile = attempt.resolve(NATIVE_CONFIG);
         try {
@@ -146,6 +147,10 @@ final class IndependentBackupRunner {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    private static String targetName(IndependentBackupPlan plan) {
+        return "dm-" + plan.port + "-" + plan.schema;
     }
 
     private Outcome finish(ObjectNode status, Path pending, Path attempt, Path failed, Path unverified,

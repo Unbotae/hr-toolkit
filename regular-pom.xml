@@ -310,6 +310,7 @@
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceWorkDirectory.java</include>
                 <include>com/hrtoolkit/console/platform/center/MaintenanceBrowserRoutes.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceCenterRuntime.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceClaimEndpoint.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceClaimStore.java</include>

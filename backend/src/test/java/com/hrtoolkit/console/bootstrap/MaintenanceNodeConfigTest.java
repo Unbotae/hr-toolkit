@@ -1,7 +1,9 @@
 package com.hrtoolkit.console.bootstrap;
 
 import java.io.IOException;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -66,10 +68,11 @@ class MaintenanceNodeConfigTest {
     @ParameterizedTest
     @ValueSource(strings = {"DM", "MYSQL"})
     void loadsNetworkTargetsAndUsesTheBundledDriverOnlyOnDemand(String driver) throws Exception {
+        InetAddress address = "DM".equals(driver) ? networkFixtureAddress() : InetAddress.getByName("127.0.0.1");
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (ServerSocket endpoint = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+        try (ServerSocket endpoint = new ServerSocket(0, 1, address)) {
             endpoint.setSoTimeout(7000);
-            writePrivate(configuration, inventory(networkTarget(driver, "127.0.0.1",
+            writePrivate(configuration, inventory(networkTarget(driver, address.getHostAddress(),
                     Integer.toString(endpoint.getLocalPort()), "Fixture_1", "fixture-credentials.yml")));
             MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
             assertThat(config.getReaders()).containsOnlyKeys("network-db");
@@ -84,7 +87,7 @@ class MaintenanceNodeConfigTest {
             assertThatThrownBy(() -> config.getReaders().get("network-db").countTables(() -> true))
                     .isInstanceOf(SQLException.class)
                     .hasMessageNotContaining("fixture-password")
-                    .hasMessageNotContaining("127.0.0.1")
+                    .hasMessageNotContaining(address.getHostAddress())
                     .hasNoCause();
             assertThat(received.get(8, TimeUnit.SECONDS)).isTrue();
         } finally {
@@ -93,10 +96,11 @@ class MaintenanceNodeConfigTest {
     }
 
     @Test void interruptsTheBundledDamengDriverWhenTheServerStallsBeforeAuthentication() throws Exception {
+        InetAddress address = networkFixtureAddress();
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (ServerSocket endpoint = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+        try (ServerSocket endpoint = new ServerSocket(0, 1, address)) {
             endpoint.setSoTimeout(7000);
-            writePrivate(configuration, inventory(networkTarget("DM", "127.0.0.1",
+            writePrivate(configuration, inventory(networkTarget("DM", address.getHostAddress(),
                     Integer.toString(endpoint.getLocalPort()), "FIXTURE_1", "fixture-credentials.yml")));
             MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
             CountDownLatch finished = new CountDownLatch(1);
@@ -119,10 +123,11 @@ class MaintenanceNodeConfigTest {
     }
 
     @Test void rechecksEligibilityBeforeOpeningTheNetworkConnection() throws Exception {
+        InetAddress address = networkFixtureAddress();
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (ServerSocket endpoint = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+        try (ServerSocket endpoint = new ServerSocket(0, 1, address)) {
             endpoint.setSoTimeout(1500);
-            writePrivate(configuration, inventory(networkTarget("DM", "127.0.0.1",
+            writePrivate(configuration, inventory(networkTarget("DM", address.getHostAddress(),
                     Integer.toString(endpoint.getLocalPort()), "FIXTURE_1", "fixture-credentials.yml")));
             MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
             Future<Boolean> received = executor.submit(() -> {
@@ -162,6 +167,58 @@ class MaintenanceNodeConfigTest {
         String second = first.replace("DB.example", "db.example")
                 .replace("network-relations", "other-relations").replace("network-db", "other-db");
         reject(inventory(first + second));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LOCALHOST", "test.localhost", "127.0.0.2", "0.0.0.0", "db.example", "192.0.2.10"})
+    void requiresCanonicalLoopbackAddressForGuardedDamengTargets(String host) throws Exception {
+        String lockPath = directory.resolve("database-locks").toString().replace('\\', '/');
+        String target = networkTarget("DM", host, "5236", "FIXTURE_1", "fixture-credentials.yml");
+        writePrivate(configuration, "databaseLockDirectory: '" + lockPath + "'\n" + inventory(target));
+
+        assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration)).isInstanceOf(IOException.class)
+                .hasMessage("Guarded local Dameng targets must use 127.0.0.1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LOCALHOST", "test.localhost", "127.0.0.2", "0.0.0.0"})
+    void rejectsAlternateDamengLoopbackAddressesWithoutTheRegistry(String host) throws Exception {
+        writePrivate(configuration, inventory(networkTarget("DM", host, "5236", "FIXTURE_1", "fixture-credentials.yml")));
+
+        assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration)).isInstanceOf(IOException.class)
+                .hasMessage("Guarded local Dameng targets must use 127.0.0.1");
+    }
+
+    @Test void requiresTheLockRegistryForCanonicalLocalDameng() throws Exception {
+        String target = networkTarget("DM", "127.0.0.1", "5236", "FIXTURE_1", "fixture-credentials.yml");
+        writePrivate(configuration, inventory(target));
+
+        assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration)).isInstanceOf(IOException.class)
+                .hasMessage("Local Dameng maintenance requires databaseLockDirectory");
+    }
+
+    @Test void rejectsAnUnprovisionedLockForLocalDamengAtLoad() throws Exception {
+        String lockPath = directory.resolve("missing-database-locks").toString().replace('\\', '/');
+        String target = networkTarget("DM", "127.0.0.1", "5236", "FIXTURE_1", "fixture-credentials.yml");
+        writePrivate(configuration, "databaseLockDirectory: '" + lockPath + "'\n" + inventory(target));
+
+        assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration)).isInstanceOf(IOException.class)
+                .hasMessage("Local Dameng maintenance lock is unavailable");
+    }
+
+    @Test void preservesMysqlAndH2FingerprintsWithTheLocalDamengLockRegistryConfigured() throws Exception {
+        String lockPath = directory.resolve("database-locks").toString().replace('\\', '/');
+        String loopbackMysql = networkTarget("MYSQL", "127.0.0.1", "3306", "Fixture_1", "fixture-credentials.yml")
+                .replace("network-relations", "mysql-relations").replace("network-db", "mysql-db");
+        String h2 = target("relations", "fixture-db", url, "fixture-credentials.yml");
+        String contents = inventory(loopbackMysql + h2);
+        writePrivate(configuration, contents);
+        MaintenanceNodeConfig original = MaintenanceNodeConfig.load(configuration);
+        writePrivate(configuration, "databaseLockDirectory: '" + lockPath + "'\n" + contents);
+
+        MaintenanceNodeConfig configured = MaintenanceNodeConfig.load(configuration);
+        assertThat(configured.getReaders()).containsOnlyKeys("mysql-db", "fixture-db");
+        assertThat(configured.getScope()).usingRecursiveComparison().isEqualTo(original.getScope());
     }
 
     @Test void rejectsRepeatedTargetsAndResourceReaders() throws Exception {
@@ -234,6 +291,19 @@ class MaintenanceNodeConfigTest {
     private void reject(String contents) throws IOException {
         writePrivate(configuration, contents);
         assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration)).isInstanceOf(IOException.class);
+    }
+
+    private static InetAddress networkFixtureAddress() throws IOException {
+        for (NetworkInterface network : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+            if (!network.isUp() || network.isLoopback()) continue;
+            for (InetAddress address : Collections.list(network.getInetAddresses())) {
+                if (address instanceof Inet4Address && !address.isAnyLocalAddress() && !address.isLoopbackAddress()) {
+                    return address;
+                }
+            }
+        }
+        assumeTrue(false, "No non-loopback IPv4 fixture interface");
+        throw new AssertionError("Unreachable");
     }
 
     private static void writePrivate(Path file, String contents) throws IOException {
