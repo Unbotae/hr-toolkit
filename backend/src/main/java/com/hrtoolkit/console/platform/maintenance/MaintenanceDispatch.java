@@ -6,6 +6,7 @@ import java.util.UUID;
 
 /** Immutable dispatch issued to a specific maintenance executor and lease. */
 public final class MaintenanceDispatch {
+
     private final String taskId;
     private final String dispatchId;
     private final String executorNodeId;
@@ -15,10 +16,18 @@ public final class MaintenanceDispatch {
     private final Operation operation;
     private final String centerEpoch;
     private final long leaseSequence;
+    private final String scopeFingerprint;
 
     public MaintenanceDispatch(String taskId, String dispatchId, String executorNodeId, long executorRevision,
                                String executorTargetId, String resourceId, Operation operation, String centerEpoch,
                                long leaseSequence) {
+        this(taskId, dispatchId, executorNodeId, executorRevision, executorTargetId, resourceId, operation,
+                centerEpoch, leaseSequence, null);
+    }
+
+    public MaintenanceDispatch(String taskId, String dispatchId, String executorNodeId, long executorRevision,
+                               String executorTargetId, String resourceId, Operation operation, String centerEpoch,
+                               long leaseSequence, String scopeFingerprint) {
         this.taskId = canonicalUuid(taskId, "task ID");
         this.dispatchId = canonicalUuid(dispatchId, "dispatch ID");
         this.executorNodeId = MaintenanceTaskRequest.identifier(executorNodeId);
@@ -31,11 +40,19 @@ public final class MaintenanceDispatch {
         this.centerEpoch = canonicalUuid(centerEpoch, "center epoch");
         if (leaseSequence < 1) throw new IllegalArgumentException("Invalid lease sequence");
         this.leaseSequence = leaseSequence;
+        this.scopeFingerprint = canonicalScopeFingerprint(scopeFingerprint);
     }
 
     static String canonicalUuid(String value, String field) {
         if (value == null || value.length() != 36 || !UUID.fromString(value).toString().equals(value)) {
             throw new IllegalArgumentException("Invalid " + field);
+        }
+        return value;
+    }
+
+    static String canonicalScopeFingerprint(String value) {
+        if (value != null && !MaintenanceTargets.isScopeFingerprint(value)) {
+            throw new IllegalArgumentException("Invalid maintenance scope fingerprint");
         }
         return value;
     }
@@ -49,4 +66,5 @@ public final class MaintenanceDispatch {
     public Operation getOperation() { return operation; }
     public String getCenterEpoch() { return centerEpoch; }
     public long getLeaseSequence() { return leaseSequence; }
+    public String getScopeFingerprint() { return scopeFingerprint; }
 }

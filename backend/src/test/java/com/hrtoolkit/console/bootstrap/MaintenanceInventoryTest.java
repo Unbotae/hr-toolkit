@@ -32,6 +32,35 @@ class MaintenanceInventoryTest {
         assertThat(root.resolve(".maintenance-role")).doesNotExist();
     }
 
+    @Test void exportsAnOpaquePinThatChangesOnlyWithTheDatabaseScope() throws Exception {
+        String key = "0f210487cd3a4a519a063e3afce0103c92fe9ee9f14c42e5447710170e3942a3";
+        String inventory = "{\"nodeId\":\"node-a\",\"revision\":1,\"scopeKey\":\"" + key + "\",\"targets\":["
+                + "{\"targetId\":\"db\",\"resourceId\":\"resource-db\",\"driver\":\"DM\",\"host\":\"DB.example\","
+                + "\"port\":5236,\"schema\":\"Fixture_1\",\"credentialFile\":\"private.json\"}]}";
+        Path credential = root.resolve("private.json");
+        MaintenanceApplicationTest.writePrivate(credential, "{\"username\":\"fixture-user\",\"password\":\"first-fixture-password\"}");
+        JsonNode exported = export("initial", inventory);
+        String pin = exported.path("targets").get(0).path("scopeFingerprint").asText();
+        assertThat(pin).matches("[0-9a-f]{64}");
+        assertThat(exported.toString()).doesNotContain(key, "DB.example", "Fixture_1", "5236", "private.json", "fixture-user", "first-fixture-password");
+
+        Files.write(credential, "{\"username\":\"fixture-user\",\"password\":\"rotated-fixture-password\"}".getBytes(StandardCharsets.UTF_8));
+        assertThat(export("rotated", inventory.replace("DB.example", "db.example"))).isEqualTo(exported);
+        assertThat(export("changed-host", inventory.replace("DB.example", "other.example"))).isNotEqualTo(exported);
+        assertThat(export("changed-port", inventory.replace("5236", "5237"))).isNotEqualTo(exported);
+        assertThat(export("changed-schema", inventory.replace("Fixture_1", "Fixture_2"))).isNotEqualTo(exported);
+        Files.write(credential, "{\"username\":\"another-user\",\"password\":\"rotated-fixture-password\"}".getBytes(StandardCharsets.UTF_8));
+        assertThat(export("changed-user", inventory)).isNotEqualTo(exported);
+        assertThatThrownBy(() -> export("missing-key", inventory.replace("\"scopeKey\":\"" + key + "\",", "")))
+                .hasMessageContaining("scope key");
+    }
+
+    private JsonNode export(String name, String inventory) throws Exception {
+        Path file = root.resolve(name + ".json");
+        MaintenanceApplicationTest.writePrivate(file, inventory);
+        return output("--inventory-action=export-execution", "--config=" + file);
+    }
+
     @Test void publishesVersionedPairedInventoriesAndAuditsOnlyCommittedChanges() throws Exception {
         Path center = root.resolve("center");
         String entry;

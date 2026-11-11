@@ -3,10 +3,12 @@ package com.hrtoolkit.console.platform.store;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MaintenanceDatabaseTest {
     @TempDir Path directory;
@@ -39,7 +41,7 @@ class MaintenanceDatabaseTest {
 
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(7);
+            assertThat(db.schemaVersion()).isEqualTo(8);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state FROM tasks t "
                     + "JOIN maintenance_task_outbox o ON o.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -55,6 +57,30 @@ class MaintenanceDatabaseTest {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getInt(1)).isZero();
             }
+        }
+    }
+
+    @Test void upgradesVersionSevenTargetsWithAnOptionalValidatedFingerprint() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory, MaintenanceDatabase.migrations().subList(0, 7));
+             Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            assertThat(db.schemaVersion()).isEqualTo(7);
+            s.executeUpdate("INSERT INTO nodes(id,display_name) VALUES ('executor','Executor')");
+            s.executeUpdate("INSERT INTO maintenance_execution_revisions(node_id,revision) VALUES ('executor',1)");
+            s.executeUpdate("INSERT INTO maintenance_execution_targets(node_id,revision,target_id,operation_id,resource_id) "
+                    + "VALUES ('executor',1,'db','RELATIONS_OVERVIEW','db-resource')");
+        }
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
+             Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            assertThat(db.schemaVersion()).isEqualTo(8);
+            try (ResultSet rows = s.executeQuery("SELECT resource_id,scope_fingerprint FROM maintenance_execution_targets")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("db-resource");
+                assertThat(rows.getString(2)).isNull();
+            }
+            assertThatThrownBy(() -> s.executeUpdate("UPDATE maintenance_execution_targets SET scope_fingerprint="
+                    + "REPEAT('A',64)")).isInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> s.executeUpdate("UPDATE maintenance_execution_targets SET scope_fingerprint='abc'"))
+                    .isInstanceOf(SQLException.class);
         }
     }
 }

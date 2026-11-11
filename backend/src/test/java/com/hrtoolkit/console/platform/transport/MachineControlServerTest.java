@@ -2,6 +2,7 @@ package com.hrtoolkit.console.platform.transport;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
@@ -23,7 +24,9 @@ import com.hrtoolkit.console.platform.registration.Invitation;
 import com.hrtoolkit.console.platform.registration.NodeCredential;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
+import com.hrtoolkit.console.platform.store.MaintenanceNodeDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -34,6 +37,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.net.URI;
 import java.util.Collections;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,10 +46,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import javax.net.ssl.HttpsURLConnection;
 import java.net.URL;
 import java.net.InetSocketAddress;
@@ -311,6 +318,87 @@ class MachineControlServerTest {
                  java.sql.ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_node_acceptance")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getInt(1)).isZero();
+            }
+        }
+    }
+
+    private enum ScopeDecision { ACCEPTED, REFUSED, INVALID }
+
+    private static Stream<Arguments> maintenanceScopeClaims() {
+        String fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String different = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String uppercase = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        JsonNodeFactory json = JsonNodeFactory.instance;
+        return Stream.of(
+                Arguments.of("equal fingerprints", fingerprint, json.objectNode().put("scopeFingerprint", fingerprint),
+                        ScopeDecision.ACCEPTED),
+                Arguments.of("different fingerprints", fingerprint, json.objectNode().put("scopeFingerprint", different),
+                        ScopeDecision.REFUSED),
+                Arguments.of("center only", null, json.objectNode().put("scopeFingerprint", fingerprint),
+                        ScopeDecision.REFUSED),
+                Arguments.of("node only", fingerprint, json.objectNode(), ScopeDecision.REFUSED),
+                Arguments.of("uppercase fingerprint", fingerprint, json.objectNode().put("scopeFingerprint", uppercase),
+                        ScopeDecision.INVALID),
+                Arguments.of("explicit null fingerprint", null, json.objectNode().putNull("scopeFingerprint"),
+                        ScopeDecision.INVALID),
+                Arguments.of("unknown claim field", null, json.objectNode().put("unexpected", fingerprint),
+                        ScopeDecision.INVALID));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("maintenanceScopeClaims")
+    void maintenanceNodeValidatesScopeFingerprint(String scenario, String localFingerprint, ObjectNode extraFields,
+                                                   ScopeDecision decision) throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        AtomicLong clock = new AtomicLong();
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("data"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential app = enroll(registration, "app");
+            NodeCredential executor = enroll(registration, "executor");
+            String executorId = executor.getNodeId();
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
+            publishRelationTarget(db, app, executor, operation);
+            String taskId = queueTask(db, app.getNodeId(), operation);
+            MaintenanceClaimEndpoint actual = new MaintenanceClaimEndpoint(new MaintenanceClaimStore(db));
+            MachineControlServer.LeasedEndpoint endpoint = new MachineControlServer.LeasedEndpoint() {
+                @Override public String path() { return actual.path(); }
+
+                @Override public JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent)
+                        throws SQLException {
+                    JsonNode claim = actual.poll(nodeId, centerEpoch, leaseCurrent);
+                    return claim.isObject() ? ((ObjectNode) claim).setAll(extraFields) : claim;
+                }
+            };
+            MaintenanceNodeScope local = new MaintenanceNodeScope(executorId, 1, Collections.singletonList(
+                    new MaintenanceTargets.ExecutionTarget("local-db", operation, "resource-a", localFingerprint)));
+            Path state = directory.resolve("node-state");
+            try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, clock::get);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, executorId)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        executorId, executor.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenancePoller node = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, local, () -> true);
+                    if (decision == ScopeDecision.INVALID) {
+                        assertThatThrownBy(node::pollOnce).isInstanceOf(IOException.class);
+                    } else {
+                        Optional<MaintenanceDispatch> claim = node.pollOnce();
+                        if (decision == ScopeDecision.ACCEPTED) {
+                            assertThat(claim).isPresent();
+                            assertThat(claim.get().getTaskId()).isEqualTo(taskId);
+                            assertThat(claim.get().getScopeFingerprint()).isEqualTo(localFingerprint);
+                        } else {
+                            assertThat(claim).isEmpty();
+                        }
+                    }
+                }
+            }
+            try (ToolkitDatabase nodeDb = MaintenanceNodeDatabase.open(state);
+                 Connection c = nodeDb.openConnection(); Statement s = c.createStatement();
+                 ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_node_acceptance")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(decision == ScopeDecision.ACCEPTED ? 1 : 0);
             }
         }
     }

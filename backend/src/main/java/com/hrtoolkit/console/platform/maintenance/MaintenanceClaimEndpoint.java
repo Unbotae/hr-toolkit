@@ -22,16 +22,8 @@ public final class MaintenanceClaimEndpoint implements MachineControlServer.Leas
     }
 
     @Override public JsonNode poll(String nodeId, String centerEpoch, BooleanSupplier leaseCurrent) throws SQLException {
-        return store.claim(nodeId, centerEpoch, leaseCurrent).<JsonNode>map(claim ->
-                JsonNodeFactory.instance.objectNode()
-                        .put("taskId", claim.getTaskId())
-                        .put("dispatchId", claim.getDispatchId())
-                        .put("executorNodeId", claim.getExecutorNodeId())
-                        .put("executorRevision", claim.getExecutorRevision())
-                        .put("executorTargetId", claim.getExecutorTargetId())
-                        .put("resourceId", claim.getResourceId())
-                        .put("operation", claim.getOperation().name())
-                        .put("centerEpoch", claim.getCenterEpoch()))
+        return store.claim(nodeId, centerEpoch, leaseCurrent)
+                .<JsonNode>map(MaintenanceClaimStore.Claim::dispatchEnvelope)
                 .orElseGet(JsonNodeFactory.instance::nullNode);
     }
 }

@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
@@ -45,11 +46,36 @@ class MaintenanceClaimStoreTest {
             registerWindow(db, current, window);
             MaintenanceClaimStore store = new MaintenanceClaimStore(db, window);
 
-            assertThat(store.claim(f.executor, "epoch", () -> true).get().getTaskId()).isEqualTo(current);
+            JsonNode claim = new MaintenanceClaimEndpoint(store).poll(f.executor, "epoch", () -> true);
+            assertThat(claim.path("taskId").asText()).isEqualTo(current);
+            assertThat(claim.has("scopeFingerprint")).isFalse();
             assertThat(store.claim(f.executor, "epoch", () -> true)).isEmpty();
             assertThatThrownBy(() -> new MaintenanceClaimStore(db, "1-1-1-1-1"))
                     .isInstanceOf(IllegalArgumentException.class);
             assertCount(db, "maintenance_task_outbox", 2);
+        }
+    }
+
+    @Test void claimCarriesAndAuditsTheFingerprintOfTheBoundExecutionRevision() throws Exception {
+        String fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String previousFingerprint = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db, previousFingerprint);
+            f.targets.publishExecution(f.executor, 1, Collections.singletonList(
+                    new ExecutionTarget("current", Operation.RELATIONS_OVERVIEW, "resource-current", fingerprint)));
+            f.targets.publishEntry(f.entry, 1, Collections.singletonList(
+                    new EntryTarget("current", Operation.RELATIONS_OVERVIEW, f.executor, 2, "current")));
+            String task = f.admit("current", 2);
+            MaintenanceClaimEndpoint endpoint = new MaintenanceClaimEndpoint(new MaintenanceClaimStore(db));
+
+            JsonNode claim = endpoint.poll(f.executor, "epoch", () -> true);
+
+            assertThat(claim.path("taskId").asText()).isEqualTo(task);
+            assertThat(claim.path("executorRevision").asLong()).isEqualTo(2);
+            assertThat(claim.path("scopeFingerprint").asText()).isEqualTo(fingerprint);
+            String auditedPin = " AND details_json LIKE '%\"scopeFingerprint\":\"" + fingerprint + "\"%'";
+            assertCount(db, "task_events WHERE event_type='DISPATCHED'" + auditedPin, 1);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_TASK_DISPATCHED'" + auditedPin, 1);
         }
     }
 
@@ -263,12 +289,17 @@ class MaintenanceClaimStoreTest {
         private final AccountService.SessionAuthorization login;
 
         private Fixture(ToolkitDatabase db) throws Exception {
+            this(db, null);
+        }
+
+        private Fixture(ToolkitDatabase db, String currentFingerprint) throws Exception {
             NodeRegistrationService registration = new NodeRegistrationService(db);
             entry = pair(registration, "entry");
             executor = pair(registration, "executor");
             targets = new MaintenanceTargets(db);
             targets.publishExecution(executor, 0, Arrays.asList(
-                    target("legacy"), target("stale"), target("current")));
+                    target("legacy"), target("stale"),
+                    new ExecutionTarget("current", Operation.RELATIONS_OVERVIEW, "resource-current", currentFingerprint)));
             publishEntry(0);
             JdbcAccountRepository repository = new JdbcAccountRepository(db);
             AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });

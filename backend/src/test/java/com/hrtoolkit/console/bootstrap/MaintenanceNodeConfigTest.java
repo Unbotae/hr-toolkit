@@ -252,7 +252,9 @@ class MaintenanceNodeConfigTest {
     }
 
     private static String inventory(String targets) {
-        return "nodeId: test-node\nrevision: 1\ntargets:\n" + targets;
+        String key = targets.contains("    host: ")
+                ? "scopeKey: '0f210487cd3a4a519a063e3afce0103c92fe9ee9f14c42e5447710170e3942a3'\n" : "";
+        return "nodeId: test-node\nrevision: 1\n" + key + "targets:\n" + targets;
     }
 
     private static String target(String targetId, String resourceId, String jdbcUrl, String credentialFile) {

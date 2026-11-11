@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 
 /**
  * Publishes complete target inventories for the trusted internal provisioner.
@@ -22,6 +23,7 @@ import java.util.TreeSet;
  */
 public final class MaintenanceTargets {
     private static final int MAX_TARGETS = 256;
+    private static final Pattern SCOPE_FINGERPRINT = Pattern.compile("[0-9a-f]{64}");
 
     private final ToolkitDatabase database;
 
@@ -49,9 +51,10 @@ public final class MaintenanceTargets {
                 s.executeUpdate();
             }
             try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_execution_targets "
-                    + "(node_id,revision,target_id,operation_id,resource_id) VALUES (?,?,?,?,?)")) {
+                    + "(node_id,revision,target_id,operation_id,resource_id,scope_fingerprint) VALUES (?,?,?,?,?,?)")) {
                 for (ExecutionTarget target : inventory) {
                     bindTarget(s, nodeId, revision, target.targetId, target.operation, target.resourceId);
+                    s.setString(6, target.scopeFingerprint);
                     s.addBatch();
                 }
                 s.executeBatch();
@@ -198,20 +201,34 @@ public final class MaintenanceTargets {
         return operation;
     }
 
+    public static boolean isScopeFingerprint(String value) {
+        return value != null && SCOPE_FINGERPRINT.matcher(value).matches();
+    }
+
     public static final class ExecutionTarget {
         final String targetId;
         final Operation operation;
         final String resourceId;
+        private final String scopeFingerprint;
 
         public ExecutionTarget(String targetId, Operation operation, String resourceId) {
+            this(targetId, operation, resourceId, null);
+        }
+
+        public ExecutionTarget(String targetId, Operation operation, String resourceId, String scopeFingerprint) {
             this.targetId = identifier(targetId);
             this.operation = requireOperation(operation);
             this.resourceId = identifier(resourceId);
+            if (scopeFingerprint != null && !isScopeFingerprint(scopeFingerprint)) {
+                throw new IllegalArgumentException("Invalid maintenance scope fingerprint");
+            }
+            this.scopeFingerprint = scopeFingerprint;
         }
 
         public String getTargetId() { return targetId; }
         public Operation getOperation() { return operation; }
         public String getResourceId() { return resourceId; }
+        public String getScopeFingerprint() { return scopeFingerprint; }
     }
 
     public static final class EntryTarget {

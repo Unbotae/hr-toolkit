@@ -12,6 +12,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -24,6 +25,7 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -33,6 +35,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import org.h2.jdbcx.JdbcDataSource;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
@@ -71,10 +75,17 @@ public final class MaintenanceNodeConfig {
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {
         if (path == null) throw new IOException("Local maintenance inventory is required");
+        byte[] scopeKey = null;
         try {
             Path config = path.toAbsolutePath().normalize();
             JsonNode inventory = readYaml(config, CONFIG_LIMIT);
-            requireFields(inventory, "nodeId", "revision", "targets");
+            if (inventory != null && inventory.has("scopeKey")) {
+                requireFields(inventory, "nodeId", "revision", "scopeKey", "targets");
+                scopeKey = parseScopeKey(inventory.get("scopeKey"));
+            } else {
+                requireFields(inventory, "nodeId", "revision", "targets");
+            }
+            String nodeId = requiredText(inventory.get("nodeId"), 128);
             JsonNode revision = inventory.get("revision");
             JsonNode targets = inventory.get("targets");
             if (!revision.isIntegralNumber() || !revision.canConvertToLong() || revision.longValue() < 1
@@ -89,33 +100,72 @@ public final class MaintenanceNodeConfig {
             Set<String> networkDatabases = new HashSet<>();
             for (JsonNode target : targets) {
                 String driver = requiredText(target.get("driver"), 32);
-                if ("H2".equals(driver)) {
+                boolean fixture = "H2".equals(driver);
+                if (fixture) {
                     requireFields(target, "targetId", "resourceId", "driver", "jdbcUrl", "catalog", "schema", "credentialFile");
                 } else {
                     requireFields(target, "targetId", "resourceId", "driver", "host", "port", "schema", "credentialFile");
+                    if (scopeKey == null) throw new IOException("A private maintenance scope key is required for network databases");
                 }
                 String targetId = requiredText(target.get("targetId"), 128);
                 String resourceId = requiredText(target.get("resourceId"), 128);
                 if (!targetIds.add(targetId) || readers.containsKey(resourceId)) {
                     throw new IOException("Duplicate local maintenance target or resource");
                 }
-                executionTargets.add(new ExecutionTarget(targetId, RELATIONS_OVERVIEW, resourceId));
-
-                if ("H2".equals(driver)) {
+                JsonNode credential = credential(config.getParent(), target);
+                String username = requiredText(credential.get("username"), 256);
+                String schema = requiredText(target.get("schema"), "MYSQL".equals(driver) ? 64 : 128);
+                String endpoint;
+                String catalog = null;
+                if (fixture) {
                     Path database = h2Database(target);
                     if (!databases.add(database)) throw new IOException("Local maintenance fixture is already configured");
-                    JdbcDataSource source = h2Source(config.getParent(), target, database);
-                    JsonNode catalog = target.get("catalog");
-                    readers.put(resourceId, new JdbcRelationOverview(source,
-                            catalog.isNull() ? null : requiredText(catalog, 128), requiredText(target.get("schema"), 128)));
+                    endpoint = H2_FILE_PREFIX + database.toString().replace('\\', '/');
+                    catalog = target.get("catalog").isNull() ? null : requiredText(target.get("catalog"), 128);
+                    readers.put(resourceId, new JdbcRelationOverview(h2Source(endpoint, username, credential), catalog, schema));
                 } else {
-                    readers.put(resourceId, networkReader(config.getParent(), target, driver, networkDatabases));
+                    endpoint = networkEndpoint(target, driver, schema, networkDatabases);
+                    readers.put(resourceId, MaintenanceRelationDrivers.reader(driver, endpoint, schema, username,
+                            requiredText(credential.get("password"), 1024)));
                 }
+                String fingerprint = scopeKey == null ? null : scopeFingerprint(scopeKey, nodeId,
+                        Long.toString(revision.longValue()), targetId, resourceId, RELATIONS_OVERVIEW.name(),
+                        driver, endpoint, catalog == null ? "" : catalog, schema, username);
+                executionTargets.add(new ExecutionTarget(targetId, RELATIONS_OVERVIEW, resourceId, fingerprint));
             }
-            return new MaintenanceNodeConfig(new MaintenanceNodeScope(requiredText(inventory.get("nodeId"), 128),
-                    revision.longValue(), executionTargets), readers);
+            return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets), readers);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
+        } finally {
+            if (scopeKey != null) Arrays.fill(scopeKey, (byte) 0);
+        }
+    }
+
+    private static byte[] parseScopeKey(JsonNode node) throws IOException {
+        String encoded = requiredText(node, 64);
+        if (!encoded.matches("[0-9a-f]{64}")) throw new IOException("Invalid private maintenance scope key");
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) key[i] = (byte) Integer.parseInt(encoded.substring(i * 2, i * 2 + 2), 16);
+        return key;
+    }
+
+    private static String scopeFingerprint(byte[] key, String... fields) throws IOException {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            mac.update("hr-toolkit-maintenance-scope-v1".getBytes(StandardCharsets.US_ASCII));
+            for (String field : fields) {
+                mac.update((byte) 0);
+                mac.update(field.getBytes(StandardCharsets.UTF_8));
+            }
+            StringBuilder encoded = new StringBuilder(64);
+            for (byte value : mac.doFinal()) {
+                encoded.append(Character.forDigit((value & 0xff) >>> 4, 16));
+                encoded.append(Character.forDigit(value & 0xf, 16));
+            }
+            return encoded.toString();
+        } catch (GeneralSecurityException failure) {
+            throw new IOException("Cannot compute maintenance scope fingerprint");
         }
     }
 
@@ -139,17 +189,15 @@ public final class MaintenanceNodeConfig {
         return base;
     }
 
-    private static JdbcDataSource h2Source(Path directory, JsonNode target, Path database) throws IOException {
-        JsonNode credential = credential(directory, target);
+    private static JdbcDataSource h2Source(String endpoint, String username, JsonNode credential) throws IOException {
         JdbcDataSource source = new JdbcDataSource();
-        source.setURL(H2_FILE_PREFIX + database.toString().replace('\\', '/') + ";IFEXISTS=TRUE;ACCESS_MODE_DATA=r");
-        source.setUser(requiredText(credential.get("username"), 256));
+        source.setURL(endpoint + ";IFEXISTS=TRUE;ACCESS_MODE_DATA=r");
+        source.setUser(username);
         source.setPassword(text(credential.get("password"), 1024));
         return source;
     }
 
-    private static JdbcRelationOverview networkReader(Path directory, JsonNode target, String driver,
-                                                       Set<String> databases) throws IOException {
+    private static String networkEndpoint(JsonNode target, String driver, String schema, Set<String> databases) throws IOException {
         if (!"DM".equals(driver) && !"MYSQL".equals(driver)) {
             throw new IOException("Unsupported local maintenance JDBC driver");
         }
@@ -172,17 +220,14 @@ public final class MaintenanceNodeConfig {
         if (!port.isIntegralNumber() || !port.canConvertToInt() || port.intValue() < 1 || port.intValue() > 65535) {
             throw new IOException("Invalid local maintenance database port");
         }
-        String schema = requiredText(target.get("schema"), "MYSQL".equals(driver) ? 64 : 128);
         if (!schema.matches("[\\p{L}\\p{N}_$-]+")) {
             throw new IOException("Invalid local maintenance database schema");
         }
-        String endpoint = host + ":" + port.intValue();
-        if (!databases.add(driver + ":" + endpoint.toLowerCase(Locale.ROOT) + "/" + schema)) {
+        String endpoint = host.toLowerCase(Locale.ROOT) + ":" + port.intValue();
+        if (!databases.add(driver + ":" + endpoint + "/" + schema)) {
             throw new IOException("Local maintenance database scope is already configured");
         }
-        JsonNode credential = credential(directory, target);
-        return MaintenanceRelationDrivers.reader(driver, endpoint, schema,
-                requiredText(credential.get("username"), 256), requiredText(credential.get("password"), 1024));
+        return endpoint;
     }
 
     private static JsonNode credential(Path directory, JsonNode target) throws IOException {

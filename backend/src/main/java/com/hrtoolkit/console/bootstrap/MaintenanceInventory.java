@@ -77,8 +77,9 @@ final class MaintenanceInventory {
         ObjectNode manifest = receipt(scope.getNodeId(), scope.getRevision());
         ArrayNode targets = manifest.putArray("targets");
         for (ExecutionTarget target : scope.getTargets()) {
-            targets.addObject().put("targetId", target.getTargetId())
+            ObjectNode entry = targets.addObject().put("targetId", target.getTargetId())
                     .put("resourceId", target.getResourceId()).put("operation", target.getOperation().name());
+            if (target.getScopeFingerprint() != null) entry.put("scopeFingerprint", target.getScopeFingerprint());
         }
         return manifest;
     }
@@ -120,9 +121,15 @@ final class MaintenanceInventory {
     }
 
     private static ExecutionTarget executionTarget(JsonNode target) throws IOException {
-        requireFields(target, "targetId", "resourceId", "operation");
+        String fingerprint = null;
+        if (target.has("scopeFingerprint")) {
+            requireFields(target, "targetId", "resourceId", "operation", "scopeFingerprint");
+            fingerprint = requiredText(target.get("scopeFingerprint"), 64);
+        } else {
+            requireFields(target, "targetId", "resourceId", "operation");
+        }
         return new ExecutionTarget(requiredText(target.get("targetId"), 128), operation(target.get("operation")),
-                requiredText(target.get("resourceId"), 128));
+                requiredText(target.get("resourceId"), 128), fingerprint);
     }
 
     private static EntryTarget entryTarget(JsonNode target) throws IOException {

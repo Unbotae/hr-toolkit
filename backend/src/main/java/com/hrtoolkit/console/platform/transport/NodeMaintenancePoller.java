@@ -21,6 +21,8 @@ import java.util.function.LongSupplier;
  * authorize the actual start.
  */
 public final class NodeMaintenancePoller {
+    private static final String SCOPE_FINGERPRINT = "scopeFingerprint";
+
     private final NodeConnector connector;
     private final NodeMaintenanceJournal journal;
     private final MaintenanceNodeScope scope;
@@ -73,14 +75,17 @@ public final class NodeMaintenancePoller {
         }
         JsonNode claim = response.get("claim");
         if (claim.isNull()) return null;
-        if (!claim.isObject() || claim.size() != 8 || !receipt.centerEpoch.equals(text(claim, "centerEpoch"))) {
+        boolean pinned = claim.has(SCOPE_FINGERPRINT);
+        if (!claim.isObject() || claim.size() != (pinned ? 9 : 8)
+                || !receipt.centerEpoch.equals(text(claim, "centerEpoch"))) {
             throw new IOException("Invalid maintenance dispatch response");
         }
         try {
             return new MaintenanceDispatch(text(claim, "taskId"), text(claim, "dispatchId"),
                     text(claim, "executorNodeId"), number(claim, "executorRevision"),
                     text(claim, "executorTargetId"), text(claim, "resourceId"),
-                    Operation.valueOf(text(claim, "operation")), receipt.centerEpoch, receipt.sequence);
+                    Operation.valueOf(text(claim, "operation")), receipt.centerEpoch, receipt.sequence,
+                    pinned ? text(claim, SCOPE_FINGERPRINT) : null);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Invalid maintenance dispatch response");
         }

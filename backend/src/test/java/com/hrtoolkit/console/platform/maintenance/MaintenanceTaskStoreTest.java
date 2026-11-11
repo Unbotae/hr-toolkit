@@ -211,8 +211,8 @@ class MaintenanceTaskStoreTest {
             nodeId = f.nodeId;
             db.transaction(c -> {
                 try (Statement s = c.createStatement()) {
-                    s.executeUpdate("DELETE FROM schema_migrations WHERE version=7");
-                    s.executeUpdate("UPDATE migration_journal SET migration_state='STARTED' WHERE version=7");
+                    s.executeUpdate("DELETE FROM schema_migrations WHERE version=8");
+                    s.executeUpdate("UPDATE migration_journal SET migration_state='STARTED' WHERE version=8");
                 }
                 return null;
             });
@@ -220,7 +220,7 @@ class MaintenanceTaskStoreTest {
         assertThatThrownBy(() -> MaintenanceDatabase.open(directory)).isInstanceOf(SQLException.class)
                 .hasMessageContaining("explicit recovery required");
         try (ToolkitDatabase db = MaintenanceDatabase.recover(directory)) {
-            assertThat(db.schemaVersion()).isEqualTo(7);
+            assertThat(db.schemaVersion()).isEqualTo(8);
             JdbcAccountRepository repository = new JdbcAccountRepository(db);
             AccountService accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
             AccountService.SessionAuthorization login = accounts.authenticateForSession("operator", LOGIN);

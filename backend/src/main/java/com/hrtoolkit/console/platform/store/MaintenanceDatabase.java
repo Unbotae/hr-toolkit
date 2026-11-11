@@ -95,6 +95,11 @@ public final class MaintenanceDatabase {
                         + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_tasks(task_id), "
                         + "window_id VARCHAR(36) NOT NULL)"
         ), c -> { }));
+        migrations.add(new SchemaMigration(8, "maintenance execution scope fingerprint", Arrays.asList(
+                "ALTER TABLE maintenance_execution_targets ADD COLUMN IF NOT EXISTS scope_fingerprint VARCHAR(64)",
+                "ALTER TABLE maintenance_execution_targets ADD CONSTRAINT IF NOT EXISTS maintenance_execution_scope_fingerprint "
+                        + "CHECK (scope_fingerprint IS NULL OR REGEXP_LIKE(scope_fingerprint,'^[0-9a-f]{64}$','c'))"
+        ), c -> { }));
         return migrations;
     }
 }

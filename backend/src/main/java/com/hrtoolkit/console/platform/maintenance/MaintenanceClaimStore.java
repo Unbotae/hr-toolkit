@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import java.sql.Connection;
@@ -17,7 +18,7 @@ public final class MaintenanceClaimStore {
     private static final Operation SUPPORTED_OPERATION = Operation.RELATIONS_OVERVIEW;
 
     private static final String ELIGIBLE_TASKS =
-            "SELECT m.task_id,m.node_id,m.account_id,m.resource_id,b.executor_revision,b.executor_target_id "
+            "SELECT m.task_id,m.node_id,m.account_id,m.resource_id,b.executor_revision,b.executor_target_id,e.scope_fingerprint "
             + "FROM maintenance_task_outbox o "
             + "JOIN maintenance_tasks m ON m.task_id=o.task_id "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
@@ -27,6 +28,8 @@ public final class MaintenanceClaimStore {
             + "AND p.target_id=m.target_id AND p.operation_id=b.operation_id AND p.resource_id=b.resource_id "
             + "AND p.executor_node_id=b.executor_node_id AND p.executor_revision=b.executor_revision "
             + "AND p.executor_target_id=b.executor_target_id "
+            + "JOIN maintenance_execution_targets e ON e.node_id=b.executor_node_id AND e.revision=b.executor_revision "
+            + "AND e.target_id=b.executor_target_id AND e.operation_id=b.operation_id AND e.resource_id=b.resource_id "
             + "JOIN node_enrollments a ON a.node_id=m.node_id AND a.enrollment_state='PAIRED' "
             + "JOIN node_enrollments d ON d.node_id=b.executor_node_id AND d.enrollment_state='PAIRED' "
             + "JOIN account_active_tasks active ON active.task_id=m.task_id AND active.account_id=m.account_id "
@@ -140,16 +143,7 @@ public final class MaintenanceClaimStore {
             if (s.executeUpdate() != 1) throw new SQLException("Maintenance outbox changed during dispatch");
         }
 
-        String details = JsonNodeFactory.instance.objectNode()
-                .put("taskId", claim.taskId)
-                .put("dispatchId", claim.dispatchId)
-                .put("executorNodeId", claim.executorNodeId)
-                .put("executorRevision", claim.executorRevision)
-                .put("executorTargetId", claim.executorTargetId)
-                .put("resourceId", claim.resourceId)
-                .put("operation", claim.getOperation().name())
-                .put("centerEpoch", claim.centerEpoch)
-                .toString();
+        String details = claim.dispatchEnvelope().toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,"
                 + "(SELECT COALESCE(MAX(event_sequence),0)+1 FROM task_events WHERE task_id=?),'DISPATCHED',?)")) {
@@ -182,6 +176,7 @@ public final class MaintenanceClaimStore {
         private final String resourceId;
         private final long executorRevision;
         private final String executorTargetId;
+        private final String scopeFingerprint;
 
         private Candidate(ResultSet row) throws SQLException {
             taskId = row.getString(1);
@@ -190,6 +185,7 @@ public final class MaintenanceClaimStore {
             resourceId = row.getString(4);
             executorRevision = row.getLong(5);
             executorTargetId = row.getString(6);
+            scopeFingerprint = row.getString(7);
         }
     }
 
@@ -201,6 +197,7 @@ public final class MaintenanceClaimStore {
         private final String executorTargetId;
         private final String resourceId;
         private final String centerEpoch;
+        private final String scopeFingerprint;
 
         private Claim(Candidate task, String executorNodeId, String centerEpoch) {
             taskId = task.taskId;
@@ -210,6 +207,7 @@ public final class MaintenanceClaimStore {
             executorTargetId = task.executorTargetId;
             resourceId = task.resourceId;
             this.centerEpoch = centerEpoch;
+            scopeFingerprint = task.scopeFingerprint;
         }
 
         public String getTaskId() { return taskId; }
@@ -220,5 +218,20 @@ public final class MaintenanceClaimStore {
         public String getResourceId() { return resourceId; }
         public Operation getOperation() { return SUPPORTED_OPERATION; }
         public String getCenterEpoch() { return centerEpoch; }
+        public String getScopeFingerprint() { return scopeFingerprint; }
+
+        ObjectNode dispatchEnvelope() {
+            ObjectNode envelope = JsonNodeFactory.instance.objectNode()
+                    .put("taskId", taskId)
+                    .put("dispatchId", dispatchId)
+                    .put("executorNodeId", executorNodeId)
+                    .put("executorRevision", executorRevision)
+                    .put("executorTargetId", executorTargetId)
+                    .put("resourceId", resourceId)
+                    .put("operation", getOperation().name())
+                    .put("centerEpoch", centerEpoch);
+            if (scopeFingerprint != null) envelope.put("scopeFingerprint", scopeFingerprint);
+            return envelope;
+        }
     }
 }
