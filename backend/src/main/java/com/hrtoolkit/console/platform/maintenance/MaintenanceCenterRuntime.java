@@ -30,16 +30,18 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
     private final AtomicBoolean closing;
     private final BackupDownloadBroker downloads;
     private final SqlObservationEndpoint observations;
+    private final CenterSqlObservations observationSessions;
 
     private MaintenanceCenterRuntime(CenterRuntime center, MaintenanceQueueRetirement queue,
                                      String generation, AtomicBoolean closing, BackupDownloadBroker downloads,
-                                     SqlObservationEndpoint observations) {
+                                     SqlObservationEndpoint observations, CenterSqlObservations observationSessions) {
         this.center = center;
         this.queue = queue;
         this.generation = generation;
         this.closing = closing;
         this.downloads = downloads;
         this.observations = observations;
+        this.observationSessions = observationSessions;
     }
 
     public static MaintenanceCenterRuntime start(Path work, InetSocketAddress browser, InetSocketAddress machine,
@@ -50,6 +52,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
         String generation = UUID.randomUUID().toString();
         AtomicBoolean closing = new AtomicBoolean();
         BooleanSupplier admissionOpen = () -> !closing.get() && windowOpen.getAsBoolean();
+        AtomicReference<CenterSqlObservations> observationSessions = new AtomicReference<>();
         AtomicReference<MaintenanceQueueRetirement> retirement = new AtomicReference<>();
         BackupDownloadBroker downloads = new BackupDownloadBroker();
         SqlObservationEndpoint observations = new SqlObservationEndpoint(admissionOpen, System::nanoTime);
@@ -65,8 +68,10 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                 MaintenanceQueueRetirement queue = new MaintenanceQueueRetirement(accounts, repository);
                 queue.retirePrior(generation);
                 retirement.set(queue);
+                CenterSqlObservations sessions = new CenterSqlObservations(database, machineServer, observations);
+                observationSessions.set(sessions);
                 return new MaintenanceBrowserRoutes(database, accounts, repository, admissionOpen, acceptedActivity, generation, downloads, packages,
-                        new CenterSqlObservations(database, machineServer, observations));
+                        sessions);
             }
 
             @Override public MachineControlServer createMachine(TlsIdentity identity, NodeRegistrationService registration,
@@ -82,7 +87,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                 return server;
             }
         });
-        return new MaintenanceCenterRuntime(center, Objects.requireNonNull(retirement.get(), "queue"), generation, closing, downloads, observations);
+        return new MaintenanceCenterRuntime(center, Objects.requireNonNull(retirement.get(), "queue"), generation, closing, downloads, observations, observationSessions.get());
     }
 
     public String machineFingerprint() throws java.security.GeneralSecurityException {
@@ -97,6 +102,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
 
     public int retireExpiredOffers() {
         observations.expire();
+        observationSessions.retireUnauthorized();
         return queue.retireExpiredOffers(generation);
     }
 

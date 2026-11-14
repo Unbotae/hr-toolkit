@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -35,7 +36,7 @@ public final class CenterSqlObservations {
     public synchronized Pending request(String login, String account, String window, String entry, String target,
                                         long revision, String sessionId, SqlObservationAction action, JsonNode arguments,
                                         BooleanSupplier authorized) throws SQLException {
-        active.values().removeIf(s -> System.nanoTime() - s.created >= LIFETIME || !s.lease.current.getAsBoolean());
+        retireUnauthorized();
         if (!authorized.getAsBoolean()) throw new SecurityException();
         boolean start = action == SqlObservationAction.START;
         if (start) {
@@ -43,7 +44,7 @@ public final class CenterSqlObservations {
             sessionId = UUID.randomUUID().toString();
         } else {
             Observation previous = active.get(sessionId);
-            if (previous == null || previous.busy || !previous.login.equals(login) || !previous.window.equals(window)
+            if (previous == null || previous.retiring || previous.busy || !previous.login.equals(login) || !previous.window.equals(window)
                     || !previous.entry.equals(entry) || !previous.target.equals(target) || previous.revision != revision) {
                 throw new SecurityException();
             }
@@ -53,12 +54,12 @@ public final class CenterSqlObservations {
         Observation observation;
         if (start) {
             ObservationLease lease = machine.observationLease(binding.getNodeId()).orElseThrow(IllegalStateException::new);
-            observation = new Observation(login, window, entry, target, revision, lease);
+            observation = new Observation(login, window, entry, target, revision, lease, binding, authorized);
         } else {
             observation = active.get(sessionId);
         }
         String id = sessionId;
-        BooleanSupplier current = () -> authorized.getAsBoolean() && observation.lease.current.getAsBoolean();
+        BooleanSupplier current = () -> authorized.getAsBoolean() && observation.authorized.getAsBoolean() && observation.lease.current.getAsBoolean();
         if (!current.getAsBoolean()) throw new SecurityException();
         MaintenanceDispatch dispatch = new MaintenanceDispatch(id, UUID.randomUUID().toString(),
                 binding.getNodeId(), binding.getRevision(), binding.getTargetId(), binding.getResourceId(),
@@ -73,10 +74,55 @@ public final class CenterSqlObservations {
         result.whenComplete((value, error) -> {
             synchronized (CenterSqlObservations.this) {
                 observation.busy = false;
-                if (action == SqlObservationAction.STOP || error != null || value.has("error")) active.remove(id, observation);
+                if (action == SqlObservationAction.STOP && error == null && !value.has("error")) {
+                    active.remove(id, observation);
+                } else if (error != null || value.has("error")) {
+                    observation.retiring = true;
+                }
             }
         });
         return new Pending(id, result, current);
+    }
+
+    synchronized void retireUnauthorized() {
+        for (Map.Entry<String, Observation> entry : new ArrayList<>(active.entrySet())) {
+            Observation observation = entry.getValue();
+            if (!observation.lease.current.getAsBoolean() || System.nanoTime() - observation.created >= LIFETIME) {
+                active.remove(entry.getKey(), observation);
+                continue;
+            }
+            if (!observation.retiring && observation.authorized.getAsBoolean() && targetStillCurrent(observation)) continue;
+            observation.retiring = true;
+            if (observation.busy) continue;
+            ObservationTarget binding = observation.binding;
+            MaintenanceDispatch stop = new MaintenanceDispatch(entry.getKey(), UUID.randomUUID().toString(),
+                    binding.getNodeId(), binding.getRevision(), binding.getTargetId(), binding.getResourceId(),
+                    MaintenanceTaskRequest.Operation.SQL_OBSERVATION, observation.lease.epoch,
+                    observation.lease.sequence, binding.getScopeFingerprint());
+            try {
+                String id = entry.getKey();
+                CompletableFuture<JsonNode> result = endpoint.request(stop, observation.lease.id,
+                        SqlObservationAction.STOP);
+                observation.busy = true;
+                result.whenComplete((reply, failure) -> {
+                    synchronized (CenterSqlObservations.this) {
+                        observation.busy = false;
+                        if (failure == null && reply.path("stopped").asBoolean()) active.remove(id, observation);
+                    }
+                });
+            } catch (IllegalStateException unavailable) {
+                // A full exchange can retry at the next maintenance tick.
+            }
+        }
+    }
+
+    private boolean targetStillCurrent(Observation observation) {
+        try {
+            return views.isCurrentTarget(observation.entry, MaintenanceTaskRequest.Operation.SQL_OBSERVATION,
+                    observation.target, observation.revision);
+        } catch (SQLException unavailable) {
+            return false;
+        }
     }
 
     private void audit(String account, String node, String target, String id, SqlObservationAction action) throws SQLException {
@@ -109,16 +155,22 @@ public final class CenterSqlObservations {
         final String target;
         final long revision;
         final ObservationLease lease;
+        final ObservationTarget binding;
+        final BooleanSupplier authorized;
         final long created = System.nanoTime();
         boolean busy;
+        boolean retiring;
 
-        Observation(String login, String window, String entry, String target, long revision, ObservationLease lease) {
+        Observation(String login, String window, String entry, String target, long revision, ObservationLease lease,
+                    ObservationTarget binding, BooleanSupplier authorized) {
             this.login = login;
             this.window = window;
             this.entry = entry;
             this.target = target;
             this.revision = revision;
             this.lease = lease;
+            this.binding = binding;
+            this.authorized = authorized;
         }
     }
 }

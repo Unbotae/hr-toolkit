@@ -100,9 +100,11 @@ final class NodeSqlObservationWorker implements AutoCloseable {
                     return existing.observer.continueSnapshot(arguments.path("snapshotId").textValue(),
                             arguments.path("offset").intValue());
                 case STOP:
-                    if (existing == null || !existing.target.equals(dispatch.getExecutorTargetId())) throw new IllegalArgumentException();
-                    sessions.remove(id);
-                    existing.observer.close();
+                    if (existing != null) {
+                        if (!existing.target.equals(dispatch.getExecutorTargetId())) throw new IllegalArgumentException();
+                        sessions.remove(id);
+                        existing.observer.close();
+                    }
                     return JsonNodeFactory.instance.objectNode().put("stopped", true);
                 default:
                     throw new IllegalArgumentException();

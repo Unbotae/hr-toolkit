@@ -209,7 +209,7 @@ public final class PersonalUnlockService {
     }
 
     private AccountView snapshot(String accountId, String sessionToken) {
-        CenterSessionService.Session session = sessions.find(sessionToken).orElseThrow(PersonalUnlockService::denied);
+        CenterSessionService.Session session = sessions.findWithoutActivity(sessionToken).orElseThrow(PersonalUnlockService::denied);
         if (!session.getAccountId().equals(accountId)) throw denied();
         AccountView account;
         try { account = accounts.get(accountId); }

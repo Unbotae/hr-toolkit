@@ -76,6 +76,8 @@ class SqlObservationHttpTest {
                     node.start();
                     ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
                     CountDownLatch inFlight = new CountDownLatch(1);
+                    CountDownLatch revokedStop = new CountDownLatch(1);
+                    java.util.concurrent.atomic.AtomicReference<String> revokedId = new java.util.concurrent.atomic.AtomicReference<>();
                     CountDownLatch release = new CountDownLatch(1);
                     ExecutorService requests = Executors.newSingleThreadExecutor();
                     try {
@@ -94,7 +96,10 @@ class SqlObservationHttpTest {
                                             throw new java.io.IOException(interrupted);
                                         }
                                     }
-                                    return JSON.createObjectNode().put("action", request.path("action").asText());
+                                    if ("STOP".equals(request.path("action").asText())
+                                            && request.path("sessionId").asText().equals(revokedId.get())) revokedStop.countDown();
+                                    return JSON.createObjectNode().put("action", request.path("action").asText())
+                                            .put("stopped", "STOP".equals(request.path("action").asText()));
                                 }, () -> Long.MAX_VALUE);
                             } catch (java.io.IOException failure) {
                                 throw new java.io.UncheckedIOException(failure);
@@ -120,6 +125,7 @@ class SqlObservationHttpTest {
                                 .path("action").asText()).isEqualTo("STOP");
                         post(browser, login, route, snapshot.put("action", "SNAPSHOT"), first, 403);
                         JsonNode restarted = post(browser, login, route, start, first, 200);
+                        revokedId.set(restarted.path("sessionId").asText());
                         ObjectNode delayed = snapshot.deepCopy().put("sessionId", restarted.path("sessionId").asText());
                         delayed.putObject("arguments").put("query", "revoke-during-request");
                         Future<JsonNode> pending = requests.submit(() -> post(browser, login, route, delayed, first, 401));
@@ -127,6 +133,8 @@ class SqlObservationHttpTest {
                         sessions.logout(login.getToken());
                         release.countDown();
                         assertThat(pending.get(10, TimeUnit.SECONDS).has("action")).isFalse();
+                        observations.retireUnauthorized();
+                        assertThat(revokedStop.await(5, TimeUnit.SECONDS)).isTrue();
                     } finally {
                         release.countDown();
                         requests.shutdownNow();

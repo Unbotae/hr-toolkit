@@ -82,6 +82,16 @@ class CenterSessionServiceTest {
         assertThat(service.find(token)).isEmpty();
     }
 
+    @Test void backgroundAuthorizationDoesNotExtendLoginIdleTime() {
+        AtomicReference<Instant> time = new AtomicReference<>(Instant.EPOCH);
+        CenterSessionService service = service(time, new AtomicReference<>(true));
+        String token = service.login("alice", "fixture-password").getToken();
+        time.set(Instant.EPOCH.plusSeconds(59));
+        assertThat(service.findWithoutActivity(token)).isPresent();
+        time.set(Instant.EPOCH.plusSeconds(60));
+        assertThat(service.findWithoutActivity(token)).isEmpty();
+    }
+
     @Test void csrfAndAccountRevocationAreScoped() {
         CenterSessionService service = service(new AtomicReference<>(Instant.EPOCH), new AtomicReference<>(true));
         CenterSessionService.Session session = service.login("alice", "fixture-password");

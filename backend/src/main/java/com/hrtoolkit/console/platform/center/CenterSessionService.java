@@ -128,6 +128,14 @@ public final class CenterSessionService {
     }
 
     public synchronized Optional<Session> find(String token) {
+        return find(token, true);
+    }
+
+    synchronized Optional<Session> findWithoutActivity(String token) {
+        return find(token, false);
+    }
+
+    private Optional<Session> find(String token, boolean recordActivity) {
         Session session = sessions.get(token);
         if (session == null) return Optional.empty();
         Instant now = clock.get();
@@ -135,7 +143,7 @@ public final class CenterSessionService {
             sessions.remove(token);
             return Optional.empty();
         }
-        session.lastAccess = now;
+        if (recordActivity) session.lastAccess = now;
         return Optional.of(session);
     }
 
