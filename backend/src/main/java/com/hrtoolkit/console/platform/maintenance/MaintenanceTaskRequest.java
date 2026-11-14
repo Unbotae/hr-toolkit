@@ -15,6 +15,7 @@ public final class MaintenanceTaskRequest {
 
     public enum Operation {
         RELATIONS_OVERVIEW("db.relations"),
+        SQL_OBSERVATION("db.debug"),
         BACKUP_PLAN_READ("db.backup.schedule"),
         BACKUP_PLAN_UPDATE("db.backup.schedule"),
         BACKUP_HISTORY("db.backup.mode"),
@@ -35,7 +36,7 @@ public final class MaintenanceTaskRequest {
         public boolean isMiddleware() {
             return this == MIDDLEWARE_START || this == MIDDLEWARE_STOP || this == MIDDLEWARE_RESTART;
         }
-        boolean requiresScopeFingerprint() { return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH; }
+        boolean requiresScopeFingerprint() { return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH || this == SQL_OBSERVATION; }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
         public boolean hasParameters() { return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || this == FRONTEND_PUBLISH; }
     }

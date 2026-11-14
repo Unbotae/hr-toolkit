@@ -196,9 +196,11 @@ public final class MaintenanceNodeConfig {
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
             Map<String, FrontendPackagePublication> frontend = frontendTargets(inventory.get(FRONTEND_TARGETS),
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
+            Map<String, MaintenanceSqlObservationTarget> observations = sqlObservationTargets(
+                    config.getParent(), inventory.get(SQL_OBSERVATION_TARGETS), targetIds,
+                    nodeId, revision.longValue(), scopeKey, executionTargets);
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
-                    readers, backupMailboxes, controls, frontend,
-                    sqlObservationTargets(config.getParent(), inventory.get(SQL_OBSERVATION_TARGETS), targetIds));
+                    readers, backupMailboxes, controls, frontend, observations);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
         } finally {
@@ -207,11 +209,15 @@ public final class MaintenanceNodeConfig {
     }
 
     private static Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets(
-            Path directory, JsonNode targets, Set<String> targetIds) throws IOException {
+            Path directory, JsonNode targets, Set<String> targetIds, String nodeId, long revision,
+            byte[] scopeKey, List<ExecutionTarget> executionTargets) throws IOException {
         Map<String, MaintenanceSqlObservationTarget> result = new LinkedHashMap<>();
         if (targets == null) return result;
-        if (!targets.isArray() || targets.size() > MAX_TARGETS) {
+        if (!targets.isArray() || targets.size() > MAX_TARGETS - executionTargets.size()) {
             throw new IOException("Invalid local SQL observation targets");
+        }
+        if (!targets.isEmpty() && scopeKey == null) {
+            throw new IOException("A private maintenance scope key is required for SQL observation");
         }
         Set<String> endpoints = new HashSet<>();
         for (JsonNode target : targets) {
@@ -227,6 +233,10 @@ public final class MaintenanceNodeConfig {
             if (username.equalsIgnoreCase(observed)) {
                 throw new IOException("SQL observation requires a separate database account");
             }
+            Operation operation = Operation.SQL_OBSERVATION;
+            String fingerprint = scopeFingerprint(scopeKey, Arrays.asList(nodeId, Long.toString(revision),
+                    id, operation.name(), endpoint, observed, username));
+            executionTargets.add(new ExecutionTarget(id, operation, id, fingerprint));
             result.put(id, new MaintenanceSqlObservationTarget(endpoint, observed, username,
                     requiredText(credential.get("password"), 1024)));
         }

@@ -79,6 +79,41 @@ class MaintenanceInventoryTest {
         }
     }
 
+    @Test void exportsSqlObservationScopeWithoutDatabaseDetails() throws Exception {
+        String key = String.join("", java.util.Collections.nCopies(64, "b"));
+        Path credential = root.resolve("observer.json");
+        MaintenanceApplicationTest.writePrivate(credential,
+                "{\"username\":\"observer-user\",\"password\":\"observer-fixture-password\"}");
+        Path center = root.resolve("observation-center");
+        String executor;
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(center, RuntimeRole.CENTER);
+             ToolkitDatabase db = MaintenanceDatabase.open(center.resolve("data"))) {
+            executor = pair(new NodeRegistrationService(db), "observer");
+        }
+        ObjectNode config = JSON.createObjectNode().put("nodeId", executor).put("revision", 1).put("scopeKey", key);
+        config.putArray("targets");
+        config.putArray("sqlObservationTargets").addObject().put("targetId", "observe-hr")
+                .put("host", "database.example").put("port", 5236).put("observedUsername", "HR_BUSINESS")
+                .put("credentialFile", "observer.json");
+        String source = config.toString();
+        JsonNode result = export("observe", source);
+        JsonNode target = result.path("targets").get(0);
+        assertThat(target.path("operation").asText()).isEqualTo("SQL_OBSERVATION");
+        assertThat(target.path("scopeFingerprint").asText()).matches("[0-9a-f]{64}");
+        assertThat(result.toString()).doesNotContain(key, "database.example", "5236", "HR_BUSINESS",
+                "observer-user", "observer.json", "observer-fixture-password");
+        Files.write(credential, "{\"username\":\"observer-user\",\"password\":\"rotated-fixture-password\"}"
+                .getBytes(StandardCharsets.UTF_8));
+        assertThat(export("rotate", source)).isEqualTo(result);
+        assertThat(export("change-account", source.replace("HR_BUSINESS", "OTHER_HR"))).isNotEqualTo(result);
+        assertThat(export("change-endpoint", source.replace("5236", "5237"))).isNotEqualTo(result);
+        Path exported = root.resolve("observation-execution.json");
+        MaintenanceApplicationTest.writePrivate(exported, result.toString());
+        assertThat(publish("publish-execution", center, exported).path("revision").longValue()).isEqualTo(1);
+        config.remove("scopeKey");
+        assertThatThrownBy(() -> export("no-key", config.toString())).hasMessageContaining("scope key");
+    }
+
     private JsonNode export(String name, String inventory) throws Exception {
         Path file = root.resolve(name + ".json");
         MaintenanceApplicationTest.writePrivate(file, inventory);

@@ -71,7 +71,8 @@ class MaintenanceNodeConfigTest {
         MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
         assertThat(config.getSqlObservationTargets()).containsOnlyKeys("hr2-sql");
         assertThat(config.getReaders()).isEmpty();
-        assertThat(config.getScope().getTargets()).isEmpty();
+        assertThat(config.getScope().getTargets()).extracting(target -> target.getOperation().name())
+                .containsExactly("SQL_OBSERVATION");
         try (com.hrtoolkit.console.features.database.debug.SqlDebugService observer =
                      config.getSqlObservationTargets().get("hr2-sql").open(() -> true)) {
             assertThat(observer.view("window", "view", null))
@@ -91,7 +92,7 @@ class MaintenanceNodeConfigTest {
     }
 
     private String sqlObservationInventory(String filename) {
-        return "nodeId: test-node\nrevision: 1\ntargets: []\nsqlObservationTargets:\n"
+        return "nodeId: test-node\nrevision: 1\ntargets: []\nscopeKey: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nsqlObservationTargets:\n"
                 + "  - targetId: hr2-sql\n    host: 127.0.0.1\n    port: 5236\n"
                 + "    observedUsername: DMDEMOTEST\n    credentialFile: " + filename + "\n";
     }

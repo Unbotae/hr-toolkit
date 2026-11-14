@@ -47,6 +47,9 @@ public final class MaintenanceTaskStore {
         Objects.requireNonNull(windowOpen, "windowOpen");
         Objects.requireNonNull(unlockCurrent, "unlockCurrent");
         Objects.requireNonNull(request, "request");
+        if (request.operation == MaintenanceTaskRequest.Operation.SQL_OBSERVATION) {
+            throw new IllegalStateException("TARGET_UNAVAILABLE");
+        }
         if (generation != null) MaintenanceDispatch.canonicalUuid(generation, "window generation");
         byte[] digest = request.digest();
         return accounts.withTaskAdmission(login, request.nodeId, request.operation.getFeature(), securityRevision,
