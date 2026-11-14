@@ -10,6 +10,7 @@ $archive = [IO.Compression.ZipFile]::OpenRead($jarPath)
 $mainClass = 'com.hrtoolkit.console.platform.backup.IndependentBackupMain'
 $entries = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $appClasses = 0
+$linuxJna = @('com/sun/jna/linux-x86-64/libjnidispatch.so', 'com/sun/jna/linux-aarch64/libjnidispatch.so')
 try {
     foreach ($entry in $archive.Entries) {
         $name = $entry.FullName
@@ -19,6 +20,9 @@ try {
         if ($name.EndsWith('/')) { continue }
         if ($name -cmatch '^com/hrtoolkit/console/platform/(?:backup/[A-Za-z0-9_$]+|(?:maintenance/LocalDatabaseLock|backupbridge/BackupMailbox)(?:\$[A-Za-z0-9_$]+)?)\.class$') {
             $appClasses++
+        } elseif ($name -cmatch '^com/sun/jna/(?:[A-Za-z0-9_$]+/)*[A-Za-z0-9_$]+\.class$' -or
+                  $linuxJna -ccontains $name -or $name -cin @('META-INF/AL2.0', 'META-INF/LGPL2.1')) {
+            # The native reader supports these two Linux ABIs.
         } elseif ($name -cnotmatch '^(?:com/fasterxml/jackson/(?:annotation|core|databind)/(?:[A-Za-z0-9_$]+/)*(?:[A-Za-z0-9_$]+|package-info)\.class|META-INF/(?:MANIFEST\.MF|(?:LICENSE|NOTICE)(?:\.txt)?|FastDoubleParser-(?:LICENSE|NOTICE)|thirdparty-LICENSE|maven/(?:com\.fasterxml\.jackson\.core/jackson-(?:annotations|core|databind)|com\.hrtoolkit/hr-toolkit-backup)/pom\.(?:xml|properties)|services/com\.fasterxml\.jackson\.core\.(?:JsonFactory|ObjectCodec)))$') {
             throw "Unexpected backup JAR entry: $name"
         }
@@ -31,6 +35,9 @@ try {
                 }
             } finally { $reader.Dispose() }
         }
+    }
+    foreach ($native in $linuxJna) {
+        if (!$entries.Contains($native)) { throw "Missing backup native runtime: $native" }
     }
 
     $manifest = $archive.GetEntry('META-INF/MANIFEST.MF')

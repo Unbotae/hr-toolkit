@@ -10,7 +10,7 @@ HR 运维工作台以单 JAR 离线交付。以下为成品运行时直接使用
 | SLF4J | 2.0.16 | 日志 API | MIT |
 | Logback | 1.3.15 | 运行日志 | EPL-1.0 或 LGPL-2.1 |
 | pty4j | 0.12.10-jdk8 | 浏览器终端 PTY | EPL-1.0 |
-| JNA / JNA Platform | 5.12.1 | PTY 原生调用 | Apache-2.0 或 LGPL-2.1 |
+| JNA / JNA Platform | 5.12.1 | PTY 原生调用、Linux 日志和备份文件的描述符读取 | Apache-2.0 或 LGPL-2.1 |
 | JSch | 0.2.26 | SSH、SFTP | Revised BSD；部分内含组件为 ISC |
 | JetBrains Annotations | 随 pty4j 分发 | Java 注解 | Apache-2.0 |
 | React / React DOM | 18.3.1 | 前端运行时 | MIT |

@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -114,15 +113,14 @@ final class BackupArtifact {
                 throw new IOException("Backup artifact is unavailable");
             }
             Path name = lock.name(FILENAME);
-            Set<OpenOption> options = new HashSet<>(Arrays.asList(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
             requireEntry(lock.directory, name, current.dump);
-            SeekableByteChannel input = lock.directory.newByteChannel(name, options);
+            LinuxBackupFile input = LinuxBackupFile.open(lock.directory, owner, current.dump);
             try {
                 Download download = new Download(lock, input, current.dump, owner, eligible);
                 download.verify();
                 return download;
             } catch (IOException | RuntimeException | Error failure) {
-                try { input.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                try { input.close(); } catch (RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
                 throw failure;
             }
         } catch (IOException | RuntimeException | Error failure) {
@@ -137,14 +135,14 @@ final class BackupArtifact {
 
     static final class Download implements AutoCloseable {
         private final AttemptLock lock;
-        private final SeekableByteChannel input;
+        private final LinuxBackupFile input;
         private final BackupFiles.FileIdentity identity;
         private final UserPrincipal owner;
         private final BooleanSupplier eligible;
         private boolean started;
         private boolean closed;
 
-        private Download(AttemptLock lock, SeekableByteChannel input, BackupFiles.FileIdentity identity,
+        private Download(AttemptLock lock, LinuxBackupFile input, BackupFiles.FileIdentity identity,
                          UserPrincipal owner, BooleanSupplier eligible) {
             this.lock = lock;
             this.input = input;
@@ -158,17 +156,15 @@ final class BackupArtifact {
         void transferTo(OutputStream destination) throws IOException {
             if (started || closed) throw new IOException("Backup download is no longer available");
             started = true;
-            ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
-            long remaining = size();
-            while (remaining > 0) {
+            byte[] buffer = new byte[64 * 1024];
+            long offset = 0;
+            while (offset < size()) {
                 verify();
-                buffer.clear();
-                buffer.limit((int) Math.min(buffer.capacity(), remaining));
-                int read = input.read(buffer);
+                int read = input.read(offset, buffer, (int) Math.min(buffer.length, size() - offset));
                 if (read <= 0) throw new IOException("Backup artifact ended before its recorded size");
                 verify();
-                destination.write(buffer.array(), 0, read);
-                remaining -= read;
+                destination.write(buffer, 0, read);
+                offset += read;
             }
             verify();
         }
@@ -177,8 +173,10 @@ final class BackupArtifact {
             requireDownloadEligibility(eligible);
             lock.verifyDirectory();
             Path name = lock.name(FILENAME);
-            if (!identity.version.equals(BackupFiles.privateFileIdentity(lock.attempt.resolve(name), owner).version)
-                    || input.size() != identity.size) throw new IOException("Backup artifact changed during download");
+            input.verify(owner, identity);
+            if (!identity.version.equals(BackupFiles.privateFileIdentity(lock.attempt.resolve(name), owner).version)) {
+                throw new IOException("Backup artifact changed during download");
+            }
             requireEntry(lock.directory, name, identity);
         }
 

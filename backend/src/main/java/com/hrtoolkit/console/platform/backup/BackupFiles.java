@@ -169,9 +169,18 @@ final class BackupFiles {
 
     private static FileIdentity fileIdentity(Path path, UserPrincipal owner, boolean requirePrivate) throws IOException {
         if (!path.equals(path.toRealPath())) throw new IOException("Path traverses a symbolic link");
+        return checkedIdentity(path, owner, requirePrivate, LinkOption.NOFOLLOW_LINKS);
+    }
+
+    static FileIdentity openFileIdentity(Path descriptor, UserPrincipal owner) throws IOException {
+        return checkedIdentity(descriptor, owner, true);
+    }
+
+    private static FileIdentity checkedIdentity(Path path, UserPrincipal owner, boolean requirePrivate,
+                                                LinkOption... options) throws IOException {
         Map<String, Object> attrs = Files.readAttributes(path,
                 "unix:isRegularFile,owner,permissions,nlink,dev,ino,ctime,size,fileKey,lastModifiedTime",
-                LinkOption.NOFOLLOW_LINKS);
+                options);
         if (!Boolean.TRUE.equals(attrs.get("isRegularFile")) || !owner.equals(attrs.get("owner"))
                 || (requirePrivate && !PRIVATE_FILE.containsAll((Set<?>) attrs.get("permissions")))
                 || !Integer.valueOf(1).equals(attrs.get("nlink")) || attrs.get("fileKey") == null) {

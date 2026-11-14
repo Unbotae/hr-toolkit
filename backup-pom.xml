@@ -14,7 +14,19 @@
     <backup.mainClass>com.hrtoolkit.console.platform.backup.IndependentBackupMain</backup.mainClass>
   </properties>
 
+  <repositories>
+    <repository>
+      <id>bundled-third-party</id>
+      <url>file://${project.basedir}/vendor/maven-repository</url>
+    </repository>
+  </repositories>
+
   <dependencies>
+    <dependency>
+      <groupId>net.java.dev.jna</groupId>
+      <artifactId>jna</artifactId>
+      <version>5.12.1</version>
+    </dependency>
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
@@ -77,9 +89,23 @@
               <createDependencyReducedPom>false</createDependencyReducedPom>
               <finalName>hr-toolkit-backup</finalName>
               <artifactSet>
-                <includes><include>com.fasterxml.jackson.core:*</include></includes>
+                <includes>
+                  <include>com.fasterxml.jackson.core:*</include>
+                  <include>net.java.dev.jna:jna</include>
+                </includes>
               </artifactSet>
               <filters>
+                <filter>
+                  <artifact>net.java.dev.jna:jna</artifact>
+                  <includes>
+                    <include>com/sun/jna/**/*.class</include>
+                    <include>com/sun/jna/linux-x86-64/libjnidispatch.so</include>
+                    <include>com/sun/jna/linux-aarch64/libjnidispatch.so</include>
+                    <include>META-INF/AL2.0</include>
+                    <include>META-INF/LGPL2.1</include>
+                    <include>META-INF/LICENSE</include>
+                  </includes>
+                </filter>
                 <filter>
                   <artifact>*:*</artifact>
                   <excludes>
