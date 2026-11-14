@@ -332,6 +332,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/SystemdMiddlewareControl.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/UpdTabNodeRuntime.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceCenterRuntime.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/SqlObservationEndpoint.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/CenterSqlObservations.java</include>

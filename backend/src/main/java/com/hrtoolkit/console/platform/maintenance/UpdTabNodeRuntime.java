@@ -1,0 +1,177 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+/** Launches the pinned UpdTab runner for a locally bound Dameng database. */
+final class UpdTabNodeRuntime {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT);
+    private static final String CONFIG = "runner-database.json";
+    private static final String LOG = "updtab.log";
+    private static final String[][] RUNTIME = {
+            {"app/updtab-runner.jar", "40d62bee8b5d01d3e161e8a75723c7acdbfbe8d4a0ffb7c50028098c5079d069"},
+            {"lib/Dm8JdbcDriver16-8.1.1.49.jar", "bfae3318a1136c79ce9026ce78ff96a9c8aa6d4259fe4eb299e010370200c378"},
+            {"lib/slf4j-api-2.0.13.jar", "e7c2a48e8515ba1f49fa637d57b4e2f590b3f5bd97407ac699c3aa5efb1204a9"},
+            {"lib/slf4j-simple-2.0.13.jar", "3153fe1d689cffb94f1530b58470c306685ba68844de8857116e3b6ebb81d9f7"},
+            {"lib/snakeyaml-2.3.jar", "63a76fe66b652360bd4c2c107e6f0258daa7d4bb492008ba8c26fcd230ff9146"},
+            {"lib/sqlite-jdbc-3.45.3.0.jar", "cd55db695548e9b1ba38070109f809052e9ed377256f6218b9e4cd4ee603ab55"}
+    };
+
+    private final Path runtime;
+
+    UpdTabNodeRuntime(Path runtime) {
+        if (!runtime.isAbsolute() || !runtime.equals(runtime.normalize())) {
+            throw new IllegalArgumentException("Expected an absolute normalized UpdTab runtime path");
+        }
+        this.runtime = runtime;
+    }
+
+    void verifyRuntime() throws IOException {
+        for (String[] entry : RUNTIME) {
+            Path file = runtime.resolve(entry[0]);
+            for (Path directory = file.getParent(); directory != null; directory = directory.getParent()) {
+                requireRootOwned(directory, true);
+            }
+            requireRootOwned(file, false);
+            if (!entry[1].equals(sha256(file))) throw new IOException("Unexpected UpdTab JAR: " + entry[0]);
+        }
+    }
+
+    int execute(LocalDatabaseLock lock, UUID task, int port, String schema, String username, String password,
+                Path directory, Path release, LocalDateTime begin, LocalDateTime end, boolean dryRun)
+            throws IOException {
+        verifyRuntime();
+        if (!schema.equals(username) || !directory.isAbsolute() || !directory.equals(directory.normalize())
+                || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
+                || !Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS)
+                .equals(PosixFilePermissions.fromString("rwx------"))
+                || !directory.equals(release.getParent()) || !Files.isRegularFile(release, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Expected a private job directory, staged release and matching Dameng account");
+        }
+        ProcessBuilder command = command(directory, release, begin, end, dryRun);
+        Path config = directory.resolve(CONFIG);
+        Map<String, String> datasource = new LinkedHashMap<>();
+        datasource.put("url", "jdbc:dm://127.0.0.1:" + port);
+        datasource.put("username", username);
+        datasource.put("password", password);
+        datasource.put("driver-class-name", "dm.jdbc.driver.DmDriver");
+        byte[] credentials = JSON.writeValueAsBytes(Collections.singletonMap("spring",
+                Collections.singletonMap("datasource", datasource)));
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(port, schema)
+                .orElseThrow(() -> new IOException("Database operation already in progress"))) {
+            if (lease.hasPending()) throw new IOException("Database operation needs recovery");
+            FileChannel configFile = createPrivate(config);
+            try (FileChannel file = configFile) {
+                writeAndSync(file, credentials);
+                try (FileChannel log = createPrivate(directory.resolve(LOG))) {
+                    return lease.runUpgradeProcess(task, command, exit -> {
+                        log.force(true);
+                        try (FileChannel result = createPrivate(directory.resolve("updtab.exit"))) {
+                            writeAndSync(result, (exit + "\n").getBytes(StandardCharsets.US_ASCII));
+                        }
+                        Files.delete(config);
+                        try (FileChannel job = FileChannel.open(directory, StandardOpenOption.READ,
+                                LinkOption.NOFOLLOW_LINKS)) {
+                            job.force(true);
+                        }
+                        return exit;
+                    });
+                }
+            } finally {
+                // Unknown outcomes leave recovery evidence in the private job directory.
+                if (!lease.hasPending()) Files.deleteIfExists(config);
+            }
+        } finally {
+            Arrays.fill(credentials, (byte) 0);
+        }
+    }
+
+    ProcessBuilder command(Path directory, Path release, LocalDateTime begin, LocalDateTime end, boolean dryRun) {
+        if (begin == null || end == null || end.isBefore(begin) || begin.getNano() != 0 || end.getNano() != 0) {
+            throw new IllegalArgumentException("Expected an ordered UpdTab date range with second precision");
+        }
+        String classpath = Arrays.stream(RUNTIME).map(entry -> runtime.resolve(entry[0]).toString())
+                .collect(Collectors.joining(java.io.File.pathSeparator));
+        List<String> args = new ArrayList<>(Arrays.asList(
+                Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Dfile.encoding=UTF-8", "-cp", classpath, "com.longshine.updtab.UpdTabRunner",
+                "--db", release.toString(), "--config", directory.resolve(CONFIG).toString(), "--type", "dm",
+                "--begin", DATE.format(begin), "--end", DATE.format(end)));
+        if (dryRun) args.add("--dry-run");
+        else args.addAll(Arrays.asList("--ignore-existing-object-errors", "--continue-on-error"));
+        ProcessBuilder command = new ProcessBuilder(args).directory(directory.toFile())
+                .redirectInput(Paths.get("/dev/null").toFile())
+                .redirectErrorStream(true).redirectOutput(directory.resolve(LOG).toFile());
+        command.environment().clear();
+        return command;
+    }
+
+    private static FileChannel createPrivate(Path path) throws IOException {
+        return FileChannel.open(path, new HashSet<>(Arrays.asList(StandardOpenOption.WRITE,
+                StandardOpenOption.CREATE_NEW, LinkOption.NOFOLLOW_LINKS)),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+    }
+
+    private static void writeAndSync(FileChannel file, byte[] data) throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(data);
+        while (buffer.hasRemaining()) file.write(buffer);
+        file.force(true);
+    }
+
+    private static void requireRootOwned(Path path, boolean directory) throws IOException {
+        Map<String, Object> attributes;
+        try {
+            attributes = Files.readAttributes(path, "unix:uid,mode,isDirectory,isRegularFile",
+                    LinkOption.NOFOLLOW_LINKS);
+        } catch (UnsupportedOperationException unsupported) {
+            throw new IOException("UpdTab requires Linux file ownership checks", unsupported);
+        }
+        if ((int) attributes.get("uid") != 0 || ((int) attributes.get("mode") & 0022) != 0
+                || !Boolean.TRUE.equals(attributes.get(directory ? "isDirectory" : "isRegularFile"))) {
+            throw new IOException("UpdTab path is not protected: " + path);
+        }
+    }
+
+    private static String sha256(Path file) throws IOException {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException(unavailable);
+        }
+        try (InputStream stream = new DigestInputStream(Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), digest)) {
+            byte[] block = new byte[65536];
+            while (stream.read(block) != -1) { /* stream into digest */ }
+        }
+        StringBuilder hex = new StringBuilder(64);
+        for (byte value : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", value & 255));
+        return hex.toString();
+    }
+}
