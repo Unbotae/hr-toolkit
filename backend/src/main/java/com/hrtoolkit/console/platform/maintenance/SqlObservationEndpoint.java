@@ -106,8 +106,10 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
         return NullNode.getInstance();
     }
 
+    boolean isOpen() { return !closed && windowOpen.getAsBoolean(); }
+
     private boolean usable(BooleanSupplier eligible) {
-        return !closed && windowOpen.getAsBoolean() && eligible.getAsBoolean();
+        return isOpen() && eligible.getAsBoolean();
     }
 
     void expire() {

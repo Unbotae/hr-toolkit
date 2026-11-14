@@ -296,6 +296,12 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         if (!authorized(session, node, operation)) return denied(operation);
         try {
             ObjectNode result = views.currentTargets(node, operation);
+            if (observations != null) {
+                for (JsonNode target : result.path("targets")) {
+                    ((ObjectNode) target).put("ready", observations.isReady(node, target.path("targetId").textValue(),
+                            target.path("settingsRevision").longValue()));
+                }
+            }
             return authorized(session, node, operation) ? json(200, result) : denied(operation);
         } catch (SQLException unavailable) {
             return error(503, "MAINTENANCE_UNAVAILABLE", "暂时无法读取 SQL 调试目标");

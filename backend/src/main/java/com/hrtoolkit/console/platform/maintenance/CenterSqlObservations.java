@@ -25,12 +25,20 @@ public final class CenterSqlObservations {
     private final MachineControlServer machine;
     private final SqlObservationEndpoint endpoint;
     private final MaintenanceTaskViews views;
+    private final BooleanSupplier windowOpen;
 
     CenterSqlObservations(ToolkitDatabase database, MachineControlServer machine, SqlObservationEndpoint endpoint) {
         this.database = database;
         this.machine = machine;
         this.endpoint = endpoint;
         this.views = new MaintenanceTaskViews(database);
+        this.windowOpen = endpoint::isOpen;
+    }
+
+    public boolean isReady(String entry, String target, long revision) throws SQLException {
+        if (!windowOpen.getAsBoolean()) return false;
+        return views.currentObservationTarget(entry, target, revision)
+                .flatMap(binding -> machine.observationLease(binding.getNodeId())).isPresent();
     }
 
     public synchronized Pending request(String login, String account, String window, String entry, String target,

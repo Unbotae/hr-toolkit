@@ -73,6 +73,11 @@ class SqlObservationHttpTest {
                      NodeConnector node = new NodeConnector(URI.create("https://127.0.0.1:" + machine.port()),
                              executor.getNodeId(), executor.getCredential(), identity.fingerprint())) {
                     browser.start(new InetSocketAddress("127.0.0.1", 0));
+                    String route = "/api/maintenance/nodes/" + entryId + "/sql-observation";
+                    JsonNode waiting = targets(browser, login, route).path("targets").get(0);
+                    assertThat(waiting.has("ready")).isTrue();
+                    assertThat(waiting.path("ready").asBoolean()).isFalse();
+                    assertThat(waiting.size()).isEqualTo(3);
                     node.start();
                     ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
                     CountDownLatch inFlight = new CountDownLatch(1);
@@ -110,7 +115,7 @@ class SqlObservationHttpTest {
                         assertThat(node.currentLease()).isPresent();
                         String first = unlock(browser, login, "first");
                         String second = unlock(browser, login, "second");
-                        String route = "/api/maintenance/nodes/" + entryId + "/sql-observation";
+                        assertThat(targets(browser, login, route).path("targets").get(0).path("ready").asBoolean()).isTrue();
                         ObjectNode start = JSON.createObjectNode().put("action", "START").put("targetId", "sql")
                                 .put("settingsRevision", 1).put("windowId", "first");
                         start.putObject("arguments");
@@ -154,6 +159,18 @@ class SqlObservationHttpTest {
     private static String unlock(CenterHttpServer browser, CenterSessionService.Session session, String window) throws Exception {
         return post(browser, session, "/api/security/unlock", JSON.createObjectNode().put("windowId", window)
                 .put("password", SECONDARY), null, 200).path("unlockToken").asText();
+    }
+
+    private static JsonNode targets(CenterHttpServer browser, CenterSessionService.Session session, String route) throws Exception {
+        HttpURLConnection request = (HttpURLConnection) URI.create("http://127.0.0.1:" + browser.port() + route + "-targets")
+                .toURL().openConnection();
+        request.setReadTimeout(5000);
+        request.setRequestProperty("Cookie", CenterRoutes.SESSION_COOKIE + "=" + session.getToken());
+        try (InputStream input = request.getInputStream()) {
+            return JSON.readTree(input);
+        } finally {
+            request.disconnect();
+        }
     }
 
     private static JsonNode post(CenterHttpServer browser, CenterSessionService.Session session, String route,

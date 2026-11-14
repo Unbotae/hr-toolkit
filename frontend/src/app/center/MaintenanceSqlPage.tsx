@@ -8,6 +8,8 @@ function highlight(text: string, needle: string) {
   return at < 0 ? text : <>{text.slice(0, at)}<mark>{text.slice(at, at + needle.length)}</mark>{text.slice(at + needle.length)}</>;
 }
 
+type ObservationTarget = RelationsTarget & { ready: boolean };
+
 type Page = {
   sessionId: string; snapshotId: string; running: boolean; total: number; matched: number;
   rows: SqlDebugRow[]; nextOffset: number | null; oversizeRow?: number; message?: string;
@@ -16,7 +18,9 @@ type Page = {
 export function MaintenanceSqlPage({ nodeId, csrfToken }: { nodeId: string; csrfToken: string }) {
   const access = maintenanceWindowSession(csrfToken);
   const base = `api/maintenance/nodes/${encodeURIComponent(nodeId)}/sql-observation`;
-  const [targets, setTargets] = useState<RelationsTarget[] | null>(null);
+  const [targets, setTargets] = useState<ObservationTarget[] | null>(null);
+  const [targetRefresh, setTargetRefresh] = useState(0);
+  const [loadingTargets, setLoadingTargets] = useState(true);
   const [targetId, setTargetId] = useState("");
   const [page, setPage] = useState<Page | null>(null);
   const [stopped, setStopped] = useState(false);
@@ -31,14 +35,21 @@ export function MaintenanceSqlPage({ nodeId, csrfToken }: { nodeId: string; csrf
 
   useEffect(() => {
     const controller = new AbortController();
-    request<{ targets: RelationsTarget[] }>(`${base}-targets`, { signal: controller.signal })
-      .then(result => { if (!controller.signal.aborted) setTargets(result.targets); })
-      .catch(reason => { if (!controller.signal.aborted) setError(String(reason.message ?? reason)); });
-    return () => { controller.abort(); pending.current?.abort(); };
-  }, [base]);
+    setLoadingTargets(true);
+    request<{ targets: ObservationTarget[] }>(`${base}-targets`, { signal: controller.signal })
+      .then(result => {
+        if (!controller.signal.aborted) { setTargets(result.targets); setError(""); }
+      })
+      .catch(reason => {
+        if (!controller.signal.aborted) { setTargets([]); setError(String(reason.message ?? reason)); }
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoadingTargets(false); });
+    return () => controller.abort();
+  }, [base, targetRefresh]);
+  useEffect(() => () => pending.current?.abort(), [base]);
 
   async function run(action: "START" | "SNAPSHOT" | "CONTINUE" | "STOP", password?: string) {
-    if (!target || pending.current) return;
+    if (!target || pending.current || (action === "START" && (target.ready !== true || loadingTargets))) return;
     if (!access.proof && password === undefined) { setChallenge(true); return; }
     const controller = new AbortController();
     pending.current = controller;
@@ -54,7 +65,7 @@ export function MaintenanceSqlPage({ nodeId, csrfToken }: { nodeId: string; csrf
         : action === "SNAPSHOT" ? { query: query.trim() } : {};
       const result = await request<Page>(base, { method: "POST", signal: controller.signal,
         headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": access.proof ?? "" },
-        body: JSON.stringify({ ...target, windowId: access.windowId, action, arguments: args,
+        body: JSON.stringify({ targetId: target.targetId, settingsRevision: target.settingsRevision, windowId: access.windowId, action, arguments: args,
           ...(action === "START" ? {} : { sessionId: page?.sessionId }) }) });
       if (controller.signal.aborted) return;
       if (action === "STOP") setStopped(true);
@@ -94,14 +105,16 @@ export function MaintenanceSqlPage({ nodeId, csrfToken }: { nodeId: string; csrf
         {!target && <option value="">{targets ? "暂无可用目标" : "正在读取目标"}</option>}
         {targets?.map(item => <option key={item.targetId}>{item.targetId}</option>)}
       </select></label>
-      <button className="center-button center-button--primary" disabled={!target || busy || (!!page && !stopped)}
+      <button className="center-button center-button--primary" disabled={target?.ready !== true || loadingTargets || busy || (!!page && !stopped)}
         onClick={() => void run("START")}>开始观察</button>
       <button className="center-button" disabled={!page || stopped || busy} onClick={() => void run("STOP")}>停止观察</button>
-      <span role="status">{busy ? "正在处理" : page?.running && !stopped ? "观察中" : "未在观察"}</span>
+      <button className="center-button" disabled={loadingTargets || busy || (!!page && !stopped)}
+        onClick={() => setTargetRefresh(previous => previous + 1)}>刷新目标</button>
+      <span role="status">{target && target.ready !== true ? "等待执行节点连接" : busy ? "正在处理" : page?.running && !stopped ? "观察中" : "未在观察"}</span>
     </div>
     {challenge && <form className="maintenance-sql-controls" onSubmit={unlock}>
       <label>二级密码 <input type="password" name="password" autoComplete="off" required /></label>
-      <button className="center-button" disabled={busy}>解锁并开始</button>
+      <button className="center-button" disabled={busy || target?.ready !== true || loadingTargets}>解锁并开始</button>
       <button className="center-button" type="button" onClick={() => setChallenge(false)}>取消</button>
     </form>}
     {error && <p className="center-error" role="alert">{error}</p>}
