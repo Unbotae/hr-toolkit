@@ -41,6 +41,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     }
 
     private final NodeConnector connector;
+    private final NodeBackupStreamSender downloadSender;
     private final NodeMaintenanceJournal journal;
     private final MaintenanceNodeScope scope;
     private final BooleanSupplier windowOpen;
@@ -72,6 +73,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                                   BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
                                   Map<String, NodeBackupMailbox> backupMailboxes, Duration deadline) {
         this.connector = Objects.requireNonNull(connector, "connector");
+        this.downloadSender = new NodeBackupStreamSender(connector);
         this.journal = Objects.requireNonNull(journal, "journal");
         this.scope = Objects.requireNonNull(scope, "scope");
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
@@ -104,7 +106,9 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
 
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos)
             throws SQLException {
-        if (dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD) return failBeforeStart(dispatch);
+        if (dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD && dispatch.getLeaseGeneration() == 0) {
+            return failBeforeStart(dispatch);
+        }
         return execute(dispatch, remainingNanos, null);
     }
 
@@ -292,7 +296,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 worker.execute(future);
                 MaintenanceResult result = future.get(Math.max(0, remainingNanos.getAsLong()), TimeUnit.NANOSECONDS);
                 if (result.getOutcome() == Outcome.SUCCEEDED) {
-                    boolean eligible = destination == null ? leaseActive() : downloadActive();
+                    boolean eligible = dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD
+                            ? downloadActive() : leaseActive();
                     completed = eligible && remainingNanos.getAsLong() > 0 && gate.complete(lease, id);
                     return completed ? result : unavailable();
                 }
@@ -313,15 +318,22 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             }
         }
 
-        private MaintenanceResult exchange() {
-            if (destination == null) {
+        private MaintenanceResult exchange() throws SQLException {
+            if (dispatch.getOperation() != Operation.BACKUP_ARTIFACT_DOWNLOAD) {
                 return mailbox.exchange(dispatch, this::authorizeHandoff, this::leaseActive, remainingNanos);
             }
             ObjectNode artifact = dispatch.getUpdate();
             long size = artifact.remove("sizeBytes").longValue();
             try {
-                mailbox.download(dispatch.getTaskId(), artifact, size, destination,
-                        this::authorizeHandoff, this::downloadActive, remainingNanos);
+                NodeBackupStreamSender.BackupProducer producer = output -> {
+                    mailbox.download(dispatch.getTaskId(), artifact, size, output,
+                            this::authorizeHandoff, this::downloadActive, remainingNanos);
+                    return downloadActive();
+                };
+                boolean transferred = destination == null
+                        ? downloadSender.send(dispatch, () -> downloadActive() ? remainingNanos.getAsLong() : 0, producer)
+                        : producer.writeTo(destination);
+                if (!transferred) return unavailable();
                 artifact.remove("artifactToken");
                 return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), dispatch.getOperation(),
                         Outcome.SUCCEEDED, artifact.put("sizeBytes", size), null);
@@ -359,6 +371,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) return;
         Attempt attempt = active.get();
         if (attempt != null) attempt.cancel();
+        downloadSender.close();
         worker.shutdownNow();
     }
 

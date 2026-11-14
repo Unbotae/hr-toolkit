@@ -70,7 +70,7 @@ class MaintenanceInventoryTest {
         JsonNode rebound = export("changed-binding", source.replace(binding, scopeKey));
         assertThat(original.toString()).doesNotContain(scopeKey, binding, mailboxDirectory, "mailboxDirectory", "mailboxBinding");
         assertThat(original.path("targets")).extracting(target -> target.path("operation").asText())
-                .containsExactlyInAnyOrder("BACKUP_PLAN_READ", "BACKUP_PLAN_UPDATE", "BACKUP_HISTORY", "BACKUP_ARTIFACT_DELETE");
+                .containsExactlyInAnyOrder("BACKUP_PLAN_READ", "BACKUP_PLAN_UPDATE", "BACKUP_HISTORY", "BACKUP_ARTIFACT_DELETE", "BACKUP_ARTIFACT_DOWNLOAD");
         for (int i = 0; i < original.path("targets").size(); i++) {
             JsonNode pin = original.path("targets").get(i).path("scopeFingerprint");
             assertThat(pin.textValue()).matches("[0-9a-f]{64}");

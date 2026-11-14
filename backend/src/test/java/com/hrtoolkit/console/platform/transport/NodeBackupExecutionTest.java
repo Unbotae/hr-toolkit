@@ -56,18 +56,18 @@ class NodeBackupExecutionTest {
 
     private enum Scenario {
         RENEWAL_DURING_DRAIN, RENEWAL_BEFORE_START, WINDOW_CLOSED_AFTER_ACCEPTANCE,
-        WINDOW_CLOSED_BEFORE_HANDOFF, DISCONNECTED_AFTER_HANDOFF, HARD_LIMIT_AFTER_HANDOFF
+        WINDOW_CLOSED_BEFORE_HANDOFF, DISCONNECTED_AFTER_HANDOFF, HARD_LIMIT_AFTER_HANDOFF, TLS_RELAY
     }
 
     private static Stream<Arguments> mutationsAndScenarios() {
         return Stream.of(Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_ARTIFACT_DELETE)
-                .flatMap(operation -> Arrays.stream(Scenario.values()).map(scenario -> Arguments.of(operation, scenario)));
+                .flatMap(operation -> Arrays.stream(Scenario.values()).filter(scenario -> scenario != Scenario.TLS_RELAY).map(scenario -> Arguments.of(operation, scenario)));
     }
 
     private static Stream<Arguments> operationsAndScenarios() {
         return Stream.concat(mutationsAndScenarios(), Stream.of(Scenario.RENEWAL_BEFORE_START,
                 Scenario.WINDOW_CLOSED_BEFORE_HANDOFF, Scenario.DISCONNECTED_AFTER_HANDOFF,
-                Scenario.HARD_LIMIT_AFTER_HANDOFF, Scenario.RENEWAL_DURING_DRAIN)
+                Scenario.HARD_LIMIT_AFTER_HANDOFF, Scenario.RENEWAL_DURING_DRAIN, Scenario.TLS_RELAY)
                 .map(scenario -> Arguments.of(Operation.BACKUP_ARTIFACT_DOWNLOAD, scenario)));
     }
 
@@ -101,7 +101,9 @@ class NodeBackupExecutionTest {
             MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db), () -> true);
             MaintenanceNodeScope scope = new MaintenanceNodeScope(nodeId, 1, Collections.singletonList(target));
             try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, leaseClock::get);
-                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, nodeId)) {
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(state, nodeId);
+                 BackupDownloadBroker broker = new BackupDownloadBroker()) {
+                if (scenario == Scenario.TLS_RELAY) server.enableBackupStream(broker::receive);
                 server.start(new InetSocketAddress("127.0.0.1", 0));
                 URI origin = URI.create("https://127.0.0.1:" + server.port());
                 try (NodeConnector connector = new NodeConnector(origin, nodeId, credential.getCredential(),
@@ -169,12 +171,20 @@ class NodeBackupExecutionTest {
                             assertThat(connector.heartbeatOnce()).isTrue();
                             assertThat(connector.currentLeaseReceipt().get().sequence).isGreaterThan(dispatch.getLeaseSequence());
                         }
-                        result = (download ? runner.executeDownload(dispatch, hardRemaining, destination)
-                                : runner.execute(dispatch, hardRemaining)).get();
+                        if (scenario == Scenario.TLS_RELAY) {
+                            try (BackupDownloadBroker.Transfer transfer = broker.reserve(dispatch, destination,
+                                    System.nanoTime() + hardRemaining.getAsLong(), open::get)) {
+                                result = runner.execute(dispatch, hardRemaining).get();
+                                assertThat(transfer.completion().get(3, TimeUnit.SECONDS)).isTrue();
+                            }
+                        } else {
+                            result = (download ? runner.executeDownload(dispatch, hardRemaining, destination)
+                                    : runner.execute(dispatch, hardRemaining)).get();
+                        }
                         boolean safe = scenario == Scenario.WINDOW_CLOSED_AFTER_ACCEPTANCE
                                 || scenario == Scenario.WINDOW_CLOSED_BEFORE_HANDOFF;
                         Outcome expected = (scenario == Scenario.RENEWAL_DURING_DRAIN && !download)
-                                || scenario == Scenario.RENEWAL_BEFORE_START
+                                || scenario == Scenario.RENEWAL_BEFORE_START || scenario == Scenario.TLS_RELAY
                                 ? Outcome.SUCCEEDED
                                 : safe || download ? Outcome.FAILED_SAFE : Outcome.UNKNOWN;
                         assertThat(result.getOutcome()).isEqualTo(expected);

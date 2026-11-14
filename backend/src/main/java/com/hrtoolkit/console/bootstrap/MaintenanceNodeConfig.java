@@ -63,7 +63,7 @@ public final class MaintenanceNodeConfig {
     private static final String BACKUP_TARGETS = "backupTargets";
     private static final List<Operation> BACKUP_OPERATIONS = Collections.unmodifiableList(Arrays.asList(
             Operation.BACKUP_PLAN_READ, Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_HISTORY,
-            Operation.BACKUP_ARTIFACT_DELETE));
+            Operation.BACKUP_ARTIFACT_DELETE, Operation.BACKUP_ARTIFACT_DOWNLOAD));
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
     private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory())
