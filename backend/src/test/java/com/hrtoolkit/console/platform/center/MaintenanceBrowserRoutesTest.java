@@ -48,6 +48,7 @@ class MaintenanceBrowserRoutesTest {
     @TempDir Path directory;
     private ToolkitDatabase database;
     private AccountService accounts;
+    private JdbcAccountRepository repository;
     private NodeRegistrationService registration;
     private MaintenanceTargets targets;
     private CenterSessionService sessions;
@@ -70,7 +71,7 @@ class MaintenanceBrowserRoutesTest {
         targets = new MaintenanceTargets(database);
         publishExecution(0);
         publishEntry(0, 1);
-        JdbcAccountRepository repository = new JdbcAccountRepository(database);
+        repository = new JdbcAccountRepository(database);
         accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
         admin = accounts.initializeAdministrator("administrator", INITIAL).getId();
         accounts.changeLoginPassword(admin, INITIAL, LOGIN);
@@ -200,6 +201,48 @@ class MaintenanceBrowserRoutesTest {
         assertThat(call(HttpMethod.GET, jobPath, remover, null, null, 200).toString()).doesNotContain(token);
         call(HttpMethod.GET, jobPath, reader, null, null, 404);
         assertThat(activity.get()).isEqualTo(1);
+    }
+
+    @Test void downloadRequiresDistinctGrantAndRetiresAnAbandonedBrowserResponse() throws Exception {
+        String path = base + "/backup-artifact-download-jobs";
+        assertThat(routes.allowedMethod(path)).isNull();
+        Operation operation = Operation.BACKUP_ARTIFACT_DOWNLOAD;
+        String token = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("physical-plan", operation, "backup-resource", token)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("alias-plan", operation, executor, 2, "physical-plan")));
+        CenterSessionService.Session downloader = operator("downloader", "db.backup.mode", "db.backup.download");
+        CenterSessionService.Session reader = operator("history-only", "db.backup.mode");
+        String proof = unlocks.issue(downloader.getAccountId(), downloader.getToken(), "download-window", SECONDARY,
+                ignored -> accounts.canPerformBusiness(downloader.getAuthorization(), entry, "db.backup.download")).getSecret();
+        ObjectNode body = JSON.createObjectNode().put("targetId", "alias-plan").put("settingsRevision", 2)
+                .put("requestKey", "download-1").put("windowId", "download-window");
+        body.putObject("artifact").put("attemptId", "383339ee-71ca-4ea0-b46b-33918507b034")
+                .put("artifactToken", token).put("sizeBytes", 128);
+        String generation = java.util.UUID.randomUUID().toString();
+        try (com.hrtoolkit.console.platform.transport.BackupDownloadBroker broker =
+                     new com.hrtoolkit.console.platform.transport.BackupDownloadBroker()) {
+            routes = new MaintenanceBrowserRoutes(database, accounts, repository,
+                    windowOpen::get, activity::incrementAndGet, generation, broker);
+            call(HttpMethod.POST, path, reader, body, proof, 403);
+            call(HttpMethod.POST, path, downloader, body, null, 403);
+            FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, path);
+            request.headers().set("X-Unlock-Token", proof);
+            try {
+                FullHttpResponse response = routes.handle(path, request, downloader, body, unlocks);
+                try {
+                    assertThat(response).isInstanceOf(MaintenanceDownloadResponse.class);
+                    ((MaintenanceDownloadResponse) response).abandon();
+                } finally {
+                    response.release();
+                }
+            } finally {
+                request.release();
+            }
+            call(HttpMethod.POST, path, downloader, body, proof, 409);
+            assertThat(activity.get()).isEqualTo(1);
+        }
     }
 
     @Test void rejectsBackupAliasesThatReadOnePlanAndWriteAnother() throws Exception {

@@ -52,6 +52,23 @@ public final class MaintenanceQueueRetirement {
                 + "AND f.expires_at<=CURRENT_TIMESTAMP) ", "OFFER_EXPIRED");
     }
 
+    /** Only abandons a still-queued download owned by this runtime window. */
+    public void retireDownload(String windowId, String taskId) {
+        requireWindowId(windowId);
+        MaintenanceDispatch.canonicalUuid(taskId, "task ID");
+        accounts.withTaskCompletion((session, complete) -> repository.withConnection(session, c -> {
+            try (PreparedStatement s = c.prepareStatement(CANDIDATES
+                    + "AND w.window_id=? AND m.task_id=? AND m.operation_id='BACKUP_ARTIFACT_DOWNLOAD'")) {
+                s.setString(1, windowId);
+                s.setString(2, taskId);
+                try (ResultSet r = s.executeQuery()) {
+                    if (r.next()) retireCandidate(c, new Candidate(r), "DOWNLOAD_RECEIVER_CLOSED", complete);
+                }
+            }
+            return null;
+        }));
+    }
+
     static String requireWindowId(String windowId) {
         if (windowId == null || windowId.length() != 36 || !UUID.fromString(windowId).toString().equals(windowId))
             throw new IllegalArgumentException("Invalid maintenance window identifier");

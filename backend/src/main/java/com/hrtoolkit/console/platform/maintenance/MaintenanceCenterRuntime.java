@@ -58,7 +58,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                 MaintenanceQueueRetirement queue = new MaintenanceQueueRetirement(accounts, repository);
                 queue.retirePrior(generation);
                 retirement.set(queue);
-                return new MaintenanceBrowserRoutes(database, accounts, repository, admissionOpen, acceptedActivity, generation);
+                return new MaintenanceBrowserRoutes(database, accounts, repository, admissionOpen, acceptedActivity, generation, downloads);
             }
 
             @Override public MachineControlServer createMachine(TlsIdentity identity, NodeRegistrationService registration,

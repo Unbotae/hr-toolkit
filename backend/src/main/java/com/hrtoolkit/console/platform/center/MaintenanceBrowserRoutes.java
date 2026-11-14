@@ -4,11 +4,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceQueueRetirement;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskViews;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import com.hrtoolkit.console.platform.transport.BackupDownloadBroker;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import java.sql.SQLException;
@@ -31,7 +33,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history"
-                    + "|backup-artifact-delete)"
+                    + "|backup-artifact-delete|backup-artifact-download)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private final AccountService accounts;
@@ -40,6 +42,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private final BooleanSupplier windowOpen;
     private final Runnable acceptedActivity;
     private final String generation;
+    private final BackupDownloadBroker downloads;
+    private final MaintenanceQueueRetirement retirement;
 
     public MaintenanceBrowserRoutes(ToolkitDatabase database, AccountService accounts, JdbcAccountRepository repository,
                                     BooleanSupplier windowOpen, Runnable acceptedActivity) {
@@ -48,7 +52,15 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
 
     public MaintenanceBrowserRoutes(ToolkitDatabase database, AccountService accounts, JdbcAccountRepository repository,
                                     BooleanSupplier windowOpen, Runnable acceptedActivity, String generation) {
+        this(database, accounts, repository, windowOpen, acceptedActivity, generation, null);
+    }
+
+    public MaintenanceBrowserRoutes(ToolkitDatabase database, AccountService accounts, JdbcAccountRepository repository,
+                                    BooleanSupplier windowOpen, Runnable acceptedActivity, String generation,
+                                    BackupDownloadBroker downloads) {
         this.accounts = Objects.requireNonNull(accounts, "accounts");
+        this.downloads = downloads;
+        this.retirement = new MaintenanceQueueRetirement(accounts, repository);
         this.store = new MaintenanceTaskStore(accounts, repository);
         this.views = new MaintenanceTaskViews(database);
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
@@ -58,7 +70,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
 
     @Override public String allowedMethod(String path) {
         Matcher match = ROUTE.matcher(path);
-        if (!match.matches()) return null;
+        if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))) return null;
         return "jobs".equals(match.group(3)) ? "POST" : "GET";
     }
 
@@ -66,7 +78,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                                              CenterSessionService.Session session, JsonNode body,
                                              PersonalUnlockService unlocks) {
         Matcher match = ROUTE.matcher(path);
-        if (!match.matches()) return error(404, "NOT_FOUND", "接口不存在");
+        if (allowedMethod(path) == null || !match.matches()) return error(404, "NOT_FOUND", "接口不存在");
         if (request.uri().indexOf('?') >= 0) return error(400, "INVALID_QUERY", "该接口不接受查询参数");
         String entryNode = match.group(1);
         Operation operation = operation(match.group(2));
@@ -96,7 +108,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                                     JsonNode body, PersonalUnlockService unlocks) {
         JsonNode parameters = null;
         if (operation.hasParameters()) {
-            String parameterField = operation == Operation.BACKUP_ARTIFACT_DELETE ? "artifact" : "update";
+            String parameterField = operation == Operation.BACKUP_PLAN_UPDATE ? "update" : "artifact";
             fields(body, "targetId", "settingsRevision", "requestKey", "windowId", parameterField);
             parameters = body.get(parameterField);
         } else {
@@ -144,6 +156,16 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             }
         }
         if (admission.isNewlyQueued()) acceptedActivity.run();
+        if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) {
+            if (!admission.isNewlyQueued()) return error(409, "DOWNLOAD_ALREADY_REQUESTED", "请重新发起下载");
+            String taskId = admission.getTaskId();
+            return new MaintenanceDownloadResponse(downloads, taskId, parameters.path("attemptId").textValue(),
+                    parameters.path("sizeBytes").longValue(),
+                    () -> windowOpen.getAsBoolean() && unlocks.isCurrent(grant),
+                    () -> authorized(session, entryNode, operation)
+                            && accounts.get(session.getAccountId()).getSecurityRevision() == grant.getSecurityRevision(),
+                    () -> retirement.retireDownload(generation, taskId));
+        }
         return json(admission.isNewlyQueued() ? 202 : 200,
                 Collections.singletonMap("taskId", admission.getTaskId()));
     }
@@ -159,6 +181,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "backup-plan-update": return Operation.BACKUP_PLAN_UPDATE;
             case "backup-history": return Operation.BACKUP_HISTORY;
             case "backup-artifact-delete": return Operation.BACKUP_ARTIFACT_DELETE;
+            case "backup-artifact-download": return Operation.BACKUP_ARTIFACT_DOWNLOAD;
             default: throw new AssertionError(route);
         }
     }

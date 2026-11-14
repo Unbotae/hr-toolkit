@@ -145,7 +145,7 @@ public final class CenterHttpServer implements AutoCloseable {
                                             FullHttpResponse ready = failure == null ? response
                                                     : CenterRoutes.error(503, "NODE_SERVICE_UNAVAILABLE", "服务繁忙，请稍后重试");
                                             if (ctx.channel().isActive()) send(ctx, ready);
-                                            else ReferenceCountUtil.release(ready);
+                                            else discard(ready);
                                         });
                                     } catch (RuntimeException failure) {
                                         send(ctx, CenterRoutes.error(500, "INTERNAL_ERROR", "请求处理失败，请稍后重试"));
@@ -164,7 +164,30 @@ public final class CenterHttpServer implements AutoCloseable {
         }
     }
 
+    /** Starts an authenticated streaming response after the route has validated the request. */
+    interface StreamResponse {
+        void start(ChannelHandlerContext ctx);
+        void abandon();
+    }
+
+    private static void discard(FullHttpResponse response) {
+        try {
+            if (response instanceof StreamResponse) ((StreamResponse) response).abandon();
+        } finally {
+            ReferenceCountUtil.release(response);
+        }
+    }
+
     private static void send(ChannelHandlerContext ctx, FullHttpResponse response) {
+        if (response instanceof StreamResponse) {
+            try {
+                if (claimFinalResponse(ctx)) ((StreamResponse) response).start(ctx);
+                else ((StreamResponse) response).abandon();
+            } finally {
+                ReferenceCountUtil.release(response);
+            }
+            return;
+        }
         if (!claimFinalResponse(ctx)) { ReferenceCountUtil.release(response); return; }
         ctx.writeAndFlush(prepare(response)).addListener(ChannelFutureListener.CLOSE);
     }

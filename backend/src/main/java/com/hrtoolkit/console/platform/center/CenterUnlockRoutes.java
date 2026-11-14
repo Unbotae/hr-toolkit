@@ -12,7 +12,7 @@ final class CenterUnlockRoutes {
     private static final Set<String> RISK_FEATURES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "tomcat.control", "redis.flushdb",
             "db.update", "db.debug", "db.relations", "db.backup.mode", "db.backup.schedule",
-            "db.backup.table", "db.backup.delete", "db.restore.table", "package.frontend", "package.war", "package.interface",
+            "db.backup.table", "db.backup.delete", "db.backup.download", "db.restore.table", "package.frontend", "package.war", "package.interface",
             "package.inject")));
     private final AccountService accounts;
     private final PersonalUnlockService unlocks;
