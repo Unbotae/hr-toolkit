@@ -43,7 +43,7 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         if (payload.size() == 1) {
             if (!eligible.getAsBoolean()) return NullNode.getInstance();
             return store.offer(nodeId, centerEpoch, leaseId, receiver, eligible,
-                            task -> downloads == null || downloads.isWaiting(task))
+                            task -> downloads == null || downloads.isWaiting(task), false)
                     .<JsonNode>map(MaintenanceClaimStore.Claim::dispatchEnvelope)
                     .orElseGet(NullNode::getInstance);
         }
@@ -53,6 +53,7 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         boolean[] stream = {false};
         boolean accepted = eligible.getAsBoolean()
                 && store.authorize(nodeId, centerEpoch, leaseId, receiver, task, dispatch, eligible, claim -> {
+                    if (claim.getOperation() == MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH) return false;
                     stream[0] = downloads != null
                             && claim.getOperation() == MaintenanceTaskRequest.Operation.BACKUP_ARTIFACT_DOWNLOAD;
                     return !stream[0] || downloads.bind(claim.streamDispatch());

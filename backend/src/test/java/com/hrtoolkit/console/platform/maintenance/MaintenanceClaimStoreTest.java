@@ -36,6 +36,43 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenanceClaimStoreTest {
     @TempDir Path directory;
 
+    @Test void frontendPublicationRequiresAnExactContinuousOfferAndCarriesTheSource() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String digest = String.join("", Collections.nCopies(64, "a"));
+            f.targets.publishExecution(f.executor, 1, Collections.singletonList(
+                    new ExecutionTarget("web", Operation.FRONTEND_PUBLISH, "web-resource", digest)));
+            f.targets.publishEntry(f.entry, 1, Collections.singletonList(
+                    new EntryTarget("web", Operation.FRONTEND_PUBLISH, f.executor, 2, "web")));
+            com.fasterxml.jackson.databind.node.ObjectNode source = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("sha256", digest).put("sizeBytes", 4096);
+            String task = f.tasks.admit(f.login, new MaintenanceTaskRequest(f.entry, "web", 2, "publish-1",
+                    Operation.FRONTEND_PUBLISH, source)).getTaskId();
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            String receiver = UUID.randomUUID().toString();
+            MaintenanceClaimStore claims = new MaintenanceClaimStore(db);
+            assertThat(claims.claim(f.executor, epoch, () -> true)).isEmpty();
+            assertThat(claims.offer(f.entry, epoch, lease, receiver, () -> true)).isEmpty();
+            assertThat(claims.offer(f.executor, epoch, lease, receiver, () -> false)).isEmpty();
+            MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(claims, () -> true);
+            com.fasterxml.jackson.databind.node.ObjectNode payload = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("receiverId", receiver);
+            assertThat(endpoint.poll(f.executor, epoch, lease, payload, () -> true).isNull()).isTrue();
+            MaintenanceClaimStore.Claim offer = claims.offer(f.executor, epoch, lease, receiver, () -> true).get();
+            assertThat(offer.getTaskId()).isEqualTo(task);
+            assertThat(offer.dispatchEnvelope().path("update").toString()).isEqualTo(source.toString());
+            assertCount(db, "maintenance_task_dispatches", 0);
+            assertThat(endpoint.poll(f.executor, epoch, lease, payload.put("taskId", task)
+                    .put("dispatchId", offer.getDispatchId()), () -> true).booleanValue()).isFalse();
+            assertThat(claims.authorize(f.executor, epoch, lease, UUID.randomUUID().toString(),
+                    task, offer.getDispatchId(), () -> true)).isFalse();
+            assertThat(claims.authorize(f.executor, epoch, lease, receiver,
+                    task, offer.getDispatchId(), () -> true)).isTrue();
+            assertCount(db, "maintenance_task_dispatches", 1);
+        }
+    }
+
     @Test void retriesAnUnreceivedOfferAcrossReopenAndPromotesItOnce() throws Exception {
         String window = UUID.randomUUID().toString();
         String epoch = UUID.randomUUID().toString();
@@ -515,7 +552,7 @@ class MaintenanceClaimStoreTest {
             accounts.changeLoginPassword(admin, initial, password);
             accounts.setSecondaryPassword(admin, password, secondary);
             String operator = accounts.createOperator(admin, "operator", initial, Collections.singleton(entry),
-                    Collections.singleton("db.relations")).getId();
+                    new java.util.HashSet<>(Arrays.asList("db.relations", "package.frontend"))).getId();
             accounts.changeLoginPassword(operator, initial, password);
             accounts.setSecondaryPassword(operator, password, secondary);
             login = accounts.authenticateForSession("operator", password);

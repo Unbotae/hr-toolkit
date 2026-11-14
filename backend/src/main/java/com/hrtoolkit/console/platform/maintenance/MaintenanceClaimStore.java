@@ -46,14 +46,16 @@ public final class MaintenanceClaimStore {
             + "AND t.feature_id=CASE b.operation_id WHEN 'RELATIONS_OVERVIEW' THEN ? "
             + "WHEN 'BACKUP_PLAN_READ' THEN ? WHEN 'BACKUP_PLAN_UPDATE' THEN ? WHEN 'BACKUP_HISTORY' THEN ? "
             + "WHEN 'BACKUP_ARTIFACT_DELETE' THEN ? WHEN 'BACKUP_ARTIFACT_DOWNLOAD' THEN ? "
-            + "WHEN 'MIDDLEWARE_START' THEN ? WHEN 'MIDDLEWARE_STOP' THEN ? WHEN 'MIDDLEWARE_RESTART' THEN ? END "
+            + "WHEN 'MIDDLEWARE_START' THEN ? WHEN 'MIDDLEWARE_STOP' THEN ? WHEN 'MIDDLEWARE_RESTART' THEN ? "
+            + "WHEN 'FRONTEND_PUBLISH' THEN ? END "
             + "AND (b.operation_id='RELATIONS_OVERVIEW' OR e.scope_fingerprint IS NOT NULL) "
             + "AND m.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=m.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id)";
     private static final String QUEUED =
             "t.task_state='QUEUED' AND o.task_id IS NOT NULL AND d.task_id IS NULL";
-    private static final String LEGACY_CLAIM = " AND " + QUEUED + " AND f.task_id IS NULL AND b.operation_id NOT LIKE 'MIDDLEWARE_%'";
+    private static final String LEGACY_CLAIM = " AND " + QUEUED + " AND f.task_id IS NULL "
+            + "AND b.operation_id NOT LIKE 'MIDDLEWARE_%' AND b.operation_id<>'FRONTEND_PUBLISH'";
     private static final String ACTIVE_OFFER = "f.center_epoch=? AND f.lease_id=? AND f.receiver_id=? AND f.expires_at>?";
     private static final String OFFERABLE = " AND " + QUEUED + " AND (f.task_id IS NULL OR (" + ACTIVE_OFFER + "))";
     private static final String AUTHORIZABLE = " AND ((" + QUEUED + ") OR (t.task_state='DISPATCHED' "
@@ -115,11 +117,12 @@ public final class MaintenanceClaimStore {
     /** Reserves a queued task for one continuous receiver lease without allowing execution. */
     public Optional<Claim> offer(String executor, String centerEpoch, String leaseId, String receiverId,
                                  BooleanSupplier eligible) throws SQLException {
-        return offer(executor, centerEpoch, leaseId, receiverId, eligible, taskId -> true);
+        return offer(executor, centerEpoch, leaseId, receiverId, eligible, taskId -> true, true);
     }
 
     Optional<Claim> offer(String executor, String centerEpoch, String leaseId, String receiverId,
-                          BooleanSupplier eligible, java.util.function.Predicate<String> downloadWaiting) throws SQLException {
+                          BooleanSupplier eligible, java.util.function.Predicate<String> downloadWaiting,
+                          boolean frontendEnabled) throws SQLException {
         MaintenanceTaskRequest.identifier(executor);
         MaintenanceDispatch.canonicalUuid(centerEpoch, "center epoch");
         MaintenanceDispatch.canonicalUuid(leaseId, "lease ID");
@@ -128,11 +131,12 @@ public final class MaintenanceClaimStore {
         try {
             return database.transaction(c -> {
                 lockRegistry(c);
-                Candidate first = candidate(c, executor, OFFERABLE + OFFER_ORDER,
+                String offerable = OFFERABLE + (frontendEnabled ? "" : " AND b.operation_id<>'FRONTEND_PUBLISH'");
+                Candidate first = candidate(c, executor, offerable + OFFER_ORDER,
                         row -> row.operation != Operation.BACKUP_ARTIFACT_DOWNLOAD || downloadWaiting.test(row.taskId),
                         centerEpoch, leaseId, receiverId, databaseTime());
                 if (first == null || !lockPaired(c, first.entryNodeId, executor)) return Optional.empty();
-                Candidate current = candidate(c, executor, OFFERABLE + " AND m.task_id=?",
+                Candidate current = candidate(c, executor, offerable + " AND m.task_id=?",
                         centerEpoch, leaseId, receiverId, databaseTime(), first.taskId);
                 if (current == null || !first.entryNodeId.equals(current.entryNodeId) || !eligible.getAsBoolean()
                         || (current.operation == Operation.BACKUP_ARTIFACT_DOWNLOAD && !downloadWaiting.test(current.taskId))) {
@@ -255,7 +259,8 @@ public final class MaintenanceClaimStore {
             s.setString(8, Operation.MIDDLEWARE_START.getFeature());
             s.setString(9, Operation.MIDDLEWARE_STOP.getFeature());
             s.setString(10, Operation.MIDDLEWARE_RESTART.getFeature());
-            int parameter = 11;
+            s.setString(11, Operation.FRONTEND_PUBLISH.getFeature());
+            int parameter = 12;
             if (windowId != null) s.setString(parameter++, windowId);
             for (Object value : parameters) s.setObject(parameter++, value);
             try (ResultSet r = s.executeQuery()) {
