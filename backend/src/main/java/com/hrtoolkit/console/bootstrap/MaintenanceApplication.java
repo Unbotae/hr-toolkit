@@ -120,11 +120,13 @@ public final class MaintenanceApplication {
              NodeMaintenanceRunner runner = new NodeMaintenanceRunner(node.connector(), journal,
                      config.getScope(), window::isOpen, config.getReaders(), config.getBackupMailboxes(),
                      config.getMiddlewareControls(), config.getFrontendTargets(),
-                     MaintenancePackageStore.openPrivate(options.getWorkDir().resolve("source-packages")))) {
+                     MaintenancePackageStore.openPrivate(options.getWorkDir().resolve("source-packages")));
+             NodeSqlObservationWorker observations = new NodeSqlObservationWorker(node.connector(), config, window)) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
                     journal, config.getScope(), window::isOpen, true, !config.getFrontendTargets().isEmpty());
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);
             window.arm();
+            observations.start();
             Logging.LOG.info("Maintenance node active");
             boolean unavailable = false;
             while (window.remainingNanos() > 0) {

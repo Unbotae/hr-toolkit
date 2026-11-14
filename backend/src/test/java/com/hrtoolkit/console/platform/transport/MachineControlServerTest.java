@@ -69,6 +69,43 @@ class MachineControlServerTest {
     @TempDir Path directory;
     private final ObjectMapper json = new ObjectMapper();
 
+    @Test void nodeObservationExchangeReturnsAResultThroughThePinnedTlsLease() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory);
+        AtomicReference<JsonNode> submission = new AtomicReference<>();
+        MachineControlServer.LeasedEndpoint observation = new MachineControlServer.LeasedEndpoint() {
+            @Override public String path() { return MachineControlServer.OBSERVATION_PATH; }
+            @Override public boolean requiresPayload() { return true; }
+            @Override public boolean permitsRenewal() { return true; }
+            @Override public JsonNode poll(String node, String epoch, BooleanSupplier eligible) {
+                throw new AssertionError();
+            }
+            @Override public JsonNode poll(String node, String epoch, String lease, JsonNode body, BooleanSupplier eligible) {
+                if (body.isEmpty()) return json.createObjectNode().put("requestId", "fixture");
+                submission.set(body);
+                return JsonNodeFactory.instance.booleanNode(true);
+            }
+        };
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential node = enroll(registration, "observer");
+            MachineControlServer.LeasedEndpoint maintenance = fixtureEndpoint("/v1/maintenance/poll", "maintenance", false);
+            try (MachineControlServer server = new MachineControlServer(identity, registration, maintenance, System::nanoTime)) {
+                server.enableObservationEndpoint(observation);
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        node.getNodeId(), node.getCredential(), identity.fingerprint(), System::nanoTime)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    new NodeObservationExchange(connector).poll((request, lease, sequence) -> {
+                        assertThat(lease).isSameAs(connector.currentLease().get());
+                        return json.createObjectNode().put("total", 0);
+                    }, () -> Long.MAX_VALUE);
+                    assertThat(submission.get().path("requestId").asText()).isEqualTo("fixture");
+                    assertThat(submission.get().path("result").path("total").intValue()).isZero();
+                }
+            }
+        }
+    }
+
     @Test void servesASeparateLeasedObservationEndpointWithoutReplacingMaintenancePolling() throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory);
         AtomicLong clock = new AtomicLong();

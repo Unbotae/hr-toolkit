@@ -1,0 +1,138 @@
+package com.hrtoolkit.console.bootstrap;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
+import com.hrtoolkit.console.platform.transport.NodeConnector;
+import com.hrtoolkit.console.platform.transport.NodeObservationExchange;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/** Owns node-local observers for one continuous maintenance lease. */
+final class NodeSqlObservationWorker implements AutoCloseable {
+    private static final int MAX_SESSIONS = 8;
+    private final Map<String, Session> sessions = new HashMap<>();
+    private static final long SESSION_NANOS = TimeUnit.MINUTES.toNanos(6);
+    private final NodeConnector connector;
+    private final NodeObservationExchange exchange;
+    private final MaintenanceNodeConfig config;
+    private final MaintenanceWindow window;
+    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "hr-node-sql-observation");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private volatile boolean closed;
+    private NodeLeaseCoordinator.Lease current;
+
+    NodeSqlObservationWorker(NodeConnector connector, MaintenanceNodeConfig config, MaintenanceWindow window) {
+        this.connector = connector;
+        this.exchange = new NodeObservationExchange(connector);
+        this.config = config;
+        this.window = window;
+    }
+
+    void start() {
+        if (!config.getSqlObservationTargets().isEmpty()) {
+            worker.scheduleWithFixedDelay(this::poll, 0, 500, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void poll() {
+        NodeLeaseCoordinator.Lease lease = connector.currentLease().orElse(null);
+        if (lease != current || !window.isOpen()) clear();
+        current = lease;
+        if (closed || lease == null || !window.isOpen()) return;
+        try {
+            expire();
+            exchange.poll(this::execute, window::remainingNanos);
+        } catch (IOException | RuntimeException unavailable) {
+            // A later poll can recover the channel. Do not log captured SQL or driver errors.
+        }
+    }
+
+    private synchronized JsonNode execute(JsonNode action, NodeLeaseCoordinator.Lease lease, long sequence) {
+        try {
+            if (closed || !window.isOpen() || !connector.gate().isActive(lease)
+                    || action.size() != 7 || !action.path("revision").isIntegralNumber()
+                    || !action.path("revision").canConvertToLong()) throw new IllegalArgumentException();
+            if (lease != current) {
+                clear();
+                current = lease;
+            }
+            MaintenanceDispatch dispatch = new MaintenanceDispatch(action.path("sessionId").textValue(),
+                    action.path("requestId").textValue(), config.getScope().getNodeId(),
+                    action.path("revision").longValue(), action.path("targetId").textValue(),
+                    action.path("resourceId").textValue(), Operation.SQL_OBSERVATION, lease.getCenterSessionId(),
+                    sequence, action.path("scopeFingerprint").textValue()).withContinuousLease(lease.getGeneration());
+            if (!config.getScope().allows(dispatch)) throw new IllegalArgumentException();
+            String id = dispatch.getTaskId();
+            Session existing = sessions.get(id);
+            switch (action.path("action").asText()) {
+                case "START":
+                    if (existing != null || sessions.size() >= MAX_SESSIONS) throw new IllegalArgumentException();
+                    MaintenanceNodeConfig.SqlObservationSession observer =
+                            config.openSqlObservation(dispatch, connector.gate(), lease, () -> !closed && window.isOpen());
+                    boolean registered = false;
+                    try {
+                        observer.start();
+                        JsonNode first = observer.snapshotPage(null);
+                        sessions.put(id, new Session(dispatch.getExecutorTargetId(), observer));
+                        registered = true;
+                        return first;
+                    } finally {
+                        if (!registered) observer.close();
+                    }
+                case "SNAPSHOT":
+                    if (existing == null || !existing.target.equals(dispatch.getExecutorTargetId())) throw new IllegalArgumentException();
+                    return existing.observer.snapshotPage(null);
+                case "STOP":
+                    if (existing == null || !existing.target.equals(dispatch.getExecutorTargetId())) throw new IllegalArgumentException();
+                    sessions.remove(id);
+                    existing.observer.close();
+                    return JsonNodeFactory.instance.objectNode().put("stopped", true);
+                default:
+                    throw new IllegalArgumentException();
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            return JsonNodeFactory.instance.objectNode().put("error", "OBSERVATION_UNAVAILABLE");
+        }
+    }
+
+    private synchronized void expire() {
+        long now = System.nanoTime();
+        sessions.values().removeIf(session -> {
+            if (now - session.created < SESSION_NANOS) return false;
+            session.observer.close();
+            return true;
+        });
+    }
+
+    private synchronized void clear() {
+        sessions.values().forEach(session -> session.observer.close());
+        sessions.clear();
+    }
+
+    @Override public void close() {
+        closed = true;
+        worker.shutdownNow();
+        clear();
+    }
+
+    private static final class Session {
+        final long created = System.nanoTime();
+        final String target;
+        final MaintenanceNodeConfig.SqlObservationSession observer;
+
+        Session(String target, MaintenanceNodeConfig.SqlObservationSession observer) {
+            this.target = target;
+            this.observer = observer;
+        }
+    }
+}
