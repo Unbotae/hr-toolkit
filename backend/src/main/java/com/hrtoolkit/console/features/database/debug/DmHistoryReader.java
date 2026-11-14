@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.features.database.debug;
 
+import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 import java.sql.*;
 import java.util.*;
 
@@ -90,6 +91,6 @@ final class DmHistoryReader {
         }catch(Exception error){coverage.add("绑定参数读取不可用，仅保留已采集参数");}
     }
     @SuppressWarnings("unchecked") private static Map<String,Map<String,Object>> frames(Map<String,Object> row){return (Map<String,Map<String,Object>>)row.computeIfAbsent("_frames",k->new LinkedHashMap<String,Map<String,Object>>());}
-    private static String text(ResultSet r,int column)throws SQLException {String value=com.hrtoolkit.console.features.database.terminal.JdbcTextReader.read(r,column,10000);return value==null?"":value;}
+    private static String text(ResultSet r,int column)throws SQLException {String value=JdbcTextReader.read(r,column,10000);return value==null?"":value;}
     private static void bind(PreparedStatement s,List<String> ids)throws SQLException {for(int i=0;i<ids.size();i++)s.setString(i+1,ids.get(i));}
 }

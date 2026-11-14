@@ -1,4 +1,4 @@
-package com.hrtoolkit.console.features.database.terminal;
+package com.hrtoolkit.console.platform.jdbc;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -16,7 +16,7 @@ public final class JdbcTextReader {
     }
 
     // Read one extra character to detect truncation without materializing the LOB.
-    static String read(Clob value, int limit) throws SQLException {
+    public static String read(Clob value, int limit) throws SQLException {
         try (Reader reader = value.getCharacterStream()) {
             char[] buffer = new char[limit + 1];
             int size = 0;

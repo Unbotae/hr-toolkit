@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.features.database.terminal;
 
+import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.records.ExecutionRecordInput;

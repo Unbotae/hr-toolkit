@@ -1,22 +1,27 @@
 package com.hrtoolkit.console.features.database.debug;
 
+import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
-import com.hrtoolkit.console.features.database.terminal.DatabaseTerminalRuntime;
 import java.sql.*;
 import java.util.*;
 
 /** Bounded, read-only DM history observation. Never enables instance monitoring. */
 public final class SqlDebugService implements AutoCloseable {
+    @FunctionalInterface
+    public interface ConnectionProvider {
+        Connection connect(ToolkitConfig.Database database, String username, String password) throws Exception;
+    }
+
     private final ToolkitConfig config;
-    private final DatabaseTerminalRuntime runtime;
+    private final ConnectionProvider runtime;
     private final java.util.function.LongSupplier clock;
     private final Map<String, Capture> captures = new LinkedHashMap<String, Capture>();
     private final java.util.concurrent.ScheduledThreadPoolExecutor scheduler;
     private volatile boolean closed;
     private java.util.function.BooleanSupplier available=()->true;
-    public SqlDebugService(ToolkitConfig config, DatabaseTerminalRuntime runtime) { this(config,runtime,System::currentTimeMillis,true); }
-    SqlDebugService(ToolkitConfig config, DatabaseTerminalRuntime runtime,java.util.function.LongSupplier clock) { this(config,runtime,clock,false); }
-    SqlDebugService(ToolkitConfig config, DatabaseTerminalRuntime runtime,java.util.function.LongSupplier clock,boolean background) {
+    public SqlDebugService(ToolkitConfig config, ConnectionProvider runtime) { this(config,runtime,System::currentTimeMillis,true); }
+    SqlDebugService(ToolkitConfig config, ConnectionProvider runtime,java.util.function.LongSupplier clock) { this(config,runtime,clock,false); }
+    SqlDebugService(ToolkitConfig config, ConnectionProvider runtime,java.util.function.LongSupplier clock,boolean background) {
         this.config=config;this.runtime=runtime;this.clock=clock;
         scheduler=background?new java.util.concurrent.ScheduledThreadPoolExecutor(2,r->{Thread t=new Thread(r,"hr-toolkit-sql-observer");t.setDaemon(true);return t;}):null;
         if(scheduler!=null)scheduler.setRemoveOnCancelPolicy(true);
@@ -118,13 +123,13 @@ public final class SqlDebugService implements AutoCloseable {
             if(capture.historical)statement.setString(4,db.getUsername());
             try(ResultSet r=statement.executeQuery()){while(r.next()) {
                 if(!allowed.getAsBoolean())break;
-                String text=com.hrtoolkit.console.features.database.terminal.JdbcTextReader.read(r,5,10000);
+                String text=JdbcTextReader.read(r,5,10000);
                 if(text==null||text.trim().isEmpty()){capture.coverage.add("部分原生记录未提供SQL原文，未展示这些记录");continue;}
                 if(text.contains("hr-toolkit-sql-debug"))continue;
                 String id=r.getString(1)+":"+r.getString(2)+":"+r.getString(3)+":"+r.getString(4)+":"+r.getString(11);
                 if(!capture.rows.containsKey(id) && capture.rows.size()>=1000)break;
                 Map<String,Object> row=capture.rows.get(id);if(row==null)row=new LinkedHashMap<String,Object>();row.put("id",id);row.put("time",r.getString(4));row.put("session",r.getString(2));row.put("sessionSequence",r.getString(3));row.put("executionId",r.getString(1));row.put("sql",text.substring(0,Math.min(text.length(),10000)));row.putIfAbsent("errors",new LinkedHashSet<String>());
-                row.put("nestedSql",Arrays.asList(com.hrtoolkit.console.features.database.terminal.JdbcTextReader.read(r,6,10000),com.hrtoolkit.console.features.database.terminal.JdbcTextReader.read(r,7,10000)));row.put("durationMs",r.getDouble(8)/1000.0);
+                row.put("nestedSql",Arrays.asList(JdbcTextReader.read(r,6,10000),JdbcTextReader.read(r,7,10000)));row.put("durationMs",r.getDouble(8)/1000.0);
                 row.put("result","Y".equals(r.getString(9))?"已结束（成败、提交状态未采集）":"执行中");
                 row.putIfAbsent("parameters","未采集到可读绑定参数");capture.rows.put(id,row);
             }}

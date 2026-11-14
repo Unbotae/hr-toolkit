@@ -158,7 +158,7 @@ public final class HrToolkitApplication {
                 logs, logCleanup, records, middleware, files, terminal, databaseUpgrade, databaseTerminal,
                 databaseBackup, packageUpgrade, platformSettings, configurationDrift);
         server.setUsageJournal(usageJournal);
-        server.setSqlDebug(new com.hrtoolkit.console.features.database.debug.SqlDebugService(config, databaseRuntime));
+        server.setSqlDebug(new com.hrtoolkit.console.features.database.debug.SqlDebugService(config, databaseRuntime::connect));
         server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config, databaseRuntime));
         server.setLoginPasswordRecovery(new LoginPasswordRecoveryService(
                 config, configStore, new SecretHasher(), sessions, unlocks, java.time.Instant::now));

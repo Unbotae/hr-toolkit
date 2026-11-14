@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.features.database.terminal;
 
+import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.OutputStreamWriter;

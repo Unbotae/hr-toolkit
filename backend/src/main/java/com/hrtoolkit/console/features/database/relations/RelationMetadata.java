@@ -3,7 +3,7 @@ package com.hrtoolkit.console.features.database.relations;
 import java.sql.*;
 import java.util.*;
 import java.time.Instant;
-import com.hrtoolkit.console.features.database.terminal.JdbcTextReader;
+import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 
 /** One bounded dictionary pass; never reads business rows or invokes business code. */
 final class RelationMetadata {
