@@ -6,10 +6,18 @@ import { MaintenancePackagePage } from "./MaintenancePackagePage";
 afterEach(() => vi.unstubAllGlobals());
 
 it.each(["received", "canceled"])("sends the original file and reports the %s state", async outcome => {
-  const fetcher = vi.fn(async (url: string) => new Response(JSON.stringify(
-    url.endsWith("frontend-source-targets") ? { targets: [{ targetId: "web", settingsRevision: 2 }] }
-      : { unlocked: true, unlockToken: "proof" },
-  ), { headers: { "Content-Type": "application/json" } }));
+  const submissions: string[] = [];
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+    if (url.endsWith("frontend-source-targets")) return reply({ targets: [{ targetId: "web", settingsRevision: 2 }] });
+    if (url.endsWith("frontend-publish-jobs")) {
+      submissions.push(String(init?.body));
+      if (submissions.length === 1) throw new Error("lost response");
+      return reply({ taskId: "task-1" });
+    }
+    if (url.endsWith("frontend-publish-jobs/task-1")) return reply({ taskId: "task-1", status: "SUCCEEDED", outcome: "SUCCEEDED" });
+    return reply({ unlocked: true, unlockToken: "proof" });
+  });
   vi.stubGlobal("fetch", fetcher);
   const digest = "a".repeat(64);
   const headers: Record<string, string> = {};
@@ -38,6 +46,14 @@ it.each(["received", "canceled"])("sends the original file and reports the %s st
   fireEvent.submit(submit.form!);
   if (outcome === "received") {
     await screen.findByText(digest);
+    expect(submissions).toHaveLength(0);
+    const publish = await screen.findByRole("button", { name: "确认发布" });
+    fireEvent.click(publish);
+    fireEvent.click(await screen.findByRole("button", { name: "重试提交" }));
+    await screen.findByText("前端包已发布");
+    expect(submissions).toHaveLength(2);
+    expect(submissions[0]).toBe(submissions[1]);
+    expect(JSON.parse(submissions[0])).toMatchObject({ targetId: "web", settingsRevision: 2, source: { sha256: digest, sizeBytes: 4 } });
   } else {
     fireEvent.click(await screen.findByRole("button", { name: "取消上传" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("已取消，请重新选择文件上传");

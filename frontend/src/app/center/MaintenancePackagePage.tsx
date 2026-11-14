@@ -1,27 +1,47 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { request } from "../../api/client";
-import { maintenanceWindowApi, maintenanceWindowSession } from "../../api/maintenanceRelations";
+import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession } from "../../api/maintenanceRelations";
 import "./maintenance-relations.css";
 
 type Target = { targetId: string; settingsRevision: number };
+type Receipt = Target & { name: string; digest: string; sizeBytes: number; requestKey: string };
+const jobLabels = {
+  QUEUED: "等待节点领取",
+  DISPATCHED: "节点正在处理",
+  SUCCEEDED: "前端包已发布",
+  FAILED_SAFE: "前端包未替换",
+  UNKNOWN: "发布结果未知，请核查目标目录",
+  EXPIRED_BEFORE_DISPATCH: "任务已过期，未下发到节点",
+} as const;
+type JobStatus = keyof typeof jobLabels;
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
 export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; csrfToken: string }) {
-  const base = `api/maintenance/nodes/${encodeURIComponent(nodeId)}/frontend-source`;
+  const nodePath = `api/maintenance/nodes/${encodeURIComponent(nodeId)}`;
+  const base = `${nodePath}/frontend-source`;
+  const jobs = `${nodePath}/frontend-publish-jobs`;
   const [targets, setTargets] = useState<Target[]>();
   const [selected, setSelected] = useState("");
   const [retry, setRetry] = useState(0);
   const [targetError, setTargetError] = useState(false);
   const [file, setFile] = useState<File>();
-  const [phase, setPhase] = useState<"unlock" | "upload">();
+  const [phase, setPhase] = useState<"unlock" | "upload" | "publish">();
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
-  const [receipt, setReceipt] = useState<{ name: string; digest: string }>();
+  const [receipt, setReceipt] = useState<Receipt>();
+  const [jobId, setJobId] = useState("");
+  const [jobStatus, setJobStatus] = useState<JobStatus>();
+  const [pollError, setPollError] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [mustReloadTargets, setMustReloadTargets] = useState(false);
+  const [unlockRequired, setUnlockRequired] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const pending = useRef<AbortController | null>(null);
   const target = targets?.find(candidate => candidate.targetId === selected) ?? targets?.[0];
   const access = maintenanceWindowSession(csrfToken);
+  const jobActive = !!jobId && (!jobStatus || jobStatus === "QUEUED" || jobStatus === "DISPATCHED");
+  const formLocked = !!phase || jobActive || (!!receipt && !!submitError);
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
@@ -37,6 +57,75 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
     return () => controller.abort();
   }, [base, retry]);
 
+  useEffect(() => {
+    if (!jobActive || pollError) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const read = async () => {
+      try {
+        const result = await request<{ taskId: string; status: JobStatus; outcome: string | null }>(
+          `${jobs}/${encodeURIComponent(jobId)}`, { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        if (result?.taskId !== jobId || !Object.prototype.hasOwnProperty.call(jobLabels, result.status)) {
+          throw new Error("Invalid publication status");
+        }
+        const { status, outcome } = result;
+        const running = status === "QUEUED" || status === "DISPATCHED";
+        if (outcome !== (running || status === "EXPIRED_BEFORE_DISPATCH" ? null : status)) {
+          throw new Error("Invalid publication outcome");
+        }
+        setJobStatus(status);
+        if (running) timer = window.setTimeout(() => void read(), 1500);
+      } catch {
+        if (!controller.signal.aborted) setPollError(true);
+      }
+    };
+    void read();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [jobActive, jobId, jobs, pollError]);
+
+  async function publish(password?: string) {
+    if (!receipt || jobId || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setPhase("publish");
+    setSubmitError("");
+    let submitting = false;
+    try {
+      if (password) access.proof = await maintenanceWindowApi.unlock(access.windowId, password, csrfToken, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!access.proof) { setUnlockRequired(true); return; }
+      setUnlockRequired(false);
+      submitting = true;
+      const { targetId, settingsRevision, digest, sizeBytes, requestKey } = receipt;
+      const result = await request<{ taskId: string }>(jobs, {
+        method: "POST", signal: controller.signal,
+        headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": access.proof },
+        body: JSON.stringify({ targetId, settingsRevision, requestKey, windowId: access.windowId, source: { sha256: digest, sizeBytes } }),
+      });
+      if (controller.signal.aborted) return;
+      if (typeof result?.taskId !== "string" || !identifier.test(result.taskId)) throw new Error("Invalid publication task");
+      setJobId(result.taskId);
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      const code = (reason as { code?: string })?.code;
+      if (code === "UNLOCK_DENIED" || !submitting) {
+        access.proof = null;
+        setUnlockRequired(true);
+        setSubmitError("请检查二级密码后重试");
+      } else if (code === "TARGET_UNAVAILABLE" || code === "PACKAGE_UNAVAILABLE"
+          || code === "MAINTENANCE_WINDOW_CLOSED" || code === "IDEMPOTENCY_CONFLICT") {
+        setMustReloadTargets(true);
+        setSubmitError(reason instanceof Error ? reason.message : "发布请求已被拒绝");
+      } else {
+        setSubmitError(code && reason instanceof Error ? reason.message : "提交结果未确认，可用原请求重试");
+      }
+    } finally {
+      if (!controller.signal.aborted) { pending.current = null; setPhase(undefined); }
+    }
+  }
+
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file?.size || !target || pending.current) return;
@@ -49,13 +138,22 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
     setPhase("unlock");
     setError("");
     setReceipt(undefined);
+    setJobId("");
+    setJobStatus(undefined);
+    setPollError(false);
+    setSubmitError("");
+    setMustReloadTargets(false);
+    setUnlockRequired(false);
     setProgress(0);
     try {
       const proof = await maintenanceWindowApi.unlock(access.windowId, password, csrfToken, controller.signal);
       if (controller.signal.aborted) return;
       setPhase("upload");
       const digest = await sendFile(base, target, file, csrfToken, access.windowId, proof, controller.signal, setProgress);
-      if (!controller.signal.aborted) setReceipt({ name: file.name, digest });
+      if (!controller.signal.aborted) {
+        access.proof = proof;
+        setReceipt({ ...target, name: file.name, digest, sizeBytes: file.size, requestKey: maintenanceRequestId() });
+      }
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "上传失败，请重新选择文件");
     } finally {
@@ -79,25 +177,25 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
   if (!targets) return <p role="status">正在读取前端目标</p>;
   if (!target) return <p className="center-empty" role="status">当前服务器暂无可用的前端发布目标</p>;
 
-  return <section className="maintenance-relations" aria-label="上传前端包">
+  return <section className="maintenance-relations" aria-label="前端包发布">
     <h2>上传前端包</h2>
     <form className="maintenance-relations-challenge" onSubmit={event => void upload(event)}>
       <div className="maintenance-relations-controls">
         <label className="center-node-select">前端目标
-          <select value={target.targetId} disabled={!!phase} onChange={event => {
+          <select value={target.targetId} disabled={formLocked} onChange={event => {
             setSelected(event.target.value); setReceipt(undefined);
           }}>
             {targets.map(candidate => <option key={candidate.targetId}>{candidate.targetId}</option>)}
           </select>
         </label>
-        <label>前端包<input ref={input} type="file" required disabled={!!phase} onChange={event => {
+        <label>前端包<input ref={input} type="file" required disabled={formLocked} onChange={event => {
           setFile(event.target.files?.[0]); setReceipt(undefined); setError("");
         }} /></label>
       </div>
       <div className="maintenance-relations-controls maintenance-relations-challenge">
-        <label>二级密码<input name="secondary" type="password" autoComplete="off" required disabled={!!phase} /></label>
-        <button className="center-button center-button--primary" type="submit" disabled={!file?.size || !!phase}>解锁并上传</button>
-        {phase && <button className="center-button" type="button" onClick={() => {
+        <label>二级密码<input name="secondary" type="password" autoComplete="off" required disabled={formLocked} /></label>
+        <button className="center-button center-button--primary" type="submit" disabled={!file?.size || formLocked}>解锁并上传</button>
+        {(phase === "unlock" || phase === "upload") && <button className="center-button" type="button" onClick={() => {
           pending.current?.abort(); reset(); setError("已取消，请重新选择文件上传");
         }}>取消上传</button>}
       </div>
@@ -108,9 +206,36 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
       <progress aria-label="前端包上传进度" value={progress} max={100} />
     </div>}
     {error && <p className="center-error" role="alert">{error}</p>}
-    {receipt && <div className="maintenance-relations-task" role="status">
+    {receipt && <div className="maintenance-relations-task">
       <p>{receipt.name} 已上传到主控。</p>
+      <p>发布目标 {receipt.targetId}</p>
       <p style={{ overflowWrap: "anywhere" }}>SHA-256 <code>{receipt.digest}</code></p>
+      {!jobId && (mustReloadTargets ? <button className="center-button" type="button" onClick={() => {
+        setReceipt(undefined);
+        setSubmitError("");
+        setMustReloadTargets(false);
+        setTargets(undefined);
+        setRetry(value => value + 1);
+      }}>重新选择安装包</button> : unlockRequired ? <form className="maintenance-relations-controls maintenance-relations-challenge" onSubmit={event => {
+        event.preventDefault();
+        const field = event.currentTarget.elements.namedItem("publishPassword") as HTMLInputElement;
+        const password = field.value;
+        field.value = "";
+        if (password) void publish(password);
+      }}>
+        <label>发布二级密码<input name="publishPassword" type="password" autoComplete="off" required disabled={!!phase} /></label>
+        <button className="center-button center-button--primary" type="submit" disabled={!!phase}>解锁并发布</button>
+      </form> : <button className="center-button center-button--primary" type="button" disabled={!!phase}
+        onClick={() => void publish()}>{submitError ? "重试提交" : "确认发布"}</button>)}
+      {phase === "publish" && <p role="status">正在提交发布任务</p>}
+      {submitError && <p className="center-error" role="alert">{submitError}</p>}
+      {jobId && <div role="status">
+        <p>任务编号 <code>{jobId}</code></p>
+        <p>{jobStatus ? jobLabels[jobStatus] : "正在查询任务状态"}</p>
+      </div>}
+      {pollError && <div className="center-error" role="alert">任务状态暂时无法读取
+        <button className="center-button" type="button" onClick={() => setPollError(false)}>重新查询状态</button>
+      </div>}
     </div>}
   </section>;
 }
