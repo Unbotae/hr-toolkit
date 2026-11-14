@@ -10,6 +10,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,7 +51,8 @@ public final class LocalDatabaseLock {
                 if (lock != null) {
                     Target checked = inspect(directory);
                     if (!target.lockAttributes.equals(checked.lockAttributes)
-                            || !target.stateAttributes.equals(checked.stateAttributes)) {
+                            || !target.stateAttributes.equals(checked.stateAttributes)
+                            || !Objects.equals(target.upgradeAttributes, checked.upgradeAttributes)) {
                         throw new IOException("Database lock target changed during acquisition: " + directory);
                     }
                     Lease lease = new Lease(channel, lock, inode, target);
@@ -100,13 +102,28 @@ public final class LocalDatabaseLock {
 
         Path state = directory.resolve("state");
         Map<String, Object> stateAttributes = attributes(state);
-        int stateMode = permissions(stateAttributes);
-        if (!Boolean.TRUE.equals(stateAttributes.get("isDirectory")) || number(stateAttributes, "uid") == 0
-                || number(stateAttributes, "gid") != group || (stateMode != 0750 && stateMode != 02750)
-                || !Files.isExecutable(state) || !Files.isReadable(state)) {
-            throw new IOException("Invalid or inaccessible database lock state directory: " + state);
+        requireStateDirectory(state, stateAttributes, group);
+
+        Path upgrade = directory.resolve("upgrade-state");
+        Map<String, Object> upgradeAttributes = null;
+        if (!Files.notExists(upgrade, LinkOption.NOFOLLOW_LINKS)) {
+            upgradeAttributes = attributes(upgrade);
+            requireStateDirectory(upgrade, upgradeAttributes, group);
+            if (number(upgradeAttributes, "uid") == number(stateAttributes, "uid")) {
+                throw new IOException("Database upgrade and backup state must have different owners: " + upgrade);
+            }
         }
-        return new Target(lockFile, lock, state, stateAttributes);
+        return new Target(lockFile, lock, state, stateAttributes, upgrade, upgradeAttributes);
+    }
+
+    private static void requireStateDirectory(Path directory, Map<String, Object> state, int group)
+            throws IOException {
+        int mode = permissions(state);
+        if (!Boolean.TRUE.equals(state.get("isDirectory")) || number(state, "uid") == 0
+                || number(state, "gid") != group || (mode != 0750 && mode != 02750)
+                || !Files.isExecutable(directory) || !Files.isReadable(directory)) {
+            throw new IOException("Invalid or inaccessible database lock state directory: " + directory);
+        }
     }
 
     private static Map<String, Object> requireTrustedDirectory(Path directory) throws IOException {
@@ -143,13 +160,17 @@ public final class LocalDatabaseLock {
         private final Map<String, Object> lockAttributes;
         private final Path state;
         private final Map<String, Object> stateAttributes;
+        private final Path upgrade;
+        private final Map<String, Object> upgradeAttributes;
 
         private Target(Path lockFile, Map<String, Object> lockAttributes, Path state,
-                       Map<String, Object> stateAttributes) {
+                       Map<String, Object> stateAttributes, Path upgrade, Map<String, Object> upgradeAttributes) {
             this.lockFile = lockFile;
             this.lockAttributes = lockAttributes;
             this.state = state;
             this.stateAttributes = stateAttributes;
+            this.upgrade = upgrade;
+            this.upgradeAttributes = upgradeAttributes;
         }
     }
 
@@ -176,8 +197,13 @@ public final class LocalDatabaseLock {
             if (closed) return true;
             try {
                 // An absent path can also mean a missing ancestor. Recheck the provisioned state directory.
-                return !Files.notExists(pendingMarker(), LinkOption.NOFOLLOW_LINKS)
-                        || !target.stateAttributes.equals(attributes(target.state));
+                if (!Files.notExists(pendingMarker(), LinkOption.NOFOLLOW_LINKS)
+                        || !target.stateAttributes.equals(attributes(target.state))) return true;
+                if (target.upgradeAttributes == null) {
+                    return !Files.notExists(target.upgrade, LinkOption.NOFOLLOW_LINKS);
+                }
+                return !Files.notExists(target.upgrade.resolve("upgrade.pending.json"), LinkOption.NOFOLLOW_LINKS)
+                        || !target.upgradeAttributes.equals(attributes(target.upgrade));
             } catch (IOException | SecurityException unavailable) {
                 return true;
             }

@@ -77,7 +77,7 @@ public final class JdbcRelationOverview {
                     .orElseThrow(() -> new IOException("Local Dameng maintenance lock is busy"));
             boolean ready = false;
             try {
-                if (lease.hasPending()) throw new IOException("Local Dameng backup has a pending result");
+                if (lease.hasPending()) throw new IOException("Local Dameng operation has a pending result");
                 ready = true;
                 return lease::close;
             } finally {

@@ -118,6 +118,41 @@ class LocalDatabaseLockTest {
 
     @Test
     @EnabledOnOs(OS.LINUX)
+    void blocksOtherOperationsAfterAnUpgradeReleasesItsProcessLockWithoutFinishing() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", 65533);
+        setMode(upgrade, 02750);
+
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            assertThat(lease.hasPending()).isFalse();
+            Files.createFile(upgrade.resolve("upgrade.pending.json"));
+        }
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            assertThat(lease.hasPending()).isTrue();
+            Files.delete(upgrade.resolve("upgrade.pending.json"));
+            assertThat(lease.hasPending()).isFalse();
+            Files.delete(upgrade);
+            assertThat(lease.hasPending()).isTrue();
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void rejectsUpgradeStateThatSharesTheBackupOwnerOrCannotBeTrusted() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", BACKUP_UID);
+        setMode(upgrade, 0750);
+        assertThatThrownBy(() -> lock.verifyTarget(PORT, SCHEMA)).isInstanceOf(IOException.class);
+
+        Files.delete(upgrade);
+        Files.createSymbolicLink(upgrade, state);
+        assertThatThrownBy(() -> lock.verifyTarget(PORT, SCHEMA)).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
     void rejectsWritableAndSymbolicRegistryComponents() throws Exception {
         LocalDatabaseLock lock = provisionRegistry();
         setMode(registry, 0775);
