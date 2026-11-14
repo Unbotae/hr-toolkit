@@ -71,19 +71,25 @@ class MaintenanceClaimStoreTest {
             assertThat(offer.getTaskId()).isEqualTo(task);
             assertThat(offer.dispatchEnvelope().path("update").toString()).isEqualTo(source.toString());
             assertCount(db, "maintenance_task_dispatches", 0);
-            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
+            assertThat(claims.dispatchSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
             assertThat(endpoint.poll(f.executor, epoch, lease, payload.put("taskId", task)
                     .put("dispatchId", offer.getDispatchId()), () -> true).booleanValue()).isFalse();
             assertThat(claims.authorize(f.executor, epoch, lease, UUID.randomUUID().toString(),
                     task, offer.getDispatchId(), () -> true)).isFalse();
             MaintenanceOfferEndpoint sourceEndpoint = new MaintenanceOfferEndpoint(claims, () -> true, null, packages);
+            assertThatThrownBy(() -> sourceEndpoint.poll(f.executor, epoch, lease,
+                    payload.deepCopy().put("databaseUpgradeReady", false), () -> true))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage("Invalid database upgrade capability");
+            assertThat(sourceEndpoint.poll(f.executor, epoch, lease, payload.deepCopy()
+                    .remove(Arrays.asList("taskId", "dispatchId")).put("databaseUpgradeReady", true),
+                    () -> true).isNull()).isTrue();
             assertThat(sourceEndpoint.poll(f.executor, epoch, lease,
                     payload.deepCopy().remove(java.util.Arrays.asList("taskId", "dispatchId")).put("frontendReady", true),
                     () -> true).path("dispatchId").asText()).isEqualTo(offer.getDispatchId());
             assertThat(sourceEndpoint.poll(f.executor, epoch, lease, payload.put("frontendReady", true),
                     () -> true).booleanValue()).isTrue();
             assertCount(db, "maintenance_task_dispatches", 1);
-            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)
+            assertThat(claims.dispatchSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)
                     .get().toString()).isEqualTo(source.toString());
             com.fasterxml.jackson.databind.node.ObjectNode read = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
                     .objectNode().put("taskId", task).put("dispatchId", offer.getDispatchId()).put("sourceOffset", 32768);
@@ -95,14 +101,14 @@ class MaintenanceClaimStoreTest {
                     .containsExactly(Arrays.copyOfRange(bytes, 32768, bytes.length));
             assertThat(sourceEndpoint.poll(f.executor, epoch, lease,
                     read.deepCopy().put("sourceOffset", 65536), () -> true).isNull()).isTrue();
-            assertThat(claims.frontendSource(f.executor, epoch, UUID.randomUUID().toString(),
+            assertThat(claims.dispatchSource(f.executor, epoch, UUID.randomUUID().toString(),
                     task, offer.getDispatchId(), () -> true)).isEmpty();
-            assertThat(claims.frontendSource(f.entry, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
-            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> false)).isEmpty();
-            assertThat(claims.frontendSource(f.executor, epoch, lease, task, UUID.randomUUID().toString(), () -> true)).isEmpty();
+            assertThat(claims.dispatchSource(f.entry, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
+            assertThat(claims.dispatchSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> false)).isEmpty();
+            assertThat(claims.dispatchSource(f.executor, epoch, lease, task, UUID.randomUUID().toString(), () -> true)).isEmpty();
             f.targets.publishExecution(f.executor, 2, Collections.singletonList(
                     new ExecutionTarget("web", Operation.FRONTEND_PUBLISH, "web-resource", digest)));
-            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
+            assertThat(claims.dispatchSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
         }
     }
 

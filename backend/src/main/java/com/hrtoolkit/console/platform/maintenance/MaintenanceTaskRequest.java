@@ -45,6 +45,7 @@ public final class MaintenanceTaskRequest {
         public boolean isMiddleware() {
             return this == MIDDLEWARE_START || this == MIDDLEWARE_STOP || this == MIDDLEWARE_RESTART;
         }
+        public boolean usesSourcePackage() { return this == FRONTEND_PUBLISH || this == DATABASE_UPGRADE; }
         boolean requiresScopeFingerprint() {
             return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH || this == SQL_OBSERVATION
                     || this == DATABASE_UPGRADE;

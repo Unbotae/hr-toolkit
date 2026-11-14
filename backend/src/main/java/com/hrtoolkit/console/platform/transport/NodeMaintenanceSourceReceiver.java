@@ -6,33 +6,32 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint;
 import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
-import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
-/** Receives the source for an authorized frontend dispatch over the pinned machine channel. */
-final class NodeFrontendPackageReceiver {
+/** Receives the source for an authorized maintenance dispatch over the pinned machine channel. */
+final class NodeMaintenanceSourceReceiver {
     private final NodeConnector connector;
     private final MaintenancePackageStore store;
 
-    NodeFrontendPackageReceiver(NodeConnector connector, MaintenancePackageStore store) {
+    NodeMaintenanceSourceReceiver(NodeConnector connector, MaintenancePackageStore store) {
         this.connector = connector;
         this.store = store;
     }
 
     Path receive(MaintenanceDispatch dispatch, BooleanSupplier eligible, LongSupplier remainingNanos) throws IOException {
         Optional<NodeConnector.LeaseReceipt> current = connector.currentLeaseReceipt();
-        if (dispatch.getOperation() != Operation.FRONTEND_PUBLISH || !current.isPresent()
+        if (!dispatch.getOperation().usesSourcePackage() || !current.isPresent()
                 || !connector.nodeId().equals(dispatch.getExecutorNodeId())) {
-            throw new IOException("Frontend transfer requires a current dispatch");
+            throw new IOException("Maintenance source transfer requires a current dispatch");
         }
         NodeConnector.LeaseReceipt receipt = current.get();
         if (receipt.serverLeaseId == null || !dispatch.getCenterEpoch().equals(receipt.centerEpoch)
                 || dispatch.getLeaseGeneration() != receipt.lease.getGeneration()) {
-            throw new IOException("Frontend transfer requires its original lease");
+            throw new IOException("Maintenance source transfer requires its original lease");
         }
         BooleanSupplier active = () -> eligible.getAsBoolean() && remainingNanos.getAsLong() > 0
                 && connector.isContinuous(receipt);
@@ -42,20 +41,20 @@ final class NodeFrontendPackageReceiver {
                 .put("taskId", dispatch.getTaskId()).put("dispatchId", dispatch.getDispatchId());
         try (MaintenancePackageStore.Upload upload = store.begin(size, active)) {
             for (long offset = 0; offset < size;) {
-                if (!active.getAsBoolean()) throw new IOException("Frontend transfer expired");
+                if (!active.getAsBoolean()) throw new IOException("Maintenance source transfer expired");
                 request.put("sourceOffset", offset);
                 JsonNode response = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH,
-                        request, remainingNanos).orElseThrow(() -> new IOException("Frontend transfer unavailable"));
+                        request, remainingNanos).orElseThrow(() -> new IOException("Maintenance source transfer unavailable"));
                 JsonNode sequence = response.path("leaseSequence");
                 JsonNode chunk = response.path("claim");
                 JsonNode position = chunk.path("offset");
                 if (response.size() != 2 || !sequence.isIntegralNumber() || !sequence.canConvertToLong()
                         || sequence.longValue() != receipt.sequence || !chunk.isObject() || chunk.size() != 2
                         || !position.isIntegralNumber() || !position.canConvertToLong() || position.longValue() != offset
-                        || !chunk.path("bytes").isTextual()) throw new IOException("Invalid frontend transfer block");
+                        || !chunk.path("bytes").isTextual()) throw new IOException("Invalid maintenance source transfer block");
                 byte[] bytes = chunk.path("bytes").binaryValue();
                 if (bytes.length != Math.min(size - offset, MaintenanceOfferEndpoint.SOURCE_CHUNK_BYTES)) {
-                    throw new IOException("Invalid frontend transfer length");
+                    throw new IOException("Invalid maintenance source transfer length");
                 }
                 upload.write(bytes, 0, bytes.length);
                 offset += bytes.length;

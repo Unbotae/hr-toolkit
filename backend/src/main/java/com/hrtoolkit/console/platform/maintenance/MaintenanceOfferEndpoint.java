@@ -54,11 +54,16 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
             throw new IllegalArgumentException("Invalid frontend capability");
         }
         boolean frontendEnabled = packages != null && advertisesFrontend;
-        int baseFields = advertisesFrontend ? 2 : 1;
+        boolean advertisesDatabaseUpgrade = payload.has("databaseUpgradeReady");
+        if (advertisesDatabaseUpgrade && !BooleanNode.TRUE.equals(payload.get("databaseUpgradeReady"))) {
+            throw new IllegalArgumentException("Invalid database upgrade capability");
+        }
+        boolean databaseUpgradeEnabled = packages != null && advertisesDatabaseUpgrade;
+        int baseFields = 1 + (advertisesFrontend ? 1 : 0) + (advertisesDatabaseUpgrade ? 1 : 0);
         if (payload.size() == baseFields) {
             if (!eligible.getAsBoolean()) return NullNode.getInstance();
             return store.offer(nodeId, centerEpoch, leaseId, receiver, eligible,
-                            task -> downloads == null || downloads.isWaiting(task), frontendEnabled)
+                            task -> downloads == null || downloads.isWaiting(task), frontendEnabled, databaseUpgradeEnabled)
                     .<JsonNode>map(MaintenanceClaimStore.Claim::dispatchEnvelope)
                     .orElseGet(NullNode::getInstance);
         }
@@ -69,6 +74,8 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         boolean accepted = eligible.getAsBoolean()
                 && store.authorize(nodeId, centerEpoch, leaseId, receiver, task, dispatch, eligible, claim -> {
                     if (claim.getOperation() == MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH && !frontendEnabled) return false;
+                    if (claim.getOperation() == MaintenanceTaskRequest.Operation.DATABASE_UPGRADE
+                            && !databaseUpgradeEnabled) return false;
                     stream[0] = downloads != null
                             && claim.getOperation() == MaintenanceTaskRequest.Operation.BACKUP_ARTIFACT_DOWNLOAD;
                     return !stream[0] || downloads.bind(claim.streamDispatch());
@@ -81,13 +88,13 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         JsonNode offset = payload.path("sourceOffset");
         if (payload.size() != 3 || !offset.isIntegralNumber() || !offset.canConvertToLong()
                 || offset.longValue() < 0 || offset.longValue() % SOURCE_CHUNK_BYTES != 0) {
-            throw new IllegalArgumentException("Invalid frontend source request");
+            throw new IllegalArgumentException("Invalid maintenance source request");
         }
         String task = id(payload, "taskId");
         String dispatch = id(payload, "dispatchId");
         if (packages == null) return NullNode.getInstance();
         java.util.Optional<com.fasterxml.jackson.databind.node.ObjectNode> source =
-                store.frontendSource(nodeId, epoch, lease, task, dispatch, eligible);
+                store.dispatchSource(nodeId, epoch, lease, task, dispatch, eligible);
         if (!source.isPresent()) return NullNode.getInstance();
         long start = offset.longValue();
         long size = source.get().path("sizeBytes").longValue();

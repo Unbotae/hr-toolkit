@@ -52,7 +52,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final Map<String, SystemdMiddlewareControl> middlewareControls;
     private final Map<String, FrontendPackagePublication> frontendTargets;
-    private final NodeFrontendPackageReceiver frontendReceiver;
+    private final NodeMaintenanceSourceReceiver frontendReceiver;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicReference<Attempt> active = new AtomicReference<>();
@@ -113,7 +113,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         this.backupMailboxes = new HashMap<>(backupMailboxes);
         this.middlewareControls = new HashMap<>(middlewareControls);
         this.frontendTargets = new HashMap<>(frontendTargets);
-        this.frontendReceiver = packages == null ? null : new NodeFrontendPackageReceiver(connector, packages);
+        this.frontendReceiver = packages == null ? null : new NodeMaintenanceSourceReceiver(connector, packages);
         if (!connector.nodeId().equals(scope.getNodeId()) || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance execution requires a matching local identity");
         }

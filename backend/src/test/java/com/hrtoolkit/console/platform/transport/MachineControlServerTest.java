@@ -187,7 +187,7 @@ class MachineControlServerTest {
                     }
                     com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore store =
                             new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(storePath.toRealPath(), 100_000);
-                    NodeFrontendPackageReceiver receiver = new NodeFrontendPackageReceiver(connector, store);
+                    NodeMaintenanceSourceReceiver receiver = new NodeMaintenanceSourceReceiver(connector, store);
                     assertThatThrownBy(() -> receiver.receive(dispatch, () -> true, () -> Long.MAX_VALUE))
                             .isInstanceOf(IOException.class);
                     try (Stream<Path> pending = java.nio.file.Files.list(storePath)) {
@@ -197,6 +197,15 @@ class MachineControlServerTest {
                     assertThat(java.nio.file.Files.readAllBytes(receiver.receive(dispatch, () -> true, () -> Long.MAX_VALUE)))
                             .containsExactly(bytes);
                     assertThat(requests.get()).isEqualTo(4);
+                    MaintenanceDispatch upgrade = new MaintenanceDispatch(UUID.randomUUID().toString(),
+                            UUID.randomUUID().toString(), node.getNodeId(), 1, "database", "resource",
+                            MaintenanceTaskRequest.Operation.DATABASE_UPGRADE, receipt.centerEpoch, receipt.sequence, digest,
+                            json.createObjectNode().put("sha256", digest).put("sizeBytes", bytes.length)
+                                    .put("begin", "2026-11-01 00:00:00").put("end", "2026-11-14 00:00:00")
+                                    .put("dryRun", true)).withContinuousLease(receipt.lease.getGeneration());
+                    assertThat(java.nio.file.Files.readAllBytes(receiver.receive(upgrade, () -> true, () -> Long.MAX_VALUE)))
+                            .containsExactly(bytes);
+                    assertThat(requests.get()).isEqualTo(7);
                     Path live = java.nio.file.Files.createDirectory(directory.resolve("live")).toRealPath();
                     java.nio.file.Files.write(live.resolve("old.js"), new byte[]{7});
                     MaintenanceNodeScope scope = new MaintenanceNodeScope(node.getNodeId(), 1, Collections.singletonList(
