@@ -33,7 +33,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history"
-                    + "|backup-artifact-delete|backup-artifact-download)"
+                    + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private final AccountService accounts;
@@ -182,11 +182,15 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "backup-history": return Operation.BACKUP_HISTORY;
             case "backup-artifact-delete": return Operation.BACKUP_ARTIFACT_DELETE;
             case "backup-artifact-download": return Operation.BACKUP_ARTIFACT_DOWNLOAD;
+            case "middleware-start": return Operation.MIDDLEWARE_START;
+            case "middleware-stop": return Operation.MIDDLEWARE_STOP;
+            case "middleware-restart": return Operation.MIDDLEWARE_RESTART;
             default: throw new AssertionError(route);
         }
     }
 
     private static String featureLabel(Operation operation) {
+        if (operation.isMiddleware()) return "中间件控制";
         return operation.isBackup() ? "数据库备份" : "数据库关系";
     }
 

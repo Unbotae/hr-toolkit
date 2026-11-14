@@ -21,7 +21,7 @@ function isRegularSource(path: string) {
 export function regularBuild(edition: "regular" | "maintenance" = "regular"): Plugin {
   let root: string;
   const isAllowedSource = (path: string) => isRegularSource(path) || edition === "maintenance"
-    && /^(?:main-maintenance\.tsx|api\/maintenance(?:Relations|Backup)\.ts|app\/center\/(?:Maintenance(?:Relations|Backup)Page\.tsx|maintenance-(?:relations|backup)\.css))$/.test(path);
+    && /^(?:main-maintenance\.tsx|api\/maintenance(?:Relations|Backup)\.ts|app\/center\/(?:Maintenance(?:Relations|Backup|Middleware)Page\.tsx|maintenance-(?:relations|backup)\.css))$/.test(path);
   const excluded = edition === "regular" ? excludedCode : /api\/(?:auth\/recovery|initialization|host\/environment|metrics(?:\?|\/refresh)|terminal|files|database)|\/reference\/linux|\/server\/components|db\.terminal|shell\.open|file\.(?:browse|write)/;
   return {
     name: edition + "-build",

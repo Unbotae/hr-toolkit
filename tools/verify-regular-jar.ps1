@@ -27,7 +27,7 @@ if ($modules.Count -eq 0 -or $modules -notcontains 'src/main-regular.tsx') {
     throw 'Regular web inventory lacks the actual browser entry point'
 }
 $forbiddenWebModules = $modules | Where-Object {
-    $_ -match '(?i)(^|/)(?:MaintenanceBackupPage\.tsx|maintenanceBackup\.ts|maintenance-backup\.css)$' -or
+    $_ -match '(?i)(^|/)(?:MaintenanceMiddlewarePage\.tsx|MaintenanceBackupPage\.tsx|maintenanceBackup\.ts|maintenance-backup\.css)$' -or
     $_ -match '(?i)(^|/)(?:@xterm|xterm)(/|$)' -or
     $_ -match '(?i)(^|/)(?:InitializationPage|DatabaseTerminalPage|ShellTerminalPage|TerminalPage|FileTransferPage|LinuxReferencePage|DatabaseUpgradePage|DatabaseBackupPage|PackageUpgradePage|MiddlewareControlPage|RootApp|App)\.tsx?$'
 }

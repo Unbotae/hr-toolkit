@@ -4,7 +4,6 @@ import {
   maintenanceRelationsApi, maintenanceRequestId, maintenanceWindowSession, type MaintenanceWindowSession,
   type RelationsJob, type RelationsJobStatus, type RelationsSubmission, type RelationsTarget,
 } from "../../api/maintenanceRelations";
-import "./maintenance-relations.css";
 
 type Props = { nodeId: string; csrfToken: string };
 type EntryWork =

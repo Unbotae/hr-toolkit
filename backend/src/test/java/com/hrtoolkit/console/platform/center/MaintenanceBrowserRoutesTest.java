@@ -86,6 +86,47 @@ class MaintenanceBrowserRoutesTest {
         if (database != null) database.close();
     }
 
+    @Test void middlewareRequiresUnlockAndReadsOnlyTheExactOwnedAction() throws Exception {
+        Operation operation = Operation.MIDDLEWARE_RESTART;
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("service", operation, "service-resource", fingerprint)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("app", operation, executor, 2, "service")));
+        CenterSessionService.Session operator = operator("service-operator", "tomcat.control");
+        String route = base + "/middleware-restart";
+        ObjectNode body = JSON.createObjectNode().put("targetId", "app").put("settingsRevision", 2)
+                .put("requestKey", "restart-1").put("windowId", "service-window");
+        assertThat(call(HttpMethod.GET, route + "-targets", operator, null, null, 200).toString())
+                .isEqualTo("{\"targets\":[{\"targetId\":\"app\",\"settingsRevision\":2}]}");
+        call(HttpMethod.GET, route + "-targets", owner, null, null, 403);
+        call(HttpMethod.POST, route + "-jobs", operator, body, null, 403);
+        String proof = unlocks.issue(operator.getAccountId(), operator.getToken(), "service-window", SECONDARY,
+                ignored -> true).getSecret();
+        call(HttpMethod.POST, route + "-jobs", operator, body.deepCopy().put("unit", "other.service"), proof, 400);
+        String taskId = call(HttpMethod.POST, route + "-jobs", operator, body, proof, 202).path("taskId").asText();
+        String job = route + "-jobs/" + taskId;
+        call(HttpMethod.GET, base + "/middleware-stop-jobs/" + taskId, operator, null, null, 404);
+        call(HttpMethod.GET, job, operator("another-service-operator", "tomcat.control"), null, null, 404);
+        assertThat(call(HttpMethod.GET, job, operator, null, null, 200)).isEqualTo(
+                JSON.createObjectNode().put("taskId", taskId).put("status", "QUEUED").putNull("outcome"));
+        com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore claims =
+                new com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore(database);
+        String epoch = java.util.UUID.randomUUID().toString();
+        String lease = java.util.UUID.randomUUID().toString();
+        String receiver = java.util.UUID.randomUUID().toString();
+        String dispatch = claims.offer(executor, epoch, lease, receiver, () -> true).get().getDispatchId();
+        assertThat(claims.authorize(executor, epoch, lease, receiver, taskId, dispatch, () -> true)).isTrue();
+        com.hrtoolkit.console.platform.maintenance.MaintenanceResult result =
+                com.hrtoolkit.console.platform.maintenance.MaintenanceResult.middleware(taskId, dispatch, operation,
+                        com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome.SUCCEEDED, null);
+        assertThat(new com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore(accounts, repository)
+                .accept(executor, result)).isTrue();
+        assertThat(call(HttpMethod.GET, job, operator, null, null, 200)).isEqualTo(
+                JSON.createObjectNode().put("taskId", taskId).put("status", "SUCCEEDED").put("outcome", "SUCCEEDED"));
+        assertThat(activity.get()).isEqualTo(1);
+    }
+
     @Test void listsOnlyCurrentEntryTargetsWithPairedExecutor() throws Exception {
         assertThat(call(HttpMethod.GET, base + "/relations-targets", owner, null, null, 200))
                 .isEqualTo(JSON.readTree("{\"targets\":[{\"targetId\":\"alias\",\"settingsRevision\":1}]}"));
