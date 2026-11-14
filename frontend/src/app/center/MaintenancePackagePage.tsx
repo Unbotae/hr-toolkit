@@ -15,9 +15,18 @@ const jobLabels = {
   EXPIRED_BEFORE_DISPATCH: "任务已过期，未下发到节点",
 } as const;
 type JobStatus = keyof typeof jobLabels;
-type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string; reviewed?: true };
+type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string;
+  reviewed?: true; upgrade?: UpgradeOptions };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
+
+function jobLabel(status: JobStatus, upgrade?: UpgradeOptions) {
+  if (!upgrade) return jobLabels[status];
+  if (status === "SUCCEEDED") return upgrade.dryRun ? "试跑完成" : "数据库升级完成";
+  if (status === "FAILED_SAFE") return "任务未执行数据库修改";
+  if (status === "UNKNOWN") return "升级结果未知，请在执行节点核查日志";
+  return jobLabels[status];
+}
 
 export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = false }:
   { nodeId: string; csrfToken: string; databaseUpgrade?: boolean }) {
@@ -54,10 +63,7 @@ export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = fa
   const jobActive = !!jobId && (!jobStatus || jobStatus === "QUEUED" || jobStatus === "DISPATCHED");
   const formLocked = !!phase || jobActive || (!!receipt && !!submitError);
   const action = receipt?.upgrade ? receipt.upgrade.dryRun ? "开始试跑" : "确认升级" : "确认发布";
-  const statusLabel = databaseUpgrade && jobStatus === "SUCCEEDED" ? receipt?.upgrade?.dryRun ? "试跑完成" : "数据库升级完成"
-    : databaseUpgrade && jobStatus === "FAILED_SAFE" ? "任务未执行数据库修改"
-    : databaseUpgrade && jobStatus === "UNKNOWN" ? "升级结果未知，请在执行节点核查日志"
-    : jobStatus ? jobLabels[jobStatus] : "正在查询任务状态";
+  const statusLabel = jobStatus ? jobLabel(jobStatus, receipt?.upgrade) : "正在查询任务状态";
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
@@ -262,14 +268,17 @@ export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = fa
         <button className="center-button" type="button" onClick={() => setPollError(false)}>重新查询状态</button>
       </div>}
     </div>}
-    {!databaseUpgrade && <PublicationHistory path={`${nodePath}/frontend-publish-history`} jobId={jobId} jobStatus={jobStatus} />}
+    <PublicationHistory path={`${nodePath}/${databaseUpgrade ? "database-upgrade" : "frontend-publish"}-history`}
+      jobId={jobId} jobStatus={jobStatus} databaseUpgrade={databaseUpgrade} />
   </section>;
 }
 
-function PublicationHistory({ path, jobId, jobStatus }: { path: string; jobId: string; jobStatus?: JobStatus }) {
+function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade }:
+  { path: string; jobId: string; jobStatus?: JobStatus; databaseUpgrade: boolean }) {
   const [rows, setRows] = useState<HistoryEntry[]>();
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const historyLabel = databaseUpgrade ? "升级记录" : "发布记录";
 
   useEffect(() => {
     const controller = new AbortController();
@@ -279,6 +288,8 @@ function PublicationHistory({ path, jobId, jobStatus }: { path: string; jobId: s
           || typeof row.targetId !== "string" || !identifier.test(row.targetId)
           || typeof row.sha256 !== "string" || !sha256.test(row.sha256)
           || !Object.prototype.hasOwnProperty.call(jobLabels, row.status)
+          || (databaseUpgrade && (typeof row.upgrade?.begin !== "string" || typeof row.upgrade.end !== "string"
+            || typeof row.upgrade.dryRun !== "boolean"))
           || (row.reviewed !== undefined && (row.reviewed !== true || row.status !== "UNKNOWN"))
           || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
         throw new Error("Invalid frontend publication history");
@@ -286,20 +297,21 @@ function PublicationHistory({ path, jobId, jobStatus }: { path: string; jobId: s
       if (!controller.signal.aborted) { setRows(reply.jobs); setFailed(false); }
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [path, jobId, jobStatus, refresh]);
+  }, [path, jobId, jobStatus, refresh, databaseUpgrade]);
 
-  return <section className="maintenance-relations-task" aria-label="发布记录">
+  return <section className="maintenance-relations-task" aria-label={historyLabel}>
     <div className="maintenance-relations-controls">
-      <h2>我的发布记录</h2>
+      <h2>我的{historyLabel}</h2>
       <button className="center-button" type="button" onClick={() => setRefresh(value => value + 1)}>刷新记录</button>
     </div>
-    {failed ? <p className="center-error" role="alert">发布记录暂时无法读取</p>
-      : !rows ? <p role="status">正在读取发布记录</p>
-      : !rows.length ? <p>暂无发布记录</p>
+    {failed ? <p className="center-error" role="alert">{historyLabel}暂时无法读取</p>
+      : !rows ? <p role="status">正在读取{historyLabel}</p>
+      : !rows.length ? <p>暂无{historyLabel}</p>
       : <ul>{rows.map(row => <li key={row.taskId} style={{ overflowWrap: "anywhere" }}>
-        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用" : jobLabels[row.status]} · <time dateTime={row.createdAt}>
+        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用" : jobLabel(row.status, row.upgrade)} · <time dateTime={row.createdAt}>
           {new Date(row.createdAt).toLocaleString("zh-CN", { hour12: false })}
         </time></p>
+        {row.upgrade && <p>{row.upgrade.dryRun ? "仅试跑" : "正式升级"} · {row.upgrade.begin} 至 {row.upgrade.end}</p>}
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
       </li>)}</ul>}
   </section>;

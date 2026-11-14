@@ -52,7 +52,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             "/api/maintenance/nodes/(" + ID + ")/(frontend|database-upgrade)-source");
     private static final Pattern UPLOAD_TARGETS = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/frontend-source-targets");
-    private static final Pattern FRONTEND_HISTORY = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-publish-history");
+    private static final Pattern SOURCE_HISTORY = Pattern.compile(
+            "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|database-upgrade)-history");
     private static final Pattern OBSERVATION_ACTION = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation");
     private final CenterSqlObservations observations;
@@ -245,7 +246,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
 
     @Override public String allowedMethod(String path) {
         if (OBSERVATION_TARGETS.matcher(path).matches()) return "GET";
-        if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || FRONTEND_HISTORY.matcher(path).matches())) return "GET";
+        if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || SOURCE_HISTORY.matcher(path).matches())) return "GET";
         Matcher match = ROUTE.matcher(path);
         if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))
                 || (packages == null && operation(match.group(2)).usesSourcePackage())) return null;
@@ -260,19 +261,20 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         if (request.uri().indexOf('?') >= 0) return error(400, "INVALID_QUERY", "该接口不接受查询参数");
         Matcher observation = OBSERVATION_TARGETS.matcher(path);
         if (observation.matches()) return observationTargets(observation.group(1), session);
-        Matcher history = FRONTEND_HISTORY.matcher(path);
-        boolean frontendHistory = history.matches();
+        Matcher history = SOURCE_HISTORY.matcher(path);
+        boolean sourceHistory = history.matches();
         Matcher source = UPLOAD_TARGETS.matcher(path);
         boolean uploadTargets = source.matches();
-        boolean frontendRead = frontendHistory || uploadTargets;
-        if (!frontendRead && !match.matches()) return error(404, "NOT_FOUND", "接口不存在");
-        String entryNode = frontendHistory ? history.group(1) : uploadTargets ? source.group(1) : match.group(1);
-        Operation operation = frontendRead ? Operation.FRONTEND_PUBLISH : operation(match.group(2));
-        String taskId = frontendRead ? null : match.group(4);
+        boolean sourceRead = sourceHistory || uploadTargets;
+        if (!sourceRead && !match.matches()) return error(404, "NOT_FOUND", "接口不存在");
+        String entryNode = sourceHistory ? history.group(1) : uploadTargets ? source.group(1) : match.group(1);
+        Operation operation = uploadTargets ? Operation.FRONTEND_PUBLISH
+                : operation(sourceHistory ? history.group(2) : match.group(2));
+        String taskId = sourceRead ? null : match.group(4);
         try {
             if (!authorized(session, entryNode, operation)) return taskId == null ? denied(operation) : missingJob();
-            if (frontendHistory) {
-                ObjectNode result = views.frontendHistory(entryNode, session.getAccountId());
+            if (sourceHistory) {
+                ObjectNode result = views.sourceHistory(entryNode, session.getAccountId(), operation);
                 return authorized(session, entryNode, operation) ? json(200, result) : denied(operation);
             }
             if (taskId != null) {

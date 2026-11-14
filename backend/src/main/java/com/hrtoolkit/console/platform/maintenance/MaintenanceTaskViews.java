@@ -130,31 +130,36 @@ public final class MaintenanceTaskViews {
         return findJob(entryNodeId, accountId, taskId, RELATIONS);
     }
 
-    public ObjectNode frontendHistory(String entryNodeId, String accountId) throws SQLException {
+    public ObjectNode sourceHistory(String entryNodeId, String accountId, Operation operation) throws SQLException {
+        if (!operation.usesSourcePackage()) throw new IllegalArgumentException("Expected a source operation");
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode jobs = response.putArray("jobs");
         String sql = "SELECT m.task_id,m.target_id,m.update_json,t.task_state,t.created_at "
                 + ",r.task_id FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
                 + "AND t.account_id=m.account_id LEFT JOIN maintenance_frontend_reconciliations r ON r.task_id=m.task_id "
                 + "WHERE m.node_id=? AND m.account_id=? "
-                + "AND m.operation_id='FRONTEND_PUBLISH' AND t.feature_id=? "
+                + "AND m.operation_id=? AND t.feature_id=? "
                 + "ORDER BY t.created_at DESC,m.task_id DESC FETCH FIRST 30 ROWS ONLY";
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
             s.setString(1, entryNodeId);
             s.setString(2, accountId);
-            s.setString(3, Operation.FRONTEND_PUBLISH.getFeature());
+            s.setString(3, operation.name());
+            s.setString(4, operation.getFeature());
             try (ResultSet r = s.executeQuery()) {
                 while (r.next()) {
-                    ObjectNode source = MaintenanceTaskRequest.canonicalUpdate(Operation.FRONTEND_PUBLISH,
+                    ObjectNode source = MaintenanceTaskRequest.canonicalUpdate(operation,
                             JSON.readTree(r.getString(3)));
                     ObjectNode row = jobs.addObject().put("taskId", r.getString(1)).put("targetId", r.getString(2))
                             .put("sha256", source.path("sha256").textValue()).put("status", r.getString(4))
                             .put("createdAt", r.getObject(5, java.time.OffsetDateTime.class).toInstant().toString());
                     if (r.getString(6) != null) row.put("reviewed", true);
+                    if (operation == Operation.DATABASE_UPGRADE) {
+                        row.set("upgrade", source.retain("begin", "end", "dryRun"));
+                    }
                 }
             }
         } catch (JsonProcessingException | IllegalArgumentException invalid) {
-            throw new SQLException("Invalid stored frontend package identity");
+            throw new SQLException("Invalid stored maintenance package identity");
         }
         return response;
     }

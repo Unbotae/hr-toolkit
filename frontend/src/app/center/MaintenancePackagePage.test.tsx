@@ -10,6 +10,9 @@ it("binds the database upgrade dates and default dry run to the uploaded source"
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
     if (url.endsWith("database-upgrade-targets")) return reply({ targets: [{ targetId: "hr2", settingsRevision: 2 }] });
+    if (url.endsWith("database-upgrade-history")) return reply({ jobs: [{ taskId: "earlier-trial", targetId: "hr2",
+      status: "SUCCEEDED", createdAt: "2026-11-14T05:00:00Z", sha256: "b".repeat(64),
+      upgrade: { begin: "2026-11-01 00:00:00", end: "2026-11-14 23:59:59", dryRun: true } }] });
     if (url.endsWith("database-upgrade-jobs")) {
       submissions.push(JSON.parse(String(init?.body)));
       return reply({ taskId: "trial-1" });
@@ -28,6 +31,7 @@ it("binds the database upgrade dates and default dry run to the uploaded source"
   }
   vi.stubGlobal("XMLHttpRequest", UploadRequest);
   render(<MaintenancePackagePage nodeId="node-db" csrfToken="db-csrf" databaseUpgrade />);
+  expect(await screen.findByText("earlier-trial")).toBeInTheDocument();
   await userEvent.setup().upload(await screen.findByLabelText("升级包"), new File(["db"], "UpdTabSql.db"));
   expect(screen.getByLabelText("仅试跑")).toBeChecked();
   fireEvent.change(screen.getByLabelText("起始日期"), { target: { value: "2026-11-01" } });

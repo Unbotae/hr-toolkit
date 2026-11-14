@@ -250,6 +250,15 @@ class MaintenanceBrowserRoutesTest {
         assertThat(new com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore(accounts, repository)
                 .accept(executor, result)).isTrue();
         assertThat(call(HttpMethod.GET, job, operator, null, null, 200).path("status").asText()).isEqualTo("SUCCEEDED");
+        String history = route + "-history";
+        call(HttpMethod.GET, history, publisher, null, null, 403);
+        assertThat(call(HttpMethod.GET, history, operator("other-upgrade", "db.update"), null, null, 200)
+                .path("jobs").size()).isZero();
+        JsonNode row = call(HttpMethod.GET, history, operator, null, null, 200).path("jobs").get(0);
+        assertThat(row.path("taskId").asText()).isEqualTo(taskId);
+        assertThat(row.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(row.path("upgrade").path("dryRun").booleanValue()).isTrue();
+        assertThat(row.path("upgrade").path("begin").asText()).isEqualTo("2026-11-01 00:00:00");
     }
 
     @Test void streamsARealHttpBodyLargerThanTheJsonLimitAndDiscardsADisconnect() throws Exception {
