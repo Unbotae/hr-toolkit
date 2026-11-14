@@ -1,18 +1,24 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
@@ -20,6 +26,7 @@ import java.util.regex.Pattern;
 public final class LocalDatabaseLock {
     private static final Pattern SCHEMA = Pattern.compile("[A-Za-z][A-Za-z0-9_]{0,127}");
     private static final String UNIX_ATTRIBUTES = "unix:uid,gid,mode,nlink,fileKey,isDirectory,isRegularFile";
+    private static final String UPGRADE_MARKER = "upgrade.pending.json";
     private static final Set<Object> ACTIVE_INODES = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private final Path root;
@@ -202,10 +209,39 @@ public final class LocalDatabaseLock {
                 if (target.upgradeAttributes == null) {
                     return !Files.notExists(target.upgrade, LinkOption.NOFOLLOW_LINKS);
                 }
-                return !Files.notExists(target.upgrade.resolve("upgrade.pending.json"), LinkOption.NOFOLLOW_LINKS)
+                return !Files.notExists(target.upgrade.resolve(UPGRADE_MARKER), LinkOption.NOFOLLOW_LINKS)
                         || !target.upgradeAttributes.equals(attributes(target.upgrade));
             } catch (IOException | SecurityException unavailable) {
                 return true;
+            }
+        }
+
+        /**
+         * Runs a database upgrade while the lease is held. Work must return only after the
+         * child has exited and its confirmed result is durable. An exception leaves the
+         * marker for recovery, including when the work cannot determine whether a child started.
+         */
+        synchronized <T> T runUpgrade(UUID taskId, UpgradeWork<T> work) throws IOException {
+            Objects.requireNonNull(taskId, "taskId");
+            Objects.requireNonNull(work, "work");
+            if (target.upgradeAttributes == null || hasPending()) {
+                throw new IOException("Database upgrade state is unavailable or an operation needs recovery");
+            }
+            Path marker = target.upgrade.resolve(UPGRADE_MARKER);
+            ByteBuffer payload = StandardCharsets.UTF_8.encode("{\"taskId\":\"" + taskId + "\"}\n");
+            try (FileChannel file = FileChannel.open(marker, new HashSet<>(Arrays.asList(
+                    StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW, LinkOption.NOFOLLOW_LINKS)),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-r-----")))) {
+                while (payload.hasRemaining()) file.write(payload);
+                file.force(true);
+            }
+            try (FileChannel directory = FileChannel.open(target.upgrade, StandardOpenOption.READ,
+                    LinkOption.NOFOLLOW_LINKS)) {
+                directory.force(true);
+                T result = work.run();
+                Files.delete(marker);
+                directory.force(true);
+                return result;
             }
         }
 
@@ -219,5 +255,10 @@ public final class LocalDatabaseLock {
                 ACTIVE_INODES.remove(inode);
             }
         }
+    }
+
+    @FunctionalInterface
+    interface UpgradeWork<T> {
+        T run() throws IOException;
     }
 }

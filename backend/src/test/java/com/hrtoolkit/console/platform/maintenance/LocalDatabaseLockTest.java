@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -134,6 +135,38 @@ class LocalDatabaseLockTest {
             assertThat(lease.hasPending()).isFalse();
             Files.delete(upgrade);
             assertThat(lease.hasPending()).isTrue();
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void recordsUpgradeBeforeWorkAndClearsOnlyAfterConfirmedCompletion() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", 65533);
+        setMode(upgrade, 0750);
+        Path marker = upgrade.resolve("upgrade.pending.json");
+        UUID task = UUID.randomUUID();
+
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            assertThat(lease.runUpgrade(task, () -> {
+                assertThat(lease.hasPending()).isTrue();
+                assertThat(new String(Files.readAllBytes(marker), java.nio.charset.StandardCharsets.UTF_8))
+                        .contains(task.toString());
+                assertThat(lock.tryAcquire(PORT, SCHEMA)).isEmpty();
+                return "durable result";
+            })).isEqualTo("durable result");
+            assertThat(lease.hasPending()).isFalse();
+
+            assertThatThrownBy(() -> lease.runUpgrade(task, () -> {
+                throw new IOException("No confirmed result");
+            })).hasMessage("No confirmed result");
+        }
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            assertThat(lease.hasPending()).isTrue();
+            assertThatThrownBy(() -> lease.runUpgrade(UUID.randomUUID(), () -> {
+                throw new AssertionError("Must not run");
+            })).isInstanceOf(IOException.class);
         }
     }
 
