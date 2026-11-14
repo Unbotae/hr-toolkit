@@ -59,8 +59,8 @@ public final class MaintenanceClaimStore {
             + "AND o.task_id IS NULL AND d.dispatch_id=f.dispatch_id AND d.center_epoch=f.center_epoch)) "
             + "AND " + ACTIVE_OFFER + " AND m.task_id=? AND f.dispatch_id=?";
     private static final String FIRST_QUEUED = " ORDER BY o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY";
-    private static final String FIRST_OFFERABLE =
-            " ORDER BY CASE WHEN f.task_id IS NULL THEN 1 ELSE 0 END,o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY";
+    private static final String OFFER_ORDER =
+            " ORDER BY CASE WHEN f.task_id IS NULL THEN 1 ELSE 0 END,o.queued_at,o.task_id";
 
     private final ToolkitDatabase database;
     private final String windowId;
@@ -114,6 +114,11 @@ public final class MaintenanceClaimStore {
     /** Reserves a queued task for one continuous receiver lease without allowing execution. */
     public Optional<Claim> offer(String executor, String centerEpoch, String leaseId, String receiverId,
                                  BooleanSupplier eligible) throws SQLException {
+        return offer(executor, centerEpoch, leaseId, receiverId, eligible, taskId -> true);
+    }
+
+    Optional<Claim> offer(String executor, String centerEpoch, String leaseId, String receiverId,
+                          BooleanSupplier eligible, java.util.function.Predicate<String> downloadWaiting) throws SQLException {
         MaintenanceTaskRequest.identifier(executor);
         MaintenanceDispatch.canonicalUuid(centerEpoch, "center epoch");
         MaintenanceDispatch.canonicalUuid(leaseId, "lease ID");
@@ -122,12 +127,14 @@ public final class MaintenanceClaimStore {
         try {
             return database.transaction(c -> {
                 lockRegistry(c);
-                Candidate first = candidate(c, executor, OFFERABLE + FIRST_OFFERABLE,
+                Candidate first = candidate(c, executor, OFFERABLE + OFFER_ORDER,
+                        row -> row.operation != Operation.BACKUP_ARTIFACT_DOWNLOAD || downloadWaiting.test(row.taskId),
                         centerEpoch, leaseId, receiverId, databaseTime());
                 if (first == null || !lockPaired(c, first.entryNodeId, executor)) return Optional.empty();
                 Candidate current = candidate(c, executor, OFFERABLE + " AND m.task_id=?",
                         centerEpoch, leaseId, receiverId, databaseTime(), first.taskId);
-                if (current == null || !first.entryNodeId.equals(current.entryNodeId) || !eligible.getAsBoolean()) {
+                if (current == null || !first.entryNodeId.equals(current.entryNodeId) || !eligible.getAsBoolean()
+                        || (current.operation == Operation.BACKUP_ARTIFACT_DOWNLOAD && !downloadWaiting.test(current.taskId))) {
                     return Optional.empty();
                 }
                 MaintenanceDispatch.canonicalUuid(current.taskId, "task ID");
@@ -150,6 +157,12 @@ public final class MaintenanceClaimStore {
     /** Promotes the receiver's exact offer once it has been durably received. */
     public boolean authorize(String executor, String centerEpoch, String leaseId, String receiverId,
                              String taskId, String dispatchId, BooleanSupplier eligible) throws SQLException {
+        return authorize(executor, centerEpoch, leaseId, receiverId, taskId, dispatchId, eligible, claim -> true);
+    }
+
+    boolean authorize(String executor, String centerEpoch, String leaseId, String receiverId,
+                      String taskId, String dispatchId, BooleanSupplier eligible,
+                      java.util.function.Predicate<Claim> beforeDispatch) throws SQLException {
         MaintenanceTaskRequest.identifier(executor);
         MaintenanceDispatch.canonicalUuid(centerEpoch, "center epoch");
         MaintenanceDispatch.canonicalUuid(leaseId, "lease ID");
@@ -167,9 +180,9 @@ public final class MaintenanceClaimStore {
                         taskId, dispatchId);
                 if (current == null || !first.entryNodeId.equals(current.entryNodeId) || !eligible.getAsBoolean()
                         || !current.offerExpiresAt.isAfter(databaseTime())) return false;
-                if (!current.dispatched) {
-                    dispatch(c, current, new Claim(current, executor, centerEpoch, dispatchId));
-                }
+                Claim claim = new Claim(current, executor, centerEpoch, dispatchId);
+                if (!beforeDispatch.test(claim)) return false;
+                if (!current.dispatched) dispatch(c, current, claim);
                 if (!eligible.getAsBoolean() || !current.offerExpiresAt.isAfter(databaseTime())) throw new LeaseExpired();
                 return true;
             });
@@ -223,6 +236,11 @@ public final class MaintenanceClaimStore {
     }
 
     private Candidate candidate(Connection c, String executor, String criteria, Object... parameters) throws SQLException {
+        return candidate(c, executor, criteria, row -> true, parameters);
+    }
+
+    private Candidate candidate(Connection c, String executor, String criteria,
+                                java.util.function.Predicate<Candidate> filter, Object... parameters) throws SQLException {
         String window = windowId == null ? "" : " AND EXISTS (SELECT 1 FROM maintenance_browser_admissions a "
                 + "WHERE a.task_id=m.task_id AND a.window_id=?)";
         try (PreparedStatement s = c.prepareStatement(ELIGIBLE_TASKS + window + criteria)) {
@@ -237,7 +255,11 @@ public final class MaintenanceClaimStore {
             if (windowId != null) s.setString(parameter++, windowId);
             for (Object value : parameters) s.setObject(parameter++, value);
             try (ResultSet r = s.executeQuery()) {
-                return r.next() ? new Candidate(r) : null;
+                while (r.next()) {
+                    Candidate row = new Candidate(r);
+                    if (filter.test(row)) return row;
+                }
+                return null;
             }
         }
     }
@@ -356,6 +378,11 @@ public final class MaintenanceClaimStore {
         public Operation getOperation() { return operation; }
         public String getCenterEpoch() { return centerEpoch; }
         public String getScopeFingerprint() { return scopeFingerprint; }
+
+        MaintenanceDispatch streamDispatch() {
+            return new MaintenanceDispatch(taskId, dispatchId, executorNodeId, executorRevision, executorTargetId,
+                    resourceId, operation, centerEpoch, 1, scopeFingerprint, update);
+        }
 
         ObjectNode dispatchEnvelope() {
             ObjectNode envelope = envelopeMetadata();

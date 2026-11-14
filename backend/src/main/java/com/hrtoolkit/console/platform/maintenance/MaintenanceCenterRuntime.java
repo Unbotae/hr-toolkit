@@ -8,6 +8,7 @@ import com.hrtoolkit.console.platform.center.MaintenanceBrowserRoutes;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import com.hrtoolkit.console.platform.transport.BackupDownloadBroker;
 import com.hrtoolkit.console.platform.transport.MachineControlServer;
 import com.hrtoolkit.console.platform.transport.NodeProbeBroker;
 import com.hrtoolkit.console.platform.transport.TlsIdentity;
@@ -27,13 +28,15 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
     private final MaintenanceQueueRetirement queue;
     private final String generation;
     private final AtomicBoolean closing;
+    private final BackupDownloadBroker downloads;
 
     private MaintenanceCenterRuntime(CenterRuntime center, MaintenanceQueueRetirement queue,
-                                     String generation, AtomicBoolean closing) {
+                                     String generation, AtomicBoolean closing, BackupDownloadBroker downloads) {
         this.center = center;
         this.queue = queue;
         this.generation = generation;
         this.closing = closing;
+        this.downloads = downloads;
     }
 
     public static MaintenanceCenterRuntime start(Path work, InetSocketAddress browser, InetSocketAddress machine,
@@ -44,6 +47,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
         AtomicBoolean closing = new AtomicBoolean();
         BooleanSupplier admissionOpen = () -> !closing.get() && windowOpen.getAsBoolean();
         AtomicReference<MaintenanceQueueRetirement> retirement = new AtomicReference<>();
+        BackupDownloadBroker downloads = new BackupDownloadBroker();
         CenterRuntime center = CenterRuntime.startMaintenance(work, browser, machine, basePath, new CenterRuntime.Assembly() {
             @Override public ToolkitDatabase openDatabase(Path directory) throws IOException, SQLException {
                 return MaintenanceDatabase.open(directory);
@@ -61,12 +65,14 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                                                                NodeProbeBroker probes, ToolkitDatabase database,
                                                                AccountService accounts, JdbcAccountRepository repository) {
                 MaintenanceOfferEndpoint offers = new MaintenanceOfferEndpoint(
-                        new MaintenanceClaimStore(database, generation), admissionOpen);
+                        new MaintenanceClaimStore(database, generation), admissionOpen, downloads);
                 MaintenanceResultEndpoint result = new MaintenanceResultEndpoint(new MaintenanceResultStore(accounts, repository));
-                return new MachineControlServer(identity, registration, probes, offers, result, admissionOpen);
+                MachineControlServer server = new MachineControlServer(identity, registration, probes, offers, result, admissionOpen);
+                server.enableBackupStream(downloads::receive);
+                return server;
             }
         });
-        return new MaintenanceCenterRuntime(center, Objects.requireNonNull(retirement.get(), "queue"), generation, closing);
+        return new MaintenanceCenterRuntime(center, Objects.requireNonNull(retirement.get(), "queue"), generation, closing, downloads);
     }
 
     public String machineFingerprint() throws java.security.GeneralSecurityException {
@@ -74,6 +80,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
     }
 
     public void closeBrowser() {
+        downloads.close();
         center.closeBrowser();
     }
 
@@ -84,7 +91,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
     @Override public void close() throws Exception {
         if (!closing.compareAndSet(false, true)) return;
         try (CenterRuntime ignored = center) {
-            center.closeBrowser();
+            closeBrowser();
             queue.retireCurrent(generation);
         }
     }

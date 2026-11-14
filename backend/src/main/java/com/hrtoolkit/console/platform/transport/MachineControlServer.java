@@ -51,7 +51,7 @@ public final class MachineControlServer implements AutoCloseable {
         boolean submit(String nodeId, JsonNode payload, BooleanSupplier leaseCurrent) throws SQLException;
     }
 
-    interface BackupStreamReceiver {
+    public interface BackupStreamReceiver {
         void receive(String node, String dispatchId, java.io.InputStream body, BooleanSupplier eligible)
                 throws java.io.IOException;
     }
@@ -134,7 +134,7 @@ public final class MachineControlServer implements AutoCloseable {
         if (endpoint.path().equals(submission.path())) throw new IllegalArgumentException("Duplicate machine path");
     }
 
-    synchronized void enableBackupStream(BackupStreamReceiver receiver) {
+    public synchronized void enableBackupStream(BackupStreamReceiver receiver) {
         if (listener != null || backupStreamReceiver != null || leasedEndpoint == null || !leasedEndpoint.permitsRenewal()) {
             throw new IllegalStateException("Backup streams require the maintenance lease listener");
         }

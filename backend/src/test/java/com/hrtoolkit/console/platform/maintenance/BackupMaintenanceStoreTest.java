@@ -44,6 +44,39 @@ class BackupMaintenanceStoreTest {
 
     @TempDir Path directory;
 
+    @Test void downloadCannotBeOfferedOrAuthorizedWithoutAWaitingDestination() throws Exception {
+        Operation op = Operation.BACKUP_ARTIFACT_DOWNLOAD;
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
+             com.hrtoolkit.console.platform.transport.BackupDownloadBroker broker =
+                     new com.hrtoolkit.console.platform.transport.BackupDownloadBroker()) {
+            Fixture fixture = new Fixture(db, op);
+            String task = fixture.admit("download", op,
+                    object().put("attemptId", UUID.randomUUID().toString()).put("artifactToken", SCOPE).put("sizeBytes", 3));
+            MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db), () -> true, broker);
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            ObjectNode poll = object().put("receiverId", UUID.randomUUID().toString());
+            assertThat(endpoint.poll(fixture.executor, epoch, lease, poll, () -> true).isNull()).isTrue();
+            assertCount(db, "maintenance_task_offers", 0);
+            ObjectNode authorize;
+            try (com.hrtoolkit.console.platform.transport.BackupDownloadBroker.WaitingDownload waiting =
+                         broker.awaitDispatch(task, new java.io.ByteArrayOutputStream(),
+                                 System.nanoTime() + Duration.ofSeconds(20).toNanos(), () -> true)) {
+                JsonNode offer = endpoint.poll(fixture.executor, epoch, lease, poll, () -> true);
+                assertThat(offer.path("taskId").textValue()).isEqualTo(task);
+                authorize = poll.deepCopy().put("taskId", task).put("dispatchId", offer.path("dispatchId").textValue());
+            }
+            assertThat(endpoint.poll(fixture.executor, epoch, lease, authorize, () -> true).booleanValue()).isFalse();
+            assertCount(db, "maintenance_task_dispatches", 0);
+            try (com.hrtoolkit.console.platform.transport.BackupDownloadBroker.WaitingDownload waiting =
+                         broker.awaitDispatch(task, new java.io.ByteArrayOutputStream(),
+                                 System.nanoTime() + Duration.ofSeconds(20).toNanos(), () -> true)) {
+                assertThat(endpoint.poll(fixture.executor, epoch, lease, authorize, () -> true).booleanValue()).isTrue();
+                assertCount(db, "maintenance_task_dispatches", 1);
+            }
+        }
+    }
+
     @Test void downloadDispatchRetainsTargetAndRejectsCompletionForDifferentBytes() throws Exception {
         Operation op = Operation.BACKUP_ARTIFACT_DOWNLOAD;
         String attempt = UUID.randomUUID().toString();

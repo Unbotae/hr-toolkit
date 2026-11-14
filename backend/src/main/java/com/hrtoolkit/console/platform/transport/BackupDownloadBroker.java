@@ -20,10 +20,50 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 /** Matches one authenticated node stream to a pending download. The transport bounds and closes its I/O. */
-final class BackupDownloadBroker implements AutoCloseable {
+public final class BackupDownloadBroker implements AutoCloseable {
     private static final int MAX_PENDING = 32;
     private final Map<String, Transfer> pending = new HashMap<>();
+    private final Map<String, WaitingDownload> waiting = new HashMap<>();
     private boolean closed;
+
+    public synchronized WaitingDownload awaitDispatch(String taskId, OutputStream destination, long deadline,
+                                                       BooleanSupplier authorized) throws IOException {
+        if (closed || waiting.size() + pending.size() + waiting.size() >= MAX_PENDING || waiting.containsKey(taskId)
+                || deadline - System.nanoTime() <= 0) throw new IOException("Backup download receiver unavailable");
+        WaitingDownload download = new WaitingDownload(taskId, Objects.requireNonNull(destination), deadline,
+                Objects.requireNonNull(authorized));
+        waiting.put(taskId, download);
+        return download;
+    }
+
+    public synchronized boolean isWaiting(String taskId) {
+        WaitingDownload download = waiting.get(taskId);
+        return download != null && download.eligible();
+    }
+
+    public synchronized boolean bind(MaintenanceDispatch dispatch) {
+        if (dispatch.getOperation() != Operation.BACKUP_ARTIFACT_DOWNLOAD) return false;
+        WaitingDownload download = waiting.get(dispatch.getTaskId());
+        if (download == null || !download.eligible()) return false;
+        if (download.bound != null) {
+            return download.bound.dispatch.getDispatchId().equals(dispatch.getDispatchId())
+                    && MessageDigest.isEqual(digest(download.bound.dispatch), digest(dispatch));
+        }
+        if (pending.containsKey(dispatch.getDispatchId())) return false;
+        Transfer transfer = new Transfer(dispatch, download.destination, download.deadline,
+                download::eligible, download.finished);
+        pending.put(dispatch.getDispatchId(), transfer);
+        download.bound = transfer;
+        return true;
+    }
+
+    public synchronized boolean activate(String taskId, String dispatchId) {
+        WaitingDownload download = waiting.get(taskId);
+        Transfer stream = pending.get(dispatchId);
+        if (download == null || stream == null || download.bound != stream || !download.eligible()) return false;
+        stream.armed = true;
+        return true;
+    }
 
     synchronized Transfer reserve(MaintenanceDispatch dispatch, OutputStream destination, long deadline,
                                   BooleanSupplier authorized) throws IOException {
@@ -31,21 +71,22 @@ final class BackupDownloadBroker implements AutoCloseable {
             throw new IllegalArgumentException("Expected a backup download dispatch");
         }
         String id = dispatch.getDispatchId();
-        if (closed || pending.size() >= MAX_PENDING || pending.containsKey(id)
+        if (closed || pending.size() + waiting.size() >= MAX_PENDING || pending.containsKey(id)
                 || deadline - System.nanoTime() <= 0) throw new IOException("Backup download reservation unavailable");
         Transfer transfer = new Transfer(dispatch, Objects.requireNonNull(destination), deadline,
-                Objects.requireNonNull(authorized));
+                Objects.requireNonNull(authorized), new CompletableFuture<>());
+        transfer.armed = true;
         pending.put(id, transfer);
         return transfer;
     }
 
-    void receive(String authenticatedNodeId, String dispatchId, InputStream source, BooleanSupplier leaseActive)
+    public void receive(String authenticatedNodeId, String dispatchId, InputStream source, BooleanSupplier leaseActive)
             throws IOException {
         Transfer transfer;
         synchronized (this) {
             transfer = pending.get(dispatchId);
         }
-        if (transfer == null || !transfer.dispatch.getExecutorNodeId().equals(authenticatedNodeId)
+        if (transfer == null || !transfer.armed || !transfer.dispatch.getExecutorNodeId().equals(authenticatedNodeId)
                 || !leaseActive.getAsBoolean() || !transfer.eligible()
                 || !transfer.claimed.compareAndSet(false, true)) {
             throw new IOException("Backup download stream refused");
@@ -76,12 +117,54 @@ final class BackupDownloadBroker implements AutoCloseable {
 
     @Override public void close() {
         List<Transfer> outstanding;
+        List<WaitingDownload> waitingDownloads;
         synchronized (this) {
             closed = true;
             outstanding = new ArrayList<>(pending.values());
             pending.clear();
+            waitingDownloads = new ArrayList<>(waiting.values());
+            waiting.clear();
         }
         outstanding.forEach(Transfer::cancel);
+        waitingDownloads.forEach(WaitingDownload::cancel);
+    }
+
+    public final class WaitingDownload implements AutoCloseable {
+        private final String taskId;
+        private final OutputStream destination;
+        private final long deadline;
+        private final BooleanSupplier authorized;
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final CompletableFuture<Boolean> finished = new CompletableFuture<>();
+        private Transfer bound;
+
+        private WaitingDownload(String taskId, OutputStream destination, long deadline, BooleanSupplier authorized) {
+            this.taskId = taskId;
+            this.destination = destination;
+            this.deadline = deadline;
+            this.authorized = authorized;
+        }
+
+        public CompletableFuture<Boolean> completion() { return finished.thenApply(value -> value); }
+
+        private boolean eligible() {
+            return !cancelled.get() && !finished.isDone() && deadline - System.nanoTime() > 0 && authorized.getAsBoolean();
+        }
+
+        private void cancel() {
+            cancelled.set(true);
+            finished.complete(false);
+        }
+
+        @Override public void close() {
+            Transfer stream;
+            synchronized (BackupDownloadBroker.this) {
+                waiting.remove(taskId, this);
+                stream = bound;
+            }
+            cancel();
+            if (stream != null) stream.close();
+        }
     }
 
     final class Transfer implements AutoCloseable {
@@ -89,16 +172,18 @@ final class BackupDownloadBroker implements AutoCloseable {
         private final OutputStream destination;
         private final long deadline;
         private final BooleanSupplier authorized;
+        private volatile boolean armed;
         private final AtomicBoolean claimed = new AtomicBoolean();
         private final AtomicBoolean cancelled = new AtomicBoolean();
-        private final CompletableFuture<Boolean> finished = new CompletableFuture<>();
+        private final CompletableFuture<Boolean> finished;
 
         private Transfer(MaintenanceDispatch dispatch, OutputStream destination, long deadline,
-                         BooleanSupplier authorized) {
+                         BooleanSupplier authorized, CompletableFuture<Boolean> finished) {
             this.dispatch = dispatch;
             this.destination = destination;
             this.deadline = deadline;
             this.authorized = authorized;
+            this.finished = finished;
         }
 
         CompletableFuture<Boolean> completion() { return finished.thenApply(value -> value); }

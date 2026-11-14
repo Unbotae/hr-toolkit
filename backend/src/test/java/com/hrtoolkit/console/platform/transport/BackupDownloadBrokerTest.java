@@ -58,6 +58,26 @@ class BackupDownloadBrokerTest {
         }
     }
 
+    @Test void bindsOnlyAWaitingTaskAndRejectsRebindingOrLateAuthorization() throws Exception {
+        ByteArrayOutputStream destination = new ByteArrayOutputStream();
+        try (BackupDownloadBroker broker = new BackupDownloadBroker()) {
+            assertThat(broker.bind(dispatch)).isFalse();
+            try (BackupDownloadBroker.WaitingDownload waiting =
+                         broker.awaitDispatch(dispatch.getTaskId(), destination, deadline(), () -> true)) {
+                assertThat(broker.bind(dispatch)).isTrue();
+                assertThat(broker.bind(dispatch)).isTrue();
+                assertThat(broker.bind(dispatch("node-a", UUID.randomUUID().toString()))).isFalse();
+                assertThatThrownBy(() -> broker.receive("node-a", dispatch.getDispatchId(),
+                        new ByteArrayInputStream(wire(dispatch, true)), () -> true)).isInstanceOf(IOException.class);
+                assertThat(broker.activate(dispatch.getTaskId(), dispatch.getDispatchId())).isTrue();
+                broker.receive("node-a", dispatch.getDispatchId(), new ByteArrayInputStream(wire(dispatch, true)),
+                        () -> true);
+                assertThat(waiting.completion().get(1, TimeUnit.SECONDS)).isTrue();
+            }
+            assertThat(broker.bind(dispatch)).isFalse();
+        }
+    }
+
     private static byte[] wire(MaintenanceDispatch dispatch, boolean complete) throws IOException {
         ByteArrayOutputStream wire = new ByteArrayOutputStream();
         BackupDownloadFrames.Writer writer = new BackupDownloadFrames.Writer(wire, 3,
