@@ -2,6 +2,7 @@ package com.hrtoolkit.console.bootstrap;
 
 import com.hrtoolkit.console.features.database.debug.SqlDebugService;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
@@ -19,8 +20,13 @@ final class MaintenanceSqlObservationTarget {
         this.password = password;
     }
 
-    SqlDebugService open(BooleanSupplier eligible) {
-        Objects.requireNonNull(eligible, "eligible");
+    SqlDebugService open(NodeLeaseCoordinator coordinator, NodeLeaseCoordinator.Lease lease,
+                         BooleanSupplier windowOpen) {
+        Objects.requireNonNull(coordinator, "coordinator");
+        Objects.requireNonNull(lease, "lease");
+        Objects.requireNonNull(windowOpen, "windowOpen");
+        BooleanSupplier eligible = () -> windowOpen.getAsBoolean() && coordinator.isActive(lease);
+        if (!eligible.getAsBoolean()) throw new IllegalStateException("SQL observation lease is unavailable");
         ToolkitConfig config = new ToolkitConfig();
         ToolkitConfig.Database database = config.getInitialization().getDatabase();
         database.setType("dm");

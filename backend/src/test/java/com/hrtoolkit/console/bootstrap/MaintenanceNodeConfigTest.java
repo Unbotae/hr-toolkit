@@ -73,11 +73,24 @@ class MaintenanceNodeConfigTest {
         assertThat(config.getReaders()).isEmpty();
         assertThat(config.getScope().getTargets()).extracting(target -> target.getOperation().name())
                 .containsExactly("SQL_OBSERVATION");
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong();
+        com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator leases =
+                new com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator(clock::get, session -> true);
+        com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator.Lease original = leases.connect("center");
+        MaintenanceSqlObservationTarget target = config.getSqlObservationTargets().get("hr2-sql");
+        assertThatThrownBy(() -> target.open(leases, original, () -> false))
+                .isInstanceOf(IllegalStateException.class);
         try (com.hrtoolkit.console.features.database.debug.SqlDebugService observer =
-                     config.getSqlObservationTargets().get("hr2-sql").open(() -> true)) {
+                     target.open(leases, original, () -> true)) {
             assertThat(observer.view("window", "view", null))
                     .containsEntry("username", "DMDEMOTEST")
                     .doesNotContainValue("observer");
+            clock.set(java.time.Duration.ofSeconds(30).toNanos());
+            assertThatThrownBy(() -> target.open(leases, original, () -> true))
+                    .isInstanceOf(IllegalStateException.class);
+            leases.connect("center");
+            assertThatThrownBy(() -> observer.view("window", "view", null))
+                    .isInstanceOf(IllegalArgumentException.class);
         }
     }
 
