@@ -6,12 +6,20 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.regex.Pattern;
 
 /** Exact typed request to a revision of the node's registered target inventory. */
 public final class MaintenanceTaskRequest {
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
+    private static final DateTimeFormatter UPGRADE_DATE = DateTimeFormatter
+            .ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+    private static final Pattern DATE_TEXT = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}");
 
     public enum Operation {
         RELATIONS_OVERVIEW("db.relations"),
@@ -24,7 +32,8 @@ public final class MaintenanceTaskRequest {
         MIDDLEWARE_START("tomcat.control"),
         MIDDLEWARE_STOP("tomcat.control"),
         MIDDLEWARE_RESTART("tomcat.control"),
-        FRONTEND_PUBLISH("package.frontend");
+        FRONTEND_PUBLISH("package.frontend"),
+        DATABASE_UPGRADE("db.update");
 
         final String feature;
         Operation(String feature) { this.feature = feature; }
@@ -36,9 +45,15 @@ public final class MaintenanceTaskRequest {
         public boolean isMiddleware() {
             return this == MIDDLEWARE_START || this == MIDDLEWARE_STOP || this == MIDDLEWARE_RESTART;
         }
-        boolean requiresScopeFingerprint() { return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH || this == SQL_OBSERVATION; }
+        boolean requiresScopeFingerprint() {
+            return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH || this == SQL_OBSERVATION
+                    || this == DATABASE_UPGRADE;
+        }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
-        public boolean hasParameters() { return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || this == FRONTEND_PUBLISH; }
+        public boolean hasParameters() {
+            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || this == FRONTEND_PUBLISH
+                    || this == DATABASE_UPGRADE;
+        }
     }
 
     final String nodeId;
@@ -74,17 +89,43 @@ public final class MaintenanceTaskRequest {
             if (value == null || !value.isObject() || value.size() != 2) {
                 throw new IllegalArgumentException("Frontend publication requires a package identity");
             }
-            JsonNode digest = value.path("sha256");
-            JsonNode size = value.path("sizeBytes");
-            if (!digest.isTextual() || !MaintenanceTargets.isScopeFingerprint(digest.textValue())
-                    || !size.isIntegralNumber() || !size.canConvertToLong() || size.longValue() < 1
-                    || size.longValue() > 9007199254740991L) {
-                throw new IllegalArgumentException("Invalid frontend package identity");
+            return canonicalSource(value);
+        }
+        if (operation == Operation.DATABASE_UPGRADE) {
+            if (value == null || !value.isObject() || value.size() != 5 || !value.path("dryRun").isBoolean()) {
+                throw new IllegalArgumentException("Database upgrade requires a source, date range and mode");
             }
-            return JsonNodeFactory.instance.objectNode().put("sha256", digest.textValue()).put("sizeBytes", size.longValue());
+            LocalDateTime begin = upgradeDate(value.path("begin"));
+            LocalDateTime end = upgradeDate(value.path("end"));
+            if (end.isBefore(begin)) throw new IllegalArgumentException("Invalid database upgrade date range");
+            return canonicalSource(value).put("begin", UPGRADE_DATE.format(begin)).put("end", UPGRADE_DATE.format(end))
+                    .put("dryRun", value.path("dryRun").booleanValue());
         }
         if (value != null) throw new IllegalArgumentException("Operation does not accept maintenance parameters");
         return null;
+    }
+
+    private static ObjectNode canonicalSource(JsonNode value) {
+        JsonNode digest = value.path("sha256");
+        JsonNode size = value.path("sizeBytes");
+        if (!digest.isTextual() || !MaintenanceTargets.isScopeFingerprint(digest.textValue())
+                || !size.isIntegralNumber() || !size.canConvertToLong() || size.longValue() < 1
+                || size.longValue() > 9007199254740991L) {
+            throw new IllegalArgumentException("Invalid maintenance source identity");
+        }
+        return JsonNodeFactory.instance.objectNode().put("sha256", digest.textValue()).put("sizeBytes", size.longValue());
+    }
+
+    private static LocalDateTime upgradeDate(JsonNode value) {
+        if (value.isTextual() && DATE_TEXT.matcher(value.textValue()).matches()) {
+            try {
+                LocalDateTime date = LocalDateTime.parse(value.textValue(), UPGRADE_DATE);
+                if (date.getYear() >= 1) return date;
+            } catch (DateTimeParseException invalid) {
+                throw new IllegalArgumentException("Invalid database upgrade date", invalid);
+            }
+        }
+        throw new IllegalArgumentException("Invalid database upgrade date");
     }
 
     byte[] digest() {

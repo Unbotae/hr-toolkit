@@ -36,6 +36,20 @@ class MaintenanceTaskStoreTest {
     private static final String LOGIN = "fixture-login-password";
     private static final String SECONDARY = "fixture-secondary-password";
 
+    @Test void databaseUpgradeCannotQueueBeforeItsDispatchPathIsWired() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            MaintenanceTaskRequest upgrade = new MaintenanceTaskRequest(f.nodeId, "primary", 1, "upgrade",
+                    Operation.DATABASE_UPGRADE, com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("sha256", String.join("", Collections.nCopies(64, "a")))
+                    .put("sizeBytes", 3).put("begin", "2026-11-01 00:00:00")
+                    .put("end", "2026-11-14 00:00:00").put("dryRun", true));
+            assertThatThrownBy(() -> f.store.admit(f.login, upgrade))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("TARGET_UNAVAILABLE");
+            assertRecords(db, 0);
+        }
+    }
+
     @Test void invalidatedUnlockEvidenceCannotAuthorizeOrSurviveAdmission() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
