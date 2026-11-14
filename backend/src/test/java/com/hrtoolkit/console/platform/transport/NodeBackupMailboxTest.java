@@ -29,6 +29,70 @@ class NodeBackupMailboxTest {
     private static final String EPOCH = "c2345678-abcd-1234-9876-abcdef123456";
     private static final String FINGERPRINT = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    @Test void downloadBindsTheListenerBeforePostingAndRejectsHandoffAfterRevocation() throws Exception {
+        AtomicBoolean eligible = new AtomicBoolean(true);
+        AtomicBoolean listening = new AtomicBoolean();
+        AtomicBoolean closed = new AtomicBoolean();
+        Channel channel = new Channel() {
+            @Override public NodeBackupMailbox.DownloadListener listenForDownload(byte[] digest, long deadline,
+                    BooleanSupplier active) {
+                listening.set(true);
+                eligible.set(false);
+                return new NodeBackupMailbox.DownloadListener() {
+                    @Override public void relay(java.io.OutputStream out, long size) {
+                        throw new AssertionError("Revoked request was handed off");
+                    }
+                    @Override public void close() { closed.set(true); }
+                };
+            }
+        };
+        ObjectNode artifact = JSON.createObjectNode().put("attemptId", TASK).put("artifactToken", FINGERPRINT);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> mailbox(channel).download(
+                DISPATCH, artifact, 3, new java.io.ByteArrayOutputStream(), eligible::get, () -> true,
+                () -> TimeUnit.SECONDS.toNanos(4))).isInstanceOf(IOException.class);
+        assertThat(listening).isTrue();
+        assertThat(closed).isTrue();
+        assertThat(channel.request).isNull();
+    }
+
+    @Test void downloadPostsOnlyTheBoundArtifactAndKeepsTheMailboxExclusiveThroughRelay() throws Exception {
+        ObjectNode artifact = JSON.createObjectNode().put("attemptId", TASK).put("artifactToken", FINGERPRINT);
+        NodeBackupMailbox[] owner = new NodeBackupMailbox[1];
+        Channel channel = new Channel() {
+            @Override public NodeBackupMailbox.DownloadListener listenForDownload(byte[] digest, long deadline,
+                    BooleanSupplier active) {
+                return new NodeBackupMailbox.DownloadListener() {
+                    @Override public void relay(java.io.OutputStream out, long size) throws IOException {
+                        assertThat(digest).isEqualTo(sha256(request));
+                        JsonNode sent = JSON.readTree(request);
+                        assertThat(sent.path("artifact")).isEqualTo(artifact);
+                        assertThat(sent.path("operation").asText()).isEqualTo("DOWNLOAD_ARTIFACT");
+                        assertThat(sent.size()).isEqualTo(5);
+                        assertThat(size).isEqualTo(3);
+                        assertThat(active.getAsBoolean()).isTrue();
+                        MaintenanceResult conflicting = owner[0].exchange(dispatch(Operation.BACKUP_PLAN_UPDATE),
+                                () -> true, () -> true, () -> Long.MAX_VALUE);
+                        assertThat(conflicting.getOutcome()).isEqualTo(Outcome.FAILED_SAFE);
+                        out.write(new byte[]{1, 2, 3});
+                    }
+                    @Override public void close() { }
+                };
+            }
+        };
+        owner[0] = mailbox(channel);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        owner[0].download(DISPATCH, artifact, 3, out, () -> true, () -> true, () -> TimeUnit.SECONDS.toNanos(4));
+        assertThat(out.toByteArray()).containsExactly((byte) 1, (byte) 2, (byte) 3);
+    }
+
+    private static byte[] sha256(byte[] input) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(input);
+        } catch (java.security.NoSuchAlgorithmException unavailable) {
+            throw new AssertionError(unavailable);
+        }
+    }
+
     @Test void verifiesOnlyAnExpiredOriginalRequestWithABoundSuccessWithoutReposting() throws Exception {
         MaintenanceDispatch dispatch = dispatch(Operation.BACKUP_PLAN_UPDATE);
         ObjectNode original = BackupTaskPayload.mailboxRequest(dispatch.getOperation(), TASK, NOW.minusSeconds(1), dispatch.getUpdate());

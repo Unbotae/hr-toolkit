@@ -5,7 +5,9 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.backupbridge.BackupDownloadFrames;
 import com.hrtoolkit.console.platform.backupbridge.BackupMailbox;
+import com.hrtoolkit.console.platform.backupbridge.LocalBackupStream;
 import com.hrtoolkit.console.platform.maintenance.BackupRecoveryEvidence;
 import com.hrtoolkit.console.platform.maintenance.BackupTaskPayload;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
@@ -13,7 +15,9 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import java.io.Closeable;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -22,7 +26,9 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
@@ -36,6 +42,7 @@ public final class NodeBackupMailbox {
 
     private final ChannelOpener opener;
     private final Clock clock;
+    private final AtomicBoolean busy = new AtomicBoolean();
 
     public NodeBackupMailbox(Path directory, String binding) {
         this(() -> {
@@ -47,6 +54,19 @@ public final class NodeBackupMailbox {
                 }
                 @Override public Optional<byte[]> readResponse() throws IOException {
                     return mailbox.readResponse();
+                }
+                @Override public DownloadListener listenForDownload(byte[] digest, long deadline, BooleanSupplier eligible)
+                        throws IOException {
+                    LocalBackupStream.Receiver receiver = mailbox.listenForDownload(digest, deadline, eligible);
+                    return new DownloadListener() {
+                        @Override public void relay(OutputStream destination, long size) throws IOException {
+                            try (LocalBackupStream stream = receiver.accept()) {
+                                BackupDownloadFrames.relay(stream.input(), destination, size, digest, eligible);
+                            }
+                        }
+
+                        @Override public void close() { receiver.close(); }
+                    };
                 }
                 @Override public Optional<byte[]> readRequestForVerification() throws IOException {
                     return mailbox.readRequestForVerification();
@@ -64,6 +84,7 @@ public final class NodeBackupMailbox {
                                BooleanSupplier leaseActive, LongSupplier hardRemaining) {
         Operation operation = dispatch.getOperation();
         if (!operation.isBackup()) throw new IllegalArgumentException("Expected a backup operation");
+        if (!busy.compareAndSet(false, true)) return unavailable(dispatch, false);
         boolean[] mayHaveWritten = {false};
         try {
             Channel channel = opener.open();
@@ -99,8 +120,50 @@ public final class NodeBackupMailbox {
             Thread.currentThread().interrupt();
         } catch (IOException | IllegalArgumentException | SecurityException unavailable) {
             // File paths and peer response content stay local.
+        } finally {
+            busy.set(false);
         }
         return unavailable(dispatch, mayHaveWritten[0]);
+    }
+
+    /** Streams a trusted history entry using a sink that enforces its own I/O deadline. */
+    void download(String requestId, JsonNode reference, long size, OutputStream destination,
+                  BooleanSupplier authorizeHandoff, BooleanSupplier leaseActive, LongSupplier hardRemaining)
+            throws IOException {
+        if (!UUID.fromString(requestId).toString().equals(requestId) || size <= 0) {
+            throw new IllegalArgumentException("Invalid backup download request");
+        }
+        ObjectNode artifact = BackupTaskPayload.artifact(reference);
+        Objects.requireNonNull(destination);
+        if (!busy.compareAndSet(false, true)) throw new IOException("Backup mailbox is busy");
+        try {
+            long start = System.nanoTime();
+            long budget = Math.min(MAX_REQUEST_NANOS, hardRemaining.getAsLong());
+            if (budget <= 0 || !leaseActive.getAsBoolean()) throw new IOException("Backup download expired");
+            Instant expiry = clock.instant().plusNanos(budget);
+            long deadline = start + budget;
+            BooleanSupplier active = () -> deadline - System.nanoTime() > 0 && hardRemaining.getAsLong() > 0
+                    && expiry.isAfter(clock.instant()) && leaseActive.getAsBoolean();
+            ObjectNode request = JSON.createObjectNode().put("version", 1).put("requestId", requestId)
+                    .put("expiresAt", expiry.toString()).put("operation", "DOWNLOAD_ARTIFACT");
+            request.set("artifact", artifact);
+            byte[] bytes = JSON.writeValueAsBytes(request);
+            byte[] digest;
+            try {
+                digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            } catch (java.security.NoSuchAlgorithmException unavailable) {
+                throw new IllegalStateException("SHA-256 is unavailable", unavailable);
+            }
+            Channel channel = opener.open();
+            try (DownloadListener listener = channel.listenForDownload(digest, deadline, active)) {
+                if (!channel.postRequest(bytes, () -> active.getAsBoolean() && authorizeHandoff.getAsBoolean())) {
+                    throw new IOException("Backup download handoff refused");
+                }
+                listener.relay(destination, size);
+            }
+        } finally {
+            busy.set(false);
+        }
     }
 
     /** The caller holds the stopped node's work-directory lock and matched the accepted scope. */
@@ -190,7 +253,15 @@ public final class NodeBackupMailbox {
         Channel open() throws IOException;
     }
 
+    interface DownloadListener extends Closeable {
+        void relay(OutputStream destination, long size) throws IOException;
+    }
+
     interface Channel {
+        default DownloadListener listenForDownload(byte[] digest, long deadline, BooleanSupplier eligible)
+                throws IOException {
+            throw new IOException("Backup download listener unavailable");
+        }
         boolean postRequest(byte[] bytes, BooleanSupplier authorize) throws IOException;
         Optional<byte[]> readResponse() throws IOException;
         default Optional<byte[]> readRequestForVerification() throws IOException { return Optional.empty(); }
