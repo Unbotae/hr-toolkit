@@ -171,7 +171,8 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
   const deleteScopeCompatible = !!history && !!deleteTarget && historyResult?.settingsRevision === deleteTarget.settingsRevision;
   const draft = work && !work.taskId ? work.input : null;
   const checking = !!work?.taskId && !pollIssue && (live(work.job) || recheck > 0);
-  const unknown = work?.job?.status === "UNKNOWN";
+  const verifiedOutcome = work?.job?.verifiedOutcome;
+  const unknown = work?.job?.status === "UNKNOWN" && !verifiedOutcome;
   const busy = !allowSaved || targetStale || !!pending || !!challenge || !!draft || (!!work?.taskId && live(work.job)) || unknown || checking;
   const controlsDisabled = busy || !!deleteCandidate;
   const pollInput = checking && !blocked ? work?.input : undefined;
@@ -188,7 +189,10 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
       try {
         const job = await requestWithTimeout(signal, requestSignal => maintenanceBackupApi.job(nodeId, input.operation, taskId, requestSignal));
         if (signal.aborted) return;
-        if (job.data && "plan" in job.data) {
+        if (job.verifiedOutcome) {
+          if (input.operation === "artifact-delete") setHistoryResult(null);
+          else setPlanResult(null);
+        } else if (job.data && "plan" in job.data) {
           const saved = job.data.plan;
           if (input.operation === "plan-update" && (saved.revision !== input.update.expectedRevision + 1
               || saved.enabled !== input.update.enabled || saved.zone !== input.update.zone || saved.time !== input.update.time)) {
@@ -219,7 +223,7 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
         }
         if (job.reason === "SCOPE_MISMATCH") setTargetStale(true);
         const next = { input, taskId, job };
-        if (live(job) || job.status === "UNKNOWN") workByTarget.set(targetId, next);
+        if (live(job) || (job.status === "UNKNOWN" && !job.verifiedOutcome)) workByTarget.set(targetId, next);
         else workByTarget.delete(targetId);
         setWork(next);
         if (live(job)) timer = window.setTimeout(() => void poll(taskId, input), 1500);
@@ -378,6 +382,8 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
     : rejectedZone ? "备份执行器无法使用所选时区，请更换时区后重试"
     : staleResult ? work.input.operation === "history" ? "数据库目标已变更，请重新读取备份历史" : "数据库目标已变更，请重新读取备份计划"
     : work?.job?.status === "SUCCEEDED" ? successLabel[work.input.operation]
+    : verifiedOutcome ? work?.input.operation === "artifact-delete"
+      ? "已核实文件已删除，请重新读取备份历史" : "已核实计划已保存，请重新读取备份计划"
     : unknown ? work.input.operation === "artifact-delete" ? "删除结果未确认" : work.input.operation === "plan-update" ? "保存结果未确认" : "读取结果未确认"
     : work?.job?.reason === "ARTIFACT_UNAVAILABLE" ? "备份文件已变更或不可用，请重新读取备份历史"
     : work?.job?.reason === "ARTIFACT_BUSY" ? "备份文件正在使用，请稍后重试"
@@ -386,7 +392,7 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
     : work?.job?.status === "QUEUED" ? "等待派发"
     : work?.job?.status === "DISPATCHED" ? "已派发"
     : work?.taskId ? "正在查询任务状态" : pending === "submit" ? "正在提交任务" : draft ? "提交结果未确认" : null;
-  const TaskIcon = work?.job?.status === "SUCCEEDED" && !staleResult ? Check
+  const TaskIcon = (work?.job?.status === "SUCCEEDED" && !staleResult) || verifiedOutcome === "SUCCEEDED" ? Check
     : work?.job && !live(work.job) ? AlertCircle : Clock;
 
   return <>

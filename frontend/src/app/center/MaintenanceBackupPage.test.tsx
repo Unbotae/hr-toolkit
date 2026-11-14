@@ -101,11 +101,14 @@ describe("maintenance backup workspace", () => {
   });
 
   it("retains an unknown removal task and only allows rechecking the same task", async () => {
+    let verified = false;
     const fetch = fixture(route => {
       if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);
       if (route === entry + jobs.history + "/history-1") return success("history-1", { limit: 30, attempts: [artifact] });
       if (route === entry + jobs.remove) return json({ taskId: "remove-unknown" }, 202);
-      if (route === entry + jobs.remove + "/remove-unknown") return result("remove-unknown", "UNKNOWN");
+      if (route === entry + jobs.remove + "/remove-unknown") return verified
+        ? json({ taskId: "remove-unknown", status: "UNKNOWN", outcome: "UNKNOWN", data: null, verifiedOutcome: "SUCCEEDED" })
+        : result("remove-unknown", "UNKNOWN");
     });
     const { unmount } = render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-unknown-delete" canSchedule={false} canReadHistory canDelete />);
     const user = await unlockFor("读取备份历史", "解锁并读取");
@@ -120,6 +123,11 @@ describe("maintenance backup workspace", () => {
     await waitFor(() => expect(fetch.mock.calls.filter(([url]) => path(url) === entry + jobs.remove + "/remove-unknown")).toHaveLength(2));
     expect(fetch.mock.calls.filter(([url]) => path(url) === entry + jobs.remove)).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "确认提交结果" })).not.toBeInTheDocument();
+    verified = true;
+    await user.click(screen.getByRole("button", { name: "重新查询任务" }));
+    expect(await screen.findByText("已核实文件已删除，请重新读取备份历史")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "读取备份历史" })).toBeEnabled();
+    expect(fetch.mock.calls.filter(([url]) => path(url) === entry + jobs.remove)).toHaveLength(1);
   });
 
   it("lets the operator explicitly continue a pending removal and preserves the row when the artifact is busy", async () => {

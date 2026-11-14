@@ -30,6 +30,7 @@ export type BackupJob = {
   status: RelationsJobStatus;
   outcome: "SUCCEEDED" | "FAILED_SAFE" | "UNKNOWN" | null;
   data: BackupResult | null;
+  verifiedOutcome?: "SUCCEEDED";
   reason?: "SCOPE_MISMATCH" | "REVISION_CONFLICT" | "INVALID_ZONE" | "ARTIFACT_UNAVAILABLE" | "ARTIFACT_BUSY";
 };
 
@@ -105,7 +106,9 @@ export const maintenanceBackupApi = {
   async job(nodeId: string, operation: BackupOperation, taskId: string, signal: AbortSignal): Promise<BackupJob> {
     const response = await request<BackupJob>(`${base(nodeId, operation)}-jobs/${encodeURIComponent(taskId)}`, { signal });
     if (response?.taskId !== taskId) throw invalid();
-    const { status, outcome, data, reason } = response;
+    const { status, outcome, data, reason, verifiedOutcome } = response;
+    if (verifiedOutcome !== undefined && (status !== "UNKNOWN" || (operation !== "plan-update" && operation !== "artifact-delete")
+        || verifiedOutcome !== "SUCCEEDED")) throw invalid();
     const updateRefusal = operation === "plan-update" && (reason === "REVISION_CONFLICT" || reason === "INVALID_ZONE");
     const deleteRefusal = operation === "artifact-delete" && (reason === "ARTIFACT_UNAVAILABLE" || reason === "ARTIFACT_BUSY");
     if (reason !== undefined && (status !== "FAILED_SAFE" || (reason !== "SCOPE_MISMATCH" && !updateRefusal && !deleteRefusal))) throw invalid();
@@ -130,6 +133,6 @@ export const maintenanceBackupApi = {
       default:
         throw invalid();
     }
-    return { taskId, status, outcome, data, reason };
+    return { taskId, status, outcome, data, reason, verifiedOutcome };
   },
 };

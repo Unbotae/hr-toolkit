@@ -150,6 +150,13 @@ public final class MaintenanceDatabase {
                 "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_operation",
                 "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_reason"
         ), c -> { }));
+        migrations.add(new SchemaMigration(13, "audited backup result reconciliation", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_backup_reconciliations ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_backup_task_results(task_id), "
+                        + "verified_outcome VARCHAR(16) NOT NULL CHECK(verified_outcome='SUCCEEDED'), "
+                        + "evidence_json VARCHAR(4096) NOT NULL CHECK(evidence_json IS JSON OBJECT WITH UNIQUE KEYS), "
+                        + "verified_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
+        ), c -> { }));
         return migrations;
     }
 }

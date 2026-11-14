@@ -10,11 +10,14 @@ import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Reason;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.DateTimeException;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -76,6 +79,87 @@ public final class MaintenanceResultStore {
         } catch (LeaseExpired expired) {
             if (expired.getSuppressed().length != 0) throw expired;
             return false;
+        }
+    }
+
+    /** Only the stopped center's local maintenance command imports operator-transferred evidence. */
+    public boolean recoverBackup(JsonNode rawEvidence) {
+        ObjectNode evidence;
+        try {
+            evidence = BackupRecoveryEvidence.canonical(rawEvidence);
+        } catch (IllegalArgumentException | DateTimeException invalid) {
+            return false;
+        }
+        Instant expiry = Instant.parse(evidence.path("requestExpiresAt").textValue());
+        if (expiry.isAfter(Instant.now())) return false;
+        MaintenanceResult result = BackupRecoveryEvidence.result(evidence);
+        return accounts.withTaskCompletion((session, complete) -> repository.withConnection(session,
+                c -> recoverBackup(c, evidence, result, expiry, complete)));
+    }
+
+    private static boolean recoverBackup(Connection c, ObjectNode evidence, MaintenanceResult result, Instant expiry,
+                                         BiConsumer<String, String> complete) throws SQLException {
+        String executor = evidence.path("executorNodeId").textValue();
+        Dispatch original = dispatch(c, executor, result);
+        if (original == null || !"UNKNOWN".equals(original.outcome) || !"UNKNOWN".equals(original.taskState)
+                || original.queued || !matchesRecoveryScope(c, evidence, result)) return false;
+        ObjectNode parameters;
+        try {
+            parameters = MaintenanceTaskRequest.canonicalUpdate(result.getOperation(), JSON.readTree(original.updateJson));
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
+            throw new SQLException("Invalid stored backup reconciliation parameters");
+        }
+        if (!evidence.path("parametersSha256").textValue().equals(
+                BackupRecoveryEvidence.digest(parameters.toString().getBytes(StandardCharsets.UTF_8)))) return false;
+        ObjectNode request = BackupTaskPayload.mailboxRequest(result.getOperation(), result.getTaskId(), expiry, parameters);
+        if (!evidence.path("requestSha256").textValue().equals(
+                BackupRecoveryEvidence.digest(request.toString().getBytes(StandardCharsets.UTF_8)))) return false;
+        String attemptId = result.getOperation() == Operation.BACKUP_ARTIFACT_DELETE ? parameters.path("attemptId").textValue() : null;
+        if (attemptId != null) {
+            if (!attemptId.equals(result.getData().path("attemptId").textValue())) return false;
+        } else if (!matchesAdmittedUpdate(original.updateJson, result.getData().path("plan"))) return false;
+        String proof = evidence.toString();
+        try (PreparedStatement s = c.prepareStatement("SELECT evidence_json FROM maintenance_backup_reconciliations WHERE task_id=?")) {
+            s.setString(1, result.getTaskId());
+            try (ResultSet r = s.executeQuery()) {
+                if (r.next()) return proof.equals(r.getString(1)) && !original.resourceHeld && !original.accountHeld;
+            }
+        }
+        if (!original.resourceHeld || !original.accountHeld) return false;
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_backup_reconciliations "
+                + "(task_id,verified_outcome,evidence_json) VALUES (?,?,?)")) {
+            s.setString(1, result.getTaskId());
+            s.setString(2, result.getOutcome().name());
+            s.setString(3, proof);
+            s.executeUpdate();
+        }
+        release(c, result.getTaskId(), original);
+        complete.accept(original.accountId, result.getTaskId());
+        ObjectNode details = evidence.deepCopy();
+        details.remove(java.util.Arrays.asList("data", "parametersSha256", "scopeFingerprint"));
+        details.put("source", "OFFLINE_OPERATOR");
+        if (attemptId != null) details.put("attemptId", attemptId);
+        appendEvents(c, original, result.getTaskId(), "BACKUP_RECONCILED", "MAINTENANCE_BACKUP_RECONCILED", details);
+        return true;
+    }
+
+    private static boolean matchesRecoveryScope(Connection c, JsonNode evidence, MaintenanceResult result) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement("SELECT 1 FROM maintenance_task_dispatches d "
+                + "JOIN maintenance_task_bindings b ON b.task_id=d.task_id "
+                + "JOIN maintenance_execution_targets e ON e.node_id=b.executor_node_id "
+                + "AND e.revision=b.executor_revision AND e.target_id=b.executor_target_id "
+                + "AND e.operation_id=b.operation_id AND e.resource_id=b.resource_id "
+                + "WHERE d.task_id=? AND d.center_epoch=? AND b.executor_revision=? "
+                + "AND b.executor_target_id=? AND b.resource_id=? AND e.scope_fingerprint=?")) {
+            s.setString(1, result.getTaskId());
+            s.setString(2, evidence.path("centerEpoch").textValue());
+            s.setLong(3, evidence.path("executorRevision").longValue());
+            s.setString(4, evidence.path("executorTargetId").textValue());
+            s.setString(5, evidence.path("resourceId").textValue());
+            s.setString(6, evidence.path("scopeFingerprint").textValue());
+            try (ResultSet r = s.executeQuery()) {
+                return r.next();
+            }
         }
     }
 
@@ -236,21 +320,27 @@ public final class MaintenanceResultStore {
         if (artifactAttemptId != null) details.put("attemptId", artifactAttemptId);
         if (result.getTableCount() != null) details.put("tableCount", result.getTableCount().intValue());
         if (result.getReason() != null) details.put("reason", result.getReason().name());
+        appendEvents(c, dispatch, result.getTaskId(), result.getOutcome().name(), "MAINTENANCE_TASK_RESULT_RECORDED", details);
+    }
+
+    private static void appendEvents(Connection c, Dispatch dispatch, String taskId, String taskEvent, String auditEvent,
+                                     ObjectNode details) throws SQLException {
         String json = details.toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,"
                 + "(SELECT COALESCE(MAX(event_sequence),0)+1 FROM task_events WHERE task_id=?),?,?)")) {
-            s.setString(1, result.getTaskId());
-            s.setString(2, result.getTaskId());
-            s.setString(3, result.getOutcome().name());
+            s.setString(1, taskId);
+            s.setString(2, taskId);
+            s.setString(3, taskEvent);
             s.setString(4, json);
             s.executeUpdate();
         }
         try (PreparedStatement s = c.prepareStatement("INSERT INTO audit_events "
-                + "(account_id,node_id,event_type,details_json) VALUES (?,?,'MAINTENANCE_TASK_RESULT_RECORDED',?)")) {
+                + "(account_id,node_id,event_type,details_json) VALUES (?,?,?,?)")) {
             s.setString(1, dispatch.accountId);
             s.setString(2, dispatch.entry);
-            s.setString(3, json);
+            s.setString(3, auditEvent);
+            s.setString(4, json);
             s.executeUpdate();
         }
     }

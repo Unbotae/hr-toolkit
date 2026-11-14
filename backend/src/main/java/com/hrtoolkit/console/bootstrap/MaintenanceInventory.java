@@ -4,18 +4,27 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.features.initialization.SecretHasher;
+import com.hrtoolkit.console.platform.accounts.AccountService;
+import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.EntryTarget;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore;
+import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import com.hrtoolkit.console.platform.transport.NodeBackupMailbox;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -30,6 +39,7 @@ final class MaintenanceInventory {
     private static final String ACTION = "--inventory-action";
     private static final String CONFIG = "--config";
     private static final String WORK = "--work-dir";
+    private static final String TASK = "--task-id";
 
     private MaintenanceInventory() { }
 
@@ -40,6 +50,9 @@ final class MaintenanceInventory {
         Map<String, String> options = options(arguments);
         Path config = application.resolve(Paths.get(requiredOption(options, CONFIG))).toAbsolutePath().normalize();
         String action = options.get(ACTION);
+        boolean verify = "verify-backup-hold".equals(action);
+        boolean recover = "reconcile-backup-hold".equals(action);
+        if (options.containsKey(TASK) != (verify || recover)) throw new IllegalArgumentException("Unexpected or missing inventory task ID");
         if ("export-execution".equals(action)) {
             if (options.containsKey(WORK)) throw new IllegalArgumentException("Execution export does not use a work directory");
             System.out.println(executionManifest(MaintenanceNodeConfig.load(config).getScope()));
@@ -48,6 +61,10 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
+        } else if (verify || recover) {
+            Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
+            String taskId = requiredOption(options, TASK);
+            System.out.println(verify ? verifyBackupHold(work, config, taskId) : reconcileBackupHold(work, config, taskId));
         } else {
             throw new IllegalArgumentException("Unsupported maintenance inventory action");
         }
@@ -59,7 +76,7 @@ final class MaintenanceInventory {
         for (String argument : arguments) {
             int split = argument.indexOf('=');
             String key = split < 0 ? "" : argument.substring(0, split);
-            if (!(ACTION.equals(key) || CONFIG.equals(key) || WORK.equals(key))
+            if (!(ACTION.equals(key) || CONFIG.equals(key) || WORK.equals(key) || TASK.equals(key))
                     || options.putIfAbsent(key, argument.substring(split + 1)) != null) {
                 throw new IllegalArgumentException("Unexpected or repeated maintenance inventory option");
             }
@@ -109,10 +126,68 @@ final class MaintenanceInventory {
         }
     }
 
+    private static ObjectNode verifyBackupHold(Path work, Path config, String taskId) throws Exception {
+        Path journalPath = work.resolve("maintenance-journal");
+        requireExistingState(work, journalPath, "Inventory action requires an existing maintenance node work directory");
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE)) {
+            requireExistingState(work, journalPath, "Inventory action requires an existing maintenance node work directory");
+            MaintenanceNodeConfig node = MaintenanceNodeConfig.load(config);
+            try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, node.getScope().getNodeId())) {
+                MaintenanceDispatch dispatch = journal.findUnknownBackupMutation(taskId)
+                        .orElseThrow(() -> new IOException("No started backup mutation with an unknown result"));
+                NodeBackupMailbox mailbox = node.getBackupMailboxes().get(dispatch.getResourceId());
+                if (mailbox == null || !node.getScope().allows(dispatch)) {
+                    throw new IOException("Original backup scope is unavailable");
+                }
+                return mailbox.verifyExpiredMutation(dispatch)
+                        .orElseThrow(() -> new IOException("No matching, expired backup request with a conclusive reply"));
+            }
+        }
+    }
+
+    private static ObjectNode reconcileBackupHold(Path work, Path evidence, String taskId) throws Exception {
+        requireExistingCenter(work);
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.CENTER)) {
+            requireExistingCenter(work);
+            JsonNode proof = readYaml(requireLocalEvidence(work, evidence), 4096);
+            if (!taskId.equals(proof.path("taskId").textValue())) throw new IOException("Backup reconciliation task ID differs");
+            try (ToolkitDatabase database = MaintenanceDatabase.open(work.resolve("data"))) {
+                JdbcAccountRepository repository = new JdbcAccountRepository(database);
+                AccountService accounts = new AccountService(repository, new SecretHasher(), accountId -> { });
+                if (!new MaintenanceResultStore(accounts, repository).recoverBackup(proof)) {
+                    throw new IOException("Backup reconciliation evidence does not match the held task");
+                }
+                return JsonNodeFactory.instance.objectNode().put("taskId", taskId)
+                        .put("verifiedOutcome", proof.path("verifiedOutcome").textValue());
+            }
+        }
+    }
+
+    private static Path requireLocalEvidence(Path work, Path evidence) throws IOException {
+        Path staging = work.resolve("reconciliation");
+        if (!staging.equals(evidence.getParent()) || !Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS)
+                || !staging.equals(staging.toRealPath())
+                || !Files.isRegularFile(evidence, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Backup evidence must be staged in the private center reconciliation directory");
+        }
+        if (Files.getFileAttributeView(staging, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS) != null
+                && (!Files.getPosixFilePermissions(staging, LinkOption.NOFOLLOW_LINKS)
+                        .equals(PosixFilePermissions.fromString("rwx------"))
+                    || !Files.getOwner(work, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(staging, LinkOption.NOFOLLOW_LINKS))
+                    || !Files.getOwner(staging, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(evidence, LinkOption.NOFOLLOW_LINKS)))) {
+            throw new IOException("Backup evidence staging must belong to the maintenance center identity");
+        }
+        return evidence;
+    }
+
     private static void requireExistingCenter(Path work) throws IOException {
+        requireExistingState(work, work.resolve("data"), "Inventory publication requires an existing maintenance center work directory");
+    }
+
+    private static void requireExistingState(Path work, Path stateDirectory, String message) throws IOException {
         if (!Files.isRegularFile(work.resolve(".maintenance-role"), LinkOption.NOFOLLOW_LINKS)
-                || !Files.isRegularFile(work.resolve("data/toolkit.mv.db"), LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Inventory publication requires an existing maintenance center work directory");
+                || !Files.isRegularFile(stateDirectory.resolve("toolkit.mv.db"), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException(message);
         }
     }
 

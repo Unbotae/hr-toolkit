@@ -206,5 +206,36 @@ backupTargets:
 
 候选独立包在 EHR Kylin x86_64、Java 8u291 以既有实验账号 UID 970 运行 71 项备份用例，全部通过。测试使用合成文件和本机测试夹具，执行后清理临时目录和上传包。隔离 Ubuntu x86_64 以中控 UID 33、节点 UID 65534、备份 UID 1002 启动成品 JAR。Edge 在 1440×900、1280×720 和 1024×768 均可读取同一删除后的历史。所选测试 DMP 已移除，另一份 DMP 及两条记录的状态和日志字节均保持一致。仅有历史权限的账号可以读取记录，访问删除目标接口返回 403。实际证据位于项目运维目录的 `ehr-s6e-backup-suite.json` 和 `s6e-verified-backup-linux-6YJ9rM/verification.json`。HR2 的真实库备份和恢复、EHR 至 111 的跨机任务、ARM 实测仍待验证。
 
+## 核验结果未知的备份修改
+
+适用于备份计划更新或备份文件删除已经写入通道、节点丢失回执，而独立备份账号已经为该原请求写入成功回执的情形。先让节点通过正常维护连接结算并上报 `UNKNOWN`。保留原执行配置、节点日志和通道中的原请求及回执。原请求超过有效期后，停止对应维护节点，用节点工作目录的运行身份导出核验记录。独立备份的原生定时器可以继续运行。
+
+```sh
+umask 077
+java -jar /opt/hr-toolkit-maintenance.jar \
+  --inventory-action=verify-backup-hold \
+  --work-dir=/var/lib/hr-toolkit-maintenance-node \
+  --config=/etc/hr-toolkit/maintenance-targets.json \
+  --task-id="$task_id" > "$task_id.json"
+```
+
+只在导出命令成功后，通过可信运维通道把该文件转交中控运行身份。核验文件由本机维护命令根据私有通道生成，文件本身没有签名。中控校验原任务与参数，可信传递负责保证文件来源及内容完整。停止中控后，在现有中控工作目录创建属主一致、权限 `0700` 的 `reconciliation` 子目录，把文件置于其中并设为 `0600`。
+
+```sh
+java -jar /opt/hr-toolkit-maintenance.jar \
+  --inventory-action=reconcile-backup-hold \
+  --work-dir=/var/lib/hr-toolkit-maintenance-center \
+  --config="/var/lib/hr-toolkit-maintenance-center/reconciliation/$task_id.json" \
+  --task-id="$task_id"
+```
+
+成功后中控在同一事务内保留原 `UNKNOWN`、另记核验结论并释放对应账号和资源占用。重复导入同一记录只返回已有结论。重新打开维护端可读取最新计划或历史。回执缺失、内容冲突、失败、通道忙或配置已换代时保留占用。重试后的版本冲突无法证明首次修改未生效。应保留现场证据供核查。该恢复入口目前不处理未能结算到中控的派发。
+
+中控库从 V12 升为 V13。升级前停止对应维护进程，保存中控和节点的配套工作目录与旧 JAR。回退时恢复对应版本的工作目录，并单独核对升级期间已经发生的备份修改、移除和核验记录。
+
+2026-11-14 在隔离 Ubuntu x86_64、Java 8 上以三个非 root 身份运行成品。节点写入删除请求后退出，独立执行器处理该原请求并留下成功回执。节点重启上报 `UNKNOWN`，中控拒绝同目标的新任务。原请求到期后，两端依次离线核验和入账。同一证据重复导入保持幂等，原请求、回执、备份状态和日志在核验过程中均保留。重启后原任务仍为 `UNKNOWN`，另有成功核验结论。首次核验成功的运行在两个尺寸读回历史，第三个窗口的读取失败。该轮测试脚本将单次管理进程失败视为整个定时循环退出，已改为后续仍触发，模拟周期调度。证据为 `s6f-final-verified-driver.log` 和 `s6f-final-backup-linux-lsfw0u`。本次使用合成 DMP，计划更新的回执绑定由 Java 回归覆盖。
+
+修正测试调度后复跑，1440×900、1280×720、1024×768 都能重新读取备份历史。只有历史权限的账号能读取记录，访问删除目标返回 403。最终成品、执行身份及验证结果见 `s6f-full-backup-linux-H1PI25/verification.json`。
+
 [达梦 dexp 文档](https://eco.dameng.com/document/dm/zh-cn/pm/dexp-logical-export.html)
 [systemd 定时器](https://freedesktop.org/software/systemd/man/latest/systemd.timer.html)

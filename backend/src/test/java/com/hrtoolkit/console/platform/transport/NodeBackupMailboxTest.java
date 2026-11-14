@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.transport;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.BackupTaskPayload;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
@@ -27,6 +28,38 @@ class NodeBackupMailboxTest {
     private static final String DISPATCH = "b2345678-abcd-1234-9876-abcdef123456";
     private static final String EPOCH = "c2345678-abcd-1234-9876-abcdef123456";
     private static final String FINGERPRINT = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    @Test void verifiesOnlyAnExpiredOriginalRequestWithABoundSuccessWithoutReposting() throws Exception {
+        MaintenanceDispatch dispatch = dispatch(Operation.BACKUP_PLAN_UPDATE);
+        ObjectNode original = BackupTaskPayload.mailboxRequest(dispatch.getOperation(), TASK, NOW.minusSeconds(1), dispatch.getUpdate());
+        AtomicBoolean conflict = new AtomicBoolean();
+        Channel channel = new Channel() {
+            @Override public Optional<byte[]> readRequestForVerification() { return Optional.of(request); }
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                if (conflict.get()) {
+                    return Optional.of(JSON.writeValueAsBytes(response(request, "REVISION_CONFLICT").put("currentRevision", 2)));
+                }
+                ObjectNode reply = response(request, "OK");
+                reply.putObject("plan").put("revision", 1).put("enabled", true).put("zone", "UTC").put("time", "01:00");
+                return Optional.of(JSON.writeValueAsBytes(reply));
+            }
+            @Override public boolean postRequest(byte[] bytes, BooleanSupplier eligible) { throw new AssertionError("Reposted"); }
+        };
+        channel.request = JSON.writeValueAsBytes(original);
+        ObjectNode evidence = mailbox(channel).verifyExpiredMutation(dispatch).get();
+        assertThat(evidence.path("verifiedOutcome").asText()).isEqualTo("SUCCEEDED");
+        assertThat(evidence.path("data").path("plan").path("time").asText()).isEqualTo("01:00");
+        conflict.set(true);
+        assertThat(mailbox(channel).verifyExpiredMutation(dispatch)).isEmpty();
+        conflict.set(false);
+        channel.request = JSON.writeValueAsBytes(original.deepCopy().put("expiresAt", NOW.plusSeconds(1).toString()));
+        assertThat(mailbox(channel).verifyExpiredMutation(dispatch)).isEmpty();
+        channel.request = JSON.writeValueAsBytes(original.deepCopy().put("requestId", EPOCH));
+        assertThat(mailbox(channel).verifyExpiredMutation(dispatch)).isEmpty();
+        ((ObjectNode) original.path("update")).put("time", "01:01");
+        channel.request = JSON.writeValueAsBytes(original);
+        assertThat(mailbox(channel).verifyExpiredMutation(dispatch)).isEmpty();
+    }
 
     @Test void usesTaskIdAndHardDeadlineAndIgnoresStaleReplyDigest() throws Exception {
         Channel channel = new Channel() {

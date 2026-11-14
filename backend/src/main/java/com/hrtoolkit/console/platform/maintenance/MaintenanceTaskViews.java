@@ -30,11 +30,12 @@ public final class MaintenanceTaskViews {
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id) ORDER BY b.target_id";
     private static final String OWN_JOB =
-            "SELECT t.task_state,COALESCE(r.outcome,b.outcome),r.table_count,COALESCE(r.reason,b.reason),b.data_json "
+            "SELECT t.task_state,COALESCE(r.outcome,b.outcome),r.table_count,COALESCE(r.reason,b.reason),b.data_json,v.verified_outcome "
             + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
             + "LEFT JOIN maintenance_backup_task_results b ON b.task_id=m.task_id AND b.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_backup_reconciliations v ON v.task_id=b.task_id "
             + "WHERE m.task_id=? AND m.node_id=? AND m.account_id=? AND m.operation_id=? AND t.feature_id=?";
 
     private final ToolkitDatabase database;
@@ -88,6 +89,8 @@ public final class MaintenanceTaskViews {
                 }
                 String reason = r.getString(4);
                 if (reason != null) response.put("reason", reason);
+                String verifiedOutcome = r.getString(6);
+                if (verifiedOutcome != null) response.put("verifiedOutcome", verifiedOutcome);
                 return response;
             }
         }

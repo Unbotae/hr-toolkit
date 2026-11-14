@@ -323,6 +323,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResult.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResultEndpoint.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceResultStore.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/BackupRecoveryEvidence.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTargets.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskRequest.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskStore.java</include>

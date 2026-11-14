@@ -18,16 +18,19 @@ import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -40,6 +43,50 @@ class BackupMaintenanceStoreTest {
     private static final String SCOPE = String.join("", Collections.nCopies(64, "a"));
 
     @TempDir Path directory;
+
+    @Test void reconcilesAnExactBackupReceiptOnceWithoutReplacingTheUnknownResult() throws Exception {
+        Operation operation = Operation.BACKUP_ARTIFACT_DELETE;
+        String attempt = "383339ee-71ca-4ea0-b46b-33918507b034";
+        String token = String.join("", Collections.nCopies(64, "d"));
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db, operation);
+            ObjectNode artifact = object().put("attemptId", attempt).put("artifactToken", token);
+            String task = f.admit("recovery", operation, artifact);
+            String epoch = UUID.randomUUID().toString();
+            Claim claim = new MaintenanceClaimStore(db).claim(f.executor, epoch, () -> true).get();
+            MaintenanceDispatch dispatch = new MaintenanceDispatch(task, claim.getDispatchId(), f.executor, 1,
+                    EXECUTOR_TARGET, claim.getResourceId(), operation, epoch, 1, SCOPE, artifact);
+            MaintenanceResult removed = success(claim, operation, object().put("attemptId", attempt).put("removed", true));
+            Instant expired = Instant.now().minusSeconds(1);
+            String digest = BackupRecoveryEvidence.digest(BackupTaskPayload.mailboxRequest(operation, task, expired, artifact)
+                    .toString().getBytes(StandardCharsets.UTF_8));
+            ObjectNode evidence = BackupRecoveryEvidence.fromNode(dispatch, expired, digest, removed);
+            assertThat(f.results.recoverBackup(evidence)).isFalse();
+            MaintenanceResult unknown = MaintenanceResult.backup(task, claim.getDispatchId(), operation, Outcome.UNKNOWN, null, null);
+            assertThat(f.results.accept(f.executor, unknown)).isTrue();
+            assertThat(f.results.recoverBackup(evidence.deepCopy().put("executorNodeId", f.entry))).isFalse();
+            assertThat(f.results.recoverBackup(evidence.deepCopy().put("scopeFingerprint", token))).isFalse();
+            assertThat(f.results.recoverBackup(evidence.deepCopy().put("parametersSha256", token))).isFalse();
+            assertThat(f.results.recoverBackup(evidence.deepCopy().put("requestExpiresAt", Instant.now().plusSeconds(120).toString()))).isFalse();
+            ObjectNode wrongAttempt = evidence.deepCopy();
+            ((ObjectNode) wrongAttempt.path("data")).put("attemptId", UUID.randomUUID().toString());
+            assertThat(f.results.recoverBackup(wrongAttempt)).isFalse();
+            assertCount(db, "maintenance_resource_locks", 1);
+            assertCount(db, "account_active_tasks", 1);
+            assertThat(f.results.recoverBackup(evidence)).isTrue();
+            assertThat(f.results.recoverBackup(evidence)).isTrue();
+            assertThat(f.results.recoverBackup(evidence.deepCopy().put("requestSha256", token))).isFalse();
+            assertThat(f.results.accept(f.executor, unknown)).isTrue();
+            assertCount(db, "maintenance_resource_locks", 0);
+            assertCount(db, "account_active_tasks", 0);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_BACKUP_RECONCILED'", 1);
+            assertAuditHasNoPayload(db, token);
+            ObjectNode view = new MaintenanceTaskViews(db).findJob(f.entry, f.login.getAccountId(), task, operation);
+            assertThat(view.path("status").asText()).isEqualTo("UNKNOWN");
+            assertThat(view.path("verifiedOutcome").asText()).isEqualTo("SUCCEEDED");
+            assertThat(view.path("data").isNull()).isTrue();
+        }
+    }
 
     @Test void dispatchesCanonicalUpdateOnlyToTheBoundExecutorAndKeepsPayloadOutOfAudit() throws Exception {
         String entry;

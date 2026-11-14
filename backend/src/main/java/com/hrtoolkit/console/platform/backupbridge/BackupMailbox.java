@@ -89,6 +89,12 @@ public final class BackupMailbox {
         return readFrame(request, REQUEST_LIMIT);
     }
 
+    /** Reads the maintenance identity's own request for offline reconciliation. */
+    public Optional<byte[]> readRequestForVerification() throws IOException {
+        requireSide(Side.MAINTENANCE);
+        return readFrame(request, REQUEST_LIMIT);
+    }
+
     public void postResponse(byte[] message) throws IOException {
         requireSide(Side.BACKUP);
         writeFrame(response, message, RESPONSE_LIMIT, () -> true);

@@ -38,6 +38,21 @@ public final class BackupTaskPayload {
         return JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value));
     }
 
+    public static ObjectNode mailboxRequest(Operation operation, String taskId, Instant expiresAt, ObjectNode parameters) {
+        String action;
+        switch (operation) {
+            case BACKUP_PLAN_READ: action = "READ_PLAN"; break;
+            case BACKUP_PLAN_UPDATE: action = "UPDATE_PLAN"; break;
+            case BACKUP_HISTORY: action = "LIST_HISTORY"; break;
+            case BACKUP_ARTIFACT_DELETE: action = "DELETE_ARTIFACT"; break;
+            default: throw invalid();
+        }
+        ObjectNode request = JSON.objectNode().put("version", 1).put("requestId", taskId)
+                .put("expiresAt", expiresAt.toString()).put("operation", action);
+        if (parameters != null) request.set(operation == Operation.BACKUP_ARTIFACT_DELETE ? "artifact" : "update", parameters);
+        return request;
+    }
+
     public static ObjectNode success(Operation operation, JsonNode value) {
         ObjectNode normalized = JSON.objectNode();
         switch (operation) {
