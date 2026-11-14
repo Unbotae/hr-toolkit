@@ -130,6 +130,26 @@ class MaintenanceNodeConfigTest {
                 + actions + "\n    timeoutSeconds: 30\n";
     }
 
+    @Test void bindsFrontendPublicationToOneLocalDirectoryAndItsModes() throws Exception {
+        String live = Files.createDirectory(directory.resolve("webapp")).toString().replace('\\', '/');
+        String prefix = "nodeId: test-node\nrevision: 1\ntargets: []\nscopeKey: '" + String.join("", Collections.nCopies(64, "a")) + "'\n";
+        String target = "frontendTargets:\n  - targetId: web\n    resourceId: application\n    directory: '" + live
+                + "'\n    directoryMode: '0755'\n    fileMode: '0644'\n    expandedLimitBytes: 1048576\n";
+        writePrivate(configuration, prefix + target);
+        MaintenanceNodeConfig first = MaintenanceNodeConfig.load(configuration);
+        assertThat(first.getFrontendTargets()).containsOnlyKeys("application");
+        assertThat(first.getScope().getTargets()).extracting(row -> row.getOperation().name())
+                .containsExactly("FRONTEND_PUBLISH");
+        String fingerprint = first.getScope().getTargets().get(0).getScopeFingerprint();
+        writePrivate(configuration, prefix + target.replace("0644", "0640"));
+        assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets().get(0).getScopeFingerprint())
+                .isNotEqualTo(fingerprint);
+        reject(prefix + target.replace(live, live + "/../webapp"));
+        reject(prefix + target.replace("0755", "0077"));
+        reject(prefix + target.replace("1048576", "0"));
+        reject("nodeId: test-node\nrevision: 1\ntargets: []\n" + target);
+    }
+
     private static String backupTarget(String mailbox, String binding) {
         return "backupTargets:\n  - targetId: backup\n    resourceId: fixed-plan\n"
                 + "    mailboxDirectory: '" + mailbox + "'\n    mailboxBinding: '" + binding + "'\n";

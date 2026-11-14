@@ -21,7 +21,8 @@ public final class MaintenanceTaskRequest {
         BACKUP_ARTIFACT_DOWNLOAD("db.backup.download"),
         MIDDLEWARE_START("tomcat.control"),
         MIDDLEWARE_STOP("tomcat.control"),
-        MIDDLEWARE_RESTART("tomcat.control");
+        MIDDLEWARE_RESTART("tomcat.control"),
+        FRONTEND_PUBLISH("package.frontend");
 
         final String feature;
         Operation(String feature) { this.feature = feature; }
@@ -33,7 +34,7 @@ public final class MaintenanceTaskRequest {
         public boolean isMiddleware() {
             return this == MIDDLEWARE_START || this == MIDDLEWARE_STOP || this == MIDDLEWARE_RESTART;
         }
-        boolean requiresScopeFingerprint() { return isBackup() || isMiddleware(); }
+        boolean requiresScopeFingerprint() { return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH; }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
         public boolean hasParameters() { return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD; }
     }

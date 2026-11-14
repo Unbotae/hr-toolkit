@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
@@ -63,6 +64,7 @@ public final class MaintenanceNodeConfig {
     private static final int MAX_TARGETS = 256;
     private static final String H2_FILE_PREFIX = "jdbc:h2:file:";
     private static final String DATABASE_LOCK_DIRECTORY = "databaseLockDirectory";
+    private static final String FRONTEND_TARGETS = "frontendTargets";
     private static final String MIDDLEWARE_TARGETS = "middlewareTargets";
     private static final String BACKUP_TARGETS = "backupTargets";
     private static final List<Operation> BACKUP_OPERATIONS = Collections.unmodifiableList(Arrays.asList(
@@ -78,14 +80,17 @@ public final class MaintenanceNodeConfig {
     private final Map<String, JdbcRelationOverview> readers;
     private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final Map<String, SystemdMiddlewareControl> middlewareControls;
+    private final Map<String, FrontendPackagePublication> frontendTargets;
 
     private MaintenanceNodeConfig(MaintenanceNodeScope scope, Map<String, JdbcRelationOverview> readers,
                                   Map<String, NodeBackupMailbox> backupMailboxes,
-                                  Map<String, SystemdMiddlewareControl> middlewareControls) {
+                                  Map<String, SystemdMiddlewareControl> middlewareControls,
+                                  Map<String, FrontendPackagePublication> frontendTargets) {
         this.scope = scope;
         this.readers = Collections.unmodifiableMap(readers);
         this.backupMailboxes = Collections.unmodifiableMap(backupMailboxes);
         this.middlewareControls = Collections.unmodifiableMap(middlewareControls);
+        this.frontendTargets = Collections.unmodifiableMap(frontendTargets);
     }
 
     public MaintenanceNodeScope getScope() { return scope; }
@@ -93,6 +98,8 @@ public final class MaintenanceNodeConfig {
     public Map<String, NodeBackupMailbox> getBackupMailboxes() { return backupMailboxes; }
 
     public Map<String, SystemdMiddlewareControl> getMiddlewareControls() { return middlewareControls; }
+
+    public Map<String, FrontendPackagePublication> getFrontendTargets() { return frontendTargets; }
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {
         if (path == null) throw new IOException("Local maintenance inventory is required");
@@ -105,6 +112,7 @@ public final class MaintenanceNodeConfig {
             if (inventory != null && inventory.has(DATABASE_LOCK_DIRECTORY)) inventoryFields.add(DATABASE_LOCK_DIRECTORY);
             if (inventory != null && inventory.has(BACKUP_TARGETS)) inventoryFields.add(BACKUP_TARGETS);
             if (inventory != null && inventory.has(MIDDLEWARE_TARGETS)) inventoryFields.add(MIDDLEWARE_TARGETS);
+            if (inventory != null && inventory.has(FRONTEND_TARGETS)) inventoryFields.add(FRONTEND_TARGETS);
             requireFields(inventory, inventoryFields.toArray(new String[0]));
             if (inventory.has("scopeKey")) scopeKey = parseScopeKey(inventory.get("scopeKey"));
             Path lockDirectory = inventory.has(DATABASE_LOCK_DIRECTORY)
@@ -179,8 +187,10 @@ public final class MaintenanceNodeConfig {
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
             Map<String, SystemdMiddlewareControl> controls = middlewareControls(inventory.get(MIDDLEWARE_TARGETS),
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
+            Map<String, FrontendPackagePublication> frontend = frontendTargets(inventory.get(FRONTEND_TARGETS),
+                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
-                    readers, backupMailboxes, controls);
+                    readers, backupMailboxes, controls, frontend);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
         } finally {
@@ -270,6 +280,42 @@ public final class MaintenanceNodeConfig {
             }
         }
         return controls;
+    }
+
+    private static Map<String, FrontendPackagePublication> frontendTargets(JsonNode targets, String nodeId, long revision,
+            byte[] scopeKey, List<ExecutionTarget> executionTargets, Set<String> targetIds) throws IOException {
+        Map<String, FrontendPackagePublication> publications = new LinkedHashMap<>();
+        if (targets == null) return publications;
+        if (!targets.isArray() || targets.size() > MAX_TARGETS - executionTargets.size()
+                || (!targets.isEmpty() && scopeKey == null)) throw new IOException("Invalid local frontend inventory");
+        Set<Path> directories = new HashSet<>();
+        Set<String> resources = new HashSet<>();
+        for (ExecutionTarget existing : executionTargets) resources.add(existing.getResourceId());
+        for (JsonNode target : targets) {
+            requireFields(target, "targetId", "resourceId", "directory", "directoryMode", "fileMode", "expandedLimitBytes");
+            String targetId = requiredText(target.get("targetId"), 128);
+            String resourceId = requiredText(target.get("resourceId"), 128);
+            String directory = requiredText(target.get("directory"), 4096);
+            Path path = Paths.get(directory);
+            String directoryMode = requiredText(target.get("directoryMode"), 4);
+            String fileMode = requiredText(target.get("fileMode"), 4);
+            JsonNode limit = target.get("expandedLimitBytes");
+            if (!directory.equals(path.toString().replace('\\', '/')) || !limit.isIntegralNumber()
+                    || !limit.canConvertToLong() || limit.longValue() < 1) {
+                throw new IOException("Invalid local frontend target");
+            }
+            if (!targetIds.add(targetId) || !resources.add(resourceId)
+                    || directories.stream().anyMatch(existing -> existing.startsWith(path) || path.startsWith(existing))) {
+                throw new IOException("Duplicate or overlapping local frontend target");
+            }
+            directories.add(path);
+            publications.put(resourceId, new FrontendPackagePublication(path, directoryMode, fileMode, limit.longValue()));
+            Operation operation = Operation.FRONTEND_PUBLISH;
+            String fingerprint = scopeFingerprint(scopeKey, Arrays.asList(nodeId, Long.toString(revision), targetId,
+                    resourceId, operation.name(), directory, directoryMode, fileMode, limit.asText()));
+            executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
+        }
+        return publications;
     }
 
     private static Path parseDatabaseLockDirectory(JsonNode node) throws IOException {

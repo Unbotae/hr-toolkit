@@ -179,3 +179,7 @@ Files: CenterHostProbes.java（兼容既有host API、扩展typed reads）、Cen
 现场人员先在执行节点检查对应 systemd 作业和服务状态，确认动作已收尾，并保留工单或核查记录。停维护主控后，以主控运行身份把五字段 JSON 放入主控工作目录的 reconciliation 子目录。Linux 上目录权限为 0700，文件权限为 0600，属主与主控工作目录一致。字段为 taskId、dispatchId、executorNodeId、operation 和 inspectionReference。前四项从对应的 MAINTENANCE_TASK_RESULT_RECORDED 审计记录取得。inspectionReference 填工单或核查记录编号，限 128 字符。
 
 运行 java -jar hr-toolkit-maintenance.jar --inventory-action=reconcile-middleware-hold --work-dir=<主控工作目录> --config=<该目录下的 reconciliation 文件> --task-id=<任务 ID>。命令仅解除这笔 UNKNOWN 任务的资源和账号占用，保留原结果及独立核查记录。重启主控后页面可重新查询核查状态。此操作以现场人工核查为依据，命令自身不连接或操作节点。
+
+### 前端发布目标清单
+
+维护节点可在本机私有清单中声明 frontendTargets。每个目标包含 targetId、resourceId、现有正式目录 directory、字符串形式的 directoryMode 和 fileMode、正整数 expandedLimitBytes。目标目录必须使用规范绝对路径，前端目标目录之间不可重叠，且应由可信部署账号管理。由现场确认 Nginx 实际读取身份后设置权限。公开清单仅导出 FRONTEND_PUBLISH、目标标识、资源标识和范围指纹。目录、权限或展开上限变化后重新发布修订。此阶段只登记能力，上传对象绑定、任务派发、执行回执和历史管理需继续接入。

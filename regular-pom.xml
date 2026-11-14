@@ -317,6 +317,8 @@
                 <include>com/hrtoolkit/console/platform/center/MaintenanceBrowserRoutes.java</include>
                 <include>com/hrtoolkit/console/platform/center/MaintenanceDownloadResponse.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/BackupTaskPayload.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/FrontendPackagePublication.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/FrontendPackageStaging.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/SystemdMiddlewareControl.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>

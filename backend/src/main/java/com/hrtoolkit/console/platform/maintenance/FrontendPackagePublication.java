@@ -19,14 +19,44 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 /** Atomically exchanges one existing front-end directory with a staged replacement. */
-final class FrontendPackagePublication {
+public final class FrontendPackagePublication {
     private static final int AT_FDCWD = -100;
     private static final int RENAME_EXCHANGE = 2;
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
 
     enum SwitchState { APPLIED, NOT_APPLIED, UNKNOWN }
 
-    private FrontendPackagePublication() { }
+    private final Path target;
+    private final Set<PosixFilePermission> directoryMode;
+    private final Set<PosixFilePermission> fileMode;
+    private final long expandedLimit;
+
+    public FrontendPackagePublication(Path target, String directoryMode, String fileMode, long expandedLimit)
+            throws IOException {
+        requireTarget(target);
+        if (expandedLimit < 1 || !directoryMode.matches("07[0-7]{2}") || !fileMode.matches("0[46][046]{2}")) {
+            throw new IllegalArgumentException("Invalid frontend publication limits or modes");
+        }
+        this.target = target;
+        this.directoryMode = mode(directoryMode);
+        this.fileMode = mode(fileMode);
+        this.expandedLimit = expandedLimit;
+    }
+
+    public Path publish(Path archive, UUID task, BooleanSupplier eligible) throws IOException {
+        return publish(archive, target, task, expandedLimit, directoryMode, fileMode, eligible);
+    }
+
+    private static Set<PosixFilePermission> mode(String octal) {
+        StringBuilder permissions = new StringBuilder(9);
+        for (int i = 1; i < octal.length(); i++) {
+            int bits = octal.charAt(i) - '0';
+            permissions.append((bits & 4) != 0 ? 'r' : '-');
+            permissions.append((bits & 2) != 0 ? 'w' : '-');
+            permissions.append((bits & 1) != 0 ? 'x' : '-');
+        }
+        return PosixFilePermissions.fromString(permissions.toString());
+    }
 
     static Path publish(Path archive, Path target, UUID task, long limit, Set<PosixFilePermission> directoryMode,
                         Set<PosixFilePermission> fileMode, BooleanSupplier eligible) throws IOException {
