@@ -124,6 +124,27 @@ class MaintenanceNodeConfigTest {
         }
     }
 
+    @Test void boundsObservationPagesBySerializedBytesWithoutDroppingFollowingRows() throws Exception {
+        com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper();
+        java.util.Map<String, Object> snapshot = new java.util.LinkedHashMap<>();
+        snapshot.put("running", true);
+        snapshot.put("total", 3);
+        snapshot.put("rows", java.util.Arrays.asList(
+                Collections.singletonMap("sql", "SELECT 1"),
+                Collections.singletonMap("sql", String.join("", Collections.nCopies(24000, "测"))),
+                Collections.singletonMap("sql", "SELECT 3")));
+        com.fasterxml.jackson.databind.JsonNode page = SqlObservationPage.project(snapshot, 0);
+        assertThat(json.writeValueAsBytes(page).length).isLessThan(60000);
+        assertThat(page.path("rows").get(0).path("sql").asText()).isEqualTo("SELECT 1");
+        assertThat(page.path("nextOffset").asInt()).isEqualTo(1);
+        page = SqlObservationPage.project(snapshot, 1);
+        assertThat(page.path("oversizeRow").asInt()).isEqualTo(1);
+        assertThat(page.path("nextOffset").asInt()).isEqualTo(2);
+        page = SqlObservationPage.project(snapshot, 2);
+        assertThat(page.path("rows").get(0).path("sql").asText()).isEqualTo("SELECT 3");
+        assertThat(page.path("nextOffset").isNull()).isTrue();
+    }
+
     private static MaintenanceDispatch sqlObservationDispatch(NodeLeaseCoordinator.Lease lease, long revision, String pin) {
         return new MaintenanceDispatch(UUID.randomUUID().toString(), UUID.randomUUID().toString(), "test-node",
                 revision, "hr2-sql", "hr2-sql", Operation.SQL_OBSERVATION, lease.getCenterSessionId(), 1, pin);

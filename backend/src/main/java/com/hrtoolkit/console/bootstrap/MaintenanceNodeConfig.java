@@ -131,6 +131,10 @@ public final class MaintenanceNodeConfig {
 
         Map<String, Object> start() { return service.view("observation", "start", null); }
         Map<String, Object> snapshot(String query) { return service.view("observation", "view", query); }
+        com.fasterxml.jackson.databind.node.ObjectNode snapshotPage(String query, int offset)
+                throws com.fasterxml.jackson.core.JsonProcessingException {
+            return SqlObservationPage.project(snapshot(query), offset);
+        }
         Map<String, Object> stop() { return service.view("observation", "stop", null); }
 
         @Override public void close() { service.close(); }

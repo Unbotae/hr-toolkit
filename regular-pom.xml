@@ -308,6 +308,7 @@
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceNodeConfig.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceRelationDrivers.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceSqlObservationTarget.java</include>
+                <include>com/hrtoolkit/console/bootstrap/SqlObservationPage.java</include>
                 <include>com/hrtoolkit/console/features/database/debug/SqlDebugService.java</include>
                 <include>com/hrtoolkit/console/features/database/debug/DmCallHistory.java</include>
                 <include>com/hrtoolkit/console/features/database/debug/DmHistoryReader.java</include>
