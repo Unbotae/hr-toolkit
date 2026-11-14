@@ -74,6 +74,28 @@ public final class BackupMailbox {
         }
     }
 
+    /** The maintenance identity listens only for the backup identity bound to this mailbox. */
+    public LocalBackupStream.Receiver listenForDownload(byte[] requestDigest, long deadline,
+                                                       BooleanSupplier eligible) throws IOException {
+        requireSide(Side.MAINTENANCE);
+        verifyStreamRoles();
+        return LocalBackupStream.listen(requestDigest, (int) response.identity.uid, deadline, eligible);
+    }
+
+    /** The backup identity connects only to the maintenance identity bound to this mailbox. */
+    public LocalBackupStream connectDownload(byte[] requestDigest, long deadline,
+                                             BooleanSupplier eligible) throws IOException {
+        requireSide(Side.BACKUP);
+        verifyStreamRoles();
+        return LocalBackupStream.connect(requestDigest, (int) request.identity.uid, deadline, eligible);
+    }
+
+    private void verifyStreamRoles() throws IOException {
+        rootIdentity.verify(protectedRoot());
+        request.verify();
+        response.verify();
+    }
+
     public void postRequest(byte[] message) throws IOException {
         postRequest(message, () -> true);
     }
