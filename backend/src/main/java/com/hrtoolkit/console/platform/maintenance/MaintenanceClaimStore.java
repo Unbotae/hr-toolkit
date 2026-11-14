@@ -311,7 +311,9 @@ public final class MaintenanceClaimStore {
             if (s.executeUpdate() != 1) throw new SQLException("Maintenance outbox changed during dispatch");
         }
 
-        String details = claim.envelopeMetadata().toString();
+        ObjectNode event = claim.envelopeMetadata();
+        if (claim.getOperation() == Operation.FRONTEND_PUBLISH) event.set("source", claim.update);
+        String details = event.toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,"
                 + "(SELECT COALESCE(MAX(event_sequence),0)+1 FROM task_events WHERE task_id=?),'DISPATCHED',?)")) {

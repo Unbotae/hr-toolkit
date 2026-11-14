@@ -384,6 +384,14 @@ public final class MaintenanceResultStore {
                 .put("executorNodeId", executor)
                 .put("outcome", result.getOutcome().name());
         if (result.getOperation() != Operation.RELATIONS_OVERVIEW) details.put("operation", result.getOperation().name());
+        if (result.getOperation() == Operation.FRONTEND_PUBLISH) {
+            try {
+                details.set("source", MaintenanceTaskRequest.canonicalUpdate(Operation.FRONTEND_PUBLISH,
+                        JSON.readTree(dispatch.updateJson)));
+            } catch (JsonProcessingException | IllegalArgumentException invalid) {
+                throw new SQLException("Invalid stored frontend package identity", invalid);
+            }
+        }
         if (artifactAttemptId != null) details.put("attemptId", artifactAttemptId);
         if (result.getTableCount() != null) details.put("tableCount", result.getTableCount().intValue());
         if (result.getReason() != null) details.put("reason", result.getReason().name());

@@ -324,6 +324,21 @@ class MaintenanceResultStoreTest {
             assertThat(endpoint.submit(f.executor, payload.deepCopy().put("outcome", "SUCCEEDED"), () -> true)).isFalse();
             assertThat(new MaintenanceTaskViews(db).findJob(f.entry, f.account, f.dispatch.getTaskId(),
                     Operation.FRONTEND_PUBLISH).path("outcome").asText()).isEqualTo("UNKNOWN");
+            try (Connection c = db.openConnection(); java.sql.PreparedStatement s = c.prepareStatement(
+                    "SELECT event_type,details_json FROM task_events WHERE task_id=? ORDER BY event_sequence")) {
+                s.setString(1, f.dispatch.getTaskId());
+                try (ResultSet rows = s.executeQuery()) {
+                    for (String type : new String[]{"QUEUED", "DISPATCHED", "UNKNOWN"}) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getString(1)).isEqualTo(type);
+                        com.fasterxml.jackson.databind.JsonNode source = new com.fasterxml.jackson.databind.ObjectMapper()
+                                .readTree(rows.getString(2)).path("source");
+                        assertThat(source.path("sha256").asText()).isEqualTo(String.join("", Collections.nCopies(64, "a")));
+                        assertThat(source.path("sizeBytes").asLong()).isEqualTo(4096);
+                    }
+                    assertThat(rows.next()).isFalse();
+                }
+            }
             try (Connection c = db.openConnection(); Statement s = c.createStatement();
                  ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_resource_locks")) {
                 assertThat(rows.next()).isTrue();

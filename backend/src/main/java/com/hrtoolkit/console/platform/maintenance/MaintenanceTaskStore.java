@@ -229,15 +229,16 @@ public final class MaintenanceTaskStore {
 
     private static void recordAdmission(Connection c, String accountId, MaintenanceTaskRequest request,
                                         TargetBinding binding, String taskId) throws SQLException {
-        String details = JsonNodeFactory.instance.objectNode()
+        ObjectNode event = JsonNodeFactory.instance.objectNode()
                 .put("taskId", taskId)
                 .put("operation", request.operation.name())
                 .put("targetId", request.targetId)
                 .put("settingsRevision", request.settingsRevision)
                 .put("executorNodeId", binding.executorNodeId)
                 .put("executorRevision", binding.executorRevision)
-                .put("executorTargetId", binding.executorTargetId)
-                .toString();
+                .put("executorTargetId", binding.executorTargetId);
+        if (request.operation == MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH) event.set("source", request.getUpdate());
+        String details = event.toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,1,'QUEUED',?)")) {
             s.setString(1, taskId);
