@@ -16,6 +16,28 @@ class UpdTabNodeRuntimeTest {
     @TempDir Path work;
 
     @Test
+    void removesOnlyTheTaskCopyEvenWhenStagingExceedsTheDeclaredSize() throws IOException {
+        Path source = Files.write(work.resolve("original.pkg"), new byte[]{1, 2, 3});
+        Path job = Files.createDirectory(work.resolve("job"));
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.getFileStore(job).supportsFileAttributeView("posix"));
+        assertThatThrownBy(() -> UpdTabNodeRuntime.withStagedRelease(source, job, 2, () -> true, file -> 0, () -> true))
+                .isInstanceOf(IOException.class);
+        assertThat(job.resolve("UpdTabSql.db")).doesNotExist();
+        assertThat(UpdTabNodeRuntime.withStagedRelease(source, job, 3, () -> true, file -> {
+            assertThat(Files.readAllBytes(file)).containsExactly((byte) 1, (byte) 2, (byte) 3);
+            Files.write(job.resolve("updtab.exit"), new byte[]{'0'});
+            return 0;
+        }, () -> true)).isZero();
+        assertThat(job.resolve("UpdTabSql.db")).doesNotExist();
+        assertThat(job.resolve("updtab.exit")).exists();
+        assertThat(Files.readAllBytes(source)).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        assertThatThrownBy(() -> UpdTabNodeRuntime.withStagedRelease(source, job, 3, () -> true, file -> {
+            throw new IOException("Outcome unknown");
+        }, () -> false)).hasMessage("Outcome unknown");
+        assertThat(job.resolve("UpdTabSql.db")).exists();
+    }
+
+    @Test
     void retainsABoundedPrefixAndConsumesTheRestOfTheOutput() throws IOException {
         byte[] bytes = "abcdefghijkl".getBytes(StandardCharsets.US_ASCII);
         java.io.ByteArrayInputStream input = new java.io.ByteArrayInputStream(bytes);

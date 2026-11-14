@@ -77,26 +77,15 @@ public final class UpdTabNodeRuntime {
                 Path job = Files.createDirectory(jobs.resolve(task.toString()),
                         PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
                 com.fasterxml.jackson.databind.JsonNode request = dispatch.getUpdate();
-                Path release = job.resolve("UpdTabSql.db");
                 long size = request.path("sizeBytes").longValue();
-                try (InputStream input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
-                     FileChannel output = createPrivate(release)) {
-                    byte[] block = new byte[65536];
-                    int count;
-                    while ((count = input.read(block)) != -1) {
-                        LocalDatabaseLock.requireUpgradeEligibility(eligible);
-                        size -= count;
-                        if (size < 0) throw new IOException("Staged UpdTab file exceeded the authorized size");
-                        ByteBuffer buffer = ByteBuffer.wrap(block, 0, count);
-                        while (buffer.hasRemaining()) output.write(buffer);
-                    }
-                }
                 boolean dryRun = request.path("dryRun").booleanValue();
-                int exit = runner.execute(lock, task, port, schema, schema, password, job, release,
-                        request.path("sizeBytes").longValue(), request.path("sha256").textValue(),
+                int exit = withStagedRelease(source, job, size, eligible, release ->
+                        runner.execute(lock, task, port, schema, schema, password, job, release,
+                        size, request.path("sha256").textValue(),
                         LocalDateTime.parse(request.path("begin").textValue(), DATE),
                         LocalDateTime.parse(request.path("end").textValue(), DATE),
-                        dryRun, eligible, () -> executionUncertain[0] = true);
+                        dryRun, eligible, () -> executionUncertain[0] = true),
+                        () -> !executionUncertain[0] || Files.isRegularFile(job.resolve("updtab.exit"), LinkOption.NOFOLLOW_LINKS));
                 outcome = exit == 0 ? MaintenanceResult.Outcome.SUCCEEDED : MaintenanceResult.Outcome.FAILED_SAFE;
             } catch (IOException | RuntimeException failure) {
                 outcome = executionUncertain[0] ? MaintenanceResult.Outcome.UNKNOWN : MaintenanceResult.Outcome.FAILED_SAFE;
@@ -129,6 +118,40 @@ public final class UpdTabNodeRuntime {
                     .put("executorTargetId", dispatch.getExecutorTargetId()).put("resourceId", dispatch.getResourceId())
                     .put("scopeFingerprint", dispatch.getScopeFingerprint()).put("inspectionReference", reference);
         }
+    }
+
+    static int withStagedRelease(Path source, Path job, long size, BooleanSupplier eligible, StagedUpgrade upgrade,
+                                 BooleanSupplier cleanupSafe)
+            throws IOException {
+        Path release = job.resolve("UpdTabSql.db");
+        FileChannel staged = createPrivate(release);
+        try {
+            try (FileChannel output = staged; InputStream input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] block = new byte[65536];
+                int count;
+                while ((count = input.read(block)) != -1) {
+                    LocalDatabaseLock.requireUpgradeEligibility(eligible);
+                    size -= count;
+                    if (size < 0) throw new IOException("Staged UpdTab file exceeded the authorized size");
+                    ByteBuffer buffer = ByteBuffer.wrap(block, 0, count);
+                    while (buffer.hasRemaining()) output.write(buffer);
+                }
+                if (size != 0) throw new IOException("Staged UpdTab file is shorter than authorized");
+            }
+            return upgrade.run(release);
+        } finally {
+            try {
+                if (cleanupSafe.getAsBoolean()) Files.deleteIfExists(release);
+            } catch (IOException cleanup) {
+                org.slf4j.LoggerFactory.getLogger(UpdTabNodeRuntime.class)
+                        .warn("Could not remove the staged UpdTab copy for task {}", job.getFileName());
+            }
+        }
+    }
+
+    @FunctionalInterface
+    interface StagedUpgrade {
+        int run(Path release) throws IOException;
     }
 
     UpdTabNodeRuntime(Path runtime) {
