@@ -1,15 +1,16 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Check, Clock, LockKeyhole, RefreshCw, X } from "lucide-react";
 import {
-  maintenanceBackupApi, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
+  chooseBackupDestination, downloadBackup, maintenanceBackupApi, type BackupDownload, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
   type BackupOperation, type BackupPlan, type BackupSubmission, type BackupTarget, type BackupUpdate,
 } from "../../api/maintenanceBackup";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession, type MaintenanceWindowSession } from "../../api/maintenanceRelations";
 import { AccessDialog } from "../../components/AccessDialog";
 import "./maintenance-backup.css";
 
-type Props = { nodeId: string; csrfToken: string; canSchedule: boolean; canReadHistory: boolean; canDelete?: boolean };
+type Props = { nodeId: string; csrfToken: string; canSchedule: boolean; canReadHistory: boolean; canDelete?: boolean; canDownload?: boolean };
 type TargetLists = Partial<Record<BackupOperation, BackupTarget[]>>;
+type DownloadDestination = Awaited<ReturnType<typeof chooseBackupDestination>>;
 type Work = { input: BackupSubmission; taskId?: string; job?: BackupJob };
 type ScopedResult<T> = { settingsRevision: number; value: T };
 type BackupSession = { access: MaintenanceWindowSession; byNode: Map<string, Map<string, Work>> };
@@ -17,7 +18,7 @@ type DeletableAttempt = BackupArtifactAttempt & { artifactState: "AVAILABLE" | "
 let backupSession: BackupSession | undefined;
 
 const codeOf = (error: unknown) => (error as { code?: string })?.code;
-const operationLabel = { "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史", "artifact-delete": "删除备份文件" };
+const operationLabel = { "artifact-download": "下载备份文件", "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史", "artifact-delete": "删除备份文件" };
 const successLabel = { "plan-read": "计划已读取", "plan-update": "计划已保存", history: "历史已读取", "artifact-delete": "备份文件已删除" };
 const live = (job: BackupJob | undefined) => !job || job.status === "QUEUED" || job.status === "DISPATCHED";
 
@@ -58,11 +59,11 @@ async function requestWithTimeout<T>(signal: AbortSignal, run: (requestSignal: A
 
 export function MaintenanceBackupPage(props: Props) {
   const canDelete = !!props.canDelete && props.canReadHistory;
-  return <BackupTargets key={JSON.stringify([props.nodeId, props.csrfToken, props.canSchedule, props.canReadHistory, canDelete])}
+  return <BackupTargets key={JSON.stringify([props.nodeId, props.csrfToken, props.canSchedule, props.canReadHistory, canDelete, props.canDownload])}
     {...props} canDelete={canDelete} />;
 }
 
-function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDelete = false }: Props) {
+function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDelete = false, canDownload = false }: Props) {
   const [session] = useState(() => sessionFor(csrfToken));
   const { access } = session;
   const [workByTarget] = useState(() => {
@@ -84,6 +85,7 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDele
     if (canSchedule) operations.push("plan-read", "plan-update");
     if (canReadHistory) operations.push("history");
     if (canDelete) operations.push("artifact-delete");
+    if (canDownload && canReadHistory) operations.push("artifact-download");
     void Promise.allSettled(operations.map(operation => requestWithTimeout(controller.signal, signal =>
       maintenanceBackupApi.targets(nodeId, operation, signal)))).then(results => {
       if (controller.signal.aborted) return;
@@ -103,7 +105,7 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDele
       if (failures.length) setTargetIssue(`读取数据库目标失败（${failures.join("、")}）`);
     });
     return () => controller.abort();
-  }, [nodeId, access, canSchedule, canReadHistory, canDelete, refresh]);
+  }, [nodeId, access, canSchedule, canReadHistory, canDelete, canDownload, refresh]);
 
   const savedTargetIds = Array.from(workByTarget).filter(([, work]) => allowed(work.input.operation)).map(([id]) => id);
   const options = Array.from(new Set([
@@ -137,22 +139,26 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDele
       nodeId={nodeId} targetId={targetId} access={access} workByTarget={workByTarget}
       readTarget={targetFor("plan-read")} updateTarget={targetFor("plan-update")} historyTarget={targetFor("history")}
       canDelete={canDelete} deleteTarget={targetFor("artifact-delete")}
+      canDownload={canDownload && canReadHistory} downloadTarget={targetFor("artifact-download")}
       allowSaved={!savedWork || allowed(savedWork.input.operation)} refreshTargets={refreshTargets} />}
   </div>;
 }
 
 function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTarget, updateTarget, historyTarget, canDelete, deleteTarget,
-  allowSaved, refreshTargets }: {
+  canDownload, downloadTarget, allowSaved, refreshTargets }: {
   nodeId: string; targetId: string; access: MaintenanceWindowSession; workByTarget: Map<string, Work>;
   readTarget?: BackupTarget; updateTarget?: BackupTarget; historyTarget?: BackupTarget; canDelete: boolean; deleteTarget?: BackupTarget;
+  canDownload: boolean; downloadTarget?: BackupTarget;
   allowSaved: boolean; refreshTargets: () => void;
 }) {
   const [work, setWork] = useState<Work | null>(() => allowSaved ? workByTarget.get(targetId) ?? null : null);
   const [planResult, setPlanResult] = useState<ScopedResult<BackupPlan> | null>(null);
   const [historyResult, setHistoryResult] = useState<ScopedResult<BackupHistory> | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<DeletableAttempt | null>(null);
-  const [challenge, setChallenge] = useState<BackupSubmission | null>(null);
-  const [pending, setPending] = useState<"unlock" | "submit" | "lock" | null>(null);
+  const [challenge, setChallenge] = useState<BackupSubmission | BackupDownload | null>(null);
+  const [downloadStatus, setDownloadStatus] = useState("");
+  const selectedDownload = useRef<DownloadDestination>(undefined);
+  const [pending, setPending] = useState<"unlock" | "submit" | "lock" | "download" | null>(null);
   const [actionIssue, setActionIssue] = useState("");
   const [pollIssue, setPollIssue] = useState("");
   const [targetStale, setTargetStale] = useState(false);
@@ -243,7 +249,7 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
     };
   }, [nodeId, pollInput, recheck, access, targetId, taskId, workByTarget]);
 
-  async function submit(input: BackupSubmission, password?: string) {
+  async function submit(input: BackupSubmission | BackupDownload, password?: string) {
     if (action.current || blocked) return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -263,6 +269,22 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
       unlocking = false;
       setChallenge(null);
       setPending("submit");
+      if (input.operation === "artifact-download") {
+        setPending("download");
+        setDownloadStatus("正在准备下载");
+        const deadline = window.setTimeout(() => {
+          controller.abort();
+          setDownloadStatus("");
+          setActionIssue("下载超时，请重新发起");
+        }, 100_000);
+        try {
+          await downloadBackup(nodeId, input, access.csrfToken, proof, signal,
+            bytes => { if (!signal.aborted) setDownloadStatus(`正在接收 ${formatSize(bytes)} / ${formatSize(input.artifact.sizeBytes)}`); },
+            selectedDownload.current);
+          if (!signal.aborted) setDownloadStatus(selectedDownload.current ? "备份文件已保存" : "已交给浏览器保存");
+        } finally { window.clearTimeout(deadline); }
+        return;
+      }
       if (input.operation === "plan-read") setPlanResult(null);
       if (input.operation === "history") setHistoryResult(null);
       const draft = { input };
@@ -285,6 +307,9 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
         access.proof = null;
         setActionIssue("解锁已失效，请重新输入二级密码");
         setChallenge(input);
+      } else if (input.operation === "artifact-download") {
+        setDownloadStatus("");
+        setActionIssue(error instanceof Error && code ? error.message : "下载未完成，请重新发起");
       } else if (replaying && (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE")) {
         setActionIssue(code === "ACCESS_DENIED" ? "提交结果未确认，授权恢复后请继续确认" : "提交结果未确认，数据库目标恢复后请继续确认");
       } else if (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE" || code === "TARGET_BUSY"
@@ -302,7 +327,36 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
           : code === "IDEMPOTENCY_CONFLICT" ? "请求标识已用于其他任务，请重新读取当前状态" : "请求参数无效");
       } else setActionIssue("提交结果未确认，请使用原请求确认");
     } finally {
-      if (!signal.aborted) { action.current = null; setPending(null); }
+      if (action.current === controller) { action.current = null; setPending(null); }
+    }
+  }
+
+  async function startDownload(attempt: DeletableAttempt) {
+    if (controlsDisabled || action.current || !downloadTarget || !history
+        || historyResult?.settingsRevision !== downloadTarget.settingsRevision) return;
+    const { attemptId, artifactToken, sizeBytes } = attempt;
+    const input: BackupDownload = { ...downloadTarget, operation: "artifact-download",
+      requestKey: maintenanceRequestId(), windowId: access.windowId, artifact: { attemptId, artifactToken, sizeBytes } };
+    setActionIssue("");
+    setDownloadStatus("");
+    const selection = new AbortController();
+    action.current = selection;
+    setPending("download");
+    try {
+      const destination = await chooseBackupDestination(sizeBytes, `backup-${attemptId}.dmp`);
+      if (selection.signal.aborted) return;
+      action.current = null;
+      setPending(null);
+      selectedDownload.current = destination;
+      if (access.proof) void submit(input);
+      else setChallenge(input);
+    } catch (error) {
+      if (!selection.signal.aborted && error instanceof Error && error.name !== "AbortError") setActionIssue(error.message);
+    } finally {
+      if (action.current === selection && !selection.signal.aborted) {
+        action.current = null;
+        setPending(null);
+      }
     }
   }
 
@@ -425,7 +479,14 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
       </div>
       {history && canDelete && !deleteScopeCompatible && history.attempts.some(attempt => attempt.artifactToken) &&
         <p className="maintenance-backup-meta">当前目标无法删除文件。请刷新数据库目标后重新读取历史。</p>}
-      {history && <HistoryTable history={history} showDelete={canDelete} deleteBlocked={busy || !deleteScopeCompatible}
+      {downloadStatus && <div className="maintenance-backup-heading">
+        <span role="status">{downloadStatus}</span>
+        {pending === "download" && <button type="button" className="center-button"
+          onClick={() => { action.current?.abort(); setDownloadStatus("已取消下载"); }}>取消下载</button>}
+      </div>}
+      {history && <HistoryTable history={history} showDownload={canDownload}
+        downloadBlocked={controlsDisabled || historyResult?.settingsRevision !== downloadTarget?.settingsRevision || !downloadTarget}
+        onDownload={attempt => void startDownload(attempt)} showDelete={canDelete} deleteBlocked={busy || !deleteScopeCompatible}
         onDelete={(attempt, trigger) => {
           if (deleteCandidate) return;
           deleteTrigger.current = trigger;
@@ -451,6 +512,7 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
           <button type="button" className="center-button" disabled={!!pending} onClick={cancelChallenge}>取消</button>
           <button type="submit" className={`center-button ${challenge?.operation === "artifact-delete" ? "center-button--danger" : "center-button--primary"}`} disabled={!!pending}>
             {pending === "unlock" ? "解锁中" : draft ? "解锁并确认" : challenge?.operation === "artifact-delete" ? "解锁并删除"
+              : challenge?.operation === "artifact-download" ? "解锁并下载"
               : challenge?.operation === "plan-update" ? "解锁并保存" : "解锁并读取"}
           </button>
         </div>
@@ -535,17 +597,18 @@ function DeleteArtifactDialog({ targetId, attempt, onCancel, onConfirm }: {
   </AccessDialog>;
 }
 
-function HistoryTable({ history, showDelete, deleteBlocked, onDelete }: {
+function HistoryTable({ history, showDelete, deleteBlocked, onDelete, showDownload, downloadBlocked, onDownload }: {
   history: BackupHistory; showDelete: boolean; deleteBlocked: boolean;
   onDelete: (attempt: DeletableAttempt, trigger: HTMLButtonElement) => void;
+  showDownload: boolean; downloadBlocked: boolean; onDownload: (attempt: DeletableAttempt) => void;
 }) {
   if (!history.attempts.length) return <p className="center-empty" role="status">暂无备份执行记录</p>;
-  return <div className={`center-table-wrap maintenance-backup-history${showDelete ? " maintenance-backup-history--with-actions" : ""}`}
+  return <div className={`center-table-wrap maintenance-backup-history${showDelete || showDownload ? " maintenance-backup-history--with-actions" : ""}`}
     tabIndex={0} role="region" aria-label="备份执行记录">
     <table aria-label="最近备份执行记录">
       <thead><tr><th scope="col">状态</th><th scope="col">原因</th><th scope="col">开始时间（UTC）</th>
         <th scope="col">结束时间（UTC）</th><th scope="col">文件大小</th><th scope="col">执行编号</th>
-        {showDelete && <th className="maintenance-backup-history-action" scope="col">操作</th>}</tr></thead>
+        {(showDelete || showDownload) && <th className="maintenance-backup-history-action" scope="col">操作</th>}</tr></thead>
       <tbody>{history.attempts.map(attempt => <tr key={attempt.attemptId}>
         <td><span className={`maintenance-backup-state${attempt.state === "FAILED" ? " maintenance-backup-state--failed" : ""}`}>
           {attempt.artifactState === "REMOVED" ? <Check size={15} aria-hidden="true" /> : <AlertCircle size={15} aria-hidden="true" />}
@@ -557,14 +620,19 @@ function HistoryTable({ history, showDelete, deleteBlocked, onDelete }: {
         <td><time dateTime={attempt.finishedAt}>{timestamp.format(new Date(attempt.finishedAt))}</time></td>
         <td>{attempt.sizeBytes === undefined ? "—" : formatSize(attempt.sizeBytes)}</td>
         <td><span className="maintenance-backup-attempt-id" title={attempt.attemptId}>{attempt.attemptId}</span></td>
-        {showDelete && <td>{attempt.artifactState ? <button type="button" className="center-button center-button--danger"
+        {(showDelete || showDownload) && <td><div className="maintenance-backup-row-actions">
+          {showDownload && attempt.artifactState && <button type="button" className="center-button"
+            aria-label={`下载备份文件 ${attempt.attemptId}`}
+            disabled={downloadBlocked || attempt.artifactState !== "AVAILABLE"}
+            onClick={() => { if (attempt.artifactState === "AVAILABLE") onDownload(attempt); }}>下载</button>}
+          {showDelete && attempt.artifactState && <button type="button" className="center-button center-button--danger"
           aria-label={`${attempt.artifactState === "DELETE_PENDING" ? "继续删除备份文件" : "删除备份文件"} ${attempt.attemptId}`}
           disabled={deleteBlocked || attempt.artifactState === "REMOVED"}
           onClick={event => {
             if (attempt.artifactState === "AVAILABLE" || attempt.artifactState === "DELETE_PENDING") onDelete(attempt, event.currentTarget);
           }}>
           {attempt.artifactState === "DELETE_PENDING" ? "继续删除" : "删除"}
-        </button> : "—"}</td>}
+        </button>}{!attempt.artifactState && "—"}</div></td>}
       </tr>)}</tbody>
     </table>
   </div>;

@@ -115,7 +115,7 @@
 }
 
 .maintenance-backup-history--with-actions table { min-width: 852px; }
-.maintenance-backup-history-action { width: 92px; }
+.maintenance-backup-history-action { width: 132px; }
 .maintenance-backup-history th:nth-child(1) { width: 120px; }
 .maintenance-backup-history th:nth-child(3),
 .maintenance-backup-history th:nth-child(4) { width: 164px; }
@@ -145,3 +145,5 @@
 
 .maintenance-backup-delete-dialog dt { color: var(--color-text-secondary); }
 .maintenance-backup-delete-dialog dd { margin: 0; overflow-wrap: anywhere; }
+
+.maintenance-backup-row-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }

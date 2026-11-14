@@ -49,6 +49,29 @@ async function unlockFor(action: string, confirmation: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("maintenance backup workspace", () => {
+  it("offers downloads only with the grant and reports a truncated file without saving it", async () => {
+    const fetch = fixture(route => {
+      if (route === entry + jobs.history) return json({ taskId: "history-download" }, 202);
+      if (route === entry + jobs.history + "/history-download") return success("history-download", { limit: 30, attempts: [artifact] });
+      if (route === entry + "/backup-artifact-download-jobs") {
+        return new Response(new Uint8Array(3), { headers: {
+          "Content-Type": "application/octet-stream", "Content-Length": "1024",
+        } });
+      }
+    });
+    render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-download" canSchedule={false} canReadHistory canDownload />);
+    const user = await unlockFor("读取备份历史", "解锁并读取");
+    const download = await screen.findByRole("button", { name: `下载备份文件 ${artifact.attemptId}` });
+    await user.click(download);
+    expect(await screen.findByRole("alert")).toHaveTextContent("下载未完成，请重新发起");
+    expect(screen.queryByText("已交给浏览器保存")).toBeNull();
+    const submitted = fetch.mock.calls.find(([url]) => path(url) === entry + "/backup-artifact-download-jobs");
+    expect(JSON.parse(String(submitted?.[1]?.body)).artifact).toEqual({
+      attemptId: artifact.attemptId, artifactToken, sizeBytes: 1024,
+    });
+    expect(download).toBeEnabled();
+  });
+
   it("confirms the exact artifact, unlocks the current window, and retains the original size after removal", async () => {
     const fetch = fixture(route => {
       if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);
