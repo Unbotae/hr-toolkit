@@ -344,6 +344,19 @@ class MaintenanceResultStoreTest {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getInt(1)).isEqualTo(1);
             }
+            com.fasterxml.jackson.databind.node.ObjectNode review = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("taskId", f.dispatch.getTaskId()).put("dispatchId", f.dispatch.getDispatchId())
+                    .put("executorNodeId", f.executor).put("operation", "FRONTEND_PUBLISH")
+                    .put("inspectionReference", "CHG-FRONTEND-001");
+            assertThat(f.results.reconcileMiddleware(review)).isFalse();
+            assertThat(f.results.reconcileFrontend(review.deepCopy().put("executorNodeId", f.entry))).isFalse();
+            assertThat(f.results.reconcileFrontend(review)).isTrue();
+            assertThat(f.results.reconcileFrontend(review)).isTrue();
+            assertThat(f.results.reconcileFrontend(review.deepCopy().put("inspectionReference", "OTHER"))).isFalse();
+            com.fasterxml.jackson.databind.JsonNode reviewed = new MaintenanceTaskViews(db).findJob(
+                    f.entry, f.account, f.dispatch.getTaskId(), Operation.FRONTEND_PUBLISH);
+            assertThat(reviewed.path("outcome").asText()).isEqualTo("UNKNOWN");
+            assertThat(reviewed.path("reviewed").asBoolean()).isTrue();
         }
     }
 

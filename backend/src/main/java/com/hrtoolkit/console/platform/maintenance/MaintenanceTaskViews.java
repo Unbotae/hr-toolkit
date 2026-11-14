@@ -31,7 +31,7 @@ public final class MaintenanceTaskViews {
             + "WHERE node_id=b.executor_node_id)";
     private static final String OWN_JOB =
             "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome),r.table_count,"
-            + "COALESCE(r.reason,b.reason,s.reason,f.reason),b.data_json,v.verified_outcome,mr.task_id "
+            + "COALESCE(r.reason,b.reason,s.reason,f.reason),b.data_json,v.verified_outcome,COALESCE(mr.task_id,fr.task_id) "
             + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
@@ -39,6 +39,7 @@ public final class MaintenanceTaskViews {
             + "LEFT JOIN maintenance_middleware_results s ON s.task_id=m.task_id AND s.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_frontend_results f ON f.task_id=m.task_id AND f.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_middleware_reconciliations mr ON mr.task_id=s.task_id "
+            + "LEFT JOIN maintenance_frontend_reconciliations fr ON fr.task_id=f.task_id "
             + "LEFT JOIN maintenance_backup_reconciliations v ON v.task_id=b.task_id "
             + "WHERE m.task_id=? AND m.node_id=? AND m.account_id=? AND m.operation_id=? AND t.feature_id=?";
 
@@ -91,8 +92,9 @@ public final class MaintenanceTaskViews {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode jobs = response.putArray("jobs");
         String sql = "SELECT m.task_id,m.target_id,m.update_json,t.task_state,t.created_at "
-                + "FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
-                + "AND t.account_id=m.account_id WHERE m.node_id=? AND m.account_id=? "
+                + ",r.task_id FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
+                + "AND t.account_id=m.account_id LEFT JOIN maintenance_frontend_reconciliations r ON r.task_id=m.task_id "
+                + "WHERE m.node_id=? AND m.account_id=? "
                 + "AND m.operation_id='FRONTEND_PUBLISH' AND t.feature_id=? "
                 + "ORDER BY t.created_at DESC,m.task_id DESC FETCH FIRST 30 ROWS ONLY";
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
@@ -103,9 +105,10 @@ public final class MaintenanceTaskViews {
                 while (r.next()) {
                     ObjectNode source = MaintenanceTaskRequest.canonicalUpdate(Operation.FRONTEND_PUBLISH,
                             JSON.readTree(r.getString(3)));
-                    jobs.addObject().put("taskId", r.getString(1)).put("targetId", r.getString(2))
+                    ObjectNode row = jobs.addObject().put("taskId", r.getString(1)).put("targetId", r.getString(2))
                             .put("sha256", source.path("sha256").textValue()).put("status", r.getString(4))
                             .put("createdAt", r.getObject(5, java.time.OffsetDateTime.class).toInstant().toString());
+                    if (r.getString(6) != null) row.put("reviewed", true);
                 }
             }
         } catch (JsonProcessingException | IllegalArgumentException invalid) {
@@ -135,7 +138,7 @@ public final class MaintenanceTaskViews {
                 }
                 String reason = r.getString(4);
                 if (reason != null) response.put("reason", reason);
-                if (operation.isMiddleware() && r.getString(7) != null) response.put("reviewed", true);
+                if (r.getString(7) != null) response.put("reviewed", true);
                 String verifiedOutcome = r.getString(6);
                 if (verifiedOutcome != null) response.put("verifiedOutcome", verifiedOutcome);
                 return response;

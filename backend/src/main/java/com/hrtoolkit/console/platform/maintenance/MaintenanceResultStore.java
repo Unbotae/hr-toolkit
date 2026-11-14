@@ -86,6 +86,14 @@ public final class MaintenanceResultStore {
 
     /** Releases a held middleware task after a trusted local operator checks the service manager. */
     public boolean reconcileMiddleware(JsonNode review) {
+        return reconcileInspection(review, false);
+    }
+
+    public boolean reconcileFrontend(JsonNode review) {
+        return reconcileInspection(review, true);
+    }
+
+    private boolean reconcileInspection(JsonNode review, boolean frontend) {
         if (review == null || !review.isObject() || review.size() != 5
                 || !review.path("inspectionReference").isTextual()) return false;
         String reference = review.path("inspectionReference").textValue();
@@ -96,17 +104,23 @@ public final class MaintenanceResultStore {
             executor = MaintenanceTaskRequest.identifier(review.path("executorNodeId").textValue());
             String operation = review.path("operation").textValue();
             if (operation == null) return false;
-            result = MaintenanceResult.middleware(review.path("taskId").textValue(), review.path("dispatchId").textValue(),
-                    Operation.valueOf(operation), Outcome.UNKNOWN, null);
+            Operation typed = Operation.valueOf(operation);
+            if (frontend != (typed == Operation.FRONTEND_PUBLISH)) return false;
+            String task = review.path("taskId").textValue();
+            String dispatch = review.path("dispatchId").textValue();
+            result = frontend ? MaintenanceResult.frontend(task, dispatch, Outcome.UNKNOWN, null)
+                    : MaintenanceResult.middleware(task, dispatch, typed, Outcome.UNKNOWN, null);
         } catch (IllegalArgumentException invalid) {
             return false;
         }
+        String table = frontend ? "maintenance_frontend_reconciliations" : "maintenance_middleware_reconciliations";
+        String event = frontend ? "FRONTEND_RECONCILED" : "MIDDLEWARE_RECONCILED";
         return accounts.withTaskCompletion((session, complete) -> repository.withConnection(session, c -> {
             Dispatch original = dispatch(c, executor, result);
             if (original == null || !"UNKNOWN".equals(original.outcome) || !"UNKNOWN".equals(original.taskState)
                     || original.queued) return false;
             try (PreparedStatement s = c.prepareStatement(
-                    "SELECT inspection_reference FROM maintenance_middleware_reconciliations WHERE task_id=?")) {
+                    "SELECT inspection_reference FROM " + table + " WHERE task_id=?")) {
                 s.setString(1, result.getTaskId());
                 try (ResultSet row = s.executeQuery()) {
                     // A later task can hold the same resource, but this task must no longer own it.
@@ -115,7 +129,7 @@ public final class MaintenanceResultStore {
             }
             if (!original.resourceHeld || !original.accountHeld) return false;
             try (PreparedStatement s = c.prepareStatement(
-                    "INSERT INTO maintenance_middleware_reconciliations (task_id,inspection_reference) VALUES (?,?)")) {
+                    "INSERT INTO " + table + " (task_id,inspection_reference) VALUES (?,?)")) {
                 s.setString(1, result.getTaskId());
                 s.setString(2, reference);
                 s.executeUpdate();
@@ -126,7 +140,7 @@ public final class MaintenanceResultStore {
                     .put("dispatchId", result.getDispatchId()).put("executorNodeId", executor)
                     .put("operation", result.getOperation().name()).put("inspectionReference", reference)
                     .put("source", "OFFLINE_OPERATOR");
-            appendEvents(c, original, result.getTaskId(), "MIDDLEWARE_RECONCILED", "MAINTENANCE_MIDDLEWARE_RECONCILED", details);
+            appendEvents(c, original, result.getTaskId(), event, "MAINTENANCE_" + event, details);
             return true;
         }));
     }

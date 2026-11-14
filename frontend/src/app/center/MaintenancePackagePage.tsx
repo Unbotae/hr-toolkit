@@ -14,7 +14,7 @@ const jobLabels = {
   EXPIRED_BEFORE_DISPATCH: "任务已过期，未下发到节点",
 } as const;
 type JobStatus = keyof typeof jobLabels;
-type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string };
+type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string; reviewed?: true };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
@@ -253,6 +253,7 @@ function PublicationHistory({ path, jobId, jobStatus }: { path: string; jobId: s
           || typeof row.targetId !== "string" || !identifier.test(row.targetId)
           || typeof row.sha256 !== "string" || !sha256.test(row.sha256)
           || !Object.prototype.hasOwnProperty.call(jobLabels, row.status)
+          || (row.reviewed !== undefined && (row.reviewed !== true || row.status !== "UNKNOWN"))
           || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
         throw new Error("Invalid frontend publication history");
       }
@@ -270,7 +271,7 @@ function PublicationHistory({ path, jobId, jobStatus }: { path: string; jobId: s
       : !rows ? <p role="status">正在读取发布记录</p>
       : !rows.length ? <p>暂无发布记录</p>
       : <ul>{rows.map(row => <li key={row.taskId} style={{ overflowWrap: "anywhere" }}>
-        <p><strong>{row.targetId}</strong> · {jobLabels[row.status]} · <time dateTime={row.createdAt}>
+        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用" : jobLabels[row.status]} · <time dateTime={row.createdAt}>
           {new Date(row.createdAt).toLocaleString("zh-CN", { hour12: false })}
         </time></p>
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>

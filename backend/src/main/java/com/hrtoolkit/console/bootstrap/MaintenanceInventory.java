@@ -53,7 +53,8 @@ final class MaintenanceInventory {
         boolean verify = "verify-backup-hold".equals(action);
         boolean recover = "reconcile-backup-hold".equals(action);
         boolean review = "reconcile-middleware-hold".equals(action);
-        if (options.containsKey(TASK) != (verify || recover || review)) throw new IllegalArgumentException("Unexpected or missing inventory task ID");
+        boolean frontendReview = "reconcile-frontend-hold".equals(action);
+        if (options.containsKey(TASK) != (verify || recover || review || frontendReview)) throw new IllegalArgumentException("Unexpected or missing inventory task ID");
         if ("export-execution".equals(action)) {
             if (options.containsKey(WORK)) throw new IllegalArgumentException("Execution export does not use a work directory");
             System.out.println(executionManifest(MaintenanceNodeConfig.load(config).getScope()));
@@ -62,10 +63,10 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
-        } else if (verify || recover || review) {
+        } else if (verify || recover || review || frontendReview) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = requiredOption(options, TASK);
-            if (review) System.out.println(reconcileMiddlewareHold(work, config, taskId));
+            if (review || frontendReview) System.out.println(reconcileInspectedHold(work, config, taskId, frontendReview));
             else System.out.println(verify ? verifyBackupHold(work, config, taskId) : reconcileBackupHold(work, config, taskId));
         } else {
             throw new IllegalArgumentException("Unsupported maintenance inventory action");
@@ -165,17 +166,18 @@ final class MaintenanceInventory {
         }
     }
 
-    private static ObjectNode reconcileMiddlewareHold(Path work, Path evidence, String taskId) throws Exception {
+    private static ObjectNode reconcileInspectedHold(Path work, Path evidence, String taskId, boolean frontend) throws Exception {
         requireExistingCenter(work);
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.CENTER)) {
             requireExistingCenter(work);
             JsonNode review = readYaml(requireLocalEvidence(work, evidence), 4096);
-            if (!taskId.equals(review.path("taskId").textValue())) throw new IOException("Middleware review task ID differs");
+            if (!taskId.equals(review.path("taskId").textValue())) throw new IOException("Review task ID differs");
             try (ToolkitDatabase database = MaintenanceDatabase.open(work.resolve("data"))) {
                 JdbcAccountRepository repository = new JdbcAccountRepository(database);
                 AccountService accounts = new AccountService(repository, new SecretHasher(), accountId -> { });
-                if (!new MaintenanceResultStore(accounts, repository).reconcileMiddleware(review)) {
-                    throw new IOException("Middleware review does not match an unknown task");
+                MaintenanceResultStore results = new MaintenanceResultStore(accounts, repository);
+                if (!(frontend ? results.reconcileFrontend(review) : results.reconcileMiddleware(review))) {
+                    throw new IOException("Review does not match an unknown task");
                 }
                 return JsonNodeFactory.instance.objectNode().put("taskId", taskId).put("reviewed", true);
             }

@@ -180,6 +180,18 @@ Files: CenterHostProbes.java（兼容既有host API、扩展typed reads）、Cen
 
 运行 java -jar hr-toolkit-maintenance.jar --inventory-action=reconcile-middleware-hold --work-dir=<主控工作目录> --config=<该目录下的 reconciliation 文件> --task-id=<任务 ID>。命令仅解除这笔 UNKNOWN 任务的资源和账号占用，保留原结果及独立核查记录。重启主控后页面可重新查询核查状态。此操作以现场人工核查为依据，命令自身不连接或操作节点。
 
+前端发布显示「结果未知」时，先在执行节点人工核对已登记目标、对应任务的旧版本目录及当前生效文件。确认现场已处置后，停止维护主控，在其工作目录的私有 `reconciliation` 目录中准备核查文件。字段与中间件核查相同，`operation` 填 `FRONTEND_PUBLISH`。用维护主控运行身份执行：
+
+```sh
+java -jar hr-toolkit-maintenance.jar \
+  --inventory-action=reconcile-frontend-hold \
+  --work-dir="$CENTER_WORK" \
+  --config="$CENTER_WORK/reconciliation/frontend-review.json" \
+  --task-id="$TASK_ID"
+```
+
+命令记录核查编号、解除该任务的占用并保留原结果。主控重启后，本人的发布记录显示核查状态。
+
 ### 前端发布目标清单
 
 维护节点可在本机私有清单中声明 frontendTargets。每个目标包含 targetId、resourceId、现有正式目录 directory、字符串形式的 directoryMode 和 fileMode、正整数 expandedLimitBytes。目标目录必须使用规范绝对路径，前端目标目录之间不可重叠，且应由可信部署账号管理。由现场确认 Nginx 实际读取身份后设置权限。公开清单仅导出 FRONTEND_PUBLISH、目标标识、资源标识和范围指纹。目录、权限或展开上限变化后重新发布修订。此阶段只登记能力，上传对象绑定、任务派发、执行回执和历史管理需继续接入。
