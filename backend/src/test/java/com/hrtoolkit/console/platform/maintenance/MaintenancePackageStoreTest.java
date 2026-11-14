@@ -60,6 +60,34 @@ class MaintenancePackageStoreTest {
         assertThat(count()).isEqualTo(1);
     }
 
+    @Test void concurrentReceiptsPublishOneCompleteObject() throws Exception {
+        MaintenancePackageStore store = new MaintenancePackageStore(directory.toRealPath(), 8);
+        java.util.concurrent.CyclicBarrier receiving = new java.util.concurrent.CyclicBarrier(2);
+        java.util.concurrent.ExecutorService threads = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<String> upload = () -> store.receive(new ByteArrayInputStream(new byte[]{1, 2, 3}) {
+                @Override public synchronized int read(byte[] bytes, int start, int length) {
+                    try {
+                        receiving.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(interrupted);
+                    } catch (java.util.concurrent.BrokenBarrierException | java.util.concurrent.TimeoutException failure) {
+                        throw new IllegalStateException(failure);
+                    }
+                    return super.read(bytes, start, length);
+                }
+            }, 3, () -> true);
+            java.util.concurrent.Future<String> first = threads.submit(upload);
+            java.util.concurrent.Future<String> second = threads.submit(upload);
+            assertThat(first.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                    .isEqualTo(second.get(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertThat(count()).isEqualTo(1);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
     private long count() throws IOException {
         try (Stream<Path> files = Files.list(directory)) { return files.count(); }
     }

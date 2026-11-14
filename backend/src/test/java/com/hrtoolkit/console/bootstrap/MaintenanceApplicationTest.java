@@ -84,6 +84,18 @@ class MaintenanceApplicationTest {
         } else {
             Files.createDirectory(work);
         }
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.CENTER)) {
+            Path packages = work.resolve("source-packages");
+            if (Files.getFileStore(work).supportsFileAttributeView("posix")) {
+                Files.createDirectory(packages, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            } else {
+                Files.createDirectory(packages);
+            }
+            com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore store =
+                    new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(packages.toRealPath(), 16);
+            store.receive(new java.io.ByteArrayInputStream(new byte[]{1, 2, 3}), 3, () -> true);
+            Files.write(packages.resolve(".upload-abandoned.part"), new byte[]{4});
+        }
         int browserPort;
         int machinePort;
         try (ServerSocket browser = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
@@ -102,6 +114,12 @@ class MaintenanceApplicationTest {
             assertThat(process.exitValue()).withFailMessage(() -> log(output)).isZero();
             assertThat(work.resolve(".maintenance-role")).exists();
             assertThat(work.resolve("logs/hr-toolkit.log")).exists();
+            Path packages = work.resolve("source-packages");
+            assertThat(packages.resolve(".upload-abandoned.part")).doesNotExist();
+            try (java.util.stream.Stream<Path> files = Files.list(packages)) {
+                assertThat(files.map(path -> path.getFileName().toString()))
+                        .containsExactly("039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81.pkg");
+            }
         } finally {
             stop(process);
         }

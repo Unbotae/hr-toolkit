@@ -48,7 +48,7 @@ final class MaintenanceWorkDirectory {
                 Files.write(pending, expected, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, StandardOpenOption.SYNC);
                 Files.move(pending, marker, StandardCopyOption.ATOMIC_MOVE);
             }
-            for (String name : new String[] { "data", "machine-identity", "maintenance-journal", "read-state" }) {
+            for (String name : new String[] { "data", "machine-identity", "maintenance-journal", "read-state", "source-packages" }) {
                 Path child = directory.resolve(name);
                 if (Files.exists(child, LinkOption.NOFOLLOW_LINKS)
                         && (!Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS) || !child.equals(child.toRealPath()))) {
