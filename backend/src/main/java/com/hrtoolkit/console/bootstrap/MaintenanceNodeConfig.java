@@ -1,5 +1,9 @@
 package com.hrtoolkit.console.bootstrap;
 
+import com.hrtoolkit.console.features.database.debug.SqlDebugService;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
+import java.util.function.BooleanSupplier;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -106,6 +110,31 @@ public final class MaintenanceNodeConfig {
     public Map<String, FrontendPackagePublication> getFrontendTargets() { return frontendTargets; }
 
     Map<String, MaintenanceSqlObservationTarget> getSqlObservationTargets() { return sqlObservationTargets; }
+
+    SqlObservationSession openSqlObservation(MaintenanceDispatch dispatch, NodeLeaseCoordinator coordinator,
+                                             NodeLeaseCoordinator.Lease lease, BooleanSupplier windowOpen) {
+        if (dispatch.getOperation() != Operation.SQL_OBSERVATION || !scope.allows(dispatch)
+                || lease == null || dispatch.getLeaseGeneration() != lease.getGeneration()
+                || !dispatch.getCenterEpoch().equals(lease.getCenterSessionId())) {
+            throw new IllegalStateException("SQL observation scope is unavailable");
+        }
+        MaintenanceSqlObservationTarget target = sqlObservationTargets.get(dispatch.getExecutorTargetId());
+        return new SqlObservationSession(target.open(coordinator, lease, windowOpen));
+    }
+
+    static final class SqlObservationSession implements AutoCloseable {
+        private final SqlDebugService service;
+
+        private SqlObservationSession(SqlDebugService service) {
+            this.service = service;
+        }
+
+        Map<String, Object> start() { return service.view("observation", "start", null); }
+        Map<String, Object> snapshot(String query) { return service.view("observation", "view", query); }
+        Map<String, Object> stop() { return service.view("observation", "stop", null); }
+
+        @Override public void close() { service.close(); }
+    }
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {
         if (path == null) throw new IOException("Local maintenance inventory is required");

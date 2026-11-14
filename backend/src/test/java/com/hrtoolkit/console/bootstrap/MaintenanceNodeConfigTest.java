@@ -1,6 +1,10 @@
 package com.hrtoolkit.console.bootstrap;
 
+import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 import java.io.IOException;
+import java.util.UUID;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -92,6 +96,37 @@ class MaintenanceNodeConfigTest {
             assertThatThrownBy(() -> observer.view("window", "view", null))
                     .isInstanceOf(IllegalArgumentException.class);
         }
+    }
+
+    @Test void opensOnlyAnObservationBoundToTheExactNodeScopeAndLease() throws Exception {
+        writePrivate(credential, "username: observer\npassword: observer-fixture-password\n");
+        writePrivate(configuration, sqlObservationInventory("fixture-credentials.yml"));
+        MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
+        NodeLeaseCoordinator leases = new NodeLeaseCoordinator(System::nanoTime, session -> true);
+        NodeLeaseCoordinator.Lease lease = leases.connect(UUID.randomUUID().toString());
+        String pin = config.getScope().getTargets().get(0).getScopeFingerprint();
+        MaintenanceDispatch dispatch = sqlObservationDispatch(lease, 1, pin);
+        assertThatThrownBy(() -> config.openSqlObservation(dispatch, leases, lease, () -> true))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> config.openSqlObservation(sqlObservationDispatch(lease, 2, pin)
+                .withContinuousLease(lease.getGeneration()), leases, lease, () -> true))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> config.openSqlObservation(sqlObservationDispatch(lease, 1,
+                String.join("", Collections.nCopies(64, "f"))).withContinuousLease(lease.getGeneration()),
+                leases, lease, () -> true)).isInstanceOf(IllegalStateException.class);
+        try (MaintenanceNodeConfig.SqlObservationSession session = config.openSqlObservation(
+                dispatch.withContinuousLease(lease.getGeneration()), leases, lease, () -> true)) {
+            assertThat(session.snapshot(null)).containsEntry("username", "DMDEMOTEST").containsEntry("total", 0);
+            NodeLeaseCoordinator.Lease replacement = leases.connect(lease.getCenterSessionId());
+            assertThatThrownBy(() -> config.openSqlObservation(dispatch.withContinuousLease(lease.getGeneration()),
+                    leases, replacement, () -> true)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> session.snapshot(null)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static MaintenanceDispatch sqlObservationDispatch(NodeLeaseCoordinator.Lease lease, long revision, String pin) {
+        return new MaintenanceDispatch(UUID.randomUUID().toString(), UUID.randomUUID().toString(), "test-node",
+                revision, "hr2-sql", "hr2-sql", Operation.SQL_OBSERVATION, lease.getCenterSessionId(), 1, pin);
     }
 
     @Test void rejectsSqlObservationWithBusinessCredentialsOrUntrustedEndpoint() throws Exception {
