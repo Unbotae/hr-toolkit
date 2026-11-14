@@ -76,7 +76,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                                                                NodeProbeBroker probes, ToolkitDatabase database,
                                                                AccountService accounts, JdbcAccountRepository repository) {
                 MaintenanceOfferEndpoint offers = new MaintenanceOfferEndpoint(
-                        new MaintenanceClaimStore(database, generation), admissionOpen, downloads);
+                        new MaintenanceClaimStore(database, generation), admissionOpen, downloads, packages);
                 MaintenanceResultEndpoint result = new MaintenanceResultEndpoint(new MaintenanceResultStore(accounts, repository));
                 MachineControlServer server = new MachineControlServer(identity, registration, probes, offers, result, admissionOpen);
                 server.enableBackupStream(downloads::receive);

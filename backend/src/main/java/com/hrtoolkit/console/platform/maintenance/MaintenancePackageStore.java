@@ -215,6 +215,21 @@ public final class MaintenancePackageStore {
         }
     }
 
+    byte[] readChunk(String digest, long expectedBytes, long offset, int limit) throws IOException {
+        if (offset < 0 || offset >= expectedBytes || limit < 1) throw new IllegalArgumentException("Invalid package range");
+        Path file = objectPath(digest);
+        if (!Files.isRegularFile(file, NOFOLLOW)) throw new IOException("Package object is unavailable");
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, NOFOLLOW)) {
+            if (channel.size() != expectedBytes) throw new IOException("Package size changed");
+            channel.position(offset);
+            java.nio.ByteBuffer bytes = java.nio.ByteBuffer.allocate((int) Math.min(limit, expectedBytes - offset));
+            while (bytes.hasRemaining()) {
+                if (channel.read(bytes) <= 0) throw new IOException("Package range is incomplete");
+            }
+            return bytes.array();
+        }
+    }
+
     private Path objectPath(String digest) {
         if (digest == null || !digest.matches("[a-f0-9]{64}")) throw new IllegalArgumentException("Invalid package identifier");
         return root.resolve(digest + ".pkg");

@@ -39,13 +39,21 @@ class MaintenanceClaimStoreTest {
     @Test void frontendPublicationRequiresAnExactContinuousOfferAndCarriesTheSource() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
-            String digest = String.join("", Collections.nCopies(64, "a"));
+            Path sourceDirectory = java.nio.file.Files.createDirectory(directory.resolve("package-test"));
+            if (java.nio.file.Files.getFileStore(sourceDirectory).supportsFileAttributeView("posix")) {
+                java.nio.file.Files.setPosixFilePermissions(sourceDirectory,
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+            }
+            MaintenancePackageStore packages = new MaintenancePackageStore(sourceDirectory.toRealPath(), 65536);
+            byte[] bytes = new byte[40960];
+            bytes[32768] = 17;
+            String digest = packages.receive(new java.io.ByteArrayInputStream(bytes), bytes.length, () -> true);
             f.targets.publishExecution(f.executor, 1, Collections.singletonList(
                     new ExecutionTarget("web", Operation.FRONTEND_PUBLISH, "web-resource", digest)));
             f.targets.publishEntry(f.entry, 1, Collections.singletonList(
                     new EntryTarget("web", Operation.FRONTEND_PUBLISH, f.executor, 2, "web")));
             com.fasterxml.jackson.databind.node.ObjectNode source = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
-                    .objectNode().put("sha256", digest).put("sizeBytes", 4096);
+                    .objectNode().put("sha256", digest).put("sizeBytes", bytes.length);
             String task = f.tasks.admit(f.login, new MaintenanceTaskRequest(f.entry, "web", 2, "publish-1",
                     Operation.FRONTEND_PUBLISH, source)).getTaskId();
             String epoch = UUID.randomUUID().toString();
@@ -73,6 +81,17 @@ class MaintenanceClaimStoreTest {
             assertCount(db, "maintenance_task_dispatches", 1);
             assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)
                     .get().toString()).isEqualTo(source.toString());
+            com.fasterxml.jackson.databind.node.ObjectNode read = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("taskId", task).put("dispatchId", offer.getDispatchId()).put("sourceOffset", 32768);
+            MaintenanceOfferEndpoint sourceEndpoint = new MaintenanceOfferEndpoint(claims, () -> true, null, packages);
+            assertThat(sourceEndpoint.poll(f.entry, epoch, lease, read, () -> true).isNull()).isTrue();
+            assertThat(sourceEndpoint.poll(f.executor, epoch, lease, read, () -> false).isNull()).isTrue();
+            JsonNode chunk = sourceEndpoint.poll(f.executor, epoch, lease, read, () -> true);
+            assertThat(chunk.path("offset").longValue()).isEqualTo(32768);
+            assertThat(java.util.Base64.getDecoder().decode(chunk.path("bytes").asText()))
+                    .containsExactly(Arrays.copyOfRange(bytes, 32768, bytes.length));
+            assertThat(sourceEndpoint.poll(f.executor, epoch, lease,
+                    read.deepCopy().put("sourceOffset", 65536), () -> true).isNull()).isTrue();
             assertThat(claims.frontendSource(f.executor, epoch, UUID.randomUUID().toString(),
                     task, offer.getDispatchId(), () -> true)).isEmpty();
             assertThat(claims.frontendSource(f.entry, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
