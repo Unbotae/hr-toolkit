@@ -8,11 +8,14 @@ import { CenterShell, type CenterNavigationItem } from "./CenterShell";
 import { FirstLoginPage } from "./FirstLoginPage";
 import { CenterNodesPage, emptyNodeCreation, type NodeCreationState } from "./CenterNodesPage";
 import { OperatorWorkspace } from "./OperatorWorkspace";
-import { backupPath, operatorNavigation } from "./operatorNavigation";
+import { backupPath, operatorNavigation, sqlDebugPath } from "./operatorNavigation";
 import { editionFeatures } from "./runtimeEdition";
 
 const LinuxReferencePage = (import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? null : lazy(() =>
   import("../../pages/LinuxReferencePage").then(module => ({ default: module.LinuxReferencePage })));
+
+const MaintenanceSqlPage = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test") ? lazy(() =>
+  import("./MaintenanceSqlPage").then(module => ({ default: module.MaintenanceSqlPage }))) : null;
 
 const MaintenanceRelationsPage = import.meta.env.MODE === "regular" ? null : lazy(() =>
   import("./MaintenanceRelationsPage").then(module => ({ default: module.MaintenanceRelationsPage })));
@@ -60,6 +63,7 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const onboarding = loginRequired || secondaryRequired;
   const administrator = bootstrap.role === "ADMINISTRATOR";
   const maintenance = import.meta.env.MODE !== "regular" && bootstrap.runtimeEdition === "MAINTENANCE";
+  const debug = maintenance && !!MaintenanceSqlPage && !!account?.features.includes("db.debug");
   const relations = maintenance && !!MaintenanceRelationsPage && account?.features.includes("db.relations");
   const canScheduleBackup = !!MaintenanceBackupPage && !!account?.features.includes("db.backup.schedule");
   const canReadBackupHistory = !!MaintenanceBackupPage && !!account?.features.includes("db.backup.mode");
@@ -69,12 +73,12 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const packages = maintenance && !!MaintenancePackagePage && !!account?.features.includes("package.frontend");
   const backup = maintenance && (canScheduleBackup || canReadBackupHistory);
   const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }]
-    : operatorNavigation(account.features, relations, backup, middleware, packages);
+    : operatorNavigation(account.features, relations, backup, middleware, packages, debug);
   const previousNode = account ? nodeSelections.get(account.id) : undefined;
   const selectedNode = previousNode ?? "";
   const defaultPath = account?.features.includes("metrics.read") ? "/server/status" : account?.features.includes("host.read") ? "/server/environment"
     : account?.features.includes("logs.read") ? "/logs" : relations ? "/database/relations" : backup && backupPath ? backupPath
-      : middleware ? "/operations/middleware" : packages ? "/packages" : "/workspace";
+      : middleware ? "/operations/middleware" : packages ? "/packages" : debug && sqlDebugPath ? sqlDebugPath : "/workspace";
   function selectNode(nodeId: string) {
     if (!account) return;
     setNodeSelections(previous => new Map(previous).set(account.id, nodeId));
@@ -101,6 +105,12 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
         {account.features.includes("host.read") && <Route path="/server/environment" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} environment />} />}
         {account.features.includes("metrics.read") && <Route path="/server/status" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="metrics" />} />}
         {account.features.includes("logs.read") && <Route path="/logs" element={<OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode} hasFeatures features={account.features} view="logs" />} />}
+        {debug && sqlDebugPath && MaintenanceSqlPage && <Route path={sqlDebugPath} element={
+          <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
+            hasFeatures features={account.features} maintenanceView={{ title: "SQL 调试", render: nodeId => <Suspense fallback={<p role="status">正在加载 SQL 调试</p>}>
+              <MaintenanceSqlPage key={JSON.stringify([nodeId, bootstrap.csrfToken])} nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} />
+            </Suspense> }} />
+        } />}
         {relations && MaintenanceRelationsPage && <Route path="/database/relations" element={
           <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
             hasFeatures features={account.features} maintenanceView={{ title: "数据库关系", render: nodeId => <Suspense fallback={<p role="status">正在加载数据库关系</p>}>

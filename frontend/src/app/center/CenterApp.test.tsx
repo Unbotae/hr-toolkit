@@ -28,7 +28,7 @@ describe("CenterApp", () => {
     mount(bootstrap(account), "/database/terminal");
     expect(await screen.findByRole("heading", { name: "日志中心", level: 1 })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "日志中心" })).toHaveAttribute("href", "/logs");
-    expect(screen.getByRole("button", { name: "SQL 调试" })).toHaveAttribute("title", "节点执行通道尚未接入");
+    expect(screen.getByRole("link", { name: "SQL 调试" })).toHaveAttribute("href", "/database/debug");
     expect(screen.queryByRole("button", { name: "日志清理" })).not.toBeInTheDocument();
     expect(screen.queryByText("数据库终端", { exact: true })).not.toBeInTheDocument();
     expect(fetchMock.mock.calls.every(([url]) => new URL(String(url)).pathname.startsWith("/api/nodes"))).toBe(true);

@@ -3,6 +3,7 @@ import type { AccountFeature } from "../../pages/admin/contracts";
 import type { CenterNavigationGroup } from "./CenterShell";
 
 type Module = { id: string; label: string; icon: LucideIcon; features: readonly AccountFeature[] };
+export const sqlDebugPath = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test") ? "/database/debug" : null;
 export const backupPath = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test") ? "/database/backup" : null;
 const information: Module[] = [
   { id: "status", label: "服务器状态", icon: Gauge, features: ["host.read", "metrics.read"] },
@@ -22,11 +23,12 @@ const operations: Module[] = import.meta.env.MODE === "regular" ? [] : [
   ] satisfies Module[]),
 ];
 
-export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean, packages?: boolean): CenterNavigationGroup[] {
+export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean, packages?: boolean, debug?: boolean): CenterNavigationGroup[] {
   const items = (modules: Module[]) => modules.filter(module => (module.id !== "backup" || backup) && module.features.some(feature => features.includes(feature)))
     .map(({ id, label, icon }) => id === "status"
       ? { id, label, icon, path: features.includes("metrics.read") ? "/server/status" : "/server/environment" }
       : id === "logs" ? { id, label, icon, path: "/logs" }
+      : id === "debug" && debug && sqlDebugPath ? { id, label, icon, path: sqlDebugPath }
       : id === "relations" && relations ? { id, label, icon, path: "/database/relations" }
       : id === "middleware" && middleware ? { id, label, icon, path: "/operations/middleware" }
       : id === "packages" && packages ? { id, label, icon, path: "/packages" }
