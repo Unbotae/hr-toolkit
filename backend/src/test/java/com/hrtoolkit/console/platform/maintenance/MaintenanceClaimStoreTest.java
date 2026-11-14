@@ -63,6 +63,7 @@ class MaintenanceClaimStoreTest {
             assertThat(offer.getTaskId()).isEqualTo(task);
             assertThat(offer.dispatchEnvelope().path("update").toString()).isEqualTo(source.toString());
             assertCount(db, "maintenance_task_dispatches", 0);
+            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
             assertThat(endpoint.poll(f.executor, epoch, lease, payload.put("taskId", task)
                     .put("dispatchId", offer.getDispatchId()), () -> true).booleanValue()).isFalse();
             assertThat(claims.authorize(f.executor, epoch, lease, UUID.randomUUID().toString(),
@@ -70,6 +71,16 @@ class MaintenanceClaimStoreTest {
             assertThat(claims.authorize(f.executor, epoch, lease, receiver,
                     task, offer.getDispatchId(), () -> true)).isTrue();
             assertCount(db, "maintenance_task_dispatches", 1);
+            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)
+                    .get().toString()).isEqualTo(source.toString());
+            assertThat(claims.frontendSource(f.executor, epoch, UUID.randomUUID().toString(),
+                    task, offer.getDispatchId(), () -> true)).isEmpty();
+            assertThat(claims.frontendSource(f.entry, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
+            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> false)).isEmpty();
+            assertThat(claims.frontendSource(f.executor, epoch, lease, task, UUID.randomUUID().toString(), () -> true)).isEmpty();
+            f.targets.publishExecution(f.executor, 2, Collections.singletonList(
+                    new ExecutionTarget("web", Operation.FRONTEND_PUBLISH, "web-resource", digest)));
+            assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();
         }
     }
 

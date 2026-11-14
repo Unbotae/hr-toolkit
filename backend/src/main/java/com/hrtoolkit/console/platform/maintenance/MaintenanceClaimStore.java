@@ -62,6 +62,10 @@ public final class MaintenanceClaimStore {
             + "AND o.task_id IS NULL AND d.dispatch_id=f.dispatch_id AND d.center_epoch=f.center_epoch)) "
             + "AND " + ACTIVE_OFFER + " AND m.task_id=? AND f.dispatch_id=?";
     private static final String FIRST_QUEUED = " ORDER BY o.queued_at,o.task_id FETCH FIRST 1 ROW ONLY";
+    private static final String FRONTEND_SOURCE = " AND b.operation_id='FRONTEND_PUBLISH' "
+            + "AND t.task_state='DISPATCHED' AND o.task_id IS NULL AND d.dispatch_id=f.dispatch_id "
+            + "AND d.center_epoch=f.center_epoch AND f.center_epoch=? AND f.lease_id=? "
+            + "AND m.task_id=? AND d.dispatch_id=?";
     private static final String OFFER_ORDER =
             " ORDER BY CASE WHEN f.task_id IS NULL THEN 1 ELSE 0 END,o.queued_at,o.task_id";
 
@@ -194,6 +198,22 @@ public final class MaintenanceClaimStore {
         } catch (LeaseExpired expired) {
             if (expired.getSuppressed().length > 0) throw expired;
             return false;
+        }
+    }
+
+    /** Resolves the package only for a committed dispatch on the original continuous machine lease. */
+    public Optional<ObjectNode> frontendSource(String executor, String centerEpoch, String leaseId,
+                                               String taskId, String dispatchId, BooleanSupplier eligible)
+            throws SQLException {
+        MaintenanceTaskRequest.identifier(executor);
+        MaintenanceDispatch.canonicalUuid(centerEpoch, "center epoch");
+        MaintenanceDispatch.canonicalUuid(leaseId, "lease ID");
+        MaintenanceDispatch.canonicalUuid(taskId, "task ID");
+        MaintenanceDispatch.canonicalUuid(dispatchId, "dispatch ID");
+        if (!eligible.getAsBoolean()) return Optional.empty();
+        try (Connection c = database.openConnection()) {
+            Candidate source = candidate(c, executor, FRONTEND_SOURCE, centerEpoch, leaseId, taskId, dispatchId);
+            return source != null && eligible.getAsBoolean() ? Optional.of(source.update) : Optional.empty();
         }
     }
 
