@@ -243,6 +243,29 @@ class LocalDatabaseLockTest {
 
     @Test
     @EnabledOnOs(OS.LINUX)
+    void consumesPipedOutputWhileHoldingTheUpgradeLease() throws Exception {
+        LocalDatabaseLock registry = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", 65533);
+        setMode(upgrade, 0750);
+        try (LocalDatabaseLock.Lease lease = registry.tryAcquire(PORT, SCHEMA).get()) {
+            ProcessBuilder command = new ProcessBuilder("/bin/dd", "if=/dev/zero", "bs=65536", "count=4")
+                    .redirectInput(Paths.get("/dev/null").toFile()).redirectErrorStream(true);
+            int exit = lease.runUpgradeProcess(UUID.randomUUID(), command, () -> true, () -> { }, stream -> {
+                assertThat(lease.hasPending()).isTrue();
+                byte[] block = new byte[4096];
+                long length = 0;
+                int count;
+                while ((count = stream.read(block)) != -1) length += count;
+                assertThat(length).isGreaterThanOrEqualTo(262144);
+            }, code -> code);
+            assertThat(exit).isZero();
+            assertThat(lease.hasPending()).isFalse();
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
     void rejectsUpgradeStateThatSharesTheBackupOwnerOrCannotBeTrusted() throws Exception {
         LocalDatabaseLock lock = provisionRegistry();
         Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));

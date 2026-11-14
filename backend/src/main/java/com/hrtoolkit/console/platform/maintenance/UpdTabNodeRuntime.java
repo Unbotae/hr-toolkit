@@ -36,6 +36,7 @@ public final class UpdTabNodeRuntime {
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT);
     private static final String CONFIG = "runner-database.json";
     private static final String LOG = "updtab.log";
+    private static final int LOG_LIMIT = 8 * 1024 * 1024;
     private static final String[][] RUNTIME = {
             {"app/updtab-runner.jar", "40d62bee8b5d01d3e161e8a75723c7acdbfbe8d4a0ffb7c50028098c5079d069"},
             {"lib/Dm8JdbcDriver16-8.1.1.49.jar", "bfae3318a1136c79ce9026ce78ff96a9c8aa6d4259fe4eb299e010370200c378"},
@@ -180,7 +181,8 @@ public final class UpdTabNodeRuntime {
             try (FileChannel file = configFile) {
                 writeAndSync(file, credentials);
                 try (FileChannel log = createPrivate(directory.resolve(LOG))) {
-                    return lease.runUpgradeProcess(task, command, eligible, launching, exit -> {
+                    return lease.runUpgradeProcess(task, command, eligible, launching,
+                            stream -> captureOutput(stream, log, LOG_LIMIT), exit -> {
                         log.force(true);
                         try (FileChannel result = createPrivate(directory.resolve("updtab.exit"))) {
                             writeAndSync(result, (exit + "\n").getBytes(StandardCharsets.US_ASCII));
@@ -225,9 +227,34 @@ public final class UpdTabNodeRuntime {
         else args.addAll(Arrays.asList("--ignore-existing-object-errors", "--continue-on-error"));
         ProcessBuilder command = new ProcessBuilder(args).directory(directory.toFile())
                 .redirectInput(Paths.get("/dev/null").toFile())
-                .redirectErrorStream(true).redirectOutput(directory.resolve(LOG).toFile());
+                .redirectErrorStream(true);
         command.environment().clear();
         return command;
+    }
+
+    static void captureOutput(InputStream stream, FileChannel log, int limit) throws IOException {
+        byte[] block = new byte[8192];
+        int remaining = limit;
+        boolean truncated = false;
+        IOException failure = null;
+        int count;
+        while ((count = stream.read(block)) != -1) {
+            if (failure != null) continue;
+            int length = Math.min(remaining, count);
+            try {
+                ByteBuffer buffer = ByteBuffer.wrap(block, 0, length);
+                while (buffer.hasRemaining()) log.write(buffer);
+                remaining -= length;
+                truncated |= count > length;
+            } catch (IOException writeFailure) {
+                failure = writeFailure;
+            }
+        }
+        if (failure != null) throw failure;
+        if (truncated) {
+            ByteBuffer notice = StandardCharsets.US_ASCII.encode("\n[UpdTab output truncated]\n");
+            while (notice.hasRemaining()) log.write(notice);
+        }
     }
 
     private static FileChannel createPrivate(Path path) throws IOException {

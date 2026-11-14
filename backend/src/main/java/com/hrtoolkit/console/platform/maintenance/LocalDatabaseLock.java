@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -309,10 +310,15 @@ public final class LocalDatabaseLock {
 
         <T> T runUpgradeProcess(UUID taskId, ProcessBuilder command, BooleanSupplier eligible,
                                 Runnable launching, UpgradeResult<T> resultWriter) throws IOException {
+            return runUpgradeProcess(taskId, command, eligible, launching, null, resultWriter);
+        }
+
+        <T> T runUpgradeProcess(UUID taskId, ProcessBuilder command, BooleanSupplier eligible,
+                                Runnable launching, UpgradeOutput output, UpgradeResult<T> resultWriter) throws IOException {
             Objects.requireNonNull(command, "command");
             Objects.requireNonNull(resultWriter, "resultWriter");
             if (command.redirectInput() == ProcessBuilder.Redirect.PIPE
-                    || command.redirectOutput() == ProcessBuilder.Redirect.PIPE
+                    || (command.redirectOutput() == ProcessBuilder.Redirect.PIPE) != (output != null)
                     || (!command.redirectErrorStream() && command.redirectError() == ProcessBuilder.Redirect.PIPE)) {
                 throw new IllegalArgumentException("Redirect database upgrade input and output before launching");
             }
@@ -321,6 +327,14 @@ public final class LocalDatabaseLock {
                 return runUpgrade(taskId, eligible, () -> {
                     launching.run();
                     Process child = command.start();
+                    IOException captureFailure = null;
+                    if (output != null) {
+                        try (InputStream stream = child.getInputStream()) {
+                            output.read(stream);
+                        } catch (IOException failure) {
+                            captureFailure = failure;
+                        }
+                    }
                     int exit;
                     for (;;) {
                         try {
@@ -330,6 +344,7 @@ public final class LocalDatabaseLock {
                             interrupted[0] = true;
                         }
                     }
+                    if (captureFailure != null) throw captureFailure;
                     return resultWriter.record(exit);
                 });
             } finally {
@@ -347,6 +362,11 @@ public final class LocalDatabaseLock {
                 ACTIVE_INODES.remove(inode);
             }
         }
+    }
+
+    @FunctionalInterface
+    interface UpgradeOutput {
+        void read(InputStream stream) throws IOException;
     }
 
     static void requireUpgradeEligibility(BooleanSupplier eligible) throws IOException {

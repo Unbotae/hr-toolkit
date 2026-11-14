@@ -16,6 +16,20 @@ class UpdTabNodeRuntimeTest {
     @TempDir Path work;
 
     @Test
+    void retainsABoundedPrefixAndConsumesTheRestOfTheOutput() throws IOException {
+        byte[] bytes = "abcdefghijkl".getBytes(StandardCharsets.US_ASCII);
+        java.io.ByteArrayInputStream input = new java.io.ByteArrayInputStream(bytes);
+        Path log = work.resolve("output");
+        try (java.nio.channels.FileChannel output = java.nio.channels.FileChannel.open(log,
+                java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+            UpdTabNodeRuntime.captureOutput(input, output, 5);
+        }
+        assertThat(input.available()).isZero();
+        assertThat(new String(Files.readAllBytes(log), StandardCharsets.US_ASCII))
+                .startsWith("abcde").contains("truncated").doesNotContain("fghijkl");
+    }
+
+    @Test
     void constructsAFixedDamengCommandWithoutCredentialsOrWildcardClasspath() {
         Path runtime = work.resolve("runtime");
         ProcessBuilder command = new UpdTabNodeRuntime(runtime).command(work,
