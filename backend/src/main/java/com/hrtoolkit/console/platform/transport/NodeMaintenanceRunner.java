@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.platform.transport;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview.ConfirmedReadFailure;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
@@ -9,6 +10,8 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Collections;
@@ -101,6 +104,21 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
 
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos)
             throws SQLException {
+        if (dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD) return failBeforeStart(dispatch);
+        return execute(dispatch, remainingNanos, null);
+    }
+
+    /** The transport owns the destination and must bound writes and abort it on unsuccessful completion. */
+    Optional<MaintenanceResult> executeDownload(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
+                                                OutputStream destination) throws SQLException {
+        if (dispatch.getOperation() != Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getLeaseGeneration() == 0) {
+            return failBeforeStart(dispatch);
+        }
+        return execute(dispatch, remainingNanos, Objects.requireNonNull(destination));
+    }
+
+    private Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
+                                                 OutputStream destination) throws SQLException {
         Operation operation = dispatch.getOperation();
         JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW ? readers.get(dispatch.getResourceId()) : null;
         NodeBackupMailbox mailbox = operation.isBackup() ? backupMailboxes.get(dispatch.getResourceId()) : null;
@@ -120,7 +138,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                     : dispatch.getLeaseSequence() == receipt.sequence;
             if (!dispatch.getCenterEpoch().equals(receipt.centerEpoch) || !matchingLease
                     || !journal.begin(dispatch, eligible)) return failBeforeStart(dispatch);
-            BackupAttempt backup = mailbox == null ? null : new BackupAttempt(dispatch, mailbox, receipt, remainingNanos);
+            BackupAttempt backup = mailbox == null ? null : new BackupAttempt(dispatch, mailbox, receipt, remainingNanos, destination);
             MaintenanceResult result;
             try {
                 result = backup == null ? run(dispatch, reader, receipt, remainingNanos) : backup.run();
@@ -246,15 +264,17 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         private final NodeBackupMailbox mailbox;
         private final NodeLeaseCoordinator.Lease lease;
         private final LongSupplier remainingNanos;
+        private final OutputStream destination;
         private final NodeLeaseCoordinator gate = connector.gate();
         private final FutureTask<MaintenanceResult> future = new FutureTask<>(this::exchange);
         private volatile boolean stopped;
         private boolean mayHaveWritten;
 
         private BackupAttempt(MaintenanceDispatch dispatch, NodeBackupMailbox mailbox,
-                              NodeConnector.LeaseReceipt receipt, LongSupplier hardRemaining) {
+                              NodeConnector.LeaseReceipt receipt, LongSupplier hardRemaining, OutputStream destination) {
             this.dispatch = dispatch;
             this.mailbox = mailbox;
+            this.destination = destination;
             lease = receipt.lease;
             long start = System.nanoTime();
             remainingNanos = () -> Math.min(NodeBackupMailbox.MAX_REQUEST_NANOS - (System.nanoTime() - start),
@@ -272,7 +292,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 worker.execute(future);
                 MaintenanceResult result = future.get(Math.max(0, remainingNanos.getAsLong()), TimeUnit.NANOSECONDS);
                 if (result.getOutcome() == Outcome.SUCCEEDED) {
-                    completed = leaseActive() && remainingNanos.getAsLong() > 0 && gate.complete(lease, id);
+                    boolean eligible = destination == null ? leaseActive() : downloadActive();
+                    completed = eligible && remainingNanos.getAsLong() > 0 && gate.complete(lease, id);
                     return completed ? result : unavailable();
                 }
                 if (result.getReason() != null && (!leaseActive() || remainingNanos.getAsLong() <= 0)) {
@@ -293,7 +314,20 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         }
 
         private MaintenanceResult exchange() {
-            return mailbox.exchange(dispatch, this::authorizeHandoff, this::leaseActive, remainingNanos);
+            if (destination == null) {
+                return mailbox.exchange(dispatch, this::authorizeHandoff, this::leaseActive, remainingNanos);
+            }
+            ObjectNode artifact = dispatch.getUpdate();
+            long size = artifact.remove("sizeBytes").longValue();
+            try {
+                mailbox.download(dispatch.getTaskId(), artifact, size, destination,
+                        this::authorizeHandoff, this::downloadActive, remainingNanos);
+                artifact.remove("artifactToken");
+                return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), dispatch.getOperation(),
+                        Outcome.SUCCEEDED, artifact.put("sizeBytes", size), null);
+            } catch (IOException unavailable) {
+                return unavailable();
+            }
         }
 
         private synchronized boolean authorizeHandoff() {
@@ -304,6 +338,10 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
 
         private boolean leaseActive() {
             return !stopped && !closed.get() && gate.isActive(lease);
+        }
+
+        private boolean downloadActive() {
+            return windowOpen.getAsBoolean() && leaseActive();
         }
 
         private synchronized MaintenanceResult unavailable() {

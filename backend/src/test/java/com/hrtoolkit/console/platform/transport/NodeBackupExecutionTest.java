@@ -64,9 +64,18 @@ class NodeBackupExecutionTest {
                 .flatMap(operation -> Arrays.stream(Scenario.values()).map(scenario -> Arguments.of(operation, scenario)));
     }
 
+    private static Stream<Arguments> operationsAndScenarios() {
+        return Stream.concat(mutationsAndScenarios(), Stream.of(Scenario.RENEWAL_BEFORE_START,
+                Scenario.WINDOW_CLOSED_BEFORE_HANDOFF, Scenario.DISCONNECTED_AFTER_HANDOFF,
+                Scenario.HARD_LIMIT_AFTER_HANDOFF, Scenario.RENEWAL_DURING_DRAIN)
+                .map(scenario -> Arguments.of(Operation.BACKUP_ARTIFACT_DOWNLOAD, scenario)));
+    }
+
     @ParameterizedTest
-    @MethodSource("mutationsAndScenarios")
-    void journaledBackupMutationHonorsLocalLeaseAndNeverReplays(Operation operation, Scenario scenario) throws Exception {
+    @MethodSource("operationsAndScenarios")
+    void journaledBackupOperationHonorsLocalLeaseAndNeverReplays(Operation operation, Scenario scenario) throws Exception {
+        boolean download = operation == Operation.BACKUP_ARTIFACT_DOWNLOAD;
+        java.io.ByteArrayOutputStream destination = new java.io.ByteArrayOutputStream();
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
         AtomicLong leaseClock = new AtomicLong();
         AtomicBoolean open = new AtomicBoolean(true);
@@ -115,6 +124,21 @@ class NodeBackupExecutionTest {
                             }
                             return true;
                         }
+                        @Override public NodeBackupMailbox.DownloadListener listenForDownload(byte[] digest, long deadline,
+                                BooleanSupplier active) {
+                            assertThat(download).isTrue();
+                            return new NodeBackupMailbox.DownloadListener() {
+                                @Override public void relay(java.io.OutputStream out, long size) throws IOException {
+                                    assertThat(size).isEqualTo(3);
+                                    if (!active.getAsBoolean()) throw new IOException("Test lease expired");
+                                    assertThat(JSON.readTree(request).path("artifact").path("attemptId").asText())
+                                            .isEqualTo(ATTEMPT);
+                                    out.write(new byte[]{1, 2, 3});
+                                }
+                                @Override public void close() { }
+                            };
+                        }
+
                         @Override public Optional<byte[]> readResponse() throws IOException {
                             ObjectNode reply = JSON.createObjectNode().put("version", 1).put("requestId", taskId)
                                     .put("requestSha256", digest(request)).put("status", "OK");
@@ -145,14 +169,20 @@ class NodeBackupExecutionTest {
                             assertThat(connector.heartbeatOnce()).isTrue();
                             assertThat(connector.currentLeaseReceipt().get().sequence).isGreaterThan(dispatch.getLeaseSequence());
                         }
-                        result = runner.execute(dispatch, hardRemaining).get();
+                        result = (download ? runner.executeDownload(dispatch, hardRemaining, destination)
+                                : runner.execute(dispatch, hardRemaining)).get();
                         boolean safe = scenario == Scenario.WINDOW_CLOSED_AFTER_ACCEPTANCE
                                 || scenario == Scenario.WINDOW_CLOSED_BEFORE_HANDOFF;
-                        Outcome expected = scenario == Scenario.RENEWAL_DURING_DRAIN || scenario == Scenario.RENEWAL_BEFORE_START
+                        Outcome expected = (scenario == Scenario.RENEWAL_DURING_DRAIN && !download)
+                                || scenario == Scenario.RENEWAL_BEFORE_START
                                 ? Outcome.SUCCEEDED
-                                : safe ? Outcome.FAILED_SAFE : Outcome.UNKNOWN;
+                                : safe || download ? Outcome.FAILED_SAFE : Outcome.UNKNOWN;
                         assertThat(result.getOutcome()).isEqualTo(expected);
                         assertThat(result.getOperation()).isEqualTo(operation);
+                        if (download) {
+                            assertThat(destination.size()).isEqualTo(expected == Outcome.SUCCEEDED ? 3 : 0);
+                            assertThat(runner.executeDownload(dispatch, hardRemaining, destination)).isEmpty();
+                        }
                         assertThat(journal.pendingResults(1)).containsExactly(result);
                         assertThat(posts.get()).isEqualTo(safe ? 0 : 1);
                         assertThat(runner.execute(dispatch, hardRemaining)).isEmpty();
@@ -189,6 +219,9 @@ class NodeBackupExecutionTest {
     }
 
     private static ObjectNode parameters(Operation operation) {
+        if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) {
+            return JSON.createObjectNode().put("attemptId", ATTEMPT).put("artifactToken", FINGERPRINT).put("sizeBytes", 3L);
+        }
         if (operation == Operation.BACKUP_ARTIFACT_DELETE) {
             return JSON.createObjectNode().put("attemptId", ATTEMPT).put("artifactToken", FINGERPRINT);
         }
