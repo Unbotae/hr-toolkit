@@ -9,6 +9,7 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.ByteArrayOutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +38,57 @@ class BackupCatalogueTest {
     private static final Instant TIME = Instant.parse("2026-11-11T01:02:03Z");
 
     @TempDir Path directory;
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void streamsOnlyTheRegisteredDumpAndHoldsTheDeleteLockThroughDelivery() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        byte[] source = new byte[137_271];
+        new java.util.Random(42).nextBytes(source);
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME, source);
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        BackupArtifact.Reference reference = BackupArtifact.Reference.parse(
+                IndependentBackupPlan.JSON.createObjectNode().put("attemptId", id(100)).put("artifactToken", token));
+        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        try (BackupArtifact.Download download = BackupArtifact.openDownload(plan, reference, () -> true)) {
+            assertThat(download.size()).isEqualTo(source.length);
+            assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.ARTIFACT_BUSY);
+            download.transferTo(received);
+        }
+        assertThat(received.toByteArray()).isEqualTo(source);
+        assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.REMOVED);
+        assertThatThrownBy(() -> BackupArtifact.openDownload(plan, reference, () -> true)).isInstanceOf(IOException.class);
+        assertThat(attempt.resolve("status.json")).exists();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void refusesAReplacementAndReleasesTheAttemptAfterAConsumerFailure() throws Exception {
+        IndependentBackupPlan plan = linuxPlan();
+        Path attempt = register(plan, id(100), UNVERIFIED, TIME);
+        String token = history(plan, id(100)).path("artifactToken").textValue();
+        BackupArtifact.Reference reference = BackupArtifact.Reference.parse(
+                IndependentBackupPlan.JSON.createObjectNode().put("attemptId", id(100)).put("artifactToken", token));
+        assertThatThrownBy(() -> {
+            try (BackupArtifact.Download download = BackupArtifact.openDownload(plan, reference, () -> true)) {
+                download.transferTo(new java.io.OutputStream() {
+                    @Override public void write(int value) throws IOException { throw new IOException("disconnected"); }
+                });
+            }
+        }).isInstanceOf(IOException.class).hasMessage("disconnected");
+        try (BackupArtifact.Download download = BackupArtifact.openDownload(plan, reference, () -> true)) {
+            assertThat(download.size()).isEqualTo(3);
+        }
+        AtomicBoolean eligible = new AtomicBoolean(true);
+        try (BackupArtifact.Download download = BackupArtifact.openDownload(plan, reference, eligible::get)) {
+            eligible.set(false);
+            ByteArrayOutputStream received = new ByteArrayOutputStream();
+            assertThatThrownBy(() -> download.transferTo(received)).isInstanceOf(IOException.class);
+            assertThat(received.size()).isZero();
+        }
+        Path dump = attempt.resolve("backup.dmp");
+        Files.move(dump, attempt.resolve("original.dmp"));
+        BackupFiles.createPrivateFile(dump, new byte[]{4, 5, 6});
+        assertThatThrownBy(() -> BackupArtifact.openDownload(plan, reference, () -> true)).isInstanceOf(IOException.class);
+    }
 
     @Test void refusesAMissingConfiguredBackupRoot() throws Exception {
         IndependentBackupPlan plan = plan(directory.resolve("absent"));
@@ -486,11 +538,17 @@ class BackupCatalogueTest {
     }
 
     private static Path register(IndependentBackupPlan plan, String id, String state, Instant finished) throws IOException {
+        return register(plan, id, state, finished, new byte[]{1, 2, 3});
+    }
+
+    private static Path register(IndependentBackupPlan plan, String id, String state, Instant finished, byte[] contents)
+            throws IOException {
         Path attempt = privateDirectory(bucket(plan, state).resolve(id));
         ObjectNode status = status(plan, id, state, finished);
         if (UNVERIFIED.equals(state)) {
             Path dump = attempt.resolve("backup.dmp");
-            BackupFiles.createPrivateFile(dump, new byte[]{1, 2, 3});
+            BackupFiles.createPrivateFile(dump, contents);
+            status.put("sizeBytes", contents.length);
             Map<String, Object> attrs = Files.readAttributes(dump, "unix:dev,ino,lastModifiedTime", LinkOption.NOFOLLOW_LINKS);
             status.putObject("artifactIdentity").put("device", (Long) attrs.get("dev")).put("inode", (Long) attrs.get("ino"))
                     .put("modifiedAt", ((FileTime) attrs.get("lastModifiedTime")).toInstant().toString());

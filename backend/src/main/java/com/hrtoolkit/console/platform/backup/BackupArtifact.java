@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -93,6 +95,100 @@ final class BackupArtifact {
 
     private static String stagedVersion(BackupFiles.FileIdentity file) {
         return sha256("hr-toolkit-backup-quarantine-v1\0" + file.version);
+    }
+
+    /**
+     * Reads within the backup identity's private directory. Every application writer of a published
+     * attempt must hold its attempt lock. The caller owns this handle and its destination deadline.
+     */
+    static Download openDownload(IndependentBackupPlan plan, Reference reference, BooleanSupplier eligible)
+            throws IOException {
+        requireDownloadEligibility(eligible);
+        UserPrincipal owner = BackupCatalogue.requireOwner(plan);
+        Path attempt = BackupCatalogue.requireUnverifiedAttempt(plan, owner, reference.attemptId);
+        AttemptLock lock = tryLock(attempt, owner);
+        if (lock == null) throw new IOException("Backup artifact is busy");
+        try {
+            Snapshot current = readCurrent(plan, reference, owner, lock);
+            if (current.state != State.AVAILABLE || !reference.token.equals(current.token)) {
+                throw new IOException("Backup artifact is unavailable");
+            }
+            Path name = lock.name(FILENAME);
+            Set<OpenOption> options = new HashSet<>(Arrays.asList(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
+            requireEntry(lock.directory, name, current.dump);
+            SeekableByteChannel input = lock.directory.newByteChannel(name, options);
+            try {
+                Download download = new Download(lock, input, current.dump, owner, eligible);
+                download.verify();
+                return download;
+            } catch (IOException | RuntimeException | Error failure) {
+                try { input.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
+            }
+        } catch (IOException | RuntimeException | Error failure) {
+            try { lock.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+    }
+
+    private static void requireDownloadEligibility(BooleanSupplier eligible) throws IOException {
+        if (!eligible.getAsBoolean()) throw new IOException("Backup download is no longer authorized");
+    }
+
+    static final class Download implements AutoCloseable {
+        private final AttemptLock lock;
+        private final SeekableByteChannel input;
+        private final BackupFiles.FileIdentity identity;
+        private final UserPrincipal owner;
+        private final BooleanSupplier eligible;
+        private boolean started;
+        private boolean closed;
+
+        private Download(AttemptLock lock, SeekableByteChannel input, BackupFiles.FileIdentity identity,
+                         UserPrincipal owner, BooleanSupplier eligible) {
+            this.lock = lock;
+            this.input = input;
+            this.identity = identity;
+            this.owner = owner;
+            this.eligible = eligible;
+        }
+
+        long size() { return identity.size; }
+
+        void transferTo(OutputStream destination) throws IOException {
+            if (started || closed) throw new IOException("Backup download is no longer available");
+            started = true;
+            ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+            long remaining = size();
+            while (remaining > 0) {
+                verify();
+                buffer.clear();
+                buffer.limit((int) Math.min(buffer.capacity(), remaining));
+                int read = input.read(buffer);
+                if (read <= 0) throw new IOException("Backup artifact ended before its recorded size");
+                verify();
+                destination.write(buffer.array(), 0, read);
+                remaining -= read;
+            }
+            verify();
+        }
+
+        private void verify() throws IOException {
+            requireDownloadEligibility(eligible);
+            lock.verifyDirectory();
+            Path name = lock.name(FILENAME);
+            if (!identity.version.equals(BackupFiles.privateFileIdentity(lock.attempt.resolve(name), owner).version)
+                    || input.size() != identity.size) throw new IOException("Backup artifact changed during download");
+            requireEntry(lock.directory, name, identity);
+        }
+
+        @Override public void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            try (AttemptLock held = lock) {
+                input.close();
+            }
+        }
     }
 
     static Deletion delete(IndependentBackupPlan plan, Reference reference, BooleanSupplier eligible) throws IOException {
