@@ -187,6 +187,14 @@ public final class MaintenancePackageStore {
         return Files.newInputStream(file, StandardOpenOption.READ, NOFOLLOW);
     }
 
+    public boolean contains(String digest, long expectedBytes) throws IOException {
+        Path file = objectPath(digest);
+        if (!Files.isRegularFile(file, NOFOLLOW)) return false;
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, NOFOLLOW)) {
+            return channel.size() == expectedBytes;
+        }
+    }
+
     private Path objectPath(String digest) {
         if (digest == null || !digest.matches("[a-f0-9]{64}")) throw new IllegalArgumentException("Invalid package identifier");
         return root.resolve(digest + ".pkg");

@@ -38,7 +38,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history"
-                    + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart)"
+                    + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart|frontend-publish)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private static final Pattern UPLOAD = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-source");
@@ -170,7 +170,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     @Override public String allowedMethod(String path) {
         if (packages != null && UPLOAD_TARGETS.matcher(path).matches()) return "GET";
         Matcher match = ROUTE.matcher(path);
-        if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))) return null;
+        if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))
+                || (packages == null && "frontend-publish".equals(match.group(2)))) return null;
         return "jobs".equals(match.group(3)) ? "POST" : "GET";
     }
 
@@ -211,7 +212,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                                     JsonNode body, PersonalUnlockService unlocks) {
         JsonNode parameters = null;
         if (operation.hasParameters()) {
-            String parameterField = operation == Operation.BACKUP_PLAN_UPDATE ? "update" : "artifact";
+            String parameterField = operation == Operation.FRONTEND_PUBLISH ? "source"
+                    : operation == Operation.BACKUP_PLAN_UPDATE ? "update" : "artifact";
             fields(body, "targetId", "settingsRevision", "requestKey", "windowId", parameterField);
             parameters = body.get(parameterField);
         } else {
@@ -236,6 +238,18 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                 ignored -> authorized(session, entryNode, operation));
         if (!verified.isPresent()) return unlockDenied();
         PersonalUnlockService.VerifiedGrant grant = verified.get();
+
+        if (operation == Operation.FRONTEND_PUBLISH) {
+            if (!windowOpen.getAsBoolean()) return error(409, "MAINTENANCE_WINDOW_CLOSED", "维护窗口已关闭");
+            ObjectNode source = task.getUpdate();
+            try {
+                if (!packages.contains(source.path("sha256").textValue(), source.path("sizeBytes").longValue())) {
+                    return error(409, "PACKAGE_UNAVAILABLE", "主控中找不到对应的完整安装包");
+                }
+            } catch (IOException unavailable) {
+                return error(503, "PACKAGE_STORE_UNAVAILABLE", "主控安装包存储暂不可用");
+            }
+        }
 
         MaintenanceTaskStore.Admission admission;
         try {
@@ -288,6 +302,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "middleware-start": return Operation.MIDDLEWARE_START;
             case "middleware-stop": return Operation.MIDDLEWARE_STOP;
             case "middleware-restart": return Operation.MIDDLEWARE_RESTART;
+            case "frontend-publish": return Operation.FRONTEND_PUBLISH;
             default: throw new AssertionError(route);
         }
     }

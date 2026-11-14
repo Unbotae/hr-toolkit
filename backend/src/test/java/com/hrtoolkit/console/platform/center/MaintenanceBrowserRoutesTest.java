@@ -235,7 +235,46 @@ class MaintenanceBrowserRoutesTest {
                 assertThat(entries.map(path -> path.getFileName().toString())).singleElement()
                         .asString().endsWith(".pkg");
             }
+            assertThat(extension.allowedMethod(base + "/frontend-publish-jobs")).isEqualTo("POST");
+            String digest;
+            try (java.util.stream.Stream<Path> entries = java.nio.file.Files.list(packages)) {
+                digest = entries.findFirst().get().getFileName().toString().substring(0, 64);
+            }
+            ObjectNode draft = JSON.createObjectNode().put("targetId", "app").put("settingsRevision", 2)
+                    .put("requestKey", "publish-1").put("windowId", "upload-window");
+            draft.putObject("source").put("sha256", digest).put("sizeBytes", 1_100_001);
+            java.net.URL submit = new java.net.URL("http://127.0.0.1:" + port + "/toolkit" + base + "/frontend-publish-jobs");
+            assertThat(publishRequest(submit, publisher, proof, draft, 409).path("error").path("code").asText())
+                    .isEqualTo("PACKAGE_UNAVAILABLE");
+            ((ObjectNode) draft.path("source")).put("sizeBytes", 1_100_000);
+            publishRequest(submit, publisher, "invalid", draft, 403);
+            JsonNode queued = publishRequest(submit, publisher, proof, draft, 202);
+            assertThat(publishRequest(submit, publisher, proof, draft, 200)).isEqualTo(queued);
+            assertThat(activity.get()).isEqualTo(2);
         }
+    }
+
+    private static JsonNode publishRequest(java.net.URL endpoint, CenterSessionService.Session session,
+                                           String proof, ObjectNode draft, int expected) throws Exception {
+        java.net.HttpURLConnection request = (java.net.HttpURLConnection) endpoint.openConnection();
+        try {
+            request.setReadTimeout(5000);
+            request.setRequestMethod("POST");
+            request.setDoOutput(true);
+            request.setRequestProperty("Content-Type", "application/json");
+            request.setRequestProperty("Cookie", CenterRoutes.SESSION_COOKIE + "=" + session.getToken());
+            request.setRequestProperty("X-CSRF-Token", session.getCsrfToken());
+            request.setRequestProperty("X-Unlock-Token", proof);
+            try (java.io.OutputStream out = request.getOutputStream()) {
+                out.write(draft.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int status = request.getResponseCode();
+            try (java.io.InputStream in = status >= 400 ? request.getErrorStream() : request.getInputStream()) {
+                JsonNode response = JSON.readTree(in);
+                assertThat(status).as(response.toString()).isEqualTo(expected);
+                return response;
+            }
+        } finally { request.disconnect(); }
     }
 
     private static void readHeaders(java.net.Socket socket, String status) throws Exception {
