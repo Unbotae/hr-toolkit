@@ -53,7 +53,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
         } else {
             Files.createDirectories(sourceDirectory);
         }
-        new MaintenancePackageStore(sourceDirectory, MAX_SOURCE_PACKAGE_BYTES);
+        MaintenancePackageStore packages = new MaintenancePackageStore(sourceDirectory, MAX_SOURCE_PACKAGE_BYTES);
         String generation = UUID.randomUUID().toString();
         AtomicBoolean closing = new AtomicBoolean();
         BooleanSupplier admissionOpen = () -> !closing.get() && windowOpen.getAsBoolean();
@@ -69,7 +69,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                 MaintenanceQueueRetirement queue = new MaintenanceQueueRetirement(accounts, repository);
                 queue.retirePrior(generation);
                 retirement.set(queue);
-                return new MaintenanceBrowserRoutes(database, accounts, repository, admissionOpen, acceptedActivity, generation, downloads);
+                return new MaintenanceBrowserRoutes(database, accounts, repository, admissionOpen, acceptedActivity, generation, downloads, packages);
             }
 
             @Override public MachineControlServer createMachine(TlsIdentity identity, NodeRegistrationService registration,

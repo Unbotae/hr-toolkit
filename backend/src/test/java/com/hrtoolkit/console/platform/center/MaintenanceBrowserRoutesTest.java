@@ -152,6 +152,91 @@ class MaintenanceBrowserRoutesTest {
         assertThat(activity.get()).isZero();
     }
 
+    @Test void streamsARealHttpBodyLargerThanTheJsonLimitAndDiscardsADisconnect() throws Exception {
+        Operation operation = Operation.FRONTEND_PUBLISH;
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("web", operation, "web-resource", fingerprint)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("app", operation, executor, 2, "web")));
+        CenterSessionService.Session publisher = operator("package-upload-http", "package.frontend");
+        Path packages = directory.resolve("source-packages");
+        if (java.nio.file.Files.getFileStore(directory).supportsFileAttributeView("posix")) {
+            java.nio.file.Files.createDirectory(packages, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+        } else java.nio.file.Files.createDirectory(packages);
+        com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore packageStore =
+                new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(packages.toRealPath(), 2_000_000);
+        MaintenanceBrowserRoutes extension = new MaintenanceBrowserRoutes(database, accounts, repository,
+                windowOpen::get, activity::incrementAndGet, null, null, packageStore);
+        try (CenterHttpServer server = new CenterHttpServer(accounts, sessions,
+                new CenterStaticAssets(getClass().getClassLoader(), "web"),
+                () -> Collections.singletonList(new CenterNodeDirectory.Node(entry, "Entry")), "/toolkit",
+                null, null, null, com.hrtoolkit.console.platform.security.RuntimeEdition.MAINTENANCE, extension)) {
+            server.start(new java.net.InetSocketAddress("127.0.0.1", 0));
+            int port = server.port();
+            java.net.URL endpoint = new java.net.URL("http://127.0.0.1:" + port + "/toolkit/api/security/unlock");
+            java.net.HttpURLConnection unlock = (java.net.HttpURLConnection) endpoint.openConnection();
+            unlock.setReadTimeout(5000);
+            unlock.setRequestMethod("POST");
+            unlock.setDoOutput(true);
+            unlock.setRequestProperty("Content-Type", "application/json");
+            unlock.setRequestProperty("Cookie", CenterRoutes.SESSION_COOKIE + "=" + publisher.getToken());
+            unlock.setRequestProperty("X-CSRF-Token", publisher.getCsrfToken());
+            try (java.io.OutputStream output = unlock.getOutputStream()) {
+                output.write(JSON.createObjectNode().put("windowId", "upload-window").put("password", SECONDARY)
+                        .toString().getBytes(StandardCharsets.UTF_8));
+            }
+            assertThat(unlock.getResponseCode()).isEqualTo(200);
+            String proof;
+            try (java.io.InputStream input = unlock.getInputStream()) {
+                proof = JSON.readTree(input).path("unlockToken").asText();
+            } finally { unlock.disconnect(); }
+            String headers = "POST /toolkit" + base + "/frontend-source HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                    + "\r\nCookie: " + CenterRoutes.SESSION_COOKIE + "=" + publisher.getToken()
+                    + "\r\nX-CSRF-Token: " + publisher.getCsrfToken() + "\r\nX-Unlock-Token: " + proof
+                    + "\r\nX-Target-Id: app\r\nX-Settings-Revision: 2\r\nX-Window-Id: upload-window"
+                    + "\r\nContent-Type: application/octet-stream\r\nContent-Length: 1100000\r\n"
+                    + "Expect: 100-continue\r\n\r\n";
+            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
+                socket.setSoTimeout(5000);
+                socket.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
+                readHeaders(socket, "100");
+                socket.getOutputStream().write(new byte[32]);
+            }
+            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
+                socket.setSoTimeout(10000);
+                socket.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
+                readHeaders(socket, "100");
+                socket.getOutputStream().write(new byte[1_100_000]);
+                readHeaders(socket, "201");
+                assertThat(JSON.readTree(socket.getInputStream()).path("sha256").asText()).matches("[a-f0-9]{64}");
+            }
+            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
+                socket.setSoTimeout(5000);
+                socket.getOutputStream().write(headers.replace(proof, "invalid").getBytes(StandardCharsets.US_ASCII));
+                readHeaders(socket, "403");
+            }
+            assertThat(activity.get()).isEqualTo(1);
+            try (java.util.stream.Stream<Path> entries = java.nio.file.Files.list(packages)) {
+                assertThat(entries.map(path -> path.getFileName().toString())).singleElement()
+                        .asString().endsWith(".pkg");
+            }
+        }
+    }
+
+    private static void readHeaders(java.net.Socket socket, String status) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        int tail = 0;
+        while (tail != 0x0d0a0d0a && bytes.size() < 8192) {
+            int next = socket.getInputStream().read();
+            if (next < 0) break;
+            bytes.write(next);
+            tail = tail << 8 | next;
+        }
+        assertThat(bytes.toString("US-ASCII")).startsWith("HTTP/1.1 " + status + " ");
+    }
+
     @Test void listsOnlyCurrentEntryTargetsWithPairedExecutor() throws Exception {
         assertThat(call(HttpMethod.GET, base + "/relations-targets", owner, null, null, 200))
                 .isEqualTo(JSON.readTree("{\"targets\":[{\"targetId\":\"alias\",\"settingsRevision\":1}]}"));

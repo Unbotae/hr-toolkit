@@ -41,9 +41,48 @@ public final class CenterRoutes {
         /** Returns "GET", "POST", or "GET, POST" for an exact path, or null if unhandled. */
         String allowedMethod(String path);
 
+        default boolean streamsRequest(String path) { return false; }
+
+        default StreamUpload openUpload(String path, HttpRequest request, CenterSessionService.Session session,
+                                        PersonalUnlockService unlocks, java.util.function.BooleanSupplier connected)
+                throws IOException {
+            throw new UnsupportedOperationException();
+        }
+
         /** Handles an authenticated request. Body is null on GET and a validated JSON object on POST. */
         FullHttpResponse handle(String path, FullHttpRequest request, CenterSessionService.Session session,
                                 JsonNode body, PersonalUnlockService unlocks);
+    }
+
+    interface StreamUpload extends AutoCloseable {
+        void write(byte[] bytes) throws IOException;
+        FullHttpResponse finish() throws IOException;
+        @Override void close() throws IOException;
+    }
+
+    boolean streamsRequest(HttpRequest request) {
+        if (browserExtension == null || !HttpMethod.POST.equals(request.method())) return false;
+        try {
+            String path = safePath(request.uri());
+            return path.startsWith(basePath + "/") && browserExtension.streamsRequest(path.substring(basePath.length()));
+        } catch (ApiFailure invalid) {
+            return false;
+        }
+    }
+
+    StreamUpload openUpload(HttpRequest request, java.util.function.BooleanSupplier connected) throws IOException {
+        if (!request.decoderResult().isSuccess() || request.uri().contains("?")) {
+            throw failure(400, "INVALID_REQUEST", "上传请求格式无效");
+        }
+        checkOrigin(request);
+        CenterSessionService.Session session = session(request);
+        requireSession(session);
+        if (request.headers().getAll("X-CSRF-Token").size() != 1
+                || !sessions.verifyCsrf(session, request.headers().get("X-CSRF-Token"))) {
+            throw failure(403, "CSRF_REJECTED", "安全校验失败，请刷新页面后重试");
+        }
+        return browserExtension.openUpload(safePath(request.uri()).substring(basePath.length()), request, session,
+                personalUnlocks, connected);
     }
 
     public static final String SESSION_COOKIE = "HR_TOOLKIT_CENTER_SESSION";
@@ -293,7 +332,7 @@ public final class CenterRoutes {
         return null;
     }
 
-    private CenterSessionService.Session session(FullHttpRequest request) {
+    private CenterSessionService.Session session(HttpRequest request) {
         String found = null;
         for (String header : request.headers().getAll(HttpHeaderNames.COOKIE)) {
             // decodeAll retains duplicate names so ambiguous cookies cannot choose an identity.
@@ -374,7 +413,7 @@ public final class CenterRoutes {
         } catch (Exception invalid) { throw failure(400, "INVALID_PATH", "请求路径无效"); }
     }
 
-    private static void checkOrigin(FullHttpRequest request) {
+    private static void checkOrigin(HttpRequest request) {
         if (request.headers().getAll(HttpHeaderNames.HOST).size() != 1)
             throw failure(400, "INVALID_HOST", "请求主机无效");
         URI expected = origin("http://" + request.headers().get(HttpHeaderNames.HOST), 400);

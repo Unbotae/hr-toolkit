@@ -14,6 +14,7 @@ import io.netty.util.ReferenceCountUtil;
 import io.netty.util.AttributeKey;
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 
@@ -119,6 +120,123 @@ public final class CenterHttpServer implements AutoCloseable {
                                             "INVALID_REQUEST", "请求格式无效或内容过大"));
                                 }
                             });
+                            ch.pipeline().addLast("center-stream-request", new ChannelInboundHandlerAdapter() {
+                                private EventExecutor worker;
+                                private boolean streaming;
+                                private int pending;
+                                private volatile boolean closed;
+                                private CenterRoutes.StreamUpload upload;
+                                private ScheduledFuture<?> idle;
+                                private ScheduledFuture<?> deadline;
+
+                                @Override public void channelRead(ChannelHandlerContext ctx, Object message) {
+                                    if (message instanceof HttpRequest && routes.streamsRequest((HttpRequest) message)) {
+                                        streaming = true;
+                                        worker = work.next();
+                                        HttpRequest request = (HttpRequest) message;
+                                        deadline = ctx.executor().schedule(() -> timeout(ctx), 10, TimeUnit.MINUTES);
+                                        armIdle(ctx);
+                                        dispatch(ctx, () -> {
+                                            if (closed) return;
+                                            upload = routes.openUpload(request, () -> !closed && ctx.channel().isActive());
+                                            if (HttpUtil.is100ContinueExpected(request)) {
+                                                ctx.writeAndFlush(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1,
+                                                        HttpResponseStatus.CONTINUE));
+                                            }
+                                        }, false);
+                                        ReferenceCountUtil.release(message);
+                                        return;
+                                    }
+                                    if (!streaming || !(message instanceof HttpContent)) {
+                                        ctx.fireChannelRead(message);
+                                        return;
+                                    }
+                                    HttpContent content = (HttpContent) message;
+                                    try {
+                                        if (closed) return;
+                                        if (!content.decoderResult().isSuccess() || pending >= 64) {
+                                            timeout(ctx);
+                                            return;
+                                        }
+                                        byte[] bytes = new byte[content.content().readableBytes()];
+                                        content.content().getBytes(content.content().readerIndex(), bytes);
+                                        boolean last = content instanceof LastHttpContent;
+                                        armIdle(ctx);
+                                        dispatch(ctx, () -> {
+                                            if (closed || upload == null) return;
+                                            upload.write(bytes);
+                                            if (last) {
+                                                FullHttpResponse response = upload.finish();
+                                                closeUpload();
+                                                send(ctx, response);
+                                            }
+                                        }, last);
+                                    } finally {
+                                        ReferenceCountUtil.release(content);
+                                    }
+                                }
+
+                                private void dispatch(ChannelHandlerContext ctx, UploadStep step, boolean last) {
+                                    ctx.channel().config().setAutoRead(false);
+                                    pending++;
+                                    try {
+                                        worker.execute(() -> {
+                                            try {
+                                                step.run();
+                                            } catch (CenterRoutes.ApiFailure denied) {
+                                                closed = true;
+                                                send(ctx, CenterRoutes.error(denied.status, denied.code, denied.getMessage()));
+                                            } catch (IllegalArgumentException invalid) {
+                                                closed = true;
+                                                send(ctx, CenterRoutes.error(413, "INVALID_UPLOAD_SIZE", "上传文件大小无效"));
+                                            } catch (java.io.IOException | RuntimeException failure) {
+                                                closed = true;
+                                                send(ctx, CenterRoutes.error(409, "UPLOAD_INTERRUPTED", "上传未完成，请重新上传"));
+                                            } finally {
+                                                if (closed) closeUpload();
+                                                ctx.executor().execute(() -> {
+                                                    if (--pending == 0 && !last && !closed && ctx.channel().isActive()) {
+                                                        ctx.channel().config().setAutoRead(true);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    } catch (RejectedExecutionException busy) {
+                                        pending--;
+                                        closed = true;
+                                        send(ctx, CenterRoutes.error(503, "UPLOAD_BUSY", "上传通道繁忙，请稍后重试"));
+                                    }
+                                }
+
+                                private void armIdle(ChannelHandlerContext ctx) {
+                                    if (idle != null) idle.cancel(false);
+                                    idle = ctx.executor().schedule(() -> timeout(ctx), 20, TimeUnit.SECONDS);
+                                }
+
+                                private void timeout(ChannelHandlerContext ctx) {
+                                    closed = true;
+                                    send(ctx, CenterRoutes.error(408, "UPLOAD_TIMEOUT", "上传已中断，请重新上传"));
+                                }
+
+                                private void closeUpload() {
+                                    if (upload == null) return;
+                                    try { upload.close(); } catch (java.io.IOException ignored) { }
+                                    upload = null;
+                                }
+
+                                @Override public void channelInactive(ChannelHandlerContext ctx) {
+                                    closed = true;
+                                    if (idle != null) idle.cancel(false);
+                                    if (deadline != null) deadline.cancel(false);
+                                    if (streaming) {
+                                        try { worker.execute(this::closeUpload); }
+                                        catch (RejectedExecutionException busy) {
+                                            if (pending == 0) closeUpload();
+                                        }
+                                    }
+                                    ctx.fireChannelInactive();
+                                }
+                            });
                             ch.pipeline().addLast(new HttpObjectAggregator(MAX_JSON_BYTES, true) {
                                 @Override protected void handleOversizedMessage(ChannelHandlerContext ctx, HttpMessage oversized) {
                                     send(ctx, bodyTooLarge());
@@ -162,6 +280,10 @@ public final class CenterHttpServer implements AutoCloseable {
             close();
             throw failure;
         }
+    }
+
+    @FunctionalInterface private interface UploadStep {
+        void run() throws java.io.IOException;
     }
 
     /** Starts an authenticated streaming response after the route has validated the request. */

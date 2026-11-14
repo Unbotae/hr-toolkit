@@ -5,6 +5,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceQueueRetirement;
+import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
+import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import java.io.IOException;
+import java.util.concurrent.Semaphore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskStore;
@@ -36,6 +41,9 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                     + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
+    private static final Pattern UPLOAD = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-source");
+    private final MaintenancePackageStore packages;
+    private final Semaphore uploadSlots = new Semaphore(2);
     private final AccountService accounts;
     private final MaintenanceTaskStore store;
     private final MaintenanceTaskViews views;
@@ -58,6 +66,13 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     public MaintenanceBrowserRoutes(ToolkitDatabase database, AccountService accounts, JdbcAccountRepository repository,
                                     BooleanSupplier windowOpen, Runnable acceptedActivity, String generation,
                                     BackupDownloadBroker downloads) {
+        this(database, accounts, repository, windowOpen, acceptedActivity, generation, downloads, null);
+    }
+
+    public MaintenanceBrowserRoutes(ToolkitDatabase database, AccountService accounts, JdbcAccountRepository repository,
+                                    BooleanSupplier windowOpen, Runnable acceptedActivity, String generation,
+                                    BackupDownloadBroker downloads, MaintenancePackageStore packages) {
+        this.packages = packages;
         this.accounts = Objects.requireNonNull(accounts, "accounts");
         this.downloads = downloads;
         this.retirement = new MaintenanceQueueRetirement(accounts, repository);
@@ -66,6 +81,59 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
         this.acceptedActivity = Objects.requireNonNull(acceptedActivity, "acceptedActivity");
         this.generation = generation;
+    }
+
+    @Override public boolean streamsRequest(String path) {
+        return packages != null && UPLOAD.matcher(path).matches();
+    }
+
+    @Override public CenterRoutes.StreamUpload openUpload(String path, HttpRequest request,
+            CenterSessionService.Session session, PersonalUnlockService unlocks, BooleanSupplier connected) throws IOException {
+        Matcher match = UPLOAD.matcher(path);
+        if (!match.matches() || packages == null) throw failure(404, "NOT_FOUND", "接口不存在");
+        if (request.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)
+                || !"application/octet-stream".equalsIgnoreCase(header(request, HttpHeaderNames.CONTENT_TYPE.toString()))) {
+            throw failure(400, "INVALID_UPLOAD", "上传需要固定长度的二进制请求体");
+        }
+        long length = positiveNumber(header(request, HttpHeaderNames.CONTENT_LENGTH.toString()));
+        long revision = positiveNumber(header(request, "X-Settings-Revision"));
+        BooleanSupplier active = authorizePackageUpload(match.group(1), header(request, "X-Target-Id"), revision,
+                session, header(request, "X-Window-Id"), header(request, "X-Unlock-Token"), unlocks)
+                .orElseThrow(() -> failure(403, "UPLOAD_DENIED", "上传目标或解锁状态不可用"));
+        if (!uploadSlots.tryAcquire()) throw failure(429, "UPLOAD_BUSY", "上传通道繁忙，请稍后重试");
+        final MaintenancePackageStore.Upload receipt;
+        try {
+            receipt = packages.begin(length, () -> connected.getAsBoolean() && active.getAsBoolean());
+        } catch (IOException | RuntimeException failed) {
+            uploadSlots.release();
+            throw failed;
+        }
+        return new CenterRoutes.StreamUpload() {
+            private boolean closed;
+            @Override public void write(byte[] bytes) throws IOException { receipt.write(bytes, 0, bytes.length); }
+            @Override public FullHttpResponse finish() throws IOException {
+                String digest = receipt.finish();
+                acceptedActivity.run();
+                return json(201, Collections.singletonMap("sha256", digest));
+            }
+            @Override public void close() throws IOException {
+                if (closed) return;
+                closed = true;
+                try { receipt.close(); } finally { uploadSlots.release(); }
+            }
+        };
+    }
+
+    private static String header(HttpRequest request, String name) {
+        List<String> values = request.headers().getAll(name);
+        if (values.size() != 1) throw failure(400, "INVALID_UPLOAD", "上传请求头缺失或重复");
+        return values.get(0);
+    }
+
+    private static long positiveNumber(String value) {
+        if (!value.matches("[1-9][0-9]{0,18}")) throw failure(400, "INVALID_UPLOAD", "上传长度或目标修订无效");
+        try { return Long.parseLong(value); }
+        catch (NumberFormatException invalid) { throw failure(400, "INVALID_UPLOAD", "上传长度或目标修订无效"); }
     }
 
     /** Called on the browser worker after origin, session and CSRF checks. */
