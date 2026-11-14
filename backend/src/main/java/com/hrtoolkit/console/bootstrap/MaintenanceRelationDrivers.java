@@ -72,6 +72,21 @@ final class MaintenanceRelationDrivers {
                 schema);
     }
 
+    static Connection openDamengObservation(String endpoint, String username, String password,
+                                             BooleanSupplier eligible) throws SQLException {
+        Connection connection = connect(BundledDriver.DM, "jdbc:dm://" + endpoint, username, password, false, eligible);
+        boolean ready = false;
+        try {
+            if (!eligible.getAsBoolean()) throw new SQLException("SQL observation eligibility changed");
+            connection.setReadOnly(true);
+            if (!eligible.getAsBoolean()) throw new SQLException("SQL observation eligibility changed");
+            ready = true;
+            return connection;
+        } finally {
+            if (!ready) connection.close();
+        }
+    }
+
     private static Connection connect(BundledDriver driver, String url, String username, String password, boolean loopback,
                                       BooleanSupplier eligible) throws SQLException {
         Properties properties = new Properties();

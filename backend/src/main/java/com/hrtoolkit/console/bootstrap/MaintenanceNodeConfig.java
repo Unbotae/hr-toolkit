@@ -64,6 +64,7 @@ public final class MaintenanceNodeConfig {
     private static final int MAX_TARGETS = 256;
     private static final String H2_FILE_PREFIX = "jdbc:h2:file:";
     private static final String DATABASE_LOCK_DIRECTORY = "databaseLockDirectory";
+    private static final String SQL_OBSERVATION_TARGETS = "sqlObservationTargets";
     private static final String FRONTEND_TARGETS = "frontendTargets";
     private static final String MIDDLEWARE_TARGETS = "middlewareTargets";
     private static final String BACKUP_TARGETS = "backupTargets";
@@ -81,16 +82,19 @@ public final class MaintenanceNodeConfig {
     private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final Map<String, SystemdMiddlewareControl> middlewareControls;
     private final Map<String, FrontendPackagePublication> frontendTargets;
+    private final Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets;
 
     private MaintenanceNodeConfig(MaintenanceNodeScope scope, Map<String, JdbcRelationOverview> readers,
                                   Map<String, NodeBackupMailbox> backupMailboxes,
                                   Map<String, SystemdMiddlewareControl> middlewareControls,
-                                  Map<String, FrontendPackagePublication> frontendTargets) {
+                                  Map<String, FrontendPackagePublication> frontendTargets,
+                                  Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets) {
         this.scope = scope;
         this.readers = Collections.unmodifiableMap(readers);
         this.backupMailboxes = Collections.unmodifiableMap(backupMailboxes);
         this.middlewareControls = Collections.unmodifiableMap(middlewareControls);
         this.frontendTargets = Collections.unmodifiableMap(frontendTargets);
+        this.sqlObservationTargets = Collections.unmodifiableMap(sqlObservationTargets);
     }
 
     public MaintenanceNodeScope getScope() { return scope; }
@@ -100,6 +104,8 @@ public final class MaintenanceNodeConfig {
     public Map<String, SystemdMiddlewareControl> getMiddlewareControls() { return middlewareControls; }
 
     public Map<String, FrontendPackagePublication> getFrontendTargets() { return frontendTargets; }
+
+    Map<String, MaintenanceSqlObservationTarget> getSqlObservationTargets() { return sqlObservationTargets; }
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {
         if (path == null) throw new IOException("Local maintenance inventory is required");
@@ -113,6 +119,7 @@ public final class MaintenanceNodeConfig {
             if (inventory != null && inventory.has(BACKUP_TARGETS)) inventoryFields.add(BACKUP_TARGETS);
             if (inventory != null && inventory.has(MIDDLEWARE_TARGETS)) inventoryFields.add(MIDDLEWARE_TARGETS);
             if (inventory != null && inventory.has(FRONTEND_TARGETS)) inventoryFields.add(FRONTEND_TARGETS);
+            if (inventory != null && inventory.has(SQL_OBSERVATION_TARGETS)) inventoryFields.add(SQL_OBSERVATION_TARGETS);
             requireFields(inventory, inventoryFields.toArray(new String[0]));
             if (inventory.has("scopeKey")) scopeKey = parseScopeKey(inventory.get("scopeKey"));
             Path lockDirectory = inventory.has(DATABASE_LOCK_DIRECTORY)
@@ -190,12 +197,40 @@ public final class MaintenanceNodeConfig {
             Map<String, FrontendPackagePublication> frontend = frontendTargets(inventory.get(FRONTEND_TARGETS),
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
-                    readers, backupMailboxes, controls, frontend);
+                    readers, backupMailboxes, controls, frontend,
+                    sqlObservationTargets(config.getParent(), inventory.get(SQL_OBSERVATION_TARGETS), targetIds));
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
         } finally {
             if (scopeKey != null) Arrays.fill(scopeKey, (byte) 0);
         }
+    }
+
+    private static Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets(
+            Path directory, JsonNode targets, Set<String> targetIds) throws IOException {
+        Map<String, MaintenanceSqlObservationTarget> result = new LinkedHashMap<>();
+        if (targets == null) return result;
+        if (!targets.isArray() || targets.size() > MAX_TARGETS) {
+            throw new IOException("Invalid local SQL observation targets");
+        }
+        Set<String> endpoints = new HashSet<>();
+        for (JsonNode target : targets) {
+            requireFields(target, "targetId", "host", "port", "observedUsername", "credentialFile");
+            String id = requiredText(target.get("targetId"), 128);
+            if (!id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}") || !targetIds.add(id)) {
+                throw new IOException("Invalid or duplicate local SQL observation target ID");
+            }
+            String observed = requiredText(target.get("observedUsername"), 128);
+            String endpoint = networkEndpoint(target, "DM", observed, endpoints);
+            JsonNode credential = credential(directory, target);
+            String username = requiredText(credential.get("username"), 256);
+            if (username.equalsIgnoreCase(observed)) {
+                throw new IOException("SQL observation requires a separate database account");
+            }
+            result.put(id, new MaintenanceSqlObservationTarget(endpoint, observed, username,
+                    requiredText(credential.get("password"), 1024)));
+        }
+        return result;
     }
 
     private static Map<String, NodeBackupMailbox> backupMailboxes(JsonNode targets, String nodeId, long revision,

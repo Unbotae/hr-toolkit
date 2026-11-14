@@ -65,6 +65,37 @@ class MaintenanceNodeConfigTest {
         assertThat(config.getReaders().get("fixture-db").countTables(() -> true)).isEqualTo(1);
     }
 
+    @Test void loadsPrivateSqlObservationTargetWithoutPublishingItAsARelationsTarget() throws Exception {
+        writePrivate(credential, "username: observer\npassword: observer-fixture-password\n");
+        writePrivate(configuration, sqlObservationInventory("fixture-credentials.yml"));
+        MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
+        assertThat(config.getSqlObservationTargets()).containsOnlyKeys("hr2-sql");
+        assertThat(config.getReaders()).isEmpty();
+        assertThat(config.getScope().getTargets()).isEmpty();
+        try (com.hrtoolkit.console.features.database.debug.SqlDebugService observer =
+                     config.getSqlObservationTargets().get("hr2-sql").open(() -> true)) {
+            assertThat(observer.view("window", "view", null))
+                    .containsEntry("username", "DMDEMOTEST")
+                    .doesNotContainValue("observer");
+        }
+    }
+
+    @Test void rejectsSqlObservationWithBusinessCredentialsOrUntrustedEndpoint() throws Exception {
+        String inventory = sqlObservationInventory("fixture-credentials.yml");
+        writePrivate(credential, "username: dmdemotest\npassword: observer-fixture-password\n");
+        reject(inventory);
+        writePrivate(credential, "username: observer\npassword: observer-fixture-password\n");
+        reject(inventory.replace("127.0.0.1", "127.0.0.1?user=other"));
+        reject(inventory.replace("fixture-credentials.yml", "../fixture-credentials.yml"));
+        reject(inventory.replace("    credentialFile:", "    password: inline-secret\n    credentialFile:"));
+    }
+
+    private String sqlObservationInventory(String filename) {
+        return "nodeId: test-node\nrevision: 1\ntargets: []\nsqlObservationTargets:\n"
+                + "  - targetId: hr2-sql\n    host: 127.0.0.1\n    port: 5236\n"
+                + "    observedUsername: DMDEMOTEST\n    credentialFile: " + filename + "\n";
+    }
+
     @Test void exportsDistinctPrivateBackupScopesWithoutOpeningTheMailbox() throws Exception {
         String mailbox = directory.resolve("mailbox").toString().replace('\\', '/');
         String binding = String.join("", Collections.nCopies(64, "a"));
