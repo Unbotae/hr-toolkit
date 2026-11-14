@@ -126,6 +126,12 @@ public final class MaintenancePackageStore {
             return finish(null);
         }
 
+        public Path finishVerified(String expectedDigest) throws IOException {
+            Path object = objectPath(expectedDigest);
+            finish(expectedDigest);
+            return object;
+        }
+
         private String finish(String expectedDigest) throws IOException {
             requireOpen();
             try (Upload ignored = this) {

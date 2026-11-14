@@ -47,6 +47,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -67,6 +68,64 @@ import static org.assertj.core.api.Assertions.*;
 class MachineControlServerTest {
     @TempDir Path directory;
     private final ObjectMapper json = new ObjectMapper();
+
+    @Test void frontendNodeReceivesVerifiedChunksOverPinnedTls() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory);
+        byte[] bytes = new byte[70_001];
+        new java.util.Random(8).nextBytes(bytes);
+        String digest = String.format("%064x", new java.math.BigInteger(1,
+                java.security.MessageDigest.getInstance("SHA-256").digest(bytes)));
+        AtomicBoolean wrongOffset = new AtomicBoolean(true);
+        AtomicInteger requests = new AtomicInteger();
+        MachineControlServer.LeasedEndpoint endpoint = new MachineControlServer.LeasedEndpoint() {
+            @Override public String path() { return MaintenanceOfferEndpoint.PATH; }
+            @Override public boolean requiresPayload() { return true; }
+            @Override public boolean permitsRenewal() { return true; }
+            @Override public JsonNode poll(String node, String epoch, BooleanSupplier eligible) { throw new AssertionError(); }
+            @Override public JsonNode poll(String node, String epoch, String lease, JsonNode payload, BooleanSupplier eligible) {
+                requests.incrementAndGet();
+                int offset = payload.path("sourceOffset").intValue();
+                return json.createObjectNode().put("offset", wrongOffset.get() ? offset + 1 : offset)
+                        .put("bytes", java.util.Arrays.copyOfRange(bytes, offset, Math.min(bytes.length,
+                                offset + MaintenanceOfferEndpoint.SOURCE_CHUNK_BYTES)));
+            }
+        };
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            Invitation invitation = registration.createInvitation("node", Duration.ofMinutes(1));
+            NodeCredential node = registration.pair(invitation.getNodeId(), invitation.getCode());
+            try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, System::nanoTime)) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        node.getNodeId(), node.getCredential(), identity.fingerprint(), System::nanoTime)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeConnector.LeaseReceipt receipt = connector.currentLeaseReceipt().get();
+                    MaintenanceDispatch dispatch = new MaintenanceDispatch(UUID.randomUUID().toString(),
+                            UUID.randomUUID().toString(), node.getNodeId(), 1, "web", "resource",
+                            MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH, receipt.centerEpoch, receipt.sequence, digest,
+                            json.createObjectNode().put("sha256", digest).put("sizeBytes", bytes.length))
+                            .withContinuousLease(receipt.lease.getGeneration());
+                    Path storePath = java.nio.file.Files.createDirectory(directory.resolve("node-packages"));
+                    if (java.nio.file.Files.getFileStore(storePath).supportsFileAttributeView("posix")) {
+                        java.nio.file.Files.setPosixFilePermissions(storePath,
+                                java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+                    }
+                    com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore store =
+                            new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(storePath.toRealPath(), 100_000);
+                    NodeFrontendPackageReceiver receiver = new NodeFrontendPackageReceiver(connector, store);
+                    assertThatThrownBy(() -> receiver.receive(dispatch, () -> true, () -> Long.MAX_VALUE))
+                            .isInstanceOf(IOException.class);
+                    try (Stream<Path> pending = java.nio.file.Files.list(storePath)) {
+                        assertThat(pending).isEmpty();
+                    }
+                    wrongOffset.set(false);
+                    assertThat(java.nio.file.Files.readAllBytes(receiver.receive(dispatch, () -> true, () -> Long.MAX_VALUE)))
+                            .containsExactly(bytes);
+                    assertThat(requests.get()).isEqualTo(4);
+                }
+            }
+        }
+    }
 
     @Test void hostProbeClaimsAndResultsAreBoundToAuthenticatedNodeAndCenterEpoch() throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory);

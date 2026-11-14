@@ -343,6 +343,7 @@
                 <include>com/hrtoolkit/console/platform/store/MaintenanceNodeDatabase.java</include>
                 <include>com/hrtoolkit/console/platform/transport/NodeBackupMailbox.java</include>
                 <include>com/hrtoolkit/console/platform/transport/NodeMaintenancePoller.java</include>
+                <include>com/hrtoolkit/console/platform/transport/NodeFrontendPackageReceiver.java</include>
                 <include>com/hrtoolkit/console/platform/transport/NodeMaintenanceResultReporter.java</include>
                 <include>com/hrtoolkit/console/platform/transport/NodeMaintenanceRunner.java</include>
               </includes>
