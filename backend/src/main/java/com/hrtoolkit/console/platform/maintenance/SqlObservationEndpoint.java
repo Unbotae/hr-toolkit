@@ -19,7 +19,6 @@ import java.util.function.LongSupplier;
 
 /** In-memory request exchange for the authenticated maintenance node channel. */
 final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoint, AutoCloseable {
-    enum Action { START, SNAPSHOT, STOP }
 
     private static final long TIMEOUT_NANOS = Duration.ofSeconds(10).toNanos();
     private static final int MAX_PENDING = 64;
@@ -37,8 +36,13 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
     @Override public boolean requiresPayload() { return true; }
     @Override public boolean permitsRenewal() { return true; }
 
-    CompletableFuture<JsonNode> request(MaintenanceDispatch dispatch, String lease, Action action) {
-        Objects.requireNonNull(action);
+    CompletableFuture<JsonNode> request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action) {
+        return request(dispatch, lease, action, JsonNodeFactory.instance.objectNode());
+    }
+
+    CompletableFuture<JsonNode> request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action,
+                                         JsonNode arguments) {
+        ObjectNode validated = action.arguments(arguments);
         if (dispatch.getOperation() != MaintenanceTaskRequest.Operation.SQL_OBSERVATION) {
             throw new IllegalArgumentException("Invalid observation operation");
         }
@@ -48,7 +52,7 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
             if (closed || !windowOpen.getAsBoolean() || pending.size() >= MAX_PENDING) {
                 throw new IllegalStateException("Observation exchange is unavailable");
             }
-            Request request = new Request(dispatch, lease, action, clock.getAsLong());
+            Request request = new Request(dispatch, lease, action, validated, clock.getAsLong());
             if (pending.putIfAbsent(dispatch.getDispatchId(), request) != null) {
                 throw new IllegalArgumentException("Duplicate observation request");
             }
@@ -127,15 +131,17 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
     private static final class Request {
         final MaintenanceDispatch dispatch;
         final String lease;
-        final Action action;
+        final SqlObservationAction action;
+        final ObjectNode arguments;
         final long created;
         final CompletableFuture<JsonNode> result = new CompletableFuture<>();
         boolean delivered;
 
-        Request(MaintenanceDispatch dispatch, String lease, Action action, long created) {
+        Request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action, ObjectNode arguments, long created) {
             this.dispatch = dispatch;
             this.lease = lease;
             this.action = action;
+            this.arguments = arguments;
             this.created = created;
         }
 
@@ -149,7 +155,7 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
                     .put("requestId", dispatch.getDispatchId()).put("sessionId", dispatch.getTaskId())
                     .put("targetId", dispatch.getExecutorTargetId()).put("revision", dispatch.getExecutorRevision())
                     .put("resourceId", dispatch.getResourceId()).put("scopeFingerprint", dispatch.getScopeFingerprint())
-                    .put("action", action.name());
+                    .put("action", action.name()).set("arguments", arguments.deepCopy());
         }
     }
 }

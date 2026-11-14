@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
+import com.hrtoolkit.console.platform.maintenance.SqlObservationAction;
 import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 import com.hrtoolkit.console.platform.transport.NodeConnector;
 import com.hrtoolkit.console.platform.transport.NodeObservationExchange;
@@ -60,7 +61,7 @@ final class NodeSqlObservationWorker implements AutoCloseable {
     private synchronized JsonNode execute(JsonNode action, NodeLeaseCoordinator.Lease lease, long sequence) {
         try {
             if (closed || !window.isOpen() || !connector.gate().isActive(lease)
-                    || action.size() != 7 || !action.path("revision").isIntegralNumber()
+                    || action.size() != 8 || !action.path("revision").isIntegralNumber()
                     || !action.path("revision").canConvertToLong()) throw new IllegalArgumentException();
             if (lease != current) {
                 clear();
@@ -74,8 +75,10 @@ final class NodeSqlObservationWorker implements AutoCloseable {
             if (!config.getScope().allows(dispatch)) throw new IllegalArgumentException();
             String id = dispatch.getTaskId();
             Session existing = sessions.get(id);
-            switch (action.path("action").asText()) {
-                case "START":
+            SqlObservationAction operation = SqlObservationAction.valueOf(action.path("action").asText());
+            JsonNode arguments = operation.arguments(action.get("arguments"));
+            switch (operation) {
+                case START:
                     if (existing != null || sessions.size() >= MAX_SESSIONS) throw new IllegalArgumentException();
                     MaintenanceNodeConfig.SqlObservationSession observer =
                             config.openSqlObservation(dispatch, connector.gate(), lease, () -> !closed && window.isOpen());
@@ -89,10 +92,14 @@ final class NodeSqlObservationWorker implements AutoCloseable {
                     } finally {
                         if (!registered) observer.close();
                     }
-                case "SNAPSHOT":
+                case SNAPSHOT:
                     if (existing == null || !existing.target.equals(dispatch.getExecutorTargetId())) throw new IllegalArgumentException();
-                    return existing.observer.snapshotPage(null);
-                case "STOP":
+                    return existing.observer.snapshotPage(arguments.path("query").textValue());
+                case CONTINUE:
+                    if (existing == null || !existing.target.equals(dispatch.getExecutorTargetId())) throw new IllegalArgumentException();
+                    return existing.observer.continueSnapshot(arguments.path("snapshotId").textValue(),
+                            arguments.path("offset").intValue());
+                case STOP:
                     if (existing == null || !existing.target.equals(dispatch.getExecutorTargetId())) throw new IllegalArgumentException();
                     sessions.remove(id);
                     existing.observer.close();

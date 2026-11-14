@@ -19,7 +19,9 @@ class SqlObservationEndpointTest {
                     UUID.randomUUID().toString(), "node-a", 1, "sql", "sql",
                     MaintenanceTaskRequest.Operation.SQL_OBSERVATION, epoch, 1, String.join("", java.util.Collections.nCopies(64, "a")));
             java.util.concurrent.CompletableFuture<JsonNode> pending = endpoint.request(dispatch, lease,
-                    SqlObservationEndpoint.Action.SNAPSHOT);
+                    SqlObservationAction.SNAPSHOT);
+            assertThatThrownBy(() -> endpoint.request(dispatch, lease, SqlObservationAction.SNAPSHOT,
+                    JsonNodeFactory.instance.objectNode().put("sql", "SELECT 1"))).isInstanceOf(IllegalArgumentException.class);
             JsonNode empty = JsonNodeFactory.instance.objectNode();
             assertThat(endpoint.poll("node-b", epoch, lease, empty, () -> true).isNull()).isTrue();
             assertThat(endpoint.poll("node-a", epoch, otherLease, empty, () -> true).isNull()).isTrue();
@@ -32,7 +34,17 @@ class SqlObservationEndpointTest {
             assertThat(endpoint.poll("node-a", epoch, lease, reply, () -> true).asBoolean()).isTrue();
             assertThat(pending.join().path("total").asInt()).isZero();
             assertThat(endpoint.poll("node-a", epoch, lease, reply, () -> true).asBoolean()).isFalse();
-            java.util.concurrent.CompletableFuture<JsonNode> expired = endpoint.request(dispatch, lease, SqlObservationEndpoint.Action.STOP);
+            MaintenanceDispatch continuation = new MaintenanceDispatch(dispatch.getTaskId(), UUID.randomUUID().toString(),
+                    dispatch.getExecutorNodeId(), 1, "sql", "sql", dispatch.getOperation(), epoch, 1,
+                    dispatch.getScopeFingerprint());
+            String snapshotId = UUID.randomUUID().toString();
+            JsonNode args = JsonNodeFactory.instance.objectNode().put("snapshotId", snapshotId).put("offset", 2);
+            endpoint.request(continuation, lease, SqlObservationAction.CONTINUE, args);
+            assertThat(endpoint.poll("node-a", epoch, lease, empty, () -> true).path("arguments")).isEqualTo(args);
+            assertThatThrownBy(() -> endpoint.request(continuation, lease, SqlObservationAction.CONTINUE,
+                    JsonNodeFactory.instance.objectNode().put("snapshotId", snapshotId).put("offset", 0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            java.util.concurrent.CompletableFuture<JsonNode> expired = endpoint.request(dispatch, lease, SqlObservationAction.STOP);
             clock.set(Duration.ofSeconds(10).toNanos());
             endpoint.expire();
             assertThat(expired.isCompletedExceptionally()).isTrue();
