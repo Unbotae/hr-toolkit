@@ -45,56 +45,139 @@ public final class MaintenancePackageStore {
 
     /** Consumes one bounded request body. The transport owns stream deadlines and closure. */
     public String receive(InputStream input, long expectedBytes, BooleanSupplier eligible) throws IOException {
+        try (Upload upload = begin(expectedBytes, eligible)) {
+            byte[] buffer = new byte[64 * 1024];
+            long remaining = expectedBytes;
+            while (remaining > 0) {
+                requireEligible(eligible);
+                int read = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                if (read <= 0) throw new IOException("Package body ended before its declared length");
+                upload.write(buffer, 0, read);
+                remaining -= read;
+            }
+            if (input.read() != -1) throw new IOException("Package body exceeds its declared length");
+            return upload.finish();
+        }
+    }
+
+    /** One serial upload. Close on disconnect or failure. */
+    public Upload begin(long expectedBytes, BooleanSupplier eligible) throws IOException {
         if (expectedBytes < 1 || expectedBytes > maximumBytes) throw new IllegalArgumentException("Invalid package length");
         requireEligible(eligible);
         Path pending = Files.createTempFile(root, ".upload-", ".part");
         try {
-            MessageDigest hash = sha256();
-            try (FileChannel channel = FileChannel.open(pending, StandardOpenOption.WRITE, NOFOLLOW)) {
-                OutputStream output = Channels.newOutputStream(channel);
-                byte[] buffer = new byte[64 * 1024];
-                long remaining = expectedBytes;
-                while (remaining > 0) {
-                    requireEligible(eligible);
-                    int read = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
-                    if (read <= 0) throw new IOException("Package body ended before its declared length");
-                    output.write(buffer, 0, read);
-                    hash.update(buffer, 0, read);
-                    remaining -= read;
-                }
-                if (input.read() != -1) throw new IOException("Package body exceeds its declared length");
-                channel.force(true);
-            }
-            String digest = hex(hash.digest());
-            requireEligible(eligible);
-            Path object = objectPath(digest);
+            return new Upload(pending, FileChannel.open(pending, StandardOpenOption.WRITE, NOFOLLOW), expectedBytes, eligible);
+        } catch (IOException | RuntimeException failure) {
             try {
-                // A hard link publishes a complete object without ever replacing an existing name.
-                Files.createLink(object, pending);
-            } catch (FileAlreadyExistsException duplicate) {
-                try (InputStream stored = open(digest)) {
-                    MessageDigest existing = sha256();
-                    byte[] buffer = new byte[64 * 1024];
-                    long remaining = expectedBytes;
-                    int read;
-                    while ((read = stored.read(buffer)) != -1) {
-                        if (read > remaining) throw new IOException("Existing package length does not match");
-                        existing.update(buffer, 0, read);
-                        remaining -= read;
-                    }
-                    if (remaining != 0 || !digest.equals(hex(existing.digest()))) {
-                        throw new IOException("Existing package does not match its identifier");
-                    }
-                }
+                Files.deleteIfExists(pending);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
             }
-            if (Files.getFileAttributeView(root, PosixFileAttributeView.class, NOFOLLOW) != null) {
-                try (FileChannel directory = FileChannel.open(root, StandardOpenOption.READ, NOFOLLOW)) {
-                    directory.force(true);
-                }
+            throw failure;
+        }
+    }
+
+    public final class Upload implements AutoCloseable {
+        private final Path pending;
+        private final FileChannel channel;
+        private final OutputStream output;
+        private final long expectedBytes;
+        private final BooleanSupplier eligible;
+        private final MessageDigest hash = sha256();
+        private long remaining;
+        private boolean closed;
+
+        private Upload(Path pending, FileChannel channel, long expectedBytes, BooleanSupplier eligible) {
+            this.pending = pending;
+            this.channel = channel;
+            this.output = Channels.newOutputStream(channel);
+            this.expectedBytes = this.remaining = expectedBytes;
+            this.eligible = eligible;
+        }
+
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            requireOpen();
+            try {
+                requireEligible(eligible);
+                if (length > remaining) throw new IOException("Package body exceeds its declared length");
+                output.write(bytes, offset, length);
+                hash.update(bytes, offset, length);
+                remaining -= length;
+            } catch (IOException | RuntimeException failure) {
+                abort(failure);
+                throw failure;
             }
-            return digest;
-        } finally {
+        }
+
+        public String finish() throws IOException {
+            requireOpen();
+            try (Upload ignored = this) {
+                if (remaining != 0) throw new IOException("Package body ended before its declared length");
+                channel.force(true);
+                channel.close();
+                requireEligible(eligible);
+                String digest = hex(hash.digest());
+                publish(pending, digest, expectedBytes);
+                return digest;
+            }
+        }
+
+        private void requireOpen() throws IOException {
+            if (closed) throw new IOException("Package upload is closed");
+        }
+
+        private void abort(Exception failure) {
+            try {
+                close();
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+
+        @Override public void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            try {
+                channel.close();
+            } catch (IOException failure) {
+                try {
+                    Files.deleteIfExists(pending);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
             Files.deleteIfExists(pending);
+        }
+    }
+
+    private void publish(Path pending, String digest, long expectedBytes) throws IOException {
+        try {
+            // A hard link publishes a complete object without replacing an existing name.
+            Files.createLink(objectPath(digest), pending);
+        } catch (FileAlreadyExistsException duplicate) {
+            verifyExisting(digest, expectedBytes);
+        }
+        if (Files.getFileAttributeView(root, PosixFileAttributeView.class, NOFOLLOW) != null) {
+            try (FileChannel directory = FileChannel.open(root, StandardOpenOption.READ, NOFOLLOW)) {
+                directory.force(true);
+            }
+        }
+    }
+
+    private void verifyExisting(String digest, long remaining) throws IOException {
+        try (InputStream stored = open(digest)) {
+            MessageDigest existing = sha256();
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = stored.read(buffer)) != -1) {
+                if (read > remaining) throw new IOException("Existing package length does not match");
+                existing.update(buffer, 0, read);
+                remaining -= read;
+            }
+            if (remaining != 0 || !digest.equals(hex(existing.digest()))) {
+                throw new IOException("Existing package does not match its identifier");
+            }
         }
     }
 

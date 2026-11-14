@@ -88,6 +88,42 @@ class MaintenancePackageStoreTest {
         }
     }
 
+    @Test void chunkedReceiptPublishesOnlyAfterFinishAndAbortsOnClose() throws Exception {
+        MaintenancePackageStore store = new MaintenancePackageStore(directory.toRealPath(), 8);
+        try (MaintenancePackageStore.Upload upload = store.begin(3, () -> true)) {
+            upload.write(new byte[]{1, 2}, 0, 2);
+        }
+        assertThat(count()).isZero();
+        try (MaintenancePackageStore.Upload upload = store.begin(3, () -> true)) {
+            upload.write(new byte[]{1, 2}, 0, 2);
+            assertThatThrownBy(upload::finish).isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> upload.write(new byte[]{3}, 0, 1)).isInstanceOf(IOException.class);
+        }
+        assertThat(count()).isZero();
+        try (MaintenancePackageStore.Upload upload = store.begin(3, () -> true)) {
+            upload.write(new byte[]{1, 2}, 0, 2);
+            upload.write(new byte[]{3}, 0, 1);
+            assertThat(upload.finish()).isEqualTo("039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81");
+        }
+        assertThat(count()).isEqualTo(1);
+    }
+
+    @Test void revocationAndOversizedChunksAbortTheCurrentTransfer() throws Exception {
+        MaintenancePackageStore store = new MaintenancePackageStore(directory.toRealPath(), 8);
+        java.util.concurrent.atomic.AtomicBoolean eligible = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try (MaintenancePackageStore.Upload upload = store.begin(2, eligible::get)) {
+            upload.write(new byte[]{1}, 0, 1);
+            eligible.set(false);
+            assertThatThrownBy(() -> upload.write(new byte[]{2}, 0, 1)).isInstanceOf(IOException.class);
+            assertThatThrownBy(upload::finish).isInstanceOf(IOException.class);
+            assertThat(count()).isZero();
+        }
+        try (MaintenancePackageStore.Upload upload = store.begin(2, () -> true)) {
+            assertThatThrownBy(() -> upload.write(new byte[3], 0, 3)).isInstanceOf(IOException.class);
+            assertThat(count()).isZero();
+        }
+    }
+
     private long count() throws IOException {
         try (Stream<Path> files = Files.list(directory)) { return files.count(); }
     }
