@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -36,7 +37,7 @@ public final class MaintenanceTaskRequest {
         }
         boolean requiresScopeFingerprint() { return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH; }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
-        public boolean hasParameters() { return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD; }
+        public boolean hasParameters() { return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || this == FRONTEND_PUBLISH; }
     }
 
     final String nodeId;
@@ -68,6 +69,19 @@ public final class MaintenanceTaskRequest {
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
         if (operation == Operation.BACKUP_ARTIFACT_DELETE) return BackupTaskPayload.artifact(value);
         if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) return BackupTaskPayload.download(value);
+        if (operation == Operation.FRONTEND_PUBLISH) {
+            if (value == null || !value.isObject() || value.size() != 2) {
+                throw new IllegalArgumentException("Frontend publication requires a package identity");
+            }
+            JsonNode digest = value.path("sha256");
+            JsonNode size = value.path("sizeBytes");
+            if (!digest.isTextual() || !MaintenanceTargets.isScopeFingerprint(digest.textValue())
+                    || !size.isIntegralNumber() || !size.canConvertToLong() || size.longValue() < 1
+                    || size.longValue() > 9007199254740991L) {
+                throw new IllegalArgumentException("Invalid frontend package identity");
+            }
+            return JsonNodeFactory.instance.objectNode().put("sha256", digest.textValue()).put("sizeBytes", size.longValue());
+        }
         if (value != null) throw new IllegalArgumentException("Operation does not accept maintenance parameters");
         return null;
     }
