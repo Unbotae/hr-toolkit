@@ -41,6 +41,14 @@ public final class CenterRoutes {
         /** Returns "GET", "POST", or "GET, POST" for an exact path, or null if unhandled. */
         String allowedMethod(String path);
 
+        default boolean handlesAsync(String path) { return false; }
+
+        default CompletableFuture<FullHttpResponse> handleAsync(String path, FullHttpRequest request,
+                CenterSessionService.Session session, JsonNode body, PersonalUnlockService unlocks,
+                java.util.concurrent.Executor completion) {
+            throw new UnsupportedOperationException();
+        }
+
         default boolean streamsRequest(String path) { return false; }
 
         default StreamUpload openUpload(String path, HttpRequest request, CenterSessionService.Session session,
@@ -157,6 +165,24 @@ public final class CenterRoutes {
         if (!basePath.isEmpty()) {
             if (!path.startsWith(basePath + "/")) return CompletableFuture.completedFuture(handle(request));
             path = path.substring(basePath.length());
+        }
+        if (browserExtension != null && browserExtension.handlesAsync(path)) {
+            try {
+                checkOrigin(request);
+                if (!HttpMethod.POST.equals(request.method())) return CompletableFuture.completedFuture(methodNotAllowed("POST"));
+                CenterSessionService.Session session = session(request);
+                requireSession(session);
+                if (!sessions.verifyCsrf(session, request.headers().get("X-CSRF-Token")))
+                    throw failure(403, "CSRF_REJECTED", "安全校验失败，请刷新页面后重试");
+                return browserExtension.handleAsync(path, request, session, body(request), personalUnlocks, completion)
+                        .thenApply(response -> {
+                            if (sessions.find(session.getToken()).filter(current -> current == session).isPresent()) return response;
+                            response.release();
+                            return expiredSession(session);
+                        });
+            } catch (Exception failure) {
+                return CompletableFuture.completedFuture(probeFailure(failure));
+            }
         }
         if (!CenterReadTarget.matches(path))
             return CompletableFuture.completedFuture(handle(request));

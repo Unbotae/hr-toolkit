@@ -42,6 +42,11 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
 
     CompletableFuture<JsonNode> request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action,
                                          JsonNode arguments) {
+        return request(dispatch, lease, action, arguments, () -> true);
+    }
+
+    CompletableFuture<JsonNode> request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action,
+                                         JsonNode arguments, BooleanSupplier authorized) {
         ObjectNode validated = action.arguments(arguments);
         if (dispatch.getOperation() != MaintenanceTaskRequest.Operation.SQL_OBSERVATION) {
             throw new IllegalArgumentException("Invalid observation operation");
@@ -52,7 +57,7 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
             if (closed || !windowOpen.getAsBoolean() || pending.size() >= MAX_PENDING) {
                 throw new IllegalStateException("Observation exchange is unavailable");
             }
-            Request request = new Request(dispatch, lease, action, validated, clock.getAsLong());
+            Request request = new Request(dispatch, lease, action, validated, clock.getAsLong(), authorized);
             if (pending.putIfAbsent(dispatch.getDispatchId(), request) != null) {
                 throw new IllegalArgumentException("Duplicate observation request");
             }
@@ -84,7 +89,7 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
             }
             pending.remove(id);
         }
-        if (!usable(eligible)) {
+        if (!usable(eligible) || !request.authorized.getAsBoolean()) {
             request.result.completeExceptionally(new IllegalStateException("Observation lease expired"));
             return BooleanNode.FALSE;
         }
@@ -93,7 +98,7 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
 
     private synchronized JsonNode take(String node, String epoch, String lease, BooleanSupplier eligible) {
         if (usable(eligible)) for (Request request : pending.values()) {
-            if (!request.delivered && request.matches(node, epoch, lease)) {
+            if (!request.delivered && request.matches(node, epoch, lease) && request.authorized.getAsBoolean()) {
                 request.delivered = true;
                 return request.envelope();
             }
@@ -134,15 +139,17 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
         final SqlObservationAction action;
         final ObjectNode arguments;
         final long created;
+        final BooleanSupplier authorized;
         final CompletableFuture<JsonNode> result = new CompletableFuture<>();
         boolean delivered;
 
-        Request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action, ObjectNode arguments, long created) {
+        Request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action, ObjectNode arguments, long created, BooleanSupplier authorized) {
             this.dispatch = dispatch;
             this.lease = lease;
             this.action = action;
             this.arguments = arguments;
             this.created = created;
+            this.authorized = authorized;
         }
 
         boolean matches(String node, String epoch, String currentLease) {

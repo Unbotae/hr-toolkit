@@ -376,12 +376,35 @@ public final class MachineControlServer implements AutoCloseable {
         }
     }
 
+    /** Captures the executor lease for a center-originated observation request. */
+    public java.util.Optional<ObservationLease> observationLease(String node) {
+        Heartbeat issued = heartbeats.get(node);
+        if (observationEndpoint == null || issued == null || !leaseContinues(node, issued)) return java.util.Optional.empty();
+        return java.util.Optional.of(new ObservationLease(session, issued.continuity.toString(), issued.sequence,
+                () -> leaseContinues(node, issued)));
+    }
+
+    public static final class ObservationLease {
+        public final String epoch;
+        public final String id;
+        public final long sequence;
+        public final BooleanSupplier current;
+
+        private ObservationLease(String epoch, String id, long sequence, BooleanSupplier current) {
+            this.epoch = epoch;
+            this.id = id;
+            this.sequence = sequence;
+            this.current = current;
+        }
+    }
+
     public synchronized int port() {
         if (listener == null || !listener.isActive()) throw new IllegalStateException("Machine listener is offline");
         return ((InetSocketAddress) listener.localAddress()).getPort();
     }
 
     @Override public synchronized void close() {
+        heartbeats.clear();
         if (listener != null) listener.close().awaitUninterruptibly();
         channels.close().awaitUninterruptibly();
         if (backupStreamWorkers != null) backupStreamWorkers.shutdownNow();

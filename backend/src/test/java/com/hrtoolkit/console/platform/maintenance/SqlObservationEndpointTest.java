@@ -45,9 +45,19 @@ class SqlObservationEndpointTest {
                     JsonNodeFactory.instance.objectNode().put("snapshotId", snapshotId).put("offset", 0)))
                     .isInstanceOf(IllegalArgumentException.class);
             java.util.concurrent.CompletableFuture<JsonNode> expired = endpoint.request(dispatch, lease, SqlObservationAction.STOP);
+            MaintenanceDispatch denied = new MaintenanceDispatch(dispatch.getTaskId(), UUID.randomUUID().toString(),
+                    dispatch.getExecutorNodeId(), 1, "sql", "sql", dispatch.getOperation(), epoch, 1,
+                    dispatch.getScopeFingerprint());
+            java.util.concurrent.atomic.AtomicBoolean allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
+            java.util.concurrent.CompletableFuture<JsonNode> revoked = endpoint.request(denied, lease,
+                    SqlObservationAction.START, empty, allowed::get);
+            allowed.set(false);
+            assertThat(endpoint.poll("node-a", epoch, lease, empty, () -> true).path("action").asText()).isEqualTo("STOP");
+            assertThat(endpoint.poll("node-a", epoch, lease, empty, () -> true).isNull()).isTrue();
             clock.set(Duration.ofSeconds(10).toNanos());
             endpoint.expire();
             assertThat(expired.isCompletedExceptionally()).isTrue();
+            assertThat(revoked.isCompletedExceptionally()).isTrue();
         }
     }
 }

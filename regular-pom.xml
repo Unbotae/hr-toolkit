@@ -334,6 +334,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceCenterRuntime.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/SqlObservationEndpoint.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/CenterSqlObservations.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/SqlObservationAction.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceClaimEndpoint.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceClaimStore.java</include>

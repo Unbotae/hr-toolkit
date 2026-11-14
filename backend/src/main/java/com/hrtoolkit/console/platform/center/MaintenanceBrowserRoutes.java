@@ -5,6 +5,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceQueueRetirement;
+import com.hrtoolkit.console.platform.maintenance.CenterSqlObservations;
+import com.hrtoolkit.console.platform.maintenance.SqlObservationAction;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
@@ -46,6 +50,9 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final Pattern UPLOAD = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-source");
     private static final Pattern UPLOAD_TARGETS = Pattern.compile(UPLOAD.pattern() + "-targets");
     private static final Pattern FRONTEND_HISTORY = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-publish-history");
+    private static final Pattern OBSERVATION_ACTION = Pattern.compile(
+            "/api/maintenance/nodes/(" + ID + ")/sql-observation");
+    private final CenterSqlObservations observations;
     private final MaintenancePackageStore packages;
     private final Semaphore uploadSlots = new Semaphore(2);
     private final AccountService accounts;
@@ -76,6 +83,13 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     public MaintenanceBrowserRoutes(ToolkitDatabase database, AccountService accounts, JdbcAccountRepository repository,
                                     BooleanSupplier windowOpen, Runnable acceptedActivity, String generation,
                                     BackupDownloadBroker downloads, MaintenancePackageStore packages) {
+        this(database, accounts, repository, windowOpen, acceptedActivity, generation, downloads, packages, null);
+    }
+
+    public MaintenanceBrowserRoutes(ToolkitDatabase database, AccountService accounts, JdbcAccountRepository repository,
+            BooleanSupplier windowOpen, Runnable acceptedActivity, String generation,
+            BackupDownloadBroker downloads, MaintenancePackageStore packages, CenterSqlObservations observations) {
+        this.observations = observations;
         this.packages = packages;
         this.accounts = Objects.requireNonNull(accounts, "accounts");
         this.downloads = downloads;
@@ -85,6 +99,63 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
         this.acceptedActivity = Objects.requireNonNull(acceptedActivity, "acceptedActivity");
         this.generation = generation;
+    }
+
+    @Override public boolean handlesAsync(String path) {
+        return observations != null && OBSERVATION_ACTION.matcher(path).matches();
+    }
+
+    @Override public CompletableFuture<FullHttpResponse> handleAsync(String path, FullHttpRequest request,
+            CenterSessionService.Session session, JsonNode body, PersonalUnlockService unlocks, Executor completion) {
+        Operation feature = Operation.SQL_OBSERVATION;
+        Matcher match = OBSERVATION_ACTION.matcher(path);
+        if (!match.matches() || request.uri().contains("?")) {
+            return CompletableFuture.completedFuture(error(400, "INVALID_OBSERVATION", "SQL 调试请求无效"));
+        }
+        String node = match.group(1);
+        if (!authorized(session, node, feature)) return CompletableFuture.completedFuture(denied(feature));
+        try {
+            SqlObservationAction action = SqlObservationAction.valueOf(text(body, "action", "观察动作"));
+            boolean start = action == SqlObservationAction.START;
+            if (start) fields(body, "action", "targetId", "settingsRevision", "windowId", "arguments");
+            else fields(body, "action", "targetId", "settingsRevision", "windowId", "sessionId", "arguments");
+            String target = text(body, "targetId", "目标标识");
+            String windowId = window(text(body, "windowId", "浏览器窗口标识"));
+            JsonNode revision = body.path("settingsRevision");
+            if (!revision.isIntegralNumber() || !revision.canConvertToLong() || revision.longValue() < 1) {
+                throw new IllegalArgumentException();
+            }
+            List<String> tokens = request.headers().getAll("X-Unlock-Token");
+            if (tokens.size() != 1) return CompletableFuture.completedFuture(unlockDenied());
+            String proof = tokens.get(0);
+            BooleanSupplier permitted = () -> windowOpen.getAsBoolean() &&
+                    unlocks.verify(session.getAccountId(), session.getToken(), windowId, proof,
+                            ignored -> authorized(session, node, feature));
+            CenterSqlObservations.Pending pending = observations.request(session.getToken(), session.getAccountId(),
+                    windowId, node, target, revision.longValue(), start ? null : text(body, "sessionId", "观察会话"),
+                    action, body.get("arguments"), permitted);
+            if (start || action == SqlObservationAction.STOP) acceptedActivity.run();
+            return pending.result.handleAsync((result, failure) -> {
+                try {
+                    if (!pending.current.getAsBoolean()) return denied(feature);
+                    if (!views.isCurrentTarget(node, feature, target, revision.longValue()))
+                        return error(409, "TARGET_UNAVAILABLE", "SQL 调试目标已变化");
+                    if (failure != null || !result.isObject() || result.has("error"))
+                        return error(503, "OBSERVATION_UNAVAILABLE", "SQL 调试暂不可用");
+                    return json(200, ((ObjectNode) result).put("sessionId", pending.sessionId));
+                } catch (SQLException | RuntimeException unavailable) {
+                    return error(503, "OBSERVATION_UNAVAILABLE", "SQL 调试暂不可用");
+                }
+            }, completion);
+        } catch (CenterRoutes.ApiFailure invalid) {
+            return CompletableFuture.completedFuture(error(invalid.status, invalid.code, invalid.getMessage()));
+        } catch (IllegalArgumentException invalid) {
+            return CompletableFuture.completedFuture(error(400, "INVALID_OBSERVATION", "SQL 调试请求无效"));
+        } catch (SecurityException denied) {
+            return CompletableFuture.completedFuture(denied(feature));
+        } catch (SQLException | IllegalStateException unavailable) {
+            return CompletableFuture.completedFuture(error(409, "OBSERVATION_UNAVAILABLE", "SQL 调试目标或节点暂不可用"));
+        }
     }
 
     @Override public boolean streamsRequest(String path) {

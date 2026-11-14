@@ -54,6 +54,8 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
         BackupDownloadBroker downloads = new BackupDownloadBroker();
         SqlObservationEndpoint observations = new SqlObservationEndpoint(admissionOpen, System::nanoTime);
         CenterRuntime center = CenterRuntime.startMaintenance(work, browser, machine, basePath, new CenterRuntime.Assembly() {
+            private MachineControlServer machineServer;
+
             @Override public ToolkitDatabase openDatabase(Path directory) throws IOException, SQLException {
                 return MaintenanceDatabase.open(directory);
             }
@@ -63,7 +65,8 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                 MaintenanceQueueRetirement queue = new MaintenanceQueueRetirement(accounts, repository);
                 queue.retirePrior(generation);
                 retirement.set(queue);
-                return new MaintenanceBrowserRoutes(database, accounts, repository, admissionOpen, acceptedActivity, generation, downloads, packages);
+                return new MaintenanceBrowserRoutes(database, accounts, repository, admissionOpen, acceptedActivity, generation, downloads, packages,
+                        new CenterSqlObservations(database, machineServer, observations));
             }
 
             @Override public MachineControlServer createMachine(TlsIdentity identity, NodeRegistrationService registration,
@@ -75,6 +78,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                 MachineControlServer server = new MachineControlServer(identity, registration, probes, offers, result, admissionOpen);
                 server.enableBackupStream(downloads::receive);
                 server.enableObservationEndpoint(observations);
+                machineServer = server;
                 return server;
             }
         });
