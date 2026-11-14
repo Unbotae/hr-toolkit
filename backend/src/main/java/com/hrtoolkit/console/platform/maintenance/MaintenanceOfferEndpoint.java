@@ -27,7 +27,7 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         this(store, windowOpen, downloads, null);
     }
 
-    MaintenanceOfferEndpoint(MaintenanceClaimStore store, BooleanSupplier windowOpen, BackupDownloadBroker downloads,
+    public MaintenanceOfferEndpoint(MaintenanceClaimStore store, BooleanSupplier windowOpen, BackupDownloadBroker downloads,
                              MaintenancePackageStore packages) {
         this.downloads = downloads;
         this.packages = packages;

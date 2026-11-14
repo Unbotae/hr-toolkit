@@ -166,6 +166,92 @@ class MaintenanceBrowserRoutesTest {
         assertThat(activity.get()).isZero();
     }
 
+    @Test void databaseUpgradeRequiresItsOwnFeatureUnlockAndUploadedSource() throws Exception {
+        Operation operation = Operation.DATABASE_UPGRADE;
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("database", operation, "database-resource", fingerprint)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("app", operation, executor, 2, "database")));
+        com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore packages =
+                com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore.openPrivate(directory.resolve("sources"));
+        String generation = java.util.UUID.randomUUID().toString();
+        routes = new MaintenanceBrowserRoutes(database, accounts, repository, windowOpen::get,
+                activity::incrementAndGet, generation, null, packages);
+        CenterSessionService.Session operator = operator("upgrade-operator", "db.update");
+        CenterSessionService.Session publisher = operator("frontend-only", "package.frontend");
+        String proof = unlocks.issue(operator.getAccountId(), operator.getToken(), "upgrade-window", SECONDARY,
+                ignored -> true).getSecret();
+        String route = base + "/database-upgrade";
+        call(HttpMethod.GET, route + "-targets", publisher, null, null, 403);
+        call(HttpMethod.GET, route + "-targets", operator, null, null, 200);
+        byte[] bytes = {1, 2, 3};
+        String sourcePath = route + "-source";
+        assertThat(routes.streamsRequest(sourcePath)).isTrue();
+        FullHttpRequest upload = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, sourcePath);
+        String digest;
+        try {
+            upload.headers().set("Content-Type", "application/octet-stream").set("Content-Length", bytes.length)
+                    .set("X-Target-Id", "app").set("X-Settings-Revision", 2)
+                    .set("X-Window-Id", "upgrade-window").set("X-Unlock-Token", proof);
+            assertThatThrownBy(() -> routes.openUpload(sourcePath, upload, publisher, unlocks, () -> true))
+                    .isInstanceOf(CenterRoutes.ApiFailure.class);
+            try (CenterRoutes.StreamUpload transfer = routes.openUpload(sourcePath, upload, operator, unlocks, () -> true)) {
+                transfer.write(bytes);
+                FullHttpResponse response = transfer.finish();
+                try {
+                    assertThat(response.status().code()).isEqualTo(201);
+                    digest = JSON.readTree(response.content().toString(StandardCharsets.UTF_8)).path("sha256").asText();
+                } finally {
+                    response.release();
+                }
+            }
+        } finally {
+            upload.release();
+        }
+        ObjectNode body = JSON.createObjectNode().put("targetId", "app").put("settingsRevision", 2)
+                .put("requestKey", "upgrade-1").put("windowId", "upgrade-window");
+        ObjectNode source = body.putObject("source").put("sha256", digest).put("sizeBytes", 4)
+                .put("begin", "2026-11-01 00:00:00").put("end", "2026-11-14 00:00:00").put("dryRun", true);
+        call(HttpMethod.POST, route + "-jobs", operator, body, null, 403);
+        call(HttpMethod.POST, route + "-jobs", operator, body, proof, 409);
+        source.put("sizeBytes", bytes.length);
+        JsonNode admitted = call(HttpMethod.POST, route + "-jobs", operator, body, proof, 202);
+        assertThat(call(HttpMethod.POST, route + "-jobs", operator, body, proof, 200)).isEqualTo(admitted);
+        String job = route + "-jobs/" + admitted.path("taskId").asText();
+        call(HttpMethod.GET, job, publisher, null, null, 404);
+        assertThat(call(HttpMethod.GET, job, operator, null, null, 200).path("status").asText()).isEqualTo("QUEUED");
+        com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore claims =
+                new com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore(database, generation);
+        com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint endpoint =
+                new com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint(claims, windowOpen::get,
+                        null, packages);
+        String epoch = java.util.UUID.randomUUID().toString();
+        String lease = java.util.UUID.randomUUID().toString();
+        ObjectNode offer = JSON.createObjectNode().put("receiverId", java.util.UUID.randomUUID().toString());
+        assertThat(endpoint.poll(executor, epoch, lease, offer, () -> true).isNull()).isTrue();
+        offer.put("databaseUpgradeReady", true);
+        assertThat(endpoint.poll(entry, epoch, lease, offer, () -> true).isNull()).isTrue();
+        JsonNode dispatch = endpoint.poll(executor, epoch, lease, offer, () -> true);
+        assertThat(dispatch.path("operation").asText()).isEqualTo(operation.name());
+        String taskId = admitted.path("taskId").asText();
+        String dispatchId = dispatch.path("dispatchId").asText();
+        assertThat(dispatch.path("taskId").asText()).isEqualTo(taskId);
+        ObjectNode chunk = JSON.createObjectNode().put("taskId", taskId).put("dispatchId", dispatchId)
+                .put("sourceOffset", 0);
+        assertThat(endpoint.poll(executor, epoch, lease, chunk, () -> true).isNull()).isTrue();
+        assertThat(endpoint.poll(executor, epoch, lease, offer.put("taskId", taskId).put("dispatchId", dispatchId),
+                () -> true).booleanValue()).isTrue();
+        assertThat(endpoint.poll(executor, epoch, java.util.UUID.randomUUID().toString(), chunk, () -> true).isNull()).isTrue();
+        assertThat(endpoint.poll(executor, epoch, lease, chunk, () -> true).path("bytes").binaryValue()).containsExactly(bytes);
+        com.hrtoolkit.console.platform.maintenance.MaintenanceResult result =
+                com.hrtoolkit.console.platform.maintenance.MaintenanceResult.databaseUpgrade(taskId, dispatchId,
+                        com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome.SUCCEEDED, null);
+        assertThat(new com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore(accounts, repository)
+                .accept(executor, result)).isTrue();
+        assertThat(call(HttpMethod.GET, job, operator, null, null, 200).path("status").asText()).isEqualTo("SUCCEEDED");
+    }
+
     @Test void streamsARealHttpBodyLargerThanTheJsonLimitAndDiscardsADisconnect() throws Exception {
         Operation operation = Operation.FRONTEND_PUBLISH;
         String fingerprint = String.join("", Collections.nCopies(64, "a"));

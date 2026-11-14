@@ -42,13 +42,16 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history"
-                    + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart|frontend-publish)"
+                    + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart"
+                    + "|frontend-publish|database-upgrade)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private static final Pattern OBSERVATION_TARGETS = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation-targets");
-    private static final Pattern UPLOAD = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-source");
-    private static final Pattern UPLOAD_TARGETS = Pattern.compile(UPLOAD.pattern() + "-targets");
+    private static final Pattern UPLOAD = Pattern.compile(
+            "/api/maintenance/nodes/(" + ID + ")/(frontend|database-upgrade)-source");
+    private static final Pattern UPLOAD_TARGETS = Pattern.compile(
+            "/api/maintenance/nodes/(" + ID + ")/frontend-source-targets");
     private static final Pattern FRONTEND_HISTORY = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-publish-history");
     private static final Pattern OBSERVATION_ACTION = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation");
@@ -173,7 +176,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         long length = positiveNumber(header(request, HttpHeaderNames.CONTENT_LENGTH.toString()));
         long revision = positiveNumber(header(request, "X-Settings-Revision"));
         BooleanSupplier active = authorizePackageUpload(match.group(1), header(request, "X-Target-Id"), revision,
-                session, header(request, "X-Window-Id"), header(request, "X-Unlock-Token"), unlocks)
+                session, header(request, "X-Window-Id"), header(request, "X-Unlock-Token"), unlocks,
+                "frontend".equals(match.group(2)) ? Operation.FRONTEND_PUBLISH : Operation.DATABASE_UPGRADE)
                 .orElseThrow(() -> failure(403, "UPLOAD_DENIED", "上传目标或解锁状态不可用"));
         if (!uploadSlots.tryAcquire()) throw failure(429, "UPLOAD_BUSY", "上传通道繁忙，请稍后重试");
         final MaintenancePackageStore.Upload receipt;
@@ -214,7 +218,13 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     /** Called on the browser worker after origin, session and CSRF checks. */
     Optional<BooleanSupplier> authorizePackageUpload(String entryNode, String targetId, long revision,
             CenterSessionService.Session session, String windowId, String proof, PersonalUnlockService unlocks) {
-        Operation operation = Operation.FRONTEND_PUBLISH;
+        return authorizePackageUpload(entryNode, targetId, revision, session, windowId, proof, unlocks,
+                Operation.FRONTEND_PUBLISH);
+    }
+
+    private Optional<BooleanSupplier> authorizePackageUpload(String entryNode, String targetId, long revision,
+            CenterSessionService.Session session, String windowId, String proof, PersonalUnlockService unlocks,
+            Operation operation) {
         if (session == null || revision < 1 || targetId == null || !targetId.matches(ID)
                 || windowId == null || windowId.isEmpty() || windowId.length() > 256
                 || !windowId.equals(windowId.trim()) || windowId.chars().anyMatch(Character::isISOControl)) {
@@ -223,22 +233,14 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         BooleanSupplier active = () -> {
             if (!windowOpen.getAsBoolean()) return false;
             try {
-                return currentPackageTarget(entryNode, targetId, revision)
+                return views.isCurrentTarget(entryNode, operation, targetId, revision)
                         && unlocks.verify(session.getAccountId(), session.getToken(), windowId, proof,
                                 ignored -> authorized(session, entryNode, operation));
-            } catch (SecurityException | IllegalStateException unavailable) {
+            } catch (SQLException | SecurityException | IllegalStateException unavailable) {
                 return false;
             }
         };
         return active.getAsBoolean() ? Optional.of(active) : Optional.empty();
-    }
-
-    private boolean currentPackageTarget(String entryNode, String targetId, long revision) {
-        try {
-            return views.isCurrentTarget(entryNode, Operation.FRONTEND_PUBLISH, targetId, revision);
-        } catch (SQLException unavailable) {
-            return false;
-        }
     }
 
     @Override public String allowedMethod(String path) {
@@ -246,7 +248,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || FRONTEND_HISTORY.matcher(path).matches())) return "GET";
         Matcher match = ROUTE.matcher(path);
         if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))
-                || (packages == null && "frontend-publish".equals(match.group(2)))) return null;
+                || (packages == null && operation(match.group(2)).usesSourcePackage())) return null;
         return "jobs".equals(match.group(3)) ? "POST" : "GET";
     }
 
@@ -313,7 +315,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                                     JsonNode body, PersonalUnlockService unlocks) {
         JsonNode parameters = null;
         if (operation.hasParameters()) {
-            String parameterField = operation == Operation.FRONTEND_PUBLISH ? "source"
+            String parameterField = operation.usesSourcePackage() ? "source"
                     : operation == Operation.BACKUP_PLAN_UPDATE ? "update" : "artifact";
             fields(body, "targetId", "settingsRevision", "requestKey", "windowId", parameterField);
             parameters = body.get(parameterField);
@@ -340,7 +342,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         if (!verified.isPresent()) return unlockDenied();
         PersonalUnlockService.VerifiedGrant grant = verified.get();
 
-        if (operation == Operation.FRONTEND_PUBLISH) {
+        if (operation.usesSourcePackage()) {
             if (!windowOpen.getAsBoolean()) return error(409, "MAINTENANCE_WINDOW_CLOSED", "维护窗口已关闭");
             ObjectNode source = task.getUpdate();
             try {
@@ -404,6 +406,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "middleware-stop": return Operation.MIDDLEWARE_STOP;
             case "middleware-restart": return Operation.MIDDLEWARE_RESTART;
             case "frontend-publish": return Operation.FRONTEND_PUBLISH;
+            case "database-upgrade": return Operation.DATABASE_UPGRADE;
             default: throw new AssertionError(route);
         }
     }
@@ -411,6 +414,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static String featureLabel(Operation operation) {
         if (operation == Operation.SQL_OBSERVATION) return "SQL 调试";
         if (operation == Operation.FRONTEND_PUBLISH) return "前端包";
+        if (operation == Operation.DATABASE_UPGRADE) return "数据库升级";
         if (operation.isMiddleware()) return "中间件控制";
         return operation.isBackup() ? "数据库备份" : "数据库关系";
     }

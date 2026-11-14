@@ -48,7 +48,8 @@ public final class MaintenanceTaskStore {
         Objects.requireNonNull(unlockCurrent, "unlockCurrent");
         Objects.requireNonNull(request, "request");
         if (request.operation == MaintenanceTaskRequest.Operation.SQL_OBSERVATION
-                || request.operation == MaintenanceTaskRequest.Operation.DATABASE_UPGRADE) {
+                || (request.operation == MaintenanceTaskRequest.Operation.DATABASE_UPGRADE
+                    && (generation == null || securityRevision == null))) {
             throw new IllegalStateException("TARGET_UNAVAILABLE");
         }
         if (generation != null) MaintenanceDispatch.canonicalUuid(generation, "window generation");

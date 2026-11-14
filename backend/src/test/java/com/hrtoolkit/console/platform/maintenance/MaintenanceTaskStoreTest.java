@@ -36,7 +36,7 @@ class MaintenanceTaskStoreTest {
     private static final String LOGIN = "fixture-login-password";
     private static final String SECONDARY = "fixture-secondary-password";
 
-    @Test void databaseUpgradeCannotQueueBeforeItsDispatchPathIsWired() throws Exception {
+    @Test void databaseUpgradeRequiresWindowScopedAdmission() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
             MaintenanceTaskRequest upgrade = new MaintenanceTaskRequest(f.nodeId, "primary", 1, "upgrade",
