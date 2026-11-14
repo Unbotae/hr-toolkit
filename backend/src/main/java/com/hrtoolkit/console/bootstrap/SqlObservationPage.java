@@ -5,8 +5,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /** Keeps each SQL observation page inside the machine message budget. */
 final class SqlObservationPage {
@@ -14,7 +17,30 @@ final class SqlObservationPage {
     private static final int PAGE_BYTES = 58 * 1024;
     private static final int PAGE_FIELDS_RESERVE = 256;
 
-    private SqlObservationPage() { }
+    private Map<String, Object> current;
+    private String snapshotId;
+
+    ObjectNode start(Map<String, Object> snapshot) throws JsonProcessingException {
+        Map<String, Object> frozen = new LinkedHashMap<>(snapshot);
+        frozen.put("rows", new ArrayList<>((List<?>) snapshot.get("rows")));
+        ObjectNode first = project(frozen, 0);
+        snapshotId = UUID.randomUUID().toString();
+        current = first.path("nextOffset").isNull() ? null : frozen;
+        return first.put("snapshotId", snapshotId);
+    }
+
+    ObjectNode continueFrom(String id, int offset) throws JsonProcessingException {
+        if (current == null || !snapshotId.equals(id) || offset < 1
+                || offset >= ((List<?>) current.get("rows")).size()) {
+            throw new IllegalArgumentException("Observation snapshot expired or offset invalid");
+        }
+        return project(current, offset).put("snapshotId", snapshotId);
+    }
+
+    void clear() {
+        current = null;
+        snapshotId = null;
+    }
 
     static ObjectNode project(Map<String, Object> snapshot, int offset) throws JsonProcessingException {
         if (offset < 0 || offset > 1000) throw new IllegalArgumentException("Invalid observation offset");

@@ -6,7 +6,9 @@ import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 import java.util.function.BooleanSupplier;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
@@ -124,6 +126,7 @@ public final class MaintenanceNodeConfig {
 
     static final class SqlObservationSession implements AutoCloseable {
         private final SqlDebugService service;
+        private final SqlObservationPage pages = new SqlObservationPage();
 
         private SqlObservationSession(SqlDebugService service) {
             this.service = service;
@@ -131,13 +134,38 @@ public final class MaintenanceNodeConfig {
 
         Map<String, Object> start() { return service.view("observation", "start", null); }
         Map<String, Object> snapshot(String query) { return service.view("observation", "view", query); }
-        com.fasterxml.jackson.databind.node.ObjectNode snapshotPage(String query, int offset)
-                throws com.fasterxml.jackson.core.JsonProcessingException {
-            return SqlObservationPage.project(snapshot(query), offset);
+        synchronized ObjectNode snapshotPage(String query)
+                throws JsonProcessingException {
+            return page(null, query, 0);
         }
+
+        synchronized ObjectNode continueSnapshot(String id, int offset)
+                throws JsonProcessingException {
+            if (id == null || offset < 1) throw new IllegalArgumentException("Invalid snapshot continuation");
+            return page(id, null, offset);
+        }
+
+        private ObjectNode page(String id, String query, int offset)
+                throws JsonProcessingException {
+            try {
+                service.ensureOpen();
+                ObjectNode result = offset == 0
+                        ? pages.start(snapshot(query)) : pages.continueFrom(id, offset);
+                service.ensureOpen();
+                return result;
+            } catch (IllegalArgumentException unavailable) {
+                try { service.ensureOpen(); }
+                catch (IllegalArgumentException closed) { pages.clear(); }
+                throw unavailable;
+            }
+        }
+
         Map<String, Object> stop() { return service.view("observation", "stop", null); }
 
-        @Override public void close() { service.close(); }
+        @Override public void close() {
+            service.close();
+            synchronized (this) { pages.clear(); }
+        }
     }
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {

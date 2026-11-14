@@ -170,7 +170,7 @@ public final class SqlDebugService implements AutoCloseable {
         return false;
     }
 
-    private void ensureOpen() {
+    public void ensureOpen() {
         if (closed || !scopeAvailable()) throw new IllegalArgumentException("观察服务已关闭");
     }
     private boolean probe(Statement statement,String projection){ensureOpen();try(ResultSet ignored=statement.executeQuery(DmHistoryReader.PREFIX+projection+" WHERE 1=0")){return true;}catch(SQLException unavailable){return false;}}

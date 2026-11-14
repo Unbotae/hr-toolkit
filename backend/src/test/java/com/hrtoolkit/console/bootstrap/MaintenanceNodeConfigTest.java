@@ -145,6 +145,32 @@ class MaintenanceNodeConfigTest {
         assertThat(page.path("nextOffset").isNull()).isTrue();
     }
 
+    @Test void keepsContinuationsOnTheOriginalSnapshotUntilRefresh() throws Exception {
+        java.util.Map<String, Object> snapshot = new java.util.LinkedHashMap<>();
+        java.util.List<java.util.Map<String, String>> rows = new java.util.ArrayList<>();
+        String longSql = String.join("", Collections.nCopies(18000, "测"));
+        rows.add(Collections.singletonMap("sql", longSql + " first"));
+        rows.add(Collections.singletonMap("sql", longSql + " second"));
+        snapshot.put("rows", rows);
+
+        SqlObservationPage pages = new SqlObservationPage();
+        com.fasterxml.jackson.databind.JsonNode first = pages.start(snapshot);
+        String token = first.path("snapshotId").asText();
+        assertThat(first.path("nextOffset").asInt()).isEqualTo(1);
+        rows.add(0, Collections.singletonMap("sql", "newly collected"));
+        com.fasterxml.jackson.databind.JsonNode second = pages.continueFrom(token, 1);
+        assertThat(second.path("rows").get(0).path("sql").asText()).endsWith(" second");
+        assertThat(second.path("matched").asInt()).isEqualTo(2);
+        assertThat(second.path("nextOffset").isNull()).isTrue();
+
+        com.fasterxml.jackson.databind.JsonNode refreshed = pages.start(snapshot);
+        assertThat(refreshed.path("rows").get(0).path("sql").asText()).isEqualTo("newly collected");
+        assertThatThrownBy(() -> pages.continueFrom(token, 1)).isInstanceOf(IllegalArgumentException.class);
+        String refreshedToken = refreshed.path("snapshotId").asText();
+        pages.clear();
+        assertThatThrownBy(() -> pages.continueFrom(refreshedToken, 1)).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static MaintenanceDispatch sqlObservationDispatch(NodeLeaseCoordinator.Lease lease, long revision, String pin) {
         return new MaintenanceDispatch(UUID.randomUUID().toString(), UUID.randomUUID().toString(), "test-node",
                 revision, "hr2-sql", "hr2-sql", Operation.SQL_OBSERVATION, lease.getCenterSessionId(), 1, pin);
