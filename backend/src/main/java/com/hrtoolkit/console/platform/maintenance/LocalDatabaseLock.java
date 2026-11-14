@@ -44,6 +44,13 @@ public final class LocalDatabaseLock {
         inspect(targetDirectory(port, schema));
     }
 
+    public void verifyUpgradeTarget(int port, String schema) throws IOException {
+        Target target = inspect(targetDirectory(port, schema));
+        if (target.upgradeAttributes == null || !Files.isWritable(target.upgrade)) {
+            throw new IOException("Database upgrade state directory is unavailable");
+        }
+    }
+
     public Optional<Lease> tryAcquire(int port, String schema) throws IOException {
         Path directory = targetDirectory(port, schema);
         Target target = inspect(directory);
@@ -264,6 +271,11 @@ public final class LocalDatabaseLock {
 
         <T> T runUpgradeProcess(UUID taskId, ProcessBuilder command, BooleanSupplier eligible,
                                 UpgradeResult<T> resultWriter) throws IOException {
+            return runUpgradeProcess(taskId, command, eligible, () -> { }, resultWriter);
+        }
+
+        <T> T runUpgradeProcess(UUID taskId, ProcessBuilder command, BooleanSupplier eligible,
+                                Runnable launching, UpgradeResult<T> resultWriter) throws IOException {
             Objects.requireNonNull(command, "command");
             Objects.requireNonNull(resultWriter, "resultWriter");
             if (command.redirectInput() == ProcessBuilder.Redirect.PIPE
@@ -274,6 +286,7 @@ public final class LocalDatabaseLock {
             boolean[] interrupted = {Thread.interrupted()};
             try {
                 return runUpgrade(taskId, eligible, () -> {
+                    launching.run();
                     Process child = command.start();
                     int exit;
                     for (;;) {

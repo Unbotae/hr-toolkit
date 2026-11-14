@@ -209,6 +209,8 @@ HR2 写入验收前重新串联 81 端口、代理配置、Tomcat PID、外置�
 
 ## S5 数据库升级接入
 
+达梦节点可在本机清单声明 `databaseUpgradeRuntimeDirectory`，并对已登记的回环达梦目标设置 `databaseUpgrade: true`。升级使用该目标独立的作用域指纹和同一数据库资源编号。凭据文件中的账号必须等于目标模式。升级工作文件位于节点私有的 `database-upgrade-jobs/<taskId>`。正式执行非零退出按结果未知处理并保留本地标记，试跑非零退出可按安全失败处理。当前中控准入仍关闭。
+
 旧版入口 `EmbeddedUpdTabRuntime` 以当前 JDK 运行 `com.longshine.updtab.UpdTabRunner`，使用固定类型、日期范围和本地配置文件。实验树内的 `backend/src/main/resources/embedded/updtab-runner-runtime.tar.gz` 来源于仓库初始导入 `ac6fc54`，实测 SHA-256 为 `6fbf925fbf708bae69e521f4c95efaf53e45de5e31354380ba091dd3f43d6563`。归档含运行器、启动脚本及达梦、MySQL、金仓、SQLite、YAML 和日志依赖，数据目录只有外置数据库说明。哈希记录仓库现有归档的身份。运行器来源授权、依赖清单和受支持的发布组合仍需复核。
 
 达梦执行适配器 `UpdTabNodeRuntime` 已加入维护版源码清单。节点安装阶段可将归档中的运行器、达梦驱动、SQLite、YAML 和两个日志依赖置于 root 持有且组及其他用户不可写的目录。适配器按固定路径和逐个 SHA-256 校验 JAR，使用固定类路径。节点任务必须提供已验证且封存的来源包、专用 0700 任务目录、限定当前模式的数据库账号，以及当前授权与目标绑定。运行器进程启动后使用共享锁和持久标记。退出码、诊断日志和临时凭据清理在释放锁前处理。维护 API 接入前仍须完成任务准入、源包绑定、执行期间的日志空间控制及离线核验。

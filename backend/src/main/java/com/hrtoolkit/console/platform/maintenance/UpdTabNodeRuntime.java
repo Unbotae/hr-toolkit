@@ -31,7 +31,7 @@ import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /** Launches the pinned UpdTab runner for a locally bound Dameng database. */
-final class UpdTabNodeRuntime {
+public final class UpdTabNodeRuntime {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT);
     private static final String CONFIG = "runner-database.json";
@@ -46,6 +46,63 @@ final class UpdTabNodeRuntime {
     };
 
     private final Path runtime;
+
+    public static final class Target {
+        private final UpdTabNodeRuntime runner;
+        private final LocalDatabaseLock lock;
+        private final int port;
+        private final String schema;
+        private final String password;
+
+        public Target(Path runtime, LocalDatabaseLock lock, int port, String schema, String password) throws IOException {
+            this.runner = new UpdTabNodeRuntime(runtime);
+            this.lock = java.util.Objects.requireNonNull(lock);
+            this.port = port;
+            this.schema = schema;
+            this.password = password;
+            lock.verifyUpgradeTarget(port, schema);
+            runner.verifyRuntime();
+        }
+
+        public MaintenanceResult execute(MaintenanceDispatch dispatch, Path source, Path jobs, BooleanSupplier eligible) {
+            boolean[] executionUncertain = {false};
+            MaintenanceResult.Outcome outcome;
+            try {
+                if (dispatch.getOperation() != MaintenanceTaskRequest.Operation.DATABASE_UPGRADE) {
+                    throw new IOException("Expected database upgrade dispatch");
+                }
+                LocalDatabaseLock.requireUpgradeEligibility(eligible);
+                UUID task = UUID.fromString(dispatch.getTaskId());
+                Path job = Files.createDirectory(jobs.resolve(task.toString()),
+                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+                com.fasterxml.jackson.databind.JsonNode request = dispatch.getUpdate();
+                Path release = job.resolve("UpdTabSql.db");
+                long size = request.path("sizeBytes").longValue();
+                try (InputStream input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
+                     FileChannel output = createPrivate(release)) {
+                    byte[] block = new byte[65536];
+                    int count;
+                    while ((count = input.read(block)) != -1) {
+                        LocalDatabaseLock.requireUpgradeEligibility(eligible);
+                        size -= count;
+                        if (size < 0) throw new IOException("Staged UpdTab file exceeded the authorized size");
+                        ByteBuffer buffer = ByteBuffer.wrap(block, 0, count);
+                        while (buffer.hasRemaining()) output.write(buffer);
+                    }
+                }
+                boolean dryRun = request.path("dryRun").booleanValue();
+                int exit = runner.execute(lock, task, port, schema, schema, password, job, release,
+                        request.path("sizeBytes").longValue(), request.path("sha256").textValue(),
+                        LocalDateTime.parse(request.path("begin").textValue(), DATE),
+                        LocalDateTime.parse(request.path("end").textValue(), DATE),
+                        dryRun, eligible, () -> executionUncertain[0] = true);
+                outcome = exit == 0 ? MaintenanceResult.Outcome.SUCCEEDED : MaintenanceResult.Outcome.FAILED_SAFE;
+            } catch (IOException | RuntimeException failure) {
+                outcome = executionUncertain[0] ? MaintenanceResult.Outcome.UNKNOWN : MaintenanceResult.Outcome.FAILED_SAFE;
+            }
+            return MaintenanceResult.databaseUpgrade(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, null);
+        }
+    }
 
     UpdTabNodeRuntime(Path runtime) {
         if (!runtime.isAbsolute() || !runtime.equals(runtime.normalize())) {
@@ -69,7 +126,7 @@ final class UpdTabNodeRuntime {
 
     int execute(LocalDatabaseLock lock, UUID task, int port, String schema, String username, String password,
                 Path directory, Path release, long releaseSize, String releaseDigest,
-                LocalDateTime begin, LocalDateTime end, boolean dryRun, BooleanSupplier eligible)
+                LocalDateTime begin, LocalDateTime end, boolean dryRun, BooleanSupplier eligible, Runnable launching)
             throws IOException {
         LocalDatabaseLock.requireUpgradeEligibility(eligible);
         verifyRuntime();
@@ -97,7 +154,7 @@ final class UpdTabNodeRuntime {
             try (FileChannel file = configFile) {
                 writeAndSync(file, credentials);
                 try (FileChannel log = createPrivate(directory.resolve(LOG))) {
-                    return lease.runUpgradeProcess(task, command, eligible, exit -> {
+                    return lease.runUpgradeProcess(task, command, eligible, launching, exit -> {
                         log.force(true);
                         try (FileChannel result = createPrivate(directory.resolve("updtab.exit"))) {
                             writeAndSync(result, (exit + "\n").getBytes(StandardCharsets.US_ASCII));
@@ -107,6 +164,7 @@ final class UpdTabNodeRuntime {
                                 LinkOption.NOFOLLOW_LINKS)) {
                             job.force(true);
                         }
+                        if (exit != 0 && !dryRun) throw new IOException("Database upgrade requires verification");
                         return exit;
                     });
                 }

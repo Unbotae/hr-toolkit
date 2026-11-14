@@ -115,15 +115,29 @@ public final class MaintenanceApplication {
 
     private static void runNodeSession(RuntimeOptions options, MaintenanceNodeConfig config,
                                        MaintenanceWindow window, NodeMaintenanceJournal journal) throws Exception {
+        java.nio.file.Path upgradeJobs = null;
+        if (!config.getUpgradeTargets().isEmpty()) {
+            upgradeJobs = options.getWorkDir().resolve("database-upgrade-jobs");
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> privateMode =
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------");
+            java.nio.file.Files.createDirectories(upgradeJobs,
+                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(privateMode));
+            if (!upgradeJobs.equals(upgradeJobs.toRealPath())
+                    || !privateMode.equals(java.nio.file.Files.getPosixFilePermissions(upgradeJobs))) {
+                throw new java.io.IOException("Database upgrade jobs require a canonical private directory");
+            }
+        }
         try (NodeRuntime node = NodeRuntime.start(options.getConfigPath(), RuntimeEdition.MAINTENANCE,
                      options.getScopeConfigPath(), options.getWorkDir(), journal.getNodeId());
              NodeMaintenanceRunner runner = new NodeMaintenanceRunner(node.connector(), journal,
                      config.getScope(), window::isOpen, config.getReaders(), config.getBackupMailboxes(),
                      config.getMiddlewareControls(), config.getFrontendTargets(),
-                     MaintenancePackageStore.openPrivate(options.getWorkDir().resolve("source-packages")));
+                     MaintenancePackageStore.openPrivate(options.getWorkDir().resolve("source-packages")),
+                     config.getUpgradeTargets(), upgradeJobs);
              NodeSqlObservationWorker observations = new NodeSqlObservationWorker(node.connector(), config, window)) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
-                    journal, config.getScope(), window::isOpen, true, !config.getFrontendTargets().isEmpty());
+                    journal, config.getScope(), window::isOpen, true, !config.getFrontendTargets().isEmpty(),
+                    !config.getUpgradeTargets().isEmpty());
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);
             window.arm();
             observations.start();

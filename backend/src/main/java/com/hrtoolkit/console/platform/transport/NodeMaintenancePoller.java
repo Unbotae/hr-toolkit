@@ -34,6 +34,7 @@ public final class NodeMaintenancePoller {
     private final BooleanSupplier windowOpen;
     private final boolean confirmedOffers;
     private final boolean frontendReady;
+    private final boolean databaseUpgradeReady;
     private final AtomicBoolean polling = new AtomicBoolean();
     private Lease receiverLease;
     private String receiverId;
@@ -51,12 +52,19 @@ public final class NodeMaintenancePoller {
     public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
                                  MaintenanceNodeScope scope, BooleanSupplier windowOpen, boolean confirmedOffers,
                                  boolean frontendReady) {
+        this(connector, edition, journal, scope, windowOpen, confirmedOffers, frontendReady, false);
+    }
+
+    public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
+                                 MaintenanceNodeScope scope, BooleanSupplier windowOpen, boolean confirmedOffers,
+                                 boolean frontendReady, boolean databaseUpgradeReady) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.journal = Objects.requireNonNull(journal, "journal");
         this.scope = Objects.requireNonNull(scope, "scope");
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
         this.confirmedOffers = confirmedOffers;
         this.frontendReady = frontendReady;
+        this.databaseUpgradeReady = databaseUpgradeReady;
         if (edition != RuntimeEdition.MAINTENANCE || !connector.nodeId().equals(scope.getNodeId())
                 || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance polling requires a matching local maintenance identity");
@@ -105,6 +113,7 @@ public final class NodeMaintenancePoller {
         }
         ObjectNode request = JsonNodeFactory.instance.objectNode().put("receiverId", receiverId);
         if (frontendReady) request.put("frontendReady", true);
+        if (databaseUpgradeReady) request.put("databaseUpgradeReady", true);
         Optional<JsonNode> reply = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH, request,
                 remainingNanos);
         if (!reply.isPresent()) return Optional.empty();
@@ -114,7 +123,7 @@ public final class NodeMaintenancePoller {
         if (dispatch == null || !connector.nodeId().equals(dispatch.getExecutorNodeId()) || !eligible.getAsBoolean()) {
             return Optional.empty();
         }
-        if (!scope.allows(dispatch)) {
+        if (!scope.allows(dispatch) || (dispatch.getOperation() == Operation.DATABASE_UPGRADE && !databaseUpgradeReady)) {
             journal.refuseScopeMismatch(dispatch, eligible);
             return Optional.empty();
         }

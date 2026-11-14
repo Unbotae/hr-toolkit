@@ -67,6 +67,20 @@ class MaintenanceNodeConfigTest {
         assertThat(config.getScope().getNodeId()).isEqualTo("test-node");
         assertThat(config.getReaders()).containsOnlyKeys("fixture-db");
         assertThat(config.getReaders().get("fixture-db").countTables(() -> true)).isEqualTo(1);
+        assertThat(config.getUpgradeTargets()).isEmpty();
+    }
+
+    @Test void refusesUpgradeOnRemoteDamengEvenWhenLocalRuntimeAndLockPathsAreDeclared() throws Exception {
+        String key = String.join("", Collections.nCopies(64, "a"));
+        String local = directory.toString().replace('\\', '/');
+        writePrivate(configuration, "nodeId: test-node\nrevision: 1\nscopeKey: '" + key + "'\n"
+                + "databaseLockDirectory: '" + local + "/locks'\n"
+                + "databaseUpgradeRuntimeDirectory: '" + local + "/updtab'\n"
+                + "targets:\n  - targetId: database\n    resourceId: hr-db\n    driver: DM\n"
+                + "    host: db.example.test\n    port: 5236\n    schema: HR\n"
+                + "    credentialFile: fixture-credentials.yml\n    databaseUpgrade: true\n");
+        assertThatThrownBy(() -> MaintenanceNodeConfig.load(configuration))
+                .isInstanceOf(IOException.class).hasMessage("Database upgrade requires a local Dameng target and pinned runtime");
     }
 
     @Test void loadsPrivateSqlObservationTargetWithoutPublishingItAsARelationsTarget() throws Exception {

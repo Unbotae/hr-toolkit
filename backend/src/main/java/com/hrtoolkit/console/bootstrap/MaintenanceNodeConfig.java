@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
+import com.hrtoolkit.console.platform.maintenance.UpdTabNodeRuntime;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
@@ -70,6 +71,7 @@ public final class MaintenanceNodeConfig {
     private static final int MAX_TARGETS = 256;
     private static final String H2_FILE_PREFIX = "jdbc:h2:file:";
     private static final String DATABASE_LOCK_DIRECTORY = "databaseLockDirectory";
+    private static final String UPGRADE_RUNTIME_DIRECTORY = "databaseUpgradeRuntimeDirectory";
     private static final String SQL_OBSERVATION_TARGETS = "sqlObservationTargets";
     private static final String FRONTEND_TARGETS = "frontendTargets";
     private static final String MIDDLEWARE_TARGETS = "middlewareTargets";
@@ -88,18 +90,21 @@ public final class MaintenanceNodeConfig {
     private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final Map<String, SystemdMiddlewareControl> middlewareControls;
     private final Map<String, FrontendPackagePublication> frontendTargets;
+    private final Map<String, UpdTabNodeRuntime.Target> upgradeTargets;
     private final Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets;
 
     private MaintenanceNodeConfig(MaintenanceNodeScope scope, Map<String, JdbcRelationOverview> readers,
                                   Map<String, NodeBackupMailbox> backupMailboxes,
                                   Map<String, SystemdMiddlewareControl> middlewareControls,
                                   Map<String, FrontendPackagePublication> frontendTargets,
+                                  Map<String, UpdTabNodeRuntime.Target> upgradeTargets,
                                   Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets) {
         this.scope = scope;
         this.readers = Collections.unmodifiableMap(readers);
         this.backupMailboxes = Collections.unmodifiableMap(backupMailboxes);
         this.middlewareControls = Collections.unmodifiableMap(middlewareControls);
         this.frontendTargets = Collections.unmodifiableMap(frontendTargets);
+        this.upgradeTargets = Collections.unmodifiableMap(upgradeTargets);
         this.sqlObservationTargets = Collections.unmodifiableMap(sqlObservationTargets);
     }
 
@@ -110,6 +115,7 @@ public final class MaintenanceNodeConfig {
     public Map<String, SystemdMiddlewareControl> getMiddlewareControls() { return middlewareControls; }
 
     public Map<String, FrontendPackagePublication> getFrontendTargets() { return frontendTargets; }
+    Map<String, UpdTabNodeRuntime.Target> getUpgradeTargets() { return upgradeTargets; }
 
     Map<String, MaintenanceSqlObservationTarget> getSqlObservationTargets() { return sqlObservationTargets; }
 
@@ -177,6 +183,7 @@ public final class MaintenanceNodeConfig {
             List<String> inventoryFields = new ArrayList<>(Arrays.asList("nodeId", "revision", "targets"));
             if (inventory != null && inventory.has("scopeKey")) inventoryFields.add("scopeKey");
             if (inventory != null && inventory.has(DATABASE_LOCK_DIRECTORY)) inventoryFields.add(DATABASE_LOCK_DIRECTORY);
+            if (inventory != null && inventory.has(UPGRADE_RUNTIME_DIRECTORY)) inventoryFields.add(UPGRADE_RUNTIME_DIRECTORY);
             if (inventory != null && inventory.has(BACKUP_TARGETS)) inventoryFields.add(BACKUP_TARGETS);
             if (inventory != null && inventory.has(MIDDLEWARE_TARGETS)) inventoryFields.add(MIDDLEWARE_TARGETS);
             if (inventory != null && inventory.has(FRONTEND_TARGETS)) inventoryFields.add(FRONTEND_TARGETS);
@@ -186,6 +193,8 @@ public final class MaintenanceNodeConfig {
             Path lockDirectory = inventory.has(DATABASE_LOCK_DIRECTORY)
                     ? parseDatabaseLockDirectory(inventory.get(DATABASE_LOCK_DIRECTORY)) : null;
             LocalDatabaseLock databaseLock = lockDirectory == null ? null : new LocalDatabaseLock(lockDirectory);
+            Path upgradeRuntime = inventory.has(UPGRADE_RUNTIME_DIRECTORY)
+                    ? parseDatabaseLockDirectory(inventory.get(UPGRADE_RUNTIME_DIRECTORY)) : null;
             String nodeId = requiredText(inventory.get("nodeId"), 128);
             JsonNode revision = inventory.get("revision");
             JsonNode targets = inventory.get("targets");
@@ -196,16 +205,28 @@ public final class MaintenanceNodeConfig {
 
             List<ExecutionTarget> executionTargets = new ArrayList<>();
             Map<String, JdbcRelationOverview> readers = new LinkedHashMap<>();
+            Map<String, UpdTabNodeRuntime.Target> upgrades = new LinkedHashMap<>();
             Set<String> targetIds = new HashSet<>();
             Set<Path> databases = new HashSet<>();
             Set<String> networkDatabases = new HashSet<>();
             for (JsonNode target : targets) {
                 String driver = requiredText(target.get("driver"), 32);
+                boolean upgrade = target.has("databaseUpgrade");
                 boolean fixture = "H2".equals(driver);
                 if (fixture) {
                     requireFields(target, "targetId", "resourceId", "driver", "jdbcUrl", "catalog", "schema", "credentialFile");
                 } else {
-                    requireFields(target, "targetId", "resourceId", "driver", "host", "port", "schema", "credentialFile");
+                    if (upgrade) {
+                        requireFields(target, "targetId", "resourceId", "driver", "host", "port", "schema",
+                                "credentialFile", "databaseUpgrade");
+                        if (!"DM".equals(driver) || upgradeRuntime == null
+                                || !target.get("databaseUpgrade").isBoolean() || !target.get("databaseUpgrade").booleanValue()
+                                || databaseLock == null || !"127.0.0.1".equals(target.path("host").textValue())) {
+                            throw new IOException("Database upgrade requires a local Dameng target and pinned runtime");
+                        }
+                    } else {
+                        requireFields(target, "targetId", "resourceId", "driver", "host", "port", "schema", "credentialFile");
+                    }
                     if (scopeKey == null) throw new IOException("A private maintenance scope key is required for network databases");
                 }
                 String targetId = requiredText(target.get("targetId"), 128);
@@ -250,6 +271,17 @@ public final class MaintenanceNodeConfig {
                     fingerprint = scopeFingerprint(scopeKey, fields);
                 }
                 executionTargets.add(new ExecutionTarget(targetId, RELATIONS_OVERVIEW, resourceId, fingerprint));
+                if (upgrade) {
+                    if (!schema.equals(username)) throw new IOException("Database upgrade requires its Dameng schema account");
+                    int port = target.get("port").intValue();
+                    upgrades.put(resourceId, new UpdTabNodeRuntime.Target(upgradeRuntime, databaseLock, port, schema,
+                            requiredText(credential.get("password"), 1024)));
+                    String upgradeFingerprint = scopeFingerprint(scopeKey, Arrays.asList(
+                            nodeId, revision.asText(), targetId, resourceId, Operation.DATABASE_UPGRADE.name(),
+                            endpoint, schema, lockDirectory.toString(), upgradeRuntime.toString()));
+                    executionTargets.add(new ExecutionTarget(targetId, Operation.DATABASE_UPGRADE,
+                            resourceId, upgradeFingerprint));
+                }
             }
             Map<String, NodeBackupMailbox> backupMailboxes = backupMailboxes(inventory.get(BACKUP_TARGETS),
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
@@ -261,7 +293,7 @@ public final class MaintenanceNodeConfig {
                     config.getParent(), inventory.get(SQL_OBSERVATION_TARGETS), targetIds,
                     nodeId, revision.longValue(), scopeKey, executionTargets);
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
-                    readers, backupMailboxes, controls, frontend, observations);
+                    readers, backupMailboxes, controls, frontend, upgrades, observations);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
         } finally {
