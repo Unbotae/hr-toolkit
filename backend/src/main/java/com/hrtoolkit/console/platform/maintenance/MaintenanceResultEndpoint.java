@@ -34,9 +34,10 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         MaintenanceResult.Outcome outcome = MaintenanceResult.Outcome.valueOf(text(payload, "outcome"));
         if (payload.has("operation")) {
             Operation operation = Operation.valueOf(text(payload, "operation"));
-            if (operation.isMiddleware()) {
-                if (payload.size() != (hasReason ? 5 : 4)) throw new IllegalArgumentException("Invalid middleware result");
-                return MaintenanceResult.middleware(task, dispatch, operation, outcome, reason);
+            if (operation.isMiddleware() || operation == Operation.FRONTEND_PUBLISH) {
+                if (payload.size() != (hasReason ? 5 : 4)) throw new IllegalArgumentException("Invalid operation result");
+                return operation == Operation.FRONTEND_PUBLISH ? MaintenanceResult.frontend(task, dispatch, outcome, reason)
+                        : MaintenanceResult.middleware(task, dispatch, operation, outcome, reason);
             }
             if (payload.size() != (hasReason ? 6 : 5) || !payload.has("data") || payload.has("tableCount")) {
                 throw new IllegalArgumentException("Invalid backup result");
@@ -60,7 +61,7 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         if (result.getOperation().isBackup()) {
             payload.put("operation", result.getOperation().name());
             payload.set("data", result.getData());
-        } else if (result.getOperation().isMiddleware()) {
+        } else if (result.getOperation().isMiddleware() || result.getOperation() == Operation.FRONTEND_PUBLISH) {
             payload.put("operation", result.getOperation().name());
         } else if (result.getTableCount() == null) payload.putNull("tableCount");
         else payload.put("tableCount", result.getTableCount().intValue());

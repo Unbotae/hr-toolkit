@@ -309,6 +309,29 @@ class MaintenanceResultStoreTest {
         }
     }
 
+    @Test void frontendResultIsTypedReplayableAndKeepsAnUnknownResourceHeld() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db, Operation.FRONTEND_PUBLISH);
+            MaintenanceResult result = MaintenanceResult.frontend(f.dispatch.getTaskId(), f.dispatch.getDispatchId(),
+                    Outcome.UNKNOWN, null);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(f.results);
+            com.fasterxml.jackson.databind.node.ObjectNode payload = MaintenanceResultEndpoint.payload(result);
+            assertThat(payload.path("operation").asText()).isEqualTo("FRONTEND_PUBLISH");
+            assertThat(endpoint.submit(f.entry, payload, () -> true)).isFalse();
+            assertThat(endpoint.submit(f.executor, payload, () -> false)).isFalse();
+            assertThat(endpoint.submit(f.executor, payload, () -> true)).isTrue();
+            assertThat(endpoint.submit(f.executor, payload, () -> true)).isTrue();
+            assertThat(endpoint.submit(f.executor, payload.deepCopy().put("outcome", "SUCCEEDED"), () -> true)).isFalse();
+            assertThat(new MaintenanceTaskViews(db).findJob(f.entry, f.account, f.dispatch.getTaskId(),
+                    Operation.FRONTEND_PUBLISH).path("outcome").asText()).isEqualTo("UNKNOWN");
+            try (Connection c = db.openConnection(); Statement s = c.createStatement();
+                 ResultSet rows = s.executeQuery("SELECT COUNT(*) FROM maintenance_resource_locks")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(1);
+            }
+        }
+    }
+
     private static final class Fixture {
         private final NodeRegistrationService registration;
         private final AccountService accounts;
@@ -328,9 +351,11 @@ class MaintenanceResultStoreTest {
             entry = pair("entry");
             executor = pair("executor");
             MaintenanceTargets targets = new MaintenanceTargets(db);
+            boolean confirmed = operation.isMiddleware() || operation == Operation.FRONTEND_PUBLISH;
+            String fingerprint = String.join("", Collections.nCopies(64, "a"));
             targets.publishExecution(executor, 0, Collections.singletonList(
                     new MaintenanceTargets.ExecutionTarget("database", operation, "resource",
-                            operation.isMiddleware() ? String.join("", Collections.nCopies(64, "a")) : null)));
+                            confirmed ? fingerprint : null)));
             targets.publishEntry(entry, 0, Collections.singletonList(
                     new MaintenanceTargets.EntryTarget("database", operation, executor, 1, "database")));
 
@@ -349,9 +374,11 @@ class MaintenanceResultStoreTest {
             accounts.setSecondaryPassword(account, password, secondary);
             MaintenanceTaskStore tasks = new MaintenanceTaskStore(accounts, repository);
             tasks.admit(accounts.authenticateForSession("operator", password),
-                    new MaintenanceTaskRequest(entry, "database", 1, "request", operation));
+                    new MaintenanceTaskRequest(entry, "database", 1, "request", operation,
+                            operation == Operation.FRONTEND_PUBLISH ? com.fasterxml.jackson.databind.node.JsonNodeFactory
+                                    .instance.objectNode().put("sha256", fingerprint).put("sizeBytes", 4096) : null));
             MaintenanceClaimStore claims = new MaintenanceClaimStore(db);
-            if (operation.isMiddleware()) {
+            if (confirmed) {
                 assertThat(claims.claim(executor, "old-epoch", () -> true)).isEmpty();
                 String epoch = UUID.randomUUID().toString();
                 String lease = UUID.randomUUID().toString();

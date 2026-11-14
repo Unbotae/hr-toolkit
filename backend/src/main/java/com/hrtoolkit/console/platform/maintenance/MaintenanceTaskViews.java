@@ -30,12 +30,14 @@ public final class MaintenanceTaskViews {
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id)";
     private static final String OWN_JOB =
-            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome),r.table_count,COALESCE(r.reason,b.reason,s.reason),b.data_json,v.verified_outcome,mr.task_id "
+            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome),r.table_count,"
+            + "COALESCE(r.reason,b.reason,s.reason,f.reason),b.data_json,v.verified_outcome,mr.task_id "
             + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
             + "LEFT JOIN maintenance_backup_task_results b ON b.task_id=m.task_id AND b.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_middleware_results s ON s.task_id=m.task_id AND s.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_frontend_results f ON f.task_id=m.task_id AND f.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_middleware_reconciliations mr ON mr.task_id=s.task_id "
             + "LEFT JOIN maintenance_backup_reconciliations v ON v.task_id=b.task_id "
             + "WHERE m.task_id=? AND m.node_id=? AND m.account_id=? AND m.operation_id=? AND t.feature_id=?";

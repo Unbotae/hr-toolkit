@@ -38,8 +38,8 @@ public final class MaintenanceResultStore {
             "WHERE d.task_id=? AND d.dispatch_id=? AND b.executor_node_id=? "
             + "AND b.operation_id=? AND t.feature_id=? ";
     private static final String DISPATCH =
-            "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,COALESCE(r.outcome,br.outcome,sr.outcome),r.table_count,"
-            + "COALESCE(r.reason,br.reason,sr.reason),"
+            "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,COALESCE(r.outcome,br.outcome,sr.outcome,fr.outcome),r.table_count,"
+            + "COALESCE(r.reason,br.reason,sr.reason,fr.reason),"
             + "EXISTS (SELECT 1 FROM maintenance_resource_locks l "
             + "WHERE l.task_id=m.task_id AND l.node_id=m.node_id AND l.resource_id=m.resource_id),"
             + "EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id AND a.account_id=m.account_id),"
@@ -48,6 +48,7 @@ public final class MaintenanceResultStore {
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
             + "LEFT JOIN maintenance_backup_task_results br ON br.task_id=m.task_id AND br.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_middleware_results sr ON sr.task_id=m.task_id AND sr.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_frontend_results fr ON fr.task_id=m.task_id AND fr.operation_id=m.operation_id "
             + EXACT_RESULT;
     private static final String UNGRANTED_OFFER =
             "SELECT t.task_state FROM maintenance_task_offers d " + RESULT_BINDING + EXACT_RESULT
@@ -335,8 +336,10 @@ public final class MaintenanceResultStore {
                 s.setString(5, reason);
                 s.executeUpdate();
             }
-        } else if (result.getOperation().isMiddleware()) {
-            try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_middleware_results "
+        } else if (result.getOperation().isMiddleware() || result.getOperation() == Operation.FRONTEND_PUBLISH) {
+            String table = result.getOperation() == Operation.FRONTEND_PUBLISH
+                    ? "maintenance_frontend_results" : "maintenance_middleware_results";
+            try (PreparedStatement s = c.prepareStatement("INSERT INTO " + table
                     + "(task_id,operation_id,outcome,reason) VALUES (?,?,?,?)")) {
                 s.setString(1, result.getTaskId());
                 s.setString(2, result.getOperation().name());
