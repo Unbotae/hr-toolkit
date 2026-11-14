@@ -169,6 +169,16 @@ public final class MaintenanceDatabase {
                 "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_backup_parameters",
                 "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_operations"
         ), c -> { }));
+        migrations.add(new SchemaMigration(15, "durable middleware result", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_middleware_results ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
+                        + "operation_id VARCHAR(64) NOT NULL CHECK(operation_id IN "
+                        + "('MIDDLEWARE_START','MIDDLEWARE_STOP','MIDDLEWARE_RESTART')), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "reason VARCHAR(32) CHECK(reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH')), "
+                        + "recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+                        + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id))"
+        ), c -> { }));
         return migrations;
     }
 }

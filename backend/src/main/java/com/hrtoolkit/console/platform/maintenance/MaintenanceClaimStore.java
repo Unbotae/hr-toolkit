@@ -45,14 +45,15 @@ public final class MaintenanceClaimStore {
             + "WHERE b.executor_node_id=? "
             + "AND t.feature_id=CASE b.operation_id WHEN 'RELATIONS_OVERVIEW' THEN ? "
             + "WHEN 'BACKUP_PLAN_READ' THEN ? WHEN 'BACKUP_PLAN_UPDATE' THEN ? WHEN 'BACKUP_HISTORY' THEN ? "
-            + "WHEN 'BACKUP_ARTIFACT_DELETE' THEN ? WHEN 'BACKUP_ARTIFACT_DOWNLOAD' THEN ? END "
+            + "WHEN 'BACKUP_ARTIFACT_DELETE' THEN ? WHEN 'BACKUP_ARTIFACT_DOWNLOAD' THEN ? "
+            + "WHEN 'MIDDLEWARE_START' THEN ? WHEN 'MIDDLEWARE_STOP' THEN ? WHEN 'MIDDLEWARE_RESTART' THEN ? END "
             + "AND (b.operation_id='RELATIONS_OVERVIEW' OR e.scope_fingerprint IS NOT NULL) "
             + "AND m.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=m.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id)";
     private static final String QUEUED =
             "t.task_state='QUEUED' AND o.task_id IS NOT NULL AND d.task_id IS NULL";
-    private static final String LEGACY_CLAIM = " AND " + QUEUED + " AND f.task_id IS NULL";
+    private static final String LEGACY_CLAIM = " AND " + QUEUED + " AND f.task_id IS NULL AND b.operation_id NOT LIKE 'MIDDLEWARE_%'";
     private static final String ACTIVE_OFFER = "f.center_epoch=? AND f.lease_id=? AND f.receiver_id=? AND f.expires_at>?";
     private static final String OFFERABLE = " AND " + QUEUED + " AND (f.task_id IS NULL OR (" + ACTIVE_OFFER + "))";
     private static final String AUTHORIZABLE = " AND ((" + QUEUED + ") OR (t.task_state='DISPATCHED' "
@@ -251,7 +252,10 @@ public final class MaintenanceClaimStore {
             s.setString(5, Operation.BACKUP_HISTORY.getFeature());
             s.setString(6, Operation.BACKUP_ARTIFACT_DELETE.getFeature());
             s.setString(7, Operation.BACKUP_ARTIFACT_DOWNLOAD.getFeature());
-            int parameter = 8;
+            s.setString(8, Operation.MIDDLEWARE_START.getFeature());
+            s.setString(9, Operation.MIDDLEWARE_STOP.getFeature());
+            s.setString(10, Operation.MIDDLEWARE_RESTART.getFeature());
+            int parameter = 11;
             if (windowId != null) s.setString(parameter++, windowId);
             for (Object value : parameters) s.setObject(parameter++, value);
             try (ResultSet r = s.executeQuery()) {

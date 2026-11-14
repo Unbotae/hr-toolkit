@@ -21,6 +21,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -226,6 +227,37 @@ class MaintenanceResultStoreTest {
         }
     }
 
+    @Test void recordsMiddlewareReceiptAndAcknowledgesOnlyExactReplay() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db, Operation.MIDDLEWARE_RESTART);
+            MaintenanceResult completed = MaintenanceResult.middleware(fixture.dispatch.getTaskId(),
+                    fixture.dispatch.getDispatchId(), Operation.MIDDLEWARE_RESTART, Outcome.SUCCEEDED, null);
+            ObjectNode payload = MaintenanceResultEndpoint.payload(completed);
+            assertThat(payload.has("data")).isFalse();
+            assertThat(MaintenanceResultEndpoint.decode(payload)).isEqualTo(completed);
+            assertThatThrownBy(() -> MaintenanceResultEndpoint.decode(payload.deepCopy().put("tableCount", 0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(fixture.results.accept(fixture.executor, completed)).isTrue();
+            assertThat(fixture.results.accept(fixture.executor, completed)).isTrue();
+            assertThat(fixture.results.accept(fixture.executor, MaintenanceResult.middleware(fixture.dispatch.getTaskId(),
+                    fixture.dispatch.getDispatchId(), Operation.MIDDLEWARE_RESTART, Outcome.UNKNOWN, null))).isFalse();
+            assertCount(db, "tasks WHERE task_state='SUCCEEDED'", 1);
+            assertCount(db, "maintenance_resource_locks", 0);
+        }
+    }
+
+    @Test void unknownMiddlewareReceiptRetainsResourceAndAccountHolds() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db, Operation.MIDDLEWARE_STOP);
+            MaintenanceResult result = MaintenanceResult.middleware(fixture.dispatch.getTaskId(),
+                    fixture.dispatch.getDispatchId(), Operation.MIDDLEWARE_STOP, Outcome.UNKNOWN, null);
+            assertThat(fixture.results.accept(fixture.executor, result)).isTrue();
+            assertCount(db, "tasks WHERE task_state='UNKNOWN'", 1);
+            assertCount(db, "maintenance_resource_locks", 1);
+            assertCount(db, "account_active_tasks", 1);
+        }
+    }
+
     private static void sql(ToolkitDatabase db, String sql) throws SQLException {
         try (Connection c = db.openConnection(); Statement s = c.createStatement()) {
             s.execute(sql);
@@ -259,13 +291,17 @@ class MaintenanceResultStoreTest {
         private final MaintenanceClaimStore.Claim dispatch;
 
         private Fixture(ToolkitDatabase db) throws Exception {
+            this(db, Operation.RELATIONS_OVERVIEW);
+        }
+
+        private Fixture(ToolkitDatabase db, Operation operation) throws Exception {
             registration = new NodeRegistrationService(db);
             entry = pair("entry");
             executor = pair("executor");
             MaintenanceTargets targets = new MaintenanceTargets(db);
-            Operation operation = Operation.RELATIONS_OVERVIEW;
             targets.publishExecution(executor, 0, Collections.singletonList(
-                    new MaintenanceTargets.ExecutionTarget("database", operation, "resource")));
+                    new MaintenanceTargets.ExecutionTarget("database", operation, "resource",
+                            operation.isMiddleware() ? String.join("", Collections.nCopies(64, "a")) : null)));
             targets.publishEntry(entry, 0, Collections.singletonList(
                     new MaintenanceTargets.EntryTarget("database", operation, executor, 1, "database")));
 
@@ -279,13 +315,26 @@ class MaintenanceResultStoreTest {
             accounts.changeLoginPassword(admin, initial, password);
             accounts.setSecondaryPassword(admin, password, secondary);
             account = accounts.createOperator(admin, "operator", initial, Collections.singleton(entry),
-                    Collections.singleton("db.relations")).getId();
+                    Collections.singleton(operation.getFeature())).getId();
             accounts.changeLoginPassword(account, initial, password);
             accounts.setSecondaryPassword(account, password, secondary);
             MaintenanceTaskStore tasks = new MaintenanceTaskStore(accounts, repository);
             tasks.admit(accounts.authenticateForSession("operator", password),
                     new MaintenanceTaskRequest(entry, "database", 1, "request", operation));
-            dispatch = new MaintenanceClaimStore(db).claim(executor, "old-epoch", () -> true).get();
+            MaintenanceClaimStore claims = new MaintenanceClaimStore(db);
+            if (operation.isMiddleware()) {
+                assertThat(claims.claim(executor, "old-epoch", () -> true)).isEmpty();
+                String epoch = UUID.randomUUID().toString();
+                String lease = UUID.randomUUID().toString();
+                String receiver = UUID.randomUUID().toString();
+                dispatch = claims.offer(executor, epoch, lease, receiver, () -> true).get();
+                assertThat(claims.authorize(executor, epoch, lease, receiver, dispatch.getTaskId(),
+                        dispatch.getDispatchId(), () -> false)).isFalse();
+                assertThat(claims.authorize(executor, epoch, lease, receiver, dispatch.getTaskId(),
+                        dispatch.getDispatchId(), () -> true)).isTrue();
+            } else {
+                dispatch = claims.claim(executor, "old-epoch", () -> true).get();
+            }
         }
 
         private String pair(String name) throws SQLException {

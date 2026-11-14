@@ -33,11 +33,16 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         String dispatch = text(payload, "dispatchId");
         MaintenanceResult.Outcome outcome = MaintenanceResult.Outcome.valueOf(text(payload, "outcome"));
         if (payload.has("operation")) {
+            Operation operation = Operation.valueOf(text(payload, "operation"));
+            if (operation.isMiddleware()) {
+                if (payload.size() != (hasReason ? 5 : 4)) throw new IllegalArgumentException("Invalid middleware result");
+                return MaintenanceResult.middleware(task, dispatch, operation, outcome, reason);
+            }
             if (payload.size() != (hasReason ? 6 : 5) || !payload.has("data") || payload.has("tableCount")) {
                 throw new IllegalArgumentException("Invalid backup result");
             }
             JsonNode data = payload.get("data");
-            return MaintenanceResult.backup(task, dispatch, Operation.valueOf(text(payload, "operation")), outcome,
+            return MaintenanceResult.backup(task, dispatch, operation, outcome,
                     data.isNull() ? null : data, reason);
         }
         JsonNode count = payload.path("tableCount");
@@ -55,6 +60,8 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         if (result.getOperation().isBackup()) {
             payload.put("operation", result.getOperation().name());
             payload.set("data", result.getData());
+        } else if (result.getOperation().isMiddleware()) {
+            payload.put("operation", result.getOperation().name());
         } else if (result.getTableCount() == null) payload.putNull("tableCount");
         else payload.put("tableCount", result.getTableCount().intValue());
         if (result.getReason() != null) payload.put("reason", result.getReason().name());
