@@ -132,6 +132,9 @@ public final class NodeConnector implements AutoCloseable {
     }
 
     String nodeId() { return nodeId; }
+    URL machineOrigin() { return heartbeatUrl; }
+    SSLSocketFactory machineSockets() { return pinnedSockets; }
+    String machineAuthorization() { return "Bearer " + bearerToken; }
 
     /** The last successfully installed heartbeat. Superseded receipts cannot authorize polling. */
     Optional<LeaseReceipt> currentLeaseReceipt() {

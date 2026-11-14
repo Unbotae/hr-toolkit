@@ -312,6 +312,7 @@
                 <include>com/hrtoolkit/console/platform/backupbridge/BackupMailbox.java</include>
                 <include>com/hrtoolkit/console/platform/backupbridge/BackupDownloadFrames.java</include>
                 <include>com/hrtoolkit/console/platform/transport/BackupDownloadBroker.java</include>
+                <include>com/hrtoolkit/console/platform/transport/NodeBackupStreamSender.java</include>
                 <include>com/hrtoolkit/console/platform/backupbridge/LocalBackupStream.java</include>
                 <include>com/hrtoolkit/console/platform/center/MaintenanceBrowserRoutes.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/BackupTaskPayload.java</include>

@@ -1091,6 +1091,61 @@ class MachineControlServerTest {
         }
     }
 
+    @Test void nodeSenderDeliversOneDispatchAndWithholdsFailedTransferCompletion() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("sender-tls"));
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("sender-db"));
+             BackupDownloadBroker broker = new BackupDownloadBroker()) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            Invitation invite = registration.createInvitation("sender", Duration.ofMinutes(1));
+            NodeCredential node = registration.pair(invite.getNodeId(), invite.getCode());
+            MachineControlServer.LeasedEndpoint endpoint = new MachineControlServer.LeasedEndpoint() {
+                @Override public String path() { return "/v1/maintenance/test"; }
+                @Override public boolean permitsRenewal() { return true; }
+                @Override public JsonNode poll(String nodeId, String epoch, BooleanSupplier active) {
+                    return com.fasterxml.jackson.databind.node.NullNode.getInstance();
+                }
+            };
+            try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, System::nanoTime)) {
+                server.enableBackupStream(broker::receive);
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                URI origin = URI.create("https://127.0.0.1:" + server.port());
+                try (NodeConnector connector = new NodeConnector(origin, node.getNodeId(), node.getCredential(),
+                        identity.fingerprint()); NodeBackupStreamSender sender = new NodeBackupStreamSender(connector)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeConnector.LeaseReceipt lease = connector.currentLeaseReceipt().get();
+                    byte[] contents = new byte[150_000];
+                    new java.util.Random(31).nextBytes(contents);
+                    for (int scenario = 0; scenario < 3; scenario++) {
+                        boolean complete = scenario == 0;
+                        boolean expire = scenario == 2;
+                        java.util.concurrent.atomic.AtomicBoolean live = new java.util.concurrent.atomic.AtomicBoolean(true);
+                        String id = UUID.randomUUID().toString();
+                        String scope = String.join("", Collections.nCopies(64, "a"));
+                        MaintenanceDispatch dispatch = new MaintenanceDispatch(id, UUID.randomUUID().toString(),
+                                node.getNodeId(), 1, "backup", "backup", MaintenanceTaskRequest.Operation.BACKUP_ARTIFACT_DOWNLOAD,
+                                lease.centerEpoch, lease.sequence, scope, json.createObjectNode().put("attemptId", id)
+                                .put("artifactToken", scope).put("sizeBytes", contents.length))
+                                .withContinuousLease(lease.lease.getGeneration());
+                        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+                        try (BackupDownloadBroker.Transfer transfer = broker.reserve(dispatch, output,
+                                System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8), () -> true)) {
+                            assertThat(sender.send(dispatch,
+                                    () -> live.get() ? java.util.concurrent.TimeUnit.SECONDS.toNanos(8) : 0,
+                                    stream -> {
+                                        stream.write(contents);
+                                        if (expire) live.set(false);
+                                        return complete || expire;
+                                    })).isEqualTo(complete);
+                            assertThat(transfer.completion().get(3, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(complete);
+                            if (complete) assertThat(output.toByteArray()).isEqualTo(contents);
+                            else assertThat(output.size()).isLessThan(contents.length);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private int uploadBackupStream(MachineControlServer server, TlsIdentity identity, NodeCredential node,
                                    JsonNode lease, String token, int bytes) throws Exception {
         URL url = new URL("https://127.0.0.1:" + server.port() + MachineBackupStream.PATH);
