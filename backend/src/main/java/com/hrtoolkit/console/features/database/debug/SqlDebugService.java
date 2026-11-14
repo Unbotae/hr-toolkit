@@ -7,9 +7,10 @@ import java.util.*;
 
 /** Bounded, read-only DM history observation. Never enables instance monitoring. */
 public final class SqlDebugService implements AutoCloseable {
+    /** Opens an observation connection. Its login may differ from the monitored account. */
     @FunctionalInterface
     public interface ConnectionProvider {
-        Connection connect(ToolkitConfig.Database database, String username, String password) throws Exception;
+        Connection connect(ToolkitConfig.Database observedDatabase) throws Exception;
     }
 
     private final ToolkitConfig config;
@@ -54,7 +55,7 @@ public final class SqlDebugService implements AutoCloseable {
         if("stop".equals(action)&&capture.start==null){capture.running=false;capture.message="观察已停止";return snapshot(capture,db,query);}
         if("start".equals(action)&&!capture.running)return snapshot(capture,db,query);
         if("start".equals(action)) {
-            try(Connection connection=runtime.connect(db,db.getUsername(),db.getPassword());Statement statement=connection.createStatement()) {
+            try(Connection connection=runtime.connect(db);Statement statement=connection.createStatement()) {
                 capture.connection=connection;capture.statement=statement;ensureOpen();
                 statement.setQueryTimeout(5);
                 try(ResultSet r=statement.executeQuery("/*hr-toolkit-sql-debug*/ SELECT CAST(SYSTIMESTAMP AS TIMESTAMP) FROM DUAL")){if(!r.next())throw new SQLException("database clock unavailable");capture.start=r.getTimestamp(1);}
@@ -116,7 +117,7 @@ public final class SqlDebugService implements AutoCloseable {
         String sessions="EXISTS (SELECT 1 FROM V$SESSIONS S WHERE S.SESS_ID=H.SESS_ID AND S.SESS_SEQ=H.SESS_SEQ AND S.USER_NAME=?)";
         if(capture.historical)sessions+=" OR EXISTS (SELECT 1 FROM V$SESSION_HISTORY S WHERE S.SESS_ID=H.SESS_ID AND S.SESS_SEQ=H.SESS_SEQ AND S.USER_NAME=?)";
         String sql="/*hr-toolkit-sql-debug*/ SELECT H.EXEC_ID,H.SESS_ID,H.SESS_SEQ,H.START_TIME,H.TOP_SQL_TEXT,H.SEC_SQL_TEXT,H.THRD_SQL_TEXT,H.TIME_USED,H.IS_OVER,NULL,H.SEQ_NO FROM V$SQL_HISTORY H WHERE H.START_TIME>=? AND H.START_TIME<? AND ("+sessions+") ORDER BY H.START_TIME DESC";
-        try(Connection connection=runtime.connect(db,db.getUsername(),db.getPassword());PreparedStatement statement=connection.prepareStatement(sql)) {
+        try(Connection connection=runtime.connect(db);PreparedStatement statement=connection.prepareStatement(sql)) {
             if(!allowed.getAsBoolean())return;
             capture.connection=connection;capture.statement=statement;
             statement.setQueryTimeout(5);statement.setMaxRows(1000);statement.setTimestamp(1,capture.start);statement.setTimestamp(2,new Timestamp(capture.start.getTime()+5*60*1000L));statement.setString(3,db.getUsername());

@@ -18,7 +18,7 @@ class SqlDebugServiceTest {
     private SqlDebugService service() {
         config.getInitialization().getDatabase().setType("dm");
         config.getInitialization().getDatabase().setUsername("ONLY_THIS_USER");
-        return new SqlDebugService(config,(db,user,password)->proxy(Connection.class,(method,args)-> {
+        return new SqlDebugService(config,db->proxy(Connection.class,(method,args)-> {
             if(method.equals("createStatement"))return statement(null);
             if(method.equals("prepareStatement"))return statement((String)args[0]);
             return null;
@@ -51,6 +51,28 @@ class SqlDebugServiceTest {
             });
         });
     }
+    @Test void capturesOnlyBusinessAccountUsingSeparateObserverConnection() {
+        ToolkitConfig.Database target = config.getInitialization().getDatabase();
+        target.setType("dm");
+        target.setUsername("ONLY_THIS_USER");
+        List<String> connections = new ArrayList<>();
+        try (SqlDebugService observer = new SqlDebugService(config, database -> {
+            assertNull(database.getPassword());
+            connections.add("READ_ONLY_OBSERVER");
+            return proxy(Connection.class, (method, args) -> {
+                if (method.equals("createStatement")) return statement(null);
+                if (method.equals("prepareStatement")) return statement((String) args[0]);
+                return null;
+            });
+        }, time::get)) {
+            Map<String, Object> view = observer.view("owner", "start", "2222");
+            assertEquals("ONLY_THIS_USER", view.get("username"));
+            assertEquals(1, view.get("total"));
+            assertEquals(Arrays.asList("READ_ONLY_OBSERVER", "READ_ONLY_OBSERVER"), connections);
+            assertFalse(view.toString().contains("READ_ONLY_OBSERVER"));
+        }
+    }
+
     @Test void capturesTextParametersButNeverCallsFinishedSqlSuccessful() {
         Map<String,Object> view=service().view("owner","start","2222");
         assertEquals(1,((List<?>)view.get("rows")).size());
@@ -115,7 +137,7 @@ class SqlDebugServiceTest {
     @Test void samplesWithoutBrowserRequestsAndClosesItsScheduler() throws Exception {
         service();java.util.concurrent.CountDownLatch later=new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.atomic.AtomicInteger reads=new java.util.concurrent.atomic.AtomicInteger();
-        SqlDebugService service=new SqlDebugService(config,(db,user,password)->proxy(Connection.class,(method,args)->{
+        SqlDebugService service=new SqlDebugService(config,db->proxy(Connection.class,(method,args)->{
             if(method.equals("createStatement"))return statement(null);
             if(method.equals("prepareStatement")){if(((String)args[0]).contains("FROM V$SQL_HISTORY H")&&reads.incrementAndGet()>1)later.countDown();return statement((String)args[0]);}
             return null;
@@ -126,7 +148,7 @@ class SqlDebugServiceTest {
     }
     @Test void aBlockedConnectionDoesNotHoldTheServiceWideCaptureLock() throws Exception {
         service();java.util.concurrent.CountDownLatch entered=new java.util.concurrent.CountDownLatch(1),release=new java.util.concurrent.CountDownLatch(1);
-        SqlDebugService service=new SqlDebugService(config,(db,user,password)->{entered.countDown();release.await();throw new SQLException("test");});
+        SqlDebugService service=new SqlDebugService(config,db->{entered.countDown();release.await();throw new SQLException("test");});
         java.util.concurrent.ExecutorService executor=java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
             executor.submit(()->{try{service.view("slow","start",null);}catch(IllegalArgumentException expected){}});

@@ -660,7 +660,7 @@ class ToolkitHttpServerTest {
         String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
         CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicReference<String> workerName=new java.util.concurrent.atomic.AtomicReference<String>();
-        server.setSqlDebug(new com.hrtoolkit.console.features.database.debug.SqlDebugService(config,(db,user,password)->{
+        server.setSqlDebug(new com.hrtoolkit.console.features.database.debug.SqlDebugService(config,db->{
             workerName.set(Thread.currentThread().getName());entered.countDown();release.await();throw new java.sql.SQLException("password=private");
         }));
         assertThat(request("GET","/api/database/debug",null,auth[0],auth[1]).status).isEqualTo(403);
