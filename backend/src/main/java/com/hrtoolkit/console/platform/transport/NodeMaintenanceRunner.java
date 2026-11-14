@@ -2,6 +2,8 @@ package com.hrtoolkit.console.platform.transport;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
+import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
+import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview.ConfirmedReadFailure;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
@@ -49,6 +51,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     private final Map<String, JdbcRelationOverview> readers;
     private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final Map<String, SystemdMiddlewareControl> middlewareControls;
+    private final Map<String, FrontendPackagePublication> frontendTargets;
+    private final NodeFrontendPackageReceiver frontendReceiver;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicReference<Attempt> active = new AtomicReference<>();
@@ -73,6 +77,15 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         this(connector, journal, scope, windowOpen, readers, backupMailboxes, middlewareControls, DEFAULT_READ_DEADLINE);
     }
 
+    public NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
+                                 BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
+                                 Map<String, NodeBackupMailbox> backupMailboxes,
+                                 Map<String, SystemdMiddlewareControl> middlewareControls,
+                                 Map<String, FrontendPackagePublication> frontendTargets, MaintenancePackageStore packages) {
+        this(connector, journal, scope, windowOpen, readers, backupMailboxes, middlewareControls, DEFAULT_READ_DEADLINE,
+                frontendTargets, Objects.requireNonNull(packages));
+    }
+
     NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
                           BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers, Duration deadline) {
         this(connector, journal, scope, windowOpen, readers, Collections.emptyMap(), Collections.emptyMap(), deadline);
@@ -82,6 +95,15 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                                   BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
                                   Map<String, NodeBackupMailbox> backupMailboxes,
                                   Map<String, SystemdMiddlewareControl> middlewareControls, Duration deadline) {
+        this(connector, journal, scope, windowOpen, readers, backupMailboxes, middlewareControls, deadline,
+                Collections.emptyMap(), null);
+    }
+
+    private NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
+                                  BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
+                                  Map<String, NodeBackupMailbox> backupMailboxes,
+                                  Map<String, SystemdMiddlewareControl> middlewareControls, Duration deadline,
+                                  Map<String, FrontendPackagePublication> frontendTargets, MaintenancePackageStore packages) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.downloadSender = new NodeBackupStreamSender(connector);
         this.journal = Objects.requireNonNull(journal, "journal");
@@ -90,6 +112,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         this.readers = new HashMap<>(readers);
         this.backupMailboxes = new HashMap<>(backupMailboxes);
         this.middlewareControls = new HashMap<>(middlewareControls);
+        this.frontendTargets = new HashMap<>(frontendTargets);
+        this.frontendReceiver = packages == null ? null : new NodeFrontendPackageReceiver(connector, packages);
         if (!connector.nodeId().equals(scope.getNodeId()) || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance execution requires a matching local identity");
         }
@@ -117,7 +141,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
 
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos)
             throws SQLException {
-        if ((dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getOperation().isMiddleware())
+        if ((dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getOperation().isMiddleware()
+                || dispatch.getOperation() == Operation.FRONTEND_PUBLISH)
                 && dispatch.getLeaseGeneration() == 0) {
             return failBeforeStart(dispatch);
         }
@@ -139,8 +164,10 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW ? readers.get(dispatch.getResourceId()) : null;
         NodeBackupMailbox mailbox = operation.isBackup() ? backupMailboxes.get(dispatch.getResourceId()) : null;
         SystemdMiddlewareControl middleware = operation.isMiddleware() ? middlewareControls.get(dispatch.getResourceId()) : null;
+        FrontendPackagePublication frontend = operation == Operation.FRONTEND_PUBLISH
+                ? frontendTargets.get(dispatch.getResourceId()) : null;
         if (closed.get() || remainingNanos.getAsLong() <= 0 || !windowOpen.getAsBoolean() || !scope.allows(dispatch)
-                || (reader == null && mailbox == null && middleware == null)) return failBeforeStart(dispatch);
+                || (reader == null && mailbox == null && middleware == null && frontend == null)) return failBeforeStart(dispatch);
         if (!running.compareAndSet(false, true)) return Optional.empty();
         boolean interrupted = false;
         try {
@@ -158,7 +185,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             BackupAttempt backup = mailbox == null ? null : new BackupAttempt(dispatch, mailbox, receipt, remainingNanos, destination);
             MaintenanceResult result;
             try {
-                if (middleware != null) result = runMiddleware(dispatch, middleware, eligible);
+                if (frontend != null) result = runFrontend(dispatch, frontend, eligible, remainingNanos);
+                else if (middleware != null) result = runMiddleware(dispatch, middleware, eligible);
                 else result = backup == null ? run(dispatch, reader, receipt, remainingNanos) : backup.run();
             } catch (InterruptedException stop) {
                 interrupted = true;
@@ -170,6 +198,23 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             running.set(false);
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    private MaintenanceResult runFrontend(MaintenanceDispatch dispatch, FrontendPackagePublication publication,
+                                          BooleanSupplier eligible, LongSupplier remainingNanos) {
+        boolean[] atExchange = {false};
+        Outcome outcome;
+        try {
+            java.nio.file.Path archive = frontendReceiver.receive(dispatch, eligible, remainingNanos);
+            publication.publish(archive, java.util.UUID.fromString(dispatch.getTaskId()), () -> {
+                atExchange[0] = eligible.getAsBoolean();
+                return atExchange[0];
+            });
+            outcome = Outcome.SUCCEEDED;
+        } catch (IOException | RuntimeException failed) {
+            outcome = atExchange[0] ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
+        }
+        return MaintenanceResult.frontend(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, null);
     }
 
     private static MaintenanceResult runMiddleware(MaintenanceDispatch dispatch, SystemdMiddlewareControl middleware,

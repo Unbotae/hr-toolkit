@@ -76,14 +76,17 @@ class MaintenanceClaimStoreTest {
                     .put("dispatchId", offer.getDispatchId()), () -> true).booleanValue()).isFalse();
             assertThat(claims.authorize(f.executor, epoch, lease, UUID.randomUUID().toString(),
                     task, offer.getDispatchId(), () -> true)).isFalse();
-            assertThat(claims.authorize(f.executor, epoch, lease, receiver,
-                    task, offer.getDispatchId(), () -> true)).isTrue();
+            MaintenanceOfferEndpoint sourceEndpoint = new MaintenanceOfferEndpoint(claims, () -> true, null, packages);
+            assertThat(sourceEndpoint.poll(f.executor, epoch, lease,
+                    payload.deepCopy().remove(java.util.Arrays.asList("taskId", "dispatchId")).put("frontendReady", true),
+                    () -> true).path("dispatchId").asText()).isEqualTo(offer.getDispatchId());
+            assertThat(sourceEndpoint.poll(f.executor, epoch, lease, payload.put("frontendReady", true),
+                    () -> true).booleanValue()).isTrue();
             assertCount(db, "maintenance_task_dispatches", 1);
             assertThat(claims.frontendSource(f.executor, epoch, lease, task, offer.getDispatchId(), () -> true)
                     .get().toString()).isEqualTo(source.toString());
             com.fasterxml.jackson.databind.node.ObjectNode read = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
                     .objectNode().put("taskId", task).put("dispatchId", offer.getDispatchId()).put("sourceOffset", 32768);
-            MaintenanceOfferEndpoint sourceEndpoint = new MaintenanceOfferEndpoint(claims, () -> true, null, packages);
             assertThat(sourceEndpoint.poll(f.entry, epoch, lease, read, () -> true).isNull()).isTrue();
             assertThat(sourceEndpoint.poll(f.executor, epoch, lease, read, () -> false).isNull()).isTrue();
             JsonNode chunk = sourceEndpoint.poll(f.executor, epoch, lease, read, () -> true);

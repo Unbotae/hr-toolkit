@@ -49,20 +49,26 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         BooleanSupplier eligible = () -> windowOpen.getAsBoolean() && leaseCurrent.getAsBoolean();
         if (payload.has("sourceOffset")) return sourceChunk(nodeId, centerEpoch, leaseId, payload, eligible);
         String receiver = id(payload, "receiverId");
-        if (payload.size() == 1) {
+        boolean advertisesFrontend = payload.has("frontendReady");
+        if (advertisesFrontend && !BooleanNode.TRUE.equals(payload.get("frontendReady"))) {
+            throw new IllegalArgumentException("Invalid frontend capability");
+        }
+        boolean frontendEnabled = packages != null && advertisesFrontend;
+        int baseFields = advertisesFrontend ? 2 : 1;
+        if (payload.size() == baseFields) {
             if (!eligible.getAsBoolean()) return NullNode.getInstance();
             return store.offer(nodeId, centerEpoch, leaseId, receiver, eligible,
-                            task -> downloads == null || downloads.isWaiting(task), false)
+                            task -> downloads == null || downloads.isWaiting(task), frontendEnabled)
                     .<JsonNode>map(MaintenanceClaimStore.Claim::dispatchEnvelope)
                     .orElseGet(NullNode::getInstance);
         }
-        if (payload.size() != 3) throw new IllegalArgumentException("Invalid maintenance offer payload");
+        if (payload.size() != baseFields + 2) throw new IllegalArgumentException("Invalid maintenance offer payload");
         String task = id(payload, "taskId");
         String dispatch = id(payload, "dispatchId");
         boolean[] stream = {false};
         boolean accepted = eligible.getAsBoolean()
                 && store.authorize(nodeId, centerEpoch, leaseId, receiver, task, dispatch, eligible, claim -> {
-                    if (claim.getOperation() == MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH) return false;
+                    if (claim.getOperation() == MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH && !frontendEnabled) return false;
                     stream[0] = downloads != null
                             && claim.getOperation() == MaintenanceTaskRequest.Operation.BACKUP_ARTIFACT_DOWNLOAD;
                     return !stream[0] || downloads.bind(claim.streamDispatch());

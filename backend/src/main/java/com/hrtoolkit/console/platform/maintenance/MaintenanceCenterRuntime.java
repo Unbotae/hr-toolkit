@@ -14,9 +14,7 @@ import com.hrtoolkit.console.platform.transport.NodeProbeBroker;
 import com.hrtoolkit.console.platform.transport.TlsIdentity;
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.SQLException;
 import java.util.Objects;
 import java.util.UUID;
@@ -26,7 +24,6 @@ import java.util.function.BooleanSupplier;
 
 /** Composition root for the maintenance center and its fixed machine endpoints. */
 public final class MaintenanceCenterRuntime implements AutoCloseable {
-    private static final long MAX_SOURCE_PACKAGE_BYTES = 2L * 1024 * 1024 * 1024;
     private final CenterRuntime center;
     private final MaintenanceQueueRetirement queue;
     private final String generation;
@@ -46,14 +43,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                                       String basePath, BooleanSupplier windowOpen, Runnable acceptedActivity) throws Exception {
         Objects.requireNonNull(windowOpen, "windowOpen");
         Objects.requireNonNull(acceptedActivity, "acceptedActivity");
-        Path sourceDirectory = work.resolve("source-packages");
-        if (Files.getFileStore(work).supportsFileAttributeView("posix")) {
-            Files.createDirectories(sourceDirectory,
-                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-        } else {
-            Files.createDirectories(sourceDirectory);
-        }
-        MaintenancePackageStore packages = new MaintenancePackageStore(sourceDirectory, MAX_SOURCE_PACKAGE_BYTES);
+        MaintenancePackageStore packages = MaintenancePackageStore.openPrivate(work.resolve("source-packages"));
         String generation = UUID.randomUUID().toString();
         AtomicBoolean closing = new AtomicBoolean();
         BooleanSupplier admissionOpen = () -> !closing.get() && windowOpen.getAsBoolean();

@@ -33,6 +33,7 @@ public final class NodeMaintenancePoller {
     private final MaintenanceNodeScope scope;
     private final BooleanSupplier windowOpen;
     private final boolean confirmedOffers;
+    private final boolean frontendReady;
     private final AtomicBoolean polling = new AtomicBoolean();
     private Lease receiverLease;
     private String receiverId;
@@ -44,11 +45,18 @@ public final class NodeMaintenancePoller {
 
     public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
                                  MaintenanceNodeScope scope, BooleanSupplier windowOpen, boolean confirmedOffers) {
+        this(connector, edition, journal, scope, windowOpen, confirmedOffers, false);
+    }
+
+    public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
+                                 MaintenanceNodeScope scope, BooleanSupplier windowOpen, boolean confirmedOffers,
+                                 boolean frontendReady) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.journal = Objects.requireNonNull(journal, "journal");
         this.scope = Objects.requireNonNull(scope, "scope");
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
         this.confirmedOffers = confirmedOffers;
+        this.frontendReady = frontendReady;
         if (edition != RuntimeEdition.MAINTENANCE || !connector.nodeId().equals(scope.getNodeId())
                 || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance polling requires a matching local maintenance identity");
@@ -96,6 +104,7 @@ public final class NodeMaintenancePoller {
             receiverId = UUID.randomUUID().toString();
         }
         ObjectNode request = JsonNodeFactory.instance.objectNode().put("receiverId", receiverId);
+        if (frontendReady) request.put("frontendReady", true);
         Optional<JsonNode> reply = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH, request,
                 remainingNanos);
         if (!reply.isPresent()) return Optional.empty();

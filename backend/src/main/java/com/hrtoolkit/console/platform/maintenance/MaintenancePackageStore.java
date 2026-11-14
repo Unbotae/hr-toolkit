@@ -19,9 +19,19 @@ import java.util.function.BooleanSupplier;
 
 /** Content-addressed source packages in a directory private to the maintenance runtime. */
 public final class MaintenancePackageStore {
+    public static final long MAX_SOURCE_PACKAGE_BYTES = 2L * 1024 * 1024 * 1024;
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
     private final Path root;
     private final long maximumBytes;
+
+    public static MaintenancePackageStore openPrivate(Path directory) throws IOException {
+        if (Files.getFileStore(directory.getParent()).supportsFileAttributeView("posix")) {
+            Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        } else {
+            Files.createDirectories(directory);
+        }
+        return new MaintenancePackageStore(directory, MAX_SOURCE_PACKAGE_BYTES);
+    }
 
     /** Open under the exclusive maintenance work-directory lock before starting HTTP listeners. */
     public MaintenancePackageStore(Path root, long maximumBytes) throws IOException {

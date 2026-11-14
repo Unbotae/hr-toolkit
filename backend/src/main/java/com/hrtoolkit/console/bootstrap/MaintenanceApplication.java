@@ -2,6 +2,7 @@ package com.hrtoolkit.console.bootstrap;
 
 import com.hrtoolkit.console.platform.maintenance.MaintenanceCenterRuntime;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import com.hrtoolkit.console.platform.transport.NodeMaintenancePoller;
@@ -118,9 +119,10 @@ public final class MaintenanceApplication {
                      options.getScopeConfigPath(), options.getWorkDir(), journal.getNodeId());
              NodeMaintenanceRunner runner = new NodeMaintenanceRunner(node.connector(), journal,
                      config.getScope(), window::isOpen, config.getReaders(), config.getBackupMailboxes(),
-                     config.getMiddlewareControls())) {
+                     config.getMiddlewareControls(), config.getFrontendTargets(),
+                     MaintenancePackageStore.openPrivate(options.getWorkDir().resolve("source-packages")))) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
-                    journal, config.getScope(), window::isOpen, true);
+                    journal, config.getScope(), window::isOpen, true, !config.getFrontendTargets().isEmpty());
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);
             window.arm();
             Logging.LOG.info("Maintenance node active");

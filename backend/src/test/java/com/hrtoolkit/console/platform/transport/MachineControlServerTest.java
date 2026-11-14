@@ -122,6 +122,22 @@ class MachineControlServerTest {
                     assertThat(java.nio.file.Files.readAllBytes(receiver.receive(dispatch, () -> true, () -> Long.MAX_VALUE)))
                             .containsExactly(bytes);
                     assertThat(requests.get()).isEqualTo(4);
+                    Path live = java.nio.file.Files.createDirectory(directory.resolve("live")).toRealPath();
+                    java.nio.file.Files.write(live.resolve("old.js"), new byte[]{7});
+                    MaintenanceNodeScope scope = new MaintenanceNodeScope(node.getNodeId(), 1, Collections.singletonList(
+                            new MaintenanceTargets.ExecutionTarget("web", dispatch.getOperation(), "resource", digest)));
+                    try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("frontend-journal"), node.getNodeId());
+                         NodeMaintenanceRunner runner = new NodeMaintenanceRunner(connector, journal, scope, () -> true,
+                                 Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(),
+                                 Collections.singletonMap("resource", new com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication(
+                                         live, "0755", "0644", 100_000)), store)) {
+                        assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+                        assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+                        assertThat(runner.execute(dispatch).get().getOutcome()).isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+                        assertThat(journal.pendingResults(1)).containsExactly(MaintenanceResult.frontend(
+                                dispatch.getTaskId(), dispatch.getDispatchId(), MaintenanceResult.Outcome.FAILED_SAFE, null));
+                        assertThat(java.nio.file.Files.readAllBytes(live.resolve("old.js"))).containsExactly((byte) 7);
+                    }
                 }
             }
         }
