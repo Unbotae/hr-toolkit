@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.backup;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.backupbridge.BackupDownloadFrames;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
@@ -76,12 +78,14 @@ class BackupCatalogueTest {
         String token = history(plan, id(100)).path("artifactToken").textValue();
         BackupArtifact.Reference reference = BackupArtifact.Reference.parse(
                 IndependentBackupPlan.JSON.createObjectNode().put("attemptId", id(100)).put("artifactToken", token));
-        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        ByteArrayOutputStream framed = new ByteArrayOutputStream();
         try (BackupArtifact.Download download = BackupArtifact.openDownload(plan, reference, () -> true)) {
             assertThat(download.size()).isEqualTo(source.length);
             assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.ARTIFACT_BUSY);
-            download.transferTo(received);
+            download.transferFramedTo(framed);
         }
+        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        BackupDownloadFrames.relay(new ByteArrayInputStream(framed.toByteArray()), received, source.length, () -> true);
         assertThat(received.toByteArray()).isEqualTo(source);
         assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.REMOVED);
         assertThatThrownBy(() -> BackupArtifact.openDownload(plan, reference, () -> true)).isInstanceOf(IOException.class);

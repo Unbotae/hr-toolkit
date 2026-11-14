@@ -309,6 +309,7 @@
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceWindow.java</include>
                 <include>com/hrtoolkit/console/bootstrap/MaintenanceWorkDirectory.java</include>
                 <include>com/hrtoolkit/console/platform/backupbridge/BackupMailbox.java</include>
+                <include>com/hrtoolkit/console/platform/backupbridge/BackupDownloadFrames.java</include>
                 <include>com/hrtoolkit/console/platform/center/MaintenanceBrowserRoutes.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/BackupTaskPayload.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>

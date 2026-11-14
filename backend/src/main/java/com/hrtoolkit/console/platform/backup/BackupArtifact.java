@@ -2,6 +2,7 @@ package com.hrtoolkit.console.platform.backup;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.backupbridge.BackupDownloadFrames;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -152,6 +153,12 @@ final class BackupArtifact {
         }
 
         long size() { return identity.size; }
+
+        void transferFramedTo(OutputStream destination) throws IOException {
+            BackupDownloadFrames.Writer frames = new BackupDownloadFrames.Writer(destination, size(), eligible);
+            transferTo(frames);
+            frames.finish();
+        }
 
         void transferTo(OutputStream destination) throws IOException {
             if (started || closed) throw new IOException("Backup download is no longer available");

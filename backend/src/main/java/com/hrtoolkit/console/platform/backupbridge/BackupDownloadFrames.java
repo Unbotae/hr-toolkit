@@ -1,0 +1,87 @@
+package com.hrtoolkit.console.platform.backupbridge;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
+
+/** Bounded backup body framing. Connection owners must enforce I/O deadlines and close on cancellation. */
+public final class BackupDownloadFrames {
+    private static final int CHUNK_BYTES = 64 * 1024;
+
+    private BackupDownloadFrames() { }
+
+    public static final class Writer extends OutputStream {
+        private final DataOutputStream wire;
+        private final BooleanSupplier eligible;
+        private long remaining;
+        private boolean ended;
+
+        public Writer(OutputStream destination, long size, BooleanSupplier eligible) {
+            if (size <= 0) throw new IllegalArgumentException("Expected a positive backup length");
+            this.wire = new DataOutputStream(Objects.requireNonNull(destination));
+            this.eligible = Objects.requireNonNull(eligible);
+            this.remaining = size;
+        }
+
+        @Override public void write(int value) throws IOException {
+            write(new byte[]{(byte) value}, 0, 1);
+        }
+
+        @Override public void write(byte[] data, int offset, int length) throws IOException {
+            if (offset < 0 || length < 0 || offset > data.length - length) throw new IndexOutOfBoundsException();
+            if (ended || length > remaining) throw new IOException("Unexpected backup body length");
+            while (length > 0) {
+                check(eligible);
+                int count = Math.min(length, CHUNK_BYTES);
+                try {
+                    wire.writeInt(count);
+                    wire.write(data, offset, count);
+                } catch (IOException failure) {
+                    ended = true;
+                    throw failure;
+                }
+                remaining -= count;
+                length -= count;
+                offset += count;
+            }
+        }
+
+        /** Call only after the producer has verified the complete source. */
+        public void finish() throws IOException {
+            if (ended || remaining != 0) throw new IOException("Backup body did not finish");
+            ended = true;
+            check(eligible);
+            wire.writeInt(0);
+            wire.flush();
+        }
+    }
+
+    public static void relay(InputStream source, OutputStream destination, long size, BooleanSupplier eligible)
+            throws IOException {
+        if (size <= 0) throw new IllegalArgumentException("Expected a positive backup length");
+        DataInputStream wire = new DataInputStream(source);
+        byte[] bytes = new byte[(int) Math.min(CHUNK_BYTES, size)];
+        long remaining = size;
+        while (remaining > 0) {
+            check(eligible);
+            int count = wire.readInt();
+            if (count <= 0 || count > bytes.length || count > remaining) throw new IOException("Invalid backup frame length");
+            wire.readFully(bytes, 0, count);
+            remaining -= count;
+            if (remaining == 0) {
+                check(eligible);
+                if (wire.readInt() != 0) throw new IOException("Missing backup completion frame");
+            }
+            check(eligible);
+            destination.write(bytes, 0, count);
+        }
+    }
+
+    private static void check(BooleanSupplier eligible) throws IOException {
+        if (!eligible.getAsBoolean()) throw new IOException("Backup transfer authorization expired");
+    }
+}
