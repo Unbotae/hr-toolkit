@@ -3,19 +3,24 @@ package com.hrtoolkit.console.platform.backup;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.backupbridge.BackupMailbox;
+import com.hrtoolkit.console.platform.backupbridge.LocalBackupStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.DateTimeException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /** Applies a bounded local management request using the backup identity. */
 final class BackupManagementWorker {
-    enum Operation { READ_PLAN, UPDATE_PLAN, LIST_HISTORY, DELETE_ARTIFACT }
+    enum Operation { READ_PLAN, UPDATE_PLAN, LIST_HISTORY, DELETE_ARTIFACT, DOWNLOAD_ARTIFACT }
 
     private BackupManagementWorker() { }
 
@@ -34,7 +39,9 @@ final class BackupManagementWorker {
                 // No trustworthy request ID to answer and no action is permitted.
                 return;
             }
-            if (request.operation == Operation.DELETE_ARTIFACT) {
+            if (request.operation == Operation.DOWNLOAD_ARTIFACT) {
+                download(mailbox, request, raw.get(), plan, clock);
+            } else if (request.operation == Operation.DELETE_ARTIFACT) {
                 try (BackupMailbox.WorkerResponseLease response = mailbox.tryAcquireWorkerResponse().orElse(null)) {
                     if (response == null) return;
                     byte[] reply = nextReply(request, response.read(), schedule, plan, clock);
@@ -44,6 +51,51 @@ final class BackupManagementWorker {
                 byte[] reply = nextReply(request, mailbox.readResponse(), schedule, plan, clock);
                 if (reply != null) mailbox.postResponse(reply);
             }
+        }
+    }
+
+    private static void download(BackupMailbox mailbox, Request request, byte[] payload,
+                                 IndependentBackupPlan plan, Clock clock) {
+        Duration remaining = Duration.between(clock.instant(), request.expiresAt);
+        if (remaining.isNegative() || remaining.isZero()) return;
+        Duration maximum = Duration.ofSeconds(180);
+        long deadline = System.nanoTime() + (remaining.compareTo(maximum) > 0 ? maximum : remaining).toNanos();
+        byte[] digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256").digest(payload);
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 is unavailable", unavailable);
+        }
+        BooleanSupplier currentRequest = () -> {
+            if (!request.expiresAt.isAfter(clock.instant()) || deadline - System.nanoTime() <= 0) return false;
+            try {
+                return mailbox.readRequest().filter(bytes -> Arrays.equals(payload, bytes)).isPresent();
+            } catch (IOException unavailable) {
+                return false;
+            }
+        };
+        BooleanSupplier eligible = new BooleanSupplier() {
+            private long checkedAt;
+            private boolean current;
+            private boolean checked;
+
+            @Override public boolean getAsBoolean() {
+                long now = System.nanoTime();
+                if (!request.expiresAt.isAfter(clock.instant()) || deadline - now <= 0) return false;
+                if (checked && !current) return false;
+                if (!checked || now - checkedAt >= 50_000_000L) {
+                    checked = true;
+                    checkedAt = now;
+                    current = currentRequest.getAsBoolean();
+                }
+                return current;
+            }
+        };
+        try (LocalBackupStream socket = mailbox.connectDownload(digest, deadline, eligible);
+             BackupArtifact.Download artifact = BackupArtifact.openDownload(plan, request.artifact, currentRequest)) {
+            artifact.transferFramedTo(socket.output(), digest);
+        } catch (IOException unavailable) {
+            // A closed stream without the success frame is the refusal or interrupted-transfer result.
         }
     }
 
@@ -78,8 +130,8 @@ final class BackupManagementWorker {
         }
         Operation operation = Operation.valueOf(IndependentBackupPlan.text(data, "operation"));
         boolean updating = operation == Operation.UPDATE_PLAN;
-        boolean deleting = operation == Operation.DELETE_ARTIFACT;
-        if (data.has("update") != updating || data.has("artifact") != deleting) {
+        boolean usesArtifact = operation == Operation.DELETE_ARTIFACT || operation == Operation.DOWNLOAD_ARTIFACT;
+        if (data.has("update") != updating || data.has("artifact") != usesArtifact) {
             throw new IllegalArgumentException("Unexpected management request payload");
         }
         BackupCommand.Update update = null;
@@ -90,7 +142,7 @@ final class BackupManagementWorker {
                 // The request has an identifiable update and can receive a bound refusal before any schedule access.
             }
         }
-        BackupArtifact.Reference artifact = deleting ? BackupArtifact.Reference.parse(data.get("artifact")) : null;
+        BackupArtifact.Reference artifact = usesArtifact ? BackupArtifact.Reference.parse(data.get("artifact")) : null;
         return new Request(id, expiry, operation, update, artifact, BackupFiles.sha256(payload));
     }
 
@@ -138,6 +190,7 @@ final class BackupManagementWorker {
     }
 
     static boolean isCompletedReply(byte[] payload, Request request) {
+        if (request.operation == Operation.DOWNLOAD_ARTIFACT) return false;
         try {
             JsonNode reply = IndependentBackupPlan.JSON.readTree(payload);
             if (reply == null || !reply.isObject()) return false;

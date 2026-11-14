@@ -92,6 +92,17 @@ class BackupManagementWorkerTest {
                 BackupManagementWorker.reply(request, "UNAVAILABLE").put("requestSha256", token())), request)).isFalse();
     }
 
+    @Test void downloadRequiresAnExactArtifactReferenceAndHasNoJsonCompletionReceipt() throws Exception {
+        String artifact = ",\"artifact\":{\"attemptId\":\"" + ID + "\",\"artifactToken\":\"" + token() + "\"}";
+        BackupManagementWorker.Request request = parse("DOWNLOAD_ARTIFACT", artifact);
+        assertThat(request.operation.name()).isEqualTo("DOWNLOAD_ARTIFACT");
+        assertThatThrownBy(() -> parse("DOWNLOAD_ARTIFACT", "")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("DOWNLOAD_ARTIFACT", artifact + ",\"sizeBytes\":3"))
+                .isInstanceOf(IllegalArgumentException.class);
+        byte[] syntheticReceipt = IndependentBackupPlan.JSON.writeValueAsBytes(BackupManagementWorker.reply(request, "OK"));
+        assertThat(BackupManagementWorker.isCompletedReply(syntheticReceipt, request)).isFalse();
+    }
+
     private static String token() {
         return "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
     }
