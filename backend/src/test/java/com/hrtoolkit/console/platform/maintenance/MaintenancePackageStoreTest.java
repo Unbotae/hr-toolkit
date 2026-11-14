@@ -14,6 +14,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenancePackageStoreTest {
     @TempDir Path directory;
 
+    @Test void dispatchedPackageBecomesAvailableOnlyAfterItsDigestAndLengthMatch() throws Exception {
+        MaintenancePackageStore store = new MaintenancePackageStore(directory.toRealPath(), 8);
+        String digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        byte[] correct = {97, 98, 99};
+        assertThatThrownBy(() -> store.receiveVerified(new ByteArrayInputStream(new byte[]{97, 98, 100}),
+                digest, correct.length, () -> true)).isInstanceOf(IOException.class).hasMessageContaining("digest");
+        assertThatThrownBy(() -> store.receiveVerified(new ByteArrayInputStream(correct), digest, 4, () -> true))
+                .isInstanceOf(IOException.class);
+        java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+        assertThatThrownBy(() -> store.receiveVerified(new ByteArrayInputStream(correct), digest,
+                correct.length, () -> checks.incrementAndGet() < 4)).isInstanceOf(IOException.class);
+        assertThat(count()).isZero();
+        Path object = store.receiveVerified(new ByteArrayInputStream(correct), digest, correct.length, () -> true);
+        assertThat(object).isEqualTo(directory.toRealPath().resolve(digest + ".pkg"));
+        assertThat(Files.readAllBytes(object)).containsExactly(correct);
+        assertThat(count()).isEqualTo(1);
+    }
+
     @Test void completeBytesAreReusableAndDuplicateContentSharesOneObject() throws Exception {
         MaintenancePackageStore store = new MaintenancePackageStore(directory.toRealPath(), 8);
         byte[] bytes = {97, 98, 99};

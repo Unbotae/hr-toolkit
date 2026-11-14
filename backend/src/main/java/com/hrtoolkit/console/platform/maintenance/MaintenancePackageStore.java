@@ -45,6 +45,19 @@ public final class MaintenancePackageStore {
 
     /** Consumes one bounded request body. The transport owns stream deadlines and closure. */
     public String receive(InputStream input, long expectedBytes, BooleanSupplier eligible) throws IOException {
+        return receive(input, expectedBytes, eligible, null);
+    }
+
+    /** Receives the dispatched package into the private store and exposes it only after verification. */
+    public Path receiveVerified(InputStream input, String expectedDigest, long expectedBytes,
+                                BooleanSupplier eligible) throws IOException {
+        Path object = objectPath(expectedDigest);
+        receive(input, expectedBytes, eligible, expectedDigest);
+        return object;
+    }
+
+    private String receive(InputStream input, long expectedBytes, BooleanSupplier eligible, String expectedDigest)
+            throws IOException {
         try (Upload upload = begin(expectedBytes, eligible)) {
             byte[] buffer = new byte[64 * 1024];
             long remaining = expectedBytes;
@@ -56,7 +69,7 @@ public final class MaintenancePackageStore {
                 remaining -= read;
             }
             if (input.read() != -1) throw new IOException("Package body exceeds its declared length");
-            return upload.finish();
+            return upload.finish(expectedDigest);
         }
     }
 
@@ -110,13 +123,20 @@ public final class MaintenancePackageStore {
         }
 
         public String finish() throws IOException {
+            return finish(null);
+        }
+
+        private String finish(String expectedDigest) throws IOException {
             requireOpen();
             try (Upload ignored = this) {
                 if (remaining != 0) throw new IOException("Package body ended before its declared length");
+                String digest = hex(hash.digest());
+                if (expectedDigest != null && !expectedDigest.equals(digest)) {
+                    throw new IOException("Package digest does not match the dispatch");
+                }
                 channel.force(true);
                 channel.close();
                 requireEligible(eligible);
-                String digest = hex(hash.digest());
                 publish(pending, digest, expectedBytes);
                 return digest;
             }
