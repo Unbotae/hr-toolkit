@@ -68,6 +68,36 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         this.generation = generation;
     }
 
+    /** Called on the browser worker after origin, session and CSRF checks. */
+    Optional<BooleanSupplier> authorizePackageUpload(String entryNode, String targetId, long revision,
+            CenterSessionService.Session session, String windowId, String proof, PersonalUnlockService unlocks) {
+        Operation operation = Operation.FRONTEND_PUBLISH;
+        if (session == null || revision < 1 || targetId == null || !targetId.matches(ID)
+                || windowId == null || windowId.isEmpty() || windowId.length() > 256
+                || !windowId.equals(windowId.trim()) || windowId.chars().anyMatch(Character::isISOControl)) {
+            return Optional.empty();
+        }
+        BooleanSupplier active = () -> {
+            if (!windowOpen.getAsBoolean()) return false;
+            try {
+                return currentPackageTarget(entryNode, targetId, revision)
+                        && unlocks.verify(session.getAccountId(), session.getToken(), windowId, proof,
+                                ignored -> authorized(session, entryNode, operation));
+            } catch (SecurityException | IllegalStateException unavailable) {
+                return false;
+            }
+        };
+        return active.getAsBoolean() ? Optional.of(active) : Optional.empty();
+    }
+
+    private boolean currentPackageTarget(String entryNode, String targetId, long revision) {
+        try {
+            return views.isCurrentTarget(entryNode, Operation.FRONTEND_PUBLISH, targetId, revision);
+        } catch (SQLException unavailable) {
+            return false;
+        }
+    }
+
     @Override public String allowedMethod(String path) {
         Matcher match = ROUTE.matcher(path);
         if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))) return null;

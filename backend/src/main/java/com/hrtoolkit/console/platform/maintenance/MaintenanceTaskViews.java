@@ -28,7 +28,7 @@ public final class MaintenanceTaskViews {
             + "WHERE b.node_id=? AND b.operation_id=? AND (? OR e.scope_fingerprint IS NOT NULL) "
             + "AND b.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=b.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
-            + "WHERE node_id=b.executor_node_id) ORDER BY b.target_id";
+            + "WHERE node_id=b.executor_node_id)";
     private static final String OWN_JOB =
             "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome),r.table_count,COALESCE(r.reason,b.reason,s.reason),b.data_json,v.verified_outcome,mr.task_id "
             + "FROM maintenance_tasks m "
@@ -53,7 +53,7 @@ public final class MaintenanceTaskViews {
     public ObjectNode currentTargets(String entryNodeId, Operation operation) throws SQLException {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode targets = response.putArray("targets");
-        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(CURRENT_TARGETS)) {
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(CURRENT_TARGETS + " ORDER BY b.target_id")) {
             s.setString(1, entryNodeId);
             s.setString(2, operation.name());
             s.setBoolean(3, operation == RELATIONS);
@@ -64,6 +64,21 @@ public final class MaintenanceTaskViews {
             }
         }
         return response;
+    }
+
+    public boolean isCurrentTarget(String entryNodeId, Operation operation, String targetId, long revision)
+            throws SQLException {
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(
+                CURRENT_TARGETS + " AND b.target_id=? AND b.settings_revision=?")) {
+            s.setString(1, entryNodeId);
+            s.setString(2, operation.name());
+            s.setBoolean(3, operation == RELATIONS);
+            s.setString(4, targetId);
+            s.setLong(5, revision);
+            try (ResultSet r = s.executeQuery()) {
+                return r.next();
+            }
+        }
     }
 
     public ObjectNode findRelationsJob(String entryNodeId, String accountId, String taskId) throws SQLException {

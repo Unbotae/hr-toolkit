@@ -127,6 +127,31 @@ class MaintenanceBrowserRoutesTest {
         assertThat(activity.get()).isEqualTo(1);
     }
 
+    @Test void packageUploadRequiresCurrentTargetAndUnlockThroughoutReceipt() throws Exception {
+        Operation operation = Operation.FRONTEND_PUBLISH;
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("web", operation, "web-resource", fingerprint)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("app", operation, executor, 2, "web")));
+        CenterSessionService.Session publisher = operator("package-publisher", "package.frontend");
+        String proof = unlocks.issue(publisher.getAccountId(), publisher.getToken(), "upload-window", SECONDARY,
+                ignored -> true).getSecret();
+        assertThat(routes.authorizePackageUpload(entry, "app", 1, publisher, "upload-window", proof, unlocks)).isEmpty();
+        assertThat(routes.authorizePackageUpload(entry, "other", 2, publisher, "upload-window", proof, unlocks)).isEmpty();
+        assertThat(routes.authorizePackageUpload(entry, "app", 2, owner, "upload-window", proof, unlocks)).isEmpty();
+        assertThat(routes.authorizePackageUpload(entry, "app", 2, publisher, "wrong-window", proof, unlocks)).isEmpty();
+        java.util.function.BooleanSupplier active = routes.authorizePackageUpload(
+                entry, "app", 2, publisher, "upload-window", proof, unlocks).get();
+        assertThat(active.getAsBoolean()).isTrue();
+        windowOpen.set(false);
+        assertThat(active.getAsBoolean()).isFalse();
+        windowOpen.set(true);
+        registration.revoke(executor);
+        assertThat(active.getAsBoolean()).isFalse();
+        assertThat(activity.get()).isZero();
+    }
+
     @Test void listsOnlyCurrentEntryTargetsWithPairedExecutor() throws Exception {
         assertThat(call(HttpMethod.GET, base + "/relations-targets", owner, null, null, 200))
                 .isEqualTo(JSON.readTree("{\"targets\":[{\"targetId\":\"alias\",\"settingsRevision\":1}]}"));

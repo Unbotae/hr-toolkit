@@ -183,3 +183,5 @@ Files: CenterHostProbes.java（兼容既有host API、扩展typed reads）、Cen
 ### 前端发布目标清单
 
 维护节点可在本机私有清单中声明 frontendTargets。每个目标包含 targetId、resourceId、现有正式目录 directory、字符串形式的 directoryMode 和 fileMode、正整数 expandedLimitBytes。目标目录必须使用规范绝对路径，前端目标目录之间不可重叠，且应由可信部署账号管理。由现场确认 Nginx 实际读取身份后设置权限。公开清单仅导出 FRONTEND_PUBLISH、目标标识、资源标识和范围指纹。目录、权限或展开上限变化后重新发布修订。此阶段只登记能力，上传对象绑定、任务派发、执行回执和历史管理需继续接入。
+
+来源包上传限定当前前端目标和配置修订。浏览器接收通道应先沿用主控 Origin、登录态及 CSRF 校验，再取得绑定当前目标和浏览器窗口的二级解锁检查。上传期间及最终发布前应复核维护窗口、解锁及目标范围。目标变更或撤销使本次接收失效，浏览器从头重新上传。接收大包时逐块写入存储并限制并发、空闲和总时长。常规包保留原有 JSON 处理。
