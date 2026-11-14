@@ -91,6 +91,45 @@ class MaintenanceNodeConfigTest {
                 .isInstanceOf(IOException.class).hasMessageContaining("mailbox directory");
     }
 
+    @Test void bindsOnlyEnabledServiceActionsAndChangesScopeWhenTheUnitChanges() throws Exception {
+        String base = "nodeId: test-node\nrevision: 1\ntargets: []\nscopeKey: '" + String.join("", Collections.nCopies(64, "b")) + "'\n";
+        String service = serviceTarget("application", "tomcat", "hr2-tomcat.service", "[START, RESTART]");
+        writePrivate(configuration, base + "middlewareTargets:\n" + service);
+        MaintenanceNodeConfig first = MaintenanceNodeConfig.load(configuration);
+        assertThat(first.getMiddlewareControls()).containsOnlyKeys("tomcat");
+        assertThat(first.getScope().getTargets()).extracting(target -> target.getOperation().name())
+                .containsExactlyInAnyOrder("MIDDLEWARE_START", "MIDDLEWARE_RESTART");
+        assertThat(first.getScope().getTargets()).extracting(target -> target.getResourceId())
+                .containsOnly("tomcat");
+        assertThat(first.getScope().getTargets()).extracting(target -> target.getScopeFingerprint())
+                .doesNotContainNull().doesNotHaveDuplicates();
+        writePrivate(configuration, base + "middlewareTargets:\n" + service.replace("hr2-tomcat", "lab-tomcat"));
+        assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets())
+                .extracting(target -> target.getScopeFingerprint())
+                .doesNotContainAnyElementsOf(first.getScope().getTargets().stream()
+                        .map(target -> target.getScopeFingerprint()).collect(java.util.stream.Collectors.toList()));
+    }
+
+    @Test void rejectsMiddlewareWithoutScopeKeyOrWithUnboundedActionsAndDuplicateUnits() throws Exception {
+        String base = "nodeId: test-node\nrevision: 1\ntargets: []\n";
+        String scope = "scopeKey: '" + String.join("", Collections.nCopies(64, "b")) + "'\n";
+        String service = serviceTarget("application", "tomcat", "hr2-tomcat.service", "[STOP]");
+        reject(base + "middlewareTargets:\n" + service);
+        reject(base + scope + "middlewareTargets:\n" + service.replace("[STOP]", "[STOP, STOP]"));
+        reject(base + scope + "middlewareTargets:\n" + service.replace("[STOP]", "[RELOAD]"));
+        reject(base + scope + "middlewareTargets:\n" + service.replace("[STOP]", "[]"));
+        reject(base + scope + "middlewareTargets:\n" + service.replace("hr2-tomcat.service", "*.service"));
+        reject(base + scope + "middlewareTargets:\n" + service
+                + serviceTarget("other", "other-resource", "hr2-tomcat.service", "[START]"));
+    }
+
+    private String serviceTarget(String target, String resource, String unit, String actions) {
+        String executable = directory.resolve("systemctl").toString().replace('\\', '/');
+        return "  - targetId: " + target + "\n    resourceId: " + resource
+                + "\n    systemctlPath: '" + executable + "'\n    unit: '" + unit + "'\n    actions: "
+                + actions + "\n    timeoutSeconds: 30\n";
+    }
+
     private static String backupTarget(String mailbox, String binding) {
         return "backupTargets:\n  - targetId: backup\n    resourceId: fixed-plan\n"
                 + "    mailboxDirectory: '" + mailbox + "'\n    mailboxBinding: '" + binding + "'\n";

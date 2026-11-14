@@ -29,7 +29,10 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.security.GeneralSecurityException;
+import com.hrtoolkit.console.platform.maintenance.SystemdMiddlewareControl;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -60,6 +63,7 @@ public final class MaintenanceNodeConfig {
     private static final int MAX_TARGETS = 256;
     private static final String H2_FILE_PREFIX = "jdbc:h2:file:";
     private static final String DATABASE_LOCK_DIRECTORY = "databaseLockDirectory";
+    private static final String MIDDLEWARE_TARGETS = "middlewareTargets";
     private static final String BACKUP_TARGETS = "backupTargets";
     private static final List<Operation> BACKUP_OPERATIONS = Collections.unmodifiableList(Arrays.asList(
             Operation.BACKUP_PLAN_READ, Operation.BACKUP_PLAN_UPDATE, Operation.BACKUP_HISTORY,
@@ -73,17 +77,22 @@ public final class MaintenanceNodeConfig {
     private final MaintenanceNodeScope scope;
     private final Map<String, JdbcRelationOverview> readers;
     private final Map<String, NodeBackupMailbox> backupMailboxes;
+    private final Map<String, SystemdMiddlewareControl> middlewareControls;
 
     private MaintenanceNodeConfig(MaintenanceNodeScope scope, Map<String, JdbcRelationOverview> readers,
-                                  Map<String, NodeBackupMailbox> backupMailboxes) {
+                                  Map<String, NodeBackupMailbox> backupMailboxes,
+                                  Map<String, SystemdMiddlewareControl> middlewareControls) {
         this.scope = scope;
         this.readers = Collections.unmodifiableMap(readers);
         this.backupMailboxes = Collections.unmodifiableMap(backupMailboxes);
+        this.middlewareControls = Collections.unmodifiableMap(middlewareControls);
     }
 
     public MaintenanceNodeScope getScope() { return scope; }
     public Map<String, JdbcRelationOverview> getReaders() { return readers; }
     public Map<String, NodeBackupMailbox> getBackupMailboxes() { return backupMailboxes; }
+
+    public Map<String, SystemdMiddlewareControl> getMiddlewareControls() { return middlewareControls; }
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {
         if (path == null) throw new IOException("Local maintenance inventory is required");
@@ -95,6 +104,7 @@ public final class MaintenanceNodeConfig {
             if (inventory != null && inventory.has("scopeKey")) inventoryFields.add("scopeKey");
             if (inventory != null && inventory.has(DATABASE_LOCK_DIRECTORY)) inventoryFields.add(DATABASE_LOCK_DIRECTORY);
             if (inventory != null && inventory.has(BACKUP_TARGETS)) inventoryFields.add(BACKUP_TARGETS);
+            if (inventory != null && inventory.has(MIDDLEWARE_TARGETS)) inventoryFields.add(MIDDLEWARE_TARGETS);
             requireFields(inventory, inventoryFields.toArray(new String[0]));
             if (inventory.has("scopeKey")) scopeKey = parseScopeKey(inventory.get("scopeKey"));
             Path lockDirectory = inventory.has(DATABASE_LOCK_DIRECTORY)
@@ -167,8 +177,10 @@ public final class MaintenanceNodeConfig {
             }
             Map<String, NodeBackupMailbox> backupMailboxes = backupMailboxes(inventory.get(BACKUP_TARGETS),
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
+            Map<String, SystemdMiddlewareControl> controls = middlewareControls(inventory.get(MIDDLEWARE_TARGETS),
+                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
-                    readers, backupMailboxes);
+                    readers, backupMailboxes, controls);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
         } finally {
@@ -211,6 +223,53 @@ public final class MaintenanceNodeConfig {
             }
         }
         return mailboxes;
+    }
+
+    private static Map<String, SystemdMiddlewareControl> middlewareControls(JsonNode targets, String nodeId, long revision,
+            byte[] scopeKey, List<ExecutionTarget> executionTargets, Set<String> targetIds) throws IOException {
+        Map<String, SystemdMiddlewareControl> controls = new LinkedHashMap<>();
+        if (targets == null) return controls;
+        if (!targets.isArray() || targets.size() > MAX_TARGETS - executionTargets.size()) {
+            throw new IOException("Invalid local middleware inventory");
+        }
+        if (!targets.isEmpty() && scopeKey == null) {
+            throw new IOException("A private maintenance scope key is required for middleware targets");
+        }
+        Set<String> units = new HashSet<>();
+        Set<String> resources = new HashSet<>();
+        for (ExecutionTarget existing : executionTargets) resources.add(existing.getResourceId());
+        for (JsonNode target : targets) {
+            requireFields(target, "targetId", "resourceId", "systemctlPath", "unit", "actions", "timeoutSeconds");
+            String targetId = requiredText(target.get("targetId"), 128);
+            String resourceId = requiredText(target.get("resourceId"), 128);
+            String unit = requiredText(target.get("unit"), 255);
+            String executable = requiredText(target.get("systemctlPath"), 4096);
+            Path systemctl = Paths.get(executable);
+            JsonNode timeout = target.get("timeoutSeconds");
+            JsonNode actions = target.get("actions");
+            if (!executable.equals(systemctl.toString().replace('\\', '/'))
+                    || !timeout.isIntegralNumber() || !timeout.canConvertToInt()
+                    || !actions.isArray() || actions.isEmpty() || actions.size() > 3
+                    || actions.size() > MAX_TARGETS - executionTargets.size()) {
+                throw new IOException("Invalid local middleware target");
+            }
+            if (!targetIds.add(targetId) || !resources.add(resourceId) || !units.add(unit)) {
+                throw new IOException("Duplicate local middleware target, resource or unit");
+            }
+            controls.put(resourceId, new SystemdMiddlewareControl(systemctl, unit,
+                    Duration.ofSeconds(timeout.intValue())));
+            Set<Operation> enabled = EnumSet.noneOf(Operation.class);
+            for (JsonNode action : actions) {
+                Operation operation = Operation.valueOf("MIDDLEWARE_" + requiredText(action, 7));
+                if (!operation.isMiddleware() || !enabled.add(operation)) {
+                    throw new IOException("Invalid or duplicate middleware action");
+                }
+                String fingerprint = scopeFingerprint(scopeKey, Arrays.asList(nodeId, Long.toString(revision),
+                        targetId, resourceId, operation.name(), executable, unit, timeout.asText()));
+                executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
+            }
+        }
+        return controls;
     }
 
     private static Path parseDatabaseLockDirectory(JsonNode node) throws IOException {

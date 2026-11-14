@@ -60,8 +60,8 @@ public final class MaintenanceDispatch {
         this.leaseSequence = leaseSequence;
         this.leaseGeneration = leaseGeneration;
         this.scopeFingerprint = canonicalScopeFingerprint(scopeFingerprint);
-        if (operation.isBackup() && this.scopeFingerprint == null) {
-            throw new IllegalArgumentException("Backup dispatch requires a bound scope");
+        if (operation.requiresScopeFingerprint() && this.scopeFingerprint == null) {
+            throw new IllegalArgumentException("Maintenance dispatch requires a bound scope");
         }
         this.update = MaintenanceTaskRequest.canonicalUpdate(operation, update);
     }

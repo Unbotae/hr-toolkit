@@ -196,7 +196,7 @@ public final class MaintenanceTaskStore {
             s.setLong(2, request.settingsRevision);
             s.setString(3, request.targetId);
             s.setString(4, request.operation.name());
-            s.setBoolean(5, !request.operation.isBackup());
+            s.setBoolean(5, !request.operation.requiresScopeFingerprint());
             try (ResultSet r = s.executeQuery()) {
                 return r.next() ? new TargetBinding(r.getString(1), r.getString(2), r.getLong(3), r.getString(4)) : null;
             }

@@ -237,7 +237,7 @@ public final class MaintenanceTargets {
             this.targetId = identifier(targetId);
             this.operation = requireOperation(operation);
             this.resourceId = identifier(resourceId);
-            if ((scopeFingerprint != null || operation.isBackup()) && !isScopeFingerprint(scopeFingerprint)) {
+            if ((scopeFingerprint != null || operation.requiresScopeFingerprint()) && !isScopeFingerprint(scopeFingerprint)) {
                 throw new IllegalArgumentException("Invalid maintenance scope fingerprint");
             }
             this.scopeFingerprint = scopeFingerprint;
