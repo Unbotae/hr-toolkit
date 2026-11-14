@@ -46,6 +46,10 @@ public final class MaintenanceResult {
         return new MaintenanceResult(taskId, dispatchId, Operation.FRONTEND_PUBLISH, outcome, null, null, reason);
     }
 
+    public static MaintenanceResult databaseUpgrade(String taskId, String dispatchId, Outcome outcome, Reason reason) {
+        return new MaintenanceResult(taskId, dispatchId, Operation.DATABASE_UPGRADE, outcome, null, null, reason);
+    }
+
     private MaintenanceResult(String taskId, String dispatchId, Operation operation, Outcome outcome, Integer tableCount,
                               JsonNode data, Reason reason) {
         this.taskId = MaintenanceDispatch.canonicalUuid(taskId, "task ID");

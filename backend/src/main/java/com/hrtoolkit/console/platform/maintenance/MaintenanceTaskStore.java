@@ -241,7 +241,7 @@ public final class MaintenanceTaskStore {
                 .put("executorNodeId", binding.executorNodeId)
                 .put("executorRevision", binding.executorRevision)
                 .put("executorTargetId", binding.executorTargetId);
-        if (request.operation == MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH) event.set("source", request.getUpdate());
+        if (request.operation.usesSourcePackage()) event.set("source", request.getUpdate());
         String details = event.toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,1,'QUEUED',?)")) {

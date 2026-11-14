@@ -141,6 +141,17 @@ public final class MaintenanceNodeDatabase {
                         + "acknowledged_at TIMESTAMP WITH TIME ZONE)",
                 "CREATE INDEX IF NOT EXISTS maintenance_node_frontend_pending_idx "
                         + "ON maintenance_node_frontend_result (acknowledged_at,task_id)"
+        ), c -> { }), new SchemaMigration(10, "durable node database upgrade results", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_upgrade_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE')) = (update_json IS NOT NULL))",
+                "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_source_parameters",
+                "CREATE TABLE IF NOT EXISTS maintenance_node_upgrade_result ("
+                        + "task_id VARCHAR(36) PRIMARY KEY REFERENCES maintenance_node_run(task_id), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "acknowledged_at TIMESTAMP WITH TIME ZONE)",
+                "CREATE INDEX IF NOT EXISTS maintenance_node_upgrade_pending_idx "
+                        + "ON maintenance_node_upgrade_result (acknowledged_at,task_id)"
         ), c -> { }));
     }
 }

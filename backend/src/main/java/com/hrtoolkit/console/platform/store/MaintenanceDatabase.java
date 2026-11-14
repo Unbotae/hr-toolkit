@@ -209,6 +209,22 @@ public final class MaintenanceDatabase {
                         + "inspection_reference VARCHAR(128) NOT NULL, "
                         + "reviewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
         ), c -> { }));
+        migrations.add(new SchemaMigration(20, "durable database upgrade result", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_upgrade_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE') "
+                        + "AND update_json IS NOT NULL AND update_json IS JSON OBJECT WITH UNIQUE KEYS) "
+                        + "OR (operation_id NOT IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE') AND update_json IS NULL))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_source_parameters",
+                "CREATE TABLE IF NOT EXISTS maintenance_database_upgrade_results ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
+                        + "operation_id VARCHAR(64) NOT NULL CHECK(operation_id='DATABASE_UPGRADE'), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "reason VARCHAR(32) CHECK(reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH')), "
+                        + "recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+                        + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id))"
+        ), c -> { }));
         return migrations;
     }
 }

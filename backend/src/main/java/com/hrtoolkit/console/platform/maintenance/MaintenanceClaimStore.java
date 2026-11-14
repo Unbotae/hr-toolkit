@@ -317,7 +317,7 @@ public final class MaintenanceClaimStore {
         }
 
         ObjectNode event = claim.envelopeMetadata();
-        if (claim.getOperation() == Operation.FRONTEND_PUBLISH) event.set("source", claim.update);
+        if (claim.getOperation().usesSourcePackage()) event.set("source", claim.update);
         String details = event.toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,"

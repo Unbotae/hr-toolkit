@@ -34,8 +34,11 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         MaintenanceResult.Outcome outcome = MaintenanceResult.Outcome.valueOf(text(payload, "outcome"));
         if (payload.has("operation")) {
             Operation operation = Operation.valueOf(text(payload, "operation"));
-            if (operation.isMiddleware() || operation == Operation.FRONTEND_PUBLISH) {
+            if (operation.isMiddleware() || operation.usesSourcePackage()) {
                 if (payload.size() != (hasReason ? 5 : 4)) throw new IllegalArgumentException("Invalid operation result");
+                if (operation == Operation.DATABASE_UPGRADE) {
+                    return MaintenanceResult.databaseUpgrade(task, dispatch, outcome, reason);
+                }
                 return operation == Operation.FRONTEND_PUBLISH ? MaintenanceResult.frontend(task, dispatch, outcome, reason)
                         : MaintenanceResult.middleware(task, dispatch, operation, outcome, reason);
             }
@@ -61,7 +64,7 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         if (result.getOperation().isBackup()) {
             payload.put("operation", result.getOperation().name());
             payload.set("data", result.getData());
-        } else if (result.getOperation().isMiddleware() || result.getOperation() == Operation.FRONTEND_PUBLISH) {
+        } else if (result.getOperation().isMiddleware() || result.getOperation().usesSourcePackage()) {
             payload.put("operation", result.getOperation().name());
         } else if (result.getTableCount() == null) payload.putNull("tableCount");
         else payload.put("tableCount", result.getTableCount().intValue());
