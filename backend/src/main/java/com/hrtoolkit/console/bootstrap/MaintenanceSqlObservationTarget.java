@@ -26,9 +26,8 @@ final class MaintenanceSqlObservationTarget {
         database.setType("dm");
         database.setUsername(observedUsername);
         database.setDatabase(observedUsername);
-        SqlDebugService service = new SqlDebugService(config,
-                ignored -> MaintenanceRelationDrivers.openDamengObservation(endpoint, username, password, eligible));
-        service.setAvailability(eligible);
-        return service;
+        return new SqlDebugService(config,
+                ignored -> MaintenanceRelationDrivers.openDamengObservation(endpoint, username, password, eligible),
+                eligible);
     }
 }

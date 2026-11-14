@@ -90,6 +90,33 @@ class SqlDebugServiceTest {
         SqlDebugService service=service();monitor=false;
         assertTrue(assertThrows(IllegalArgumentException.class,()->service.view("one","start",null)).getMessage().contains("不会自动修改"));
     }
+    @Test void closedObservationScopeRejectsNewConnectionsAndDiscardsResults() {
+        ToolkitConfig.Database target = config.getInitialization().getDatabase();
+        target.setType("dm");
+        target.setUsername("ONLY_THIS_USER");
+        java.util.concurrent.atomic.AtomicBoolean allowed = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger connections = new java.util.concurrent.atomic.AtomicInteger();
+        try (SqlDebugService observer = new SqlDebugService(config, database -> {
+            connections.incrementAndGet();
+            return proxy(Connection.class, (method, args) -> {
+                if (method.equals("createStatement")) return statement(null);
+                if (method.equals("prepareStatement")) return statement((String) args[0]);
+                return null;
+            });
+        }, allowed::get)) {
+            allowed.set(true);
+            assertEquals(1, observer.view("owner", "start", null).get("total"));
+            assertEquals(0, observer.view("other", "view", null).get("total"));
+            allowed.set(false);
+            assertThrows(IllegalArgumentException.class, () -> observer.view("owner", "view", null));
+            allowed.set(true);
+            assertThrows(IllegalArgumentException.class, () -> observer.view("owner", "view", null));
+            int previousConnections = connections.get();
+            assertThrows(IllegalArgumentException.class, () -> observer.view("owner", "start", null));
+            assertEquals(previousConnections, connections.get());
+        }
+    }
+
     @Test void stopsWhenBindingChanges() {
         SqlDebugService service=service();service.view("one","start",null);config.getInitialization().getDatabase().setDatabase("DIFFERENT");
         int before=queries.size();assertEquals(false,service.view("one","view",null).get("running"));assertEquals(before,queries.size());

@@ -4,6 +4,7 @@ import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import java.sql.*;
 import java.util.*;
+import java.util.function.BooleanSupplier;
 
 /** Bounded, read-only DM history observation. Never enables instance monitoring. */
 public final class SqlDebugService implements AutoCloseable {
@@ -19,10 +20,20 @@ public final class SqlDebugService implements AutoCloseable {
     private final Map<String, Capture> captures = new LinkedHashMap<String, Capture>();
     private final java.util.concurrent.ScheduledThreadPoolExecutor scheduler;
     private volatile boolean closed;
+    private volatile boolean scopeRevoked;
+    private final BooleanSupplier observationScope;
     private java.util.function.BooleanSupplier available=()->true;
     public SqlDebugService(ToolkitConfig config, ConnectionProvider runtime) { this(config,runtime,System::currentTimeMillis,true); }
+    public SqlDebugService(ToolkitConfig config, ConnectionProvider runtime, BooleanSupplier observationScope) {
+        this(config, runtime, System::currentTimeMillis, true, observationScope);
+    }
     SqlDebugService(ToolkitConfig config, ConnectionProvider runtime,java.util.function.LongSupplier clock) { this(config,runtime,clock,false); }
     SqlDebugService(ToolkitConfig config, ConnectionProvider runtime,java.util.function.LongSupplier clock,boolean background) {
+        this(config, runtime, clock, background, () -> true);
+    }
+    private SqlDebugService(ToolkitConfig config, ConnectionProvider runtime, java.util.function.LongSupplier clock,
+                            boolean background, BooleanSupplier observationScope) {
+        this.observationScope = Objects.requireNonNull(observationScope, "observationScope");
         this.config=config;this.runtime=runtime;this.clock=clock;
         scheduler=background?new java.util.concurrent.ScheduledThreadPoolExecutor(2,r->{Thread t=new Thread(r,"hr-toolkit-sql-observer");t.setDaemon(true);return t;}):null;
         if(scheduler!=null)scheduler.setRemoveOnCancelPolicy(true);
@@ -36,7 +47,7 @@ public final class SqlDebugService implements AutoCloseable {
         return text.substring(0,Math.min(1024,text.length()));
     }
     public Map<String,Object> view(String owner,String action,String query) {
-        if(closed)throw new IllegalArgumentException("观察服务已关闭");
+        ensureOpen();
         ToolkitConfig.Database db=config.getInitialization().getDatabase();
         if (!"dm".equalsIgnoreCase(db.getType())) throw new IllegalArgumentException("体验版暂仅支持达梦数据库");
         long now=clock.getAsLong();
@@ -55,7 +66,7 @@ public final class SqlDebugService implements AutoCloseable {
         if("stop".equals(action)&&capture.start==null){capture.running=false;capture.message="观察已停止";return snapshot(capture,db,query);}
         if("start".equals(action)&&!capture.running)return snapshot(capture,db,query);
         if("start".equals(action)) {
-            try(Connection connection=runtime.connect(db);Statement statement=connection.createStatement()) {
+            try (Connection connection=openObservationConnection(db); Statement statement=connection.createStatement()) {
                 capture.connection=connection;capture.statement=statement;ensureOpen();
                 statement.setQueryTimeout(5);
                 try(ResultSet r=statement.executeQuery("/*hr-toolkit-sql-debug*/ SELECT CAST(SYSTIMESTAMP AS TIMESTAMP) FROM DUAL")){if(!r.next())throw new SQLException("database clock unavailable");capture.start=r.getTimestamp(1);}
@@ -86,6 +97,7 @@ public final class SqlDebugService implements AutoCloseable {
         }
     }
     private Map<String,Object> snapshot(Capture capture,ToolkitConfig.Database db,String query) {
+        ensureOpen();
         Map<String,Object> result=new LinkedHashMap<String,Object>();
         result.put("running",capture!=null && capture.running);result.put("database",db.getDatabase());result.put("username",db.getUsername());
         result.put("failed",capture!=null && capture.failed);
@@ -99,7 +111,7 @@ public final class SqlDebugService implements AutoCloseable {
             text.append(row.get("nodes")).append(row.get("errors"));
             if(matches(text.toString(),query))rows.add(detach(row));
         }
-        rows.sort((left,right)->String.valueOf(right.get("time")).compareTo(String.valueOf(left.get("time"))));result.put("rows",rows);return result;
+        rows.sort((left,right)->String.valueOf(right.get("time")).compareTo(String.valueOf(left.get("time"))));result.put("rows",rows);ensureOpen();return result;
     }
     @SuppressWarnings("unchecked") private static Map<String,Object> detach(Map<String,Object> row) {
         Map<String,Object> copy=new LinkedHashMap<String,Object>(row);copy.remove("_frames");
@@ -111,13 +123,13 @@ public final class SqlDebugService implements AutoCloseable {
         copy.put("nodes",nodes);return copy;
     }
     private void collect(Capture capture,ToolkitConfig.Database db) {
-        if(closed)return;
+        if (closed || !scopeAvailable()) return;
         final long budget=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
-        java.util.function.BooleanSupplier allowed=()->!closed&&System.nanoTime()<budget;
+        java.util.function.BooleanSupplier allowed=()->!closed && scopeAvailable() && System.nanoTime()<budget;
         String sessions="EXISTS (SELECT 1 FROM V$SESSIONS S WHERE S.SESS_ID=H.SESS_ID AND S.SESS_SEQ=H.SESS_SEQ AND S.USER_NAME=?)";
         if(capture.historical)sessions+=" OR EXISTS (SELECT 1 FROM V$SESSION_HISTORY S WHERE S.SESS_ID=H.SESS_ID AND S.SESS_SEQ=H.SESS_SEQ AND S.USER_NAME=?)";
         String sql="/*hr-toolkit-sql-debug*/ SELECT H.EXEC_ID,H.SESS_ID,H.SESS_SEQ,H.START_TIME,H.TOP_SQL_TEXT,H.SEC_SQL_TEXT,H.THRD_SQL_TEXT,H.TIME_USED,H.IS_OVER,NULL,H.SEQ_NO FROM V$SQL_HISTORY H WHERE H.START_TIME>=? AND H.START_TIME<? AND ("+sessions+") ORDER BY H.START_TIME DESC";
-        try(Connection connection=runtime.connect(db);PreparedStatement statement=connection.prepareStatement(sql)) {
+        try(Connection connection=openObservationConnection(db);PreparedStatement statement=connection.prepareStatement(sql)) {
             if(!allowed.getAsBoolean())return;
             capture.connection=connection;capture.statement=statement;
             statement.setQueryTimeout(5);statement.setMaxRows(1000);statement.setTimestamp(1,capture.start);statement.setTimestamp(2,new Timestamp(capture.start.getTime()+5*60*1000L));statement.setString(3,db.getUsername());
@@ -139,11 +151,32 @@ public final class SqlDebugService implements AutoCloseable {
         }catch(SQLException error){capture.running=false;capture.failed=true;capture.message=unavailable(error).getMessage();}catch(Exception error){capture.running=false;capture.failed=true;capture.message="数据库观察连接不可用，请重新验证绑定";}
         finally{capture.connection=null;capture.statement=null;}
     }
-    private void ensureOpen(){if(closed)throw new IllegalArgumentException("观察服务已关闭");}
+    private Connection openObservationConnection(ToolkitConfig.Database database) throws Exception {
+        ensureOpen();
+        return runtime.connect(database);
+    }
+
+    private boolean scopeAvailable() {
+        if (scopeRevoked) return false;
+        if (observationScope.getAsBoolean()) return !scopeRevoked;
+        synchronized (captures) {
+            scopeRevoked = true;
+            for (Capture capture : captures.values()) {
+                capture.running = false;
+                cancel(capture);
+            }
+            captures.clear();
+        }
+        return false;
+    }
+
+    private void ensureOpen() {
+        if (closed || !scopeAvailable()) throw new IllegalArgumentException("观察服务已关闭");
+    }
     private boolean probe(Statement statement,String projection){ensureOpen();try(ResultSet ignored=statement.executeQuery(DmHistoryReader.PREFIX+projection+" WHERE 1=0")){return true;}catch(SQLException unavailable){return false;}}
     private void sample(Capture capture) {
         synchronized(capture){
-            if(!capture.running||closed){cancel(capture);return;}
+            if(!capture.running || closed || !scopeAvailable()){cancel(capture);return;}
             ToolkitConfig.Database db=config.getInitialization().getDatabase();
             if(!available.getAsBoolean()||!capture.binding.equals(binding(db))){capture.running=false;capture.failed=true;capture.message="数据库绑定或验证状态已改变，请重新开始观察";}
             else if(clock.getAsLong()-capture.created>=5*60*1000L){collect(capture,db);capture.running=false;if(!capture.failed)capture.message="五分钟观察已结束";}
@@ -156,7 +189,7 @@ public final class SqlDebugService implements AutoCloseable {
         capture.running=false;cancel(capture);
         final Statement active=capture.statement;final Connection connection=capture.connection;
         if(active!=null||connection!=null){Thread cleanup=new Thread(()->{try{if(active!=null)active.cancel();}catch(SQLException ignored){}try{if(connection!=null)connection.close();}catch(SQLException ignored){}},"hr-toolkit-observer-close");cleanup.setDaemon(true);cleanup.start();}
-    }}}
+    } captures.clear(); }}
     private static IllegalArgumentException unavailable(SQLException error){return new IllegalArgumentException("无法读取达梦监控视图，请检查数据库版本、监控开关和读取权限（错误代码 "+error.getErrorCode()+"）");}
     private static String binding(ToolkitConfig.Database db){return db.getUrl()+"|"+db.getHost()+"|"+db.getPort()+"|"+db.getUsername()+"|"+db.getDatabase();}
     private static final class Capture {final long created;Capture(long now){created=now;}Timestamp start;volatile boolean running=true;boolean bindings,historical,methods,errors,failed;String binding,message;volatile Statement statement;volatile Connection connection;java.util.concurrent.ScheduledFuture<?> task;final Set<String> coverage=new LinkedHashSet<String>();final Map<String,Map<String,Object>> rows=new LinkedHashMap<String,Map<String,Object>>();}
