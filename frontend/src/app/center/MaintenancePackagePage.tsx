@@ -14,6 +14,7 @@ const jobLabels = {
   EXPIRED_BEFORE_DISPATCH: "任务已过期，未下发到节点",
 } as const;
 type JobStatus = keyof typeof jobLabels;
+type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
@@ -168,18 +169,16 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
     if (input.current) input.current.value = "";
   }
 
-  if (targetError) return <div className="center-error" role="alert">前端目标读取失败
-    <button type="button" className="center-button" onClick={() => {
-      setTargetError(false);
-      setRetry(value => value + 1);
-    }}>重试读取目标</button>
-  </div>;
-  if (!targets) return <p role="status">正在读取前端目标</p>;
-  if (!target) return <p className="center-empty" role="status">当前服务器暂无可用的前端发布目标</p>;
-
   return <section className="maintenance-relations" aria-label="前端包发布">
     <h2>上传前端包</h2>
-    <form className="maintenance-relations-challenge" onSubmit={event => void upload(event)}>
+    {targetError ? <div className="center-error" role="alert">前端目标读取失败
+      <button type="button" className="center-button" onClick={() => {
+        setTargetError(false);
+        setRetry(value => value + 1);
+      }}>重试读取目标</button>
+    </div> : !targets ? <p role="status">正在读取前端目标</p>
+      : !target ? <p className="center-empty" role="status">当前服务器暂无可用的前端发布目标</p>
+      : <form className="maintenance-relations-challenge" onSubmit={event => void upload(event)}>
       <div className="maintenance-relations-controls">
         <label className="center-node-select">前端目标
           <select value={target.targetId} disabled={formLocked} onChange={event => {
@@ -199,7 +198,7 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
           pending.current?.abort(); reset(); setError("已取消，请重新选择文件上传");
         }}>取消上传</button>}
       </div>
-    </form>
+    </form>}
     {phase === "unlock" && <p role="status">正在验证二级密码</p>}
     {phase === "upload" && <div role="status">
       <p>{progress < 100 ? `正在上传 ${progress}%` : "正在等待主控确认入库"}</p>
@@ -237,6 +236,45 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
         <button className="center-button" type="button" onClick={() => setPollError(false)}>重新查询状态</button>
       </div>}
     </div>}
+    <PublicationHistory path={`${nodePath}/frontend-publish-history`} jobId={jobId} jobStatus={jobStatus} />
+  </section>;
+}
+
+function PublicationHistory({ path, jobId, jobStatus }: { path: string; jobId: string; jobStatus?: JobStatus }) {
+  const [rows, setRows] = useState<HistoryEntry[]>();
+  const [failed, setFailed] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<{ jobs: HistoryEntry[] }>(path, { signal: controller.signal }).then(reply => {
+      if (!Array.isArray(reply?.jobs) || reply.jobs.length > 30 || reply.jobs.some(row =>
+        typeof row?.taskId !== "string" || !identifier.test(row.taskId)
+          || typeof row.targetId !== "string" || !identifier.test(row.targetId)
+          || typeof row.sha256 !== "string" || !sha256.test(row.sha256)
+          || !Object.prototype.hasOwnProperty.call(jobLabels, row.status)
+          || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
+        throw new Error("Invalid frontend publication history");
+      }
+      if (!controller.signal.aborted) { setRows(reply.jobs); setFailed(false); }
+    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [path, jobId, jobStatus, refresh]);
+
+  return <section className="maintenance-relations-task" aria-label="发布记录">
+    <div className="maintenance-relations-controls">
+      <h2>我的发布记录</h2>
+      <button className="center-button" type="button" onClick={() => setRefresh(value => value + 1)}>刷新记录</button>
+    </div>
+    {failed ? <p className="center-error" role="alert">发布记录暂时无法读取</p>
+      : !rows ? <p role="status">正在读取发布记录</p>
+      : !rows.length ? <p>暂无发布记录</p>
+      : <ul>{rows.map(row => <li key={row.taskId} style={{ overflowWrap: "anywhere" }}>
+        <p><strong>{row.targetId}</strong> · {jobLabels[row.status]} · <time dateTime={row.createdAt}>
+          {new Date(row.createdAt).toLocaleString("zh-CN", { hour12: false })}
+        </time></p>
+        <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
+      </li>)}</ul>}
   </section>;
 }
 

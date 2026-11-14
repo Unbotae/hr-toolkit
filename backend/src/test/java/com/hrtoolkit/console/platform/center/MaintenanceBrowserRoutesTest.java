@@ -250,6 +250,24 @@ class MaintenanceBrowserRoutesTest {
             publishRequest(submit, publisher, "invalid", draft, 403);
             JsonNode queued = publishRequest(submit, publisher, proof, draft, 202);
             assertThat(publishRequest(submit, publisher, proof, draft, 200)).isEqualTo(queued);
+            String history = base + "/frontend-publish-history";
+            FullHttpRequest historyRequest = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, history);
+            try {
+                FullHttpResponse ownHistory = extension.handle(history, historyRequest, publisher, null, unlocks);
+                try {
+                    assertThat(ownHistory.status().code()).isEqualTo(200);
+                    JsonNode row = JSON.readTree(ownHistory.content().toString(StandardCharsets.UTF_8)).path("jobs").path(0);
+                    assertThat(row.path("taskId")).isEqualTo(queued.path("taskId"));
+                    assertThat(row.path("status").asText()).isEqualTo("QUEUED");
+                    assertThat(row.path("sha256").asText()).isEqualTo(digest);
+                } finally { ownHistory.release(); }
+                FullHttpResponse otherHistory = extension.handle(history, historyRequest,
+                        operator("other-publisher", "package.frontend"), null, unlocks);
+                try {
+                    assertThat(otherHistory.status().code()).isEqualTo(200);
+                    assertThat(JSON.readTree(otherHistory.content().toString(StandardCharsets.UTF_8)).path("jobs").size()).isZero();
+                } finally { otherHistory.release(); }
+            } finally { historyRequest.release(); }
             assertThat(activity.get()).isEqualTo(2);
         }
     }

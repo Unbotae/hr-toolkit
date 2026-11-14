@@ -10,6 +10,8 @@ it.each(["received", "canceled"])("sends the original file and reports the %s st
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
     if (url.endsWith("frontend-source-targets")) return reply({ targets: [{ targetId: "web", settingsRevision: 2 }] });
+    if (url.endsWith("frontend-publish-history")) return reply({ jobs: [{ taskId: "prior-task", targetId: "web",
+      status: "UNKNOWN", createdAt: "2026-11-14T05:00:00Z", sha256: "b".repeat(64) }] });
     if (url.endsWith("frontend-publish-jobs")) {
       submissions.push(String(init?.body));
       if (submissions.length === 1) throw new Error("lost response");
@@ -39,6 +41,7 @@ it.each(["received", "canceled"])("sends the original file and reports the %s st
   vi.stubGlobal("XMLHttpRequest", UploadRequest);
   render(<MaintenancePackagePage nodeId="node-a" csrfToken="package-upload-csrf" />);
   const file = new File(["demo"], "webapp.zip");
+  expect(await screen.findByText("prior-task")).toBeInTheDocument();
   await userEvent.setup().upload(await screen.findByLabelText("前端包"), file);
   fireEvent.change(screen.getByLabelText("二级密码"), { target: { value: "fixture" } });
   const submit = screen.getByRole("button", { name: "解锁并上传" }) as HTMLButtonElement;
