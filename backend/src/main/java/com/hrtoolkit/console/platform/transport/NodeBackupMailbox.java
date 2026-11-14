@@ -83,7 +83,9 @@ public final class NodeBackupMailbox {
     MaintenanceResult exchange(MaintenanceDispatch dispatch, BooleanSupplier authorizeHandoff,
                                BooleanSupplier leaseActive, LongSupplier hardRemaining) {
         Operation operation = dispatch.getOperation();
-        if (!operation.isBackup()) throw new IllegalArgumentException("Expected a backup operation");
+        if (!operation.isBackup() || operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) {
+            throw new IllegalArgumentException("Expected a JSON backup operation");
+        }
         if (!busy.compareAndSet(false, true)) return unavailable(dispatch, false);
         boolean[] mayHaveWritten = {false};
         try {

@@ -45,7 +45,7 @@ public final class MaintenanceClaimStore {
             + "WHERE b.executor_node_id=? "
             + "AND t.feature_id=CASE b.operation_id WHEN 'RELATIONS_OVERVIEW' THEN ? "
             + "WHEN 'BACKUP_PLAN_READ' THEN ? WHEN 'BACKUP_PLAN_UPDATE' THEN ? WHEN 'BACKUP_HISTORY' THEN ? "
-            + "WHEN 'BACKUP_ARTIFACT_DELETE' THEN ? END "
+            + "WHEN 'BACKUP_ARTIFACT_DELETE' THEN ? WHEN 'BACKUP_ARTIFACT_DOWNLOAD' THEN ? END "
             + "AND (b.operation_id='RELATIONS_OVERVIEW' OR e.scope_fingerprint IS NOT NULL) "
             + "AND m.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=m.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
@@ -232,7 +232,8 @@ public final class MaintenanceClaimStore {
             s.setString(4, Operation.BACKUP_PLAN_UPDATE.getFeature());
             s.setString(5, Operation.BACKUP_HISTORY.getFeature());
             s.setString(6, Operation.BACKUP_ARTIFACT_DELETE.getFeature());
-            int parameter = 7;
+            s.setString(7, Operation.BACKUP_ARTIFACT_DOWNLOAD.getFeature());
+            int parameter = 8;
             if (windowId != null) s.setString(parameter++, windowId);
             for (Object value : parameters) s.setObject(parameter++, value);
             try (ResultSet r = s.executeQuery()) {

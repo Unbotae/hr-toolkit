@@ -118,6 +118,11 @@ public final class MaintenanceNodeDatabase {
                         + "WHERE tc.TABLE_SCHEMA=CURRENT_SCHEMA AND tc.TABLE_NAME='MAINTENANCE_NODE_BACKUP_RESULT' "
                         + "AND cc.CHECK_CLAUSE LIKE '%REVISION_CONFLICT%' AND cc.CHECK_CLAUSE LIKE '%INVALID_ZONE%' "
                         + "AND cc.CHECK_CLAUSE NOT LIKE '%ARTIFACT_UNAVAILABLE%'), 'UNUSED_LEGACY_RESULT_CHECK') || '\"'"
+        ), c -> { }), new SchemaMigration(7, "maintenance node backup download parameters", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_download_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD')) "
+                        + "= (update_json IS NOT NULL))",
+                "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_parameter_shape"
         ), c -> { }));
     }
 }

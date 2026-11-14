@@ -157,6 +157,18 @@ public final class MaintenanceDatabase {
                         + "evidence_json VARCHAR(4096) NOT NULL CHECK(evidence_json IS JSON OBJECT WITH UNIQUE KEYS), "
                         + "verified_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
         ), c -> { }));
+        migrations.add(new SchemaMigration(14, "typed backup artifact download", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_download_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD') "
+                        + "AND update_json IS NOT NULL AND update_json IS JSON OBJECT WITH UNIQUE KEYS) "
+                        + "OR (operation_id NOT IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD') "
+                        + "AND update_json IS NULL))",
+                "ALTER TABLE maintenance_backup_task_results ADD CONSTRAINT IF NOT EXISTS maintenance_backup_result_download "
+                        + "CHECK (operation_id IN ('BACKUP_PLAN_READ','BACKUP_PLAN_UPDATE','BACKUP_HISTORY',"
+                        + "'BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD'))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_backup_parameters",
+                "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_operations"
+        ), c -> { }));
         return migrations;
     }
 }

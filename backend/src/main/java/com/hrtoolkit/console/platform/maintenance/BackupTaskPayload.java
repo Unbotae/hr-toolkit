@@ -38,6 +38,18 @@ public final class BackupTaskPayload {
         return JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value));
     }
 
+    static ObjectNode download(JsonNode value) {
+        exact(value, "attemptId", "artifactToken", "sizeBytes");
+        return JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value))
+                .put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER));
+    }
+
+    static boolean matchesDownload(JsonNode parameters, JsonNode result) {
+        ObjectNode admitted = download(parameters);
+        return admitted.path("attemptId").equals(result.path("attemptId"))
+                && admitted.path("sizeBytes").longValue() == result.path("sizeBytes").longValue();
+    }
+
     public static ObjectNode mailboxRequest(Operation operation, String taskId, Instant expiresAt, ObjectNode parameters) {
         String action;
         switch (operation) {
@@ -76,6 +88,10 @@ public final class BackupTaskPayload {
                     history.add(row);
                 }
                 return normalized.put("limit", HISTORY_LIMIT);
+            case BACKUP_ARTIFACT_DOWNLOAD:
+                exact(value, "attemptId", "sizeBytes");
+                return normalized.put("attemptId", attemptId(value))
+                        .put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER));
             case BACKUP_ARTIFACT_DELETE:
                 exact(value, "attemptId", "removed");
                 if (!value.path("removed").isBoolean() || !value.path("removed").booleanValue()) throw invalid();

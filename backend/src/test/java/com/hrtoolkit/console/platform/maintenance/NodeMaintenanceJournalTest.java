@@ -291,6 +291,27 @@ class NodeMaintenanceJournalTest {
         }
     }
 
+    @Test void restartSettlesInterruptedDownloadWithoutReplayingIt() throws Exception {
+        Operation operation = Operation.BACKUP_ARTIFACT_DOWNLOAD;
+        ObjectNode parameters = JsonNodeFactory.instance.objectNode().put("attemptId", uuid())
+                .put("artifactToken", FINGERPRINT).put("sizeBytes", 8192);
+        MaintenanceDispatch download = new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, operation,
+                EPOCH, 1, FINGERPRINT, parameters);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.record(download)).isEqualTo(NEW);
+            assertThat(journal.begin(download, () -> true)).isTrue();
+            ObjectNode wrongLength = JsonNodeFactory.instance.objectNode()
+                    .put("attemptId", parameters.path("attemptId").textValue()).put("sizeBytes", 1);
+            assertThat(journal.finish(download, MaintenanceResult.backup(download.getTaskId(),
+                    download.getDispatchId(), operation, Outcome.SUCCEEDED, wrongLength, null))).isFalse();
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.settleAbandonedBackupRuns()).isEqualTo(1);
+            assertThat(journal.pendingResults(8)).containsExactly(backupResult(download, Outcome.FAILED_SAFE));
+            assertThat(journal.begin(download, () -> true)).isFalse();
+        }
+    }
+
     private static MaintenanceDispatch otherBackup(Operation operation) {
         return new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, operation,
                 EPOCH, 1, FINGERPRINT, operation == Operation.BACKUP_PLAN_UPDATE ? backupUpdate(0).getUpdate() : null);
@@ -594,14 +615,14 @@ class NodeMaintenanceJournalTest {
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
-            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_parameter_shape");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_download_parameters");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(5);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(5);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(6);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(6);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

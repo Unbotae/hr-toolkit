@@ -44,6 +44,27 @@ class BackupMaintenanceStoreTest {
 
     @TempDir Path directory;
 
+    @Test void downloadDispatchRetainsTargetAndRejectsCompletionForDifferentBytes() throws Exception {
+        Operation op = Operation.BACKUP_ARTIFACT_DOWNLOAD;
+        String attempt = UUID.randomUUID().toString();
+        String token = String.join("", Collections.nCopies(64, "d"));
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db, op);
+            ObjectNode parameters = object().put("attemptId", attempt).put("artifactToken", token).put("sizeBytes", 2048L);
+            String task = fixture.admit("download", op, parameters);
+            Claim claim = fixture.claim();
+            assertThat(claim.getTaskId()).isEqualTo(task);
+            assertThat(BackupTaskPayload.download(claim.dispatchEnvelope().path("update"))).isEqualTo(parameters);
+            ObjectNode metadata = object().put("attemptId", attempt).put("sizeBytes", 2048L);
+            assertThat(fixture.results.accept(fixture.executor, success(claim, op,
+                    metadata.deepCopy().put("sizeBytes", 2047L)))).isFalse();
+            assertCount(db, "maintenance_resource_locks", 1);
+            assertThat(fixture.results.accept(fixture.executor, success(claim, op, metadata))).isTrue();
+            assertCount(db, "maintenance_resource_locks", 0);
+            assertAuditHasNoPayload(db, token);
+        }
+    }
+
     @Test void reconcilesAnExactBackupReceiptOnceWithoutReplacingTheUnknownResult() throws Exception {
         Operation operation = Operation.BACKUP_ARTIFACT_DELETE;
         String attempt = "383339ee-71ca-4ea0-b46b-33918507b034";

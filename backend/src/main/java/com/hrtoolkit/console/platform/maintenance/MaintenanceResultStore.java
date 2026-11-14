@@ -182,6 +182,13 @@ public final class MaintenanceResultStore {
         String dataJson = data == null ? null : data.toString();
         if (result.getOperation() == Operation.BACKUP_PLAN_UPDATE && result.getOutcome() == Outcome.SUCCEEDED
                 && !matchesAdmittedUpdate(dispatch.updateJson, data.path("plan"))) return false;
+        if (result.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD && result.getOutcome() == Outcome.SUCCEEDED) {
+            try {
+                if (!BackupTaskPayload.matchesDownload(JSON.readTree(dispatch.updateJson), data)) return false;
+            } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException invalid) {
+                throw new SQLException("Invalid stored backup download parameters", invalid);
+            }
+        }
         String artifactAttemptId = null;
         if (result.getOperation() == Operation.BACKUP_ARTIFACT_DELETE) {
             artifactAttemptId = admittedArtifactAttemptId(dispatch.updateJson);

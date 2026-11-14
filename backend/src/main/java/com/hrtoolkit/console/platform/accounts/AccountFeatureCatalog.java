@@ -12,13 +12,14 @@ public final class AccountFeatureCatalog {
         for (CapabilityKey key : CapabilityKey.values()) {
             if (key != CapabilityKey.SETTINGS_WRITE) features.add(key.value());
         }
-        Collections.addAll(features, "redis.restart", "db.debug", "db.relations", "db.backup.delete");
+        Collections.addAll(features, "redis.restart", "db.debug", "db.relations", "db.backup.delete", "db.backup.download");
         FEATURES = Collections.unmodifiableSet(features);
         Map<String, Set<String>> parents = new HashMap<>();
         parents.put("logs.cleanup.app", Collections.singleton("logs.read"));
         parents.put("logs.cleanup.tomcat", Collections.singleton("logs.read"));
         parents.put("db.restore.table", Collections.singleton("db.backup.mode"));
         parents.put("db.backup.delete", Collections.singleton("db.backup.mode"));
+        parents.put("db.backup.download", Collections.singleton("db.backup.mode"));
         PARENTS = Collections.unmodifiableMap(parents);
     }
 

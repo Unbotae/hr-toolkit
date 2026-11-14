@@ -164,4 +164,29 @@ class BackupTaskContractTest {
     }
 
     private static ObjectNode object() { return JsonNodeFactory.instance.objectNode(); }
+
+    @Test void downloadBindsArtifactAndSizeButReportsOnlyTransferMetadata() {
+        Operation op = Operation.valueOf("BACKUP_ARTIFACT_DOWNLOAD");
+        String attempt = "a2345678-abcd-1234-9876-abcdef123456";
+        com.fasterxml.jackson.databind.node.ObjectNode parameters =
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("attemptId", attempt).put("artifactToken",
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .put("sizeBytes", 1024);
+        assertThat(op.isBackup()).isTrue();
+        assertThat(op.isMutation()).isFalse();
+        assertThat(op.hasParameters()).isTrue();
+        assertThat(op.getFeature()).isEqualTo("db.backup.download");
+        assertThat(MaintenanceTaskRequest.canonicalUpdate(op, parameters).path("sizeBytes").longValue()).isEqualTo(1024);
+        assertThatThrownBy(() -> MaintenanceTaskRequest.canonicalUpdate(op, parameters.deepCopy().put("sizeBytes", 0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaintenanceTaskRequest.canonicalUpdate(op, parameters.deepCopy().put("path", "/tmp/dmp")))
+                .isInstanceOf(IllegalArgumentException.class);
+        com.fasterxml.jackson.databind.node.ObjectNode result = BackupTaskPayload.success(op,
+                parameters.deepCopy().without("artifactToken"));
+        assertThat(BackupTaskPayload.matchesDownload(parameters, result)).isTrue();
+        assertThat(BackupTaskPayload.matchesDownload(parameters, result.deepCopy().put("sizeBytes", 1025))).isFalse();
+        assertThatThrownBy(() -> BackupTaskPayload.success(op, result.deepCopy().put("body", "bytes")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }
