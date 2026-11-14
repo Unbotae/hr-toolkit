@@ -41,6 +41,38 @@ class NodeMaintenanceJournalTest {
 
     @TempDir Path directory;
 
+    @Test void frontendResultsSurviveRestartWithoutReexecutingPublication() throws Exception {
+        MaintenanceDispatch done = frontendOffer(TASK, DISPATCH);
+        MaintenanceDispatch started = frontendOffer(uuid(), uuid());
+        MaintenanceDispatch unstarted = frontendOffer(uuid(), uuid());
+        MaintenanceResult success = MaintenanceResult.frontend(TASK, DISPATCH, Outcome.SUCCEEDED, null);
+        MaintenanceResult unknown = MaintenanceResult.frontend(started.getTaskId(), started.getDispatchId(), Outcome.UNKNOWN, null);
+        MaintenanceResult safe = MaintenanceResult.frontend(unstarted.getTaskId(), unstarted.getDispatchId(), Outcome.FAILED_SAFE, null);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            for (MaintenanceDispatch dispatch : new MaintenanceDispatch[]{done, started, unstarted}) {
+                assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NEW);
+                assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+            }
+            assertThat(journal.begin(done.withContinuousLease(1), () -> true)).isTrue();
+            assertThat(journal.finish(done, success)).isTrue();
+            assertThat(journal.finish(done, success)).isTrue();
+            assertThat(journal.begin(started.withContinuousLease(1), () -> true)).isTrue();
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.settleAbandonedRuns()).isEqualTo(2);
+            assertThat(journal.settleAbandonedRuns()).isZero();
+            assertThat(journal.pendingResults(10)).containsExactlyInAnyOrder(success, unknown, safe);
+            assertThat(journal.begin(started.withContinuousLease(1), () -> true)).isFalse();
+            assertThat(journal.acknowledge(unknown)).isTrue();
+            assertThat(journal.pendingResults(10)).containsExactlyInAnyOrder(success, safe);
+        }
+    }
+
+    private static MaintenanceDispatch frontendOffer(String task, String dispatch) {
+        return new MaintenanceDispatch(task, dispatch, NODE, 1, TARGET, RESOURCE, Operation.FRONTEND_PUBLISH,
+                EPOCH, 1, FINGERPRINT, JsonNodeFactory.instance.objectNode().put("sha256", FINGERPRINT).put("sizeBytes", 4096));
+    }
+
     @Test void keepsTypedMiddlewareResultsAcrossRestartAndNeverReplaysAnInterruptedAction() throws Exception {
         MaintenanceDispatch completed = middlewareOffer(TASK, DISPATCH);
         MaintenanceDispatch interrupted = middlewareOffer(UUID.randomUUID().toString(), UUID.randomUUID().toString());
@@ -646,17 +678,18 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_frontend_result");
             s.executeUpdate("DROP TABLE maintenance_node_middleware_result");
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
-            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_download_parameters");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_source_parameters");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(7);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(7);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(8);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(8);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

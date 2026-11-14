@@ -41,6 +41,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), "
             + "CAST(NULL AS VARCHAR(32)), CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_middleware_result' "
             + "FROM maintenance_node_middleware_result r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
+            + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), "
+            + "CAST(NULL AS VARCHAR(32)), CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_frontend_result' "
+            + "FROM maintenance_node_frontend_result r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, 'FAILED_SAFE', CAST(NULL AS INTEGER), r.reason, "
             + "CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_refusal' "
             + "FROM maintenance_node_refusal r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
@@ -83,7 +86,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
 
     public String getNodeId() { return nodeId; }
 
-    /** Settles abandoned unstarted offers and unfinished mutations and backup reads at startup under the exclusive work-directory lock. */
+    /** Settles abandoned offers and unfinished runs under the exclusive work-directory lock. */
     public int settleAbandonedRuns() throws SQLException {
         return database.transaction(c -> {
             lockNode(c);
@@ -116,6 +119,15 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                             + "WHERE r.owner_id<>? AND r.started_at IS NOT NULL "
                             + "AND a.operation_id IN ('MIDDLEWARE_START','MIDDLEWARE_STOP','MIDDLEWARE_RESTART') "
                             + "AND NOT EXISTS (SELECT 1 FROM maintenance_node_middleware_result m WHERE m.task_id=a.task_id)")) {
+                s.setString(1, ownerId);
+                offers += s.executeUpdate();
+            }
+            try (PreparedStatement s = c.prepareStatement(
+                    "INSERT INTO maintenance_node_frontend_result (task_id, outcome) "
+                            + "SELECT a.task_id, 'UNKNOWN' FROM maintenance_node_run r "
+                            + "JOIN maintenance_node_acceptance a ON r.task_id=a.task_id "
+                            + "WHERE r.owner_id<>? AND r.started_at IS NOT NULL AND a.operation_id='FRONTEND_PUBLISH' "
+                            + "AND NOT EXISTS (SELECT 1 FROM maintenance_node_frontend_result f WHERE f.task_id=a.task_id)")) {
                 s.setString(1, ownerId);
                 return offers + s.executeUpdate();
             }
@@ -254,7 +266,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 return Optional.empty();
             }
             Operation operation = dispatch.getOperation();
-            MaintenanceResult result = operation.isBackup()
+            MaintenanceResult result = operation == Operation.FRONTEND_PUBLISH
+                    ? MaintenanceResult.frontend(dispatch.getTaskId(), dispatch.getDispatchId(), Outcome.FAILED_SAFE, null)
+                    : operation.isBackup()
                     ? MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
                             Outcome.FAILED_SAFE, null, null)
                     : operation.isMiddleware()
@@ -295,15 +309,19 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             if (run == null || !run.started) return false;
             if (run.result != null) return run.result.equals(result);
             if (result.getOperation().isBackup()) insertBackupResult(c, result);
-            else if (result.getOperation().isMiddleware()) insertMiddlewareResult(c, result);
+            else if (result.getOperation() == Operation.FRONTEND_PUBLISH) {
+                insertSimpleResult(c, result, "maintenance_node_frontend_result");
+            } else if (result.getOperation().isMiddleware()) {
+                insertSimpleResult(c, result, "maintenance_node_middleware_result");
+            }
             else finishRelationRead(c, result);
             return true;
         });
     }
 
-    private static void insertMiddlewareResult(Connection c, MaintenanceResult result) throws SQLException {
+    private static void insertSimpleResult(Connection c, MaintenanceResult result, String table) throws SQLException {
         try (PreparedStatement s = c.prepareStatement(
-                "INSERT INTO maintenance_node_middleware_result (task_id,outcome) VALUES (?,?)")) {
+                "INSERT INTO " + table + " (task_id,outcome) VALUES (?,?)")) {
             s.setString(1, result.getTaskId());
             s.setString(2, result.getOutcome().name());
             s.executeUpdate();
@@ -404,11 +422,12 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     private Run readOwnedRun(Connection c, MaintenanceDispatch dispatch) throws SQLException {
         try (PreparedStatement s = c.prepareStatement(
                 "SELECT a.*, r.started_at, o.task_id AS offered_task_id, o.authorized_at, "
-                        + "COALESCE(b.outcome, m.outcome, r.outcome, CASE WHEN o.failed_at IS NOT NULL THEN 'FAILED_SAFE' END) AS outcome, "
+                        + "COALESCE(b.outcome, m.outcome, f.outcome, r.outcome, CASE WHEN o.failed_at IS NOT NULL THEN 'FAILED_SAFE' END) AS outcome, "
                         + "r.table_count, b.reason, b.result_json "
                         + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
                         + "LEFT JOIN maintenance_node_backup_result b ON b.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_middleware_result m ON m.task_id = r.task_id "
+                        + "LEFT JOIN maintenance_node_frontend_result f ON f.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_offer o ON o.task_id = r.task_id "
                         + "WHERE a.task_id = ? AND r.owner_id = ?")) {
             s.setString(1, dispatch.getTaskId());
@@ -436,6 +455,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                         data == null ? null : JSON.readTree(data), reason);
             }
             if (operation.isMiddleware()) return MaintenanceResult.middleware(taskId, dispatchId, operation, outcome, reason);
+            if (operation == Operation.FRONTEND_PUBLISH) return MaintenanceResult.frontend(taskId, dispatchId, outcome, reason);
             return new MaintenanceResult(taskId, dispatchId, outcome, r.getObject("table_count", Integer.class), reason);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new SQLException("Invalid stored maintenance result");
