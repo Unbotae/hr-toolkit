@@ -1051,6 +1051,68 @@ class MachineControlServerTest {
         return json.createObjectNode().put("nodeId", node.getNodeId()).put("centerSessionId", epoch).put("sequence", seq);
     }
 
+    @Test void backupStreamAcceptsOnlyAuthenticatedContinuousLeaseOverTls() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("stream-tls"));
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("stream-db"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            Invitation invite = registration.createInvitation("backup stream", Duration.ofMinutes(1));
+            NodeCredential node = registration.pair(invite.getNodeId(), invite.getCode());
+            MachineControlServer.LeasedEndpoint endpoint = new MachineControlServer.LeasedEndpoint() {
+                @Override public String path() { return "/v1/maintenance/test"; }
+                @Override public boolean permitsRenewal() { return true; }
+                @Override public JsonNode poll(String nodeId, String epoch, BooleanSupplier current) {
+                    return com.fasterxml.jackson.databind.node.NullNode.getInstance();
+                }
+            };
+            java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong();
+            java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger();
+            try (MachineControlServer server = new MachineControlServer(identity, registration, endpoint, now::get)) {
+                server.enableBackupStream((nodeId, dispatch, body, current) -> {
+                    assertThat(nodeId).isEqualTo(node.getNodeId());
+                    byte[] buffer = new byte[8192];
+                    for (int n; (n = body.read(buffer)) >= 0;) {
+                        if (!current.getAsBoolean()) throw new java.io.IOException("Lease ended");
+                        count.addAndGet(n);
+                    }
+                });
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                String heartbeat = json.createObjectNode().put("nodeId", node.getNodeId()).toString();
+                JsonNode lease = request(server, identity, "/v1/heartbeat", node.getCredential(), heartbeat);
+                now.set(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+                request(server, identity, "/v1/heartbeat", node.getCredential(), heartbeat);
+                assertThat(uploadBackupStream(server, identity, node, lease, "wrong", 0)).isEqualTo(401);
+                assertThat(count.get()).isZero();
+                assertThat(uploadBackupStream(server, identity, node, lease, node.getCredential(), 150_000)).isEqualTo(200);
+                assertThat(count.get()).isEqualTo(150_000);
+                now.set(java.util.concurrent.TimeUnit.SECONDS.toNanos(31));
+                assertThat(uploadBackupStream(server, identity, node, lease, node.getCredential(), 0)).isEqualTo(409);
+                assertThat(count.get()).isEqualTo(150_000);
+            }
+        }
+    }
+
+    private int uploadBackupStream(MachineControlServer server, TlsIdentity identity, NodeCredential node,
+                                   JsonNode lease, String token, int bytes) throws Exception {
+        URL url = new URL("https://127.0.0.1:" + server.port() + MachineBackupStream.PATH);
+        HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
+        connection.setSSLSocketFactory(TlsIdentity.pinnedClient(identity.fingerprint()).getSocketFactory());
+        connection.setHostnameVerifier((host, session) -> true);
+        connection.setRequestMethod("POST");
+        connection.setConnectTimeout(3000);
+        connection.setReadTimeout(3000);
+        connection.setDoOutput(true);
+        connection.setChunkedStreamingMode(8192);
+        connection.setRequestProperty("Authorization", "Bearer " + token);
+        connection.setRequestProperty("X-HR-Node", node.getNodeId());
+        connection.setRequestProperty("X-HR-Center-Epoch", lease.path("centerSessionId").textValue());
+        connection.setRequestProperty("X-HR-Lease", lease.path("leaseId").textValue());
+        connection.setRequestProperty("X-HR-Dispatch", UUID.randomUUID().toString());
+        try {
+            try (java.io.OutputStream out = connection.getOutputStream()) { out.write(new byte[bytes]); }
+            return connection.getResponseCode();
+        } finally { connection.disconnect(); }
+    }
+
     private JsonNode post(MachineControlServer server, TlsIdentity identity, String token) throws Exception {
         return request(server, identity, "/v1/heartbeat", token, "{\"nodeId\":\"node-b\"}");
     }

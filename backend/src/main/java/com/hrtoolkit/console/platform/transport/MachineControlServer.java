@@ -51,6 +51,13 @@ public final class MachineControlServer implements AutoCloseable {
         boolean submit(String nodeId, JsonNode payload, BooleanSupplier leaseCurrent) throws SQLException;
     }
 
+    interface BackupStreamReceiver {
+        void receive(String node, String dispatchId, java.io.InputStream body, BooleanSupplier eligible)
+                throws java.io.IOException;
+    }
+
+    private BackupStreamReceiver backupStreamReceiver;
+    private java.util.concurrent.ExecutorService backupStreamWorkers;
     private final TlsIdentity identity;
     private final BiPredicate<String, String> authenticate;
     private com.hrtoolkit.console.platform.registration.NodeRegistrationService registration;
@@ -127,6 +134,37 @@ public final class MachineControlServer implements AutoCloseable {
         if (endpoint.path().equals(submission.path())) throw new IllegalArgumentException("Duplicate machine path");
     }
 
+    synchronized void enableBackupStream(BackupStreamReceiver receiver) {
+        if (listener != null || backupStreamReceiver != null || leasedEndpoint == null || !leasedEndpoint.permitsRenewal()) {
+            throw new IllegalStateException("Backup streams require the maintenance lease listener");
+        }
+        backupStreamReceiver = Objects.requireNonNull(receiver);
+    }
+
+    private int receiveBackupStream(HttpHeaders headers, java.io.InputStream body, BooleanSupplier connected)
+            throws java.io.IOException {
+        String node = oneHeader(headers, "X-HR-Node");
+        String epoch = oneHeader(headers, "X-HR-Center-Epoch");
+        String lease = oneHeader(headers, "X-HR-Lease");
+        String dispatch = oneHeader(headers, "X-HR-Dispatch");
+        String authorization = oneHeader(headers, "Authorization");
+        if (node == null || !node.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+                || authorization == null || !authorization.startsWith("Bearer ") || authorization.length() > 1024
+                || !authenticate.test(node, authorization.substring(7))) return 401;
+        Heartbeat issued = heartbeats.get(node);
+        if (dispatch == null || !dispatch.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) return 400;
+        if (!session.equals(epoch) || issued == null || !issued.continuity.toString().equals(lease)
+                || !leaseContinues(node, issued)) return 409;
+        backupStreamReceiver.receive(node, dispatch, body, () -> connected.getAsBoolean()
+                && leaseContinues(node, issued));
+        return 200;
+    }
+
+    private static String oneHeader(HttpHeaders headers, String name) {
+        java.util.List<String> values = headers.getAll(name);
+        return values.size() == 1 ? values.get(0) : null;
+    }
+
     public synchronized void start(InetSocketAddress address) throws Exception {
         if (listener != null) throw new IllegalStateException("Machine listener already started");
         final javax.net.ssl.SSLContext tls = identity.serverContext();
@@ -134,6 +172,10 @@ public final class MachineControlServer implements AutoCloseable {
         io = new NioEventLoopGroup(2, new DefaultThreadFactory("machine-io"));
         workers = new DefaultEventExecutorGroup(4, new DefaultThreadFactory("machine-work"),
                 128, RejectedExecutionHandlers.reject());
+        if (backupStreamReceiver != null) {
+            backupStreamWorkers = new java.util.concurrent.ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
+                    new java.util.concurrent.SynchronousQueue<>(), new DefaultThreadFactory("machine-backup-stream"));
+        }
         try {
             listener = new ServerBootstrap().group(boss, io).channel(NioServerSocketChannel.class)
                     .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(32768, 65536))
@@ -146,6 +188,10 @@ public final class MachineControlServer implements AutoCloseable {
                             channel.pipeline().addLast(new SslHandler(engine));
                             channel.pipeline().addLast(new ReadTimeoutHandler(10));
                             channel.pipeline().addLast(new HttpServerCodec());
+                            if (backupStreamWorkers != null) {
+                                channel.pipeline().addLast(new MachineBackupStream(backupStreamWorkers,
+                                        MachineControlServer.this::receiveBackupStream));
+                            }
                             channel.pipeline().addLast(new HttpObjectAggregator(65536));
                             channel.pipeline().addLast(workers, new SimpleChannelInboundHandler<FullHttpRequest>() {
                                 @Override protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
@@ -318,6 +364,7 @@ public final class MachineControlServer implements AutoCloseable {
     @Override public synchronized void close() {
         if (listener != null) listener.close().awaitUninterruptibly();
         channels.close().awaitUninterruptibly();
+        if (backupStreamWorkers != null) backupStreamWorkers.shutdownNow();
         // Drain network lifecycle callbacks before terminating offloaded route handlers.
         if (boss != null) boss.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
         if (io != null) io.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();

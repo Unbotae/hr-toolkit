@@ -185,6 +185,7 @@
             <include>com/hrtoolkit/console/platform/store/ToolkitDatabase.java</include>
             <include>com/hrtoolkit/console/platform/transport/LinuxAnchoredLogFile.java</include>
             <include>com/hrtoolkit/console/platform/transport/MachineControlServer.java</include>
+            <include>com/hrtoolkit/console/platform/transport/MachineBackupStream.java</include>
             <include>com/hrtoolkit/console/platform/transport/NodeConnector.java</include>
             <include>com/hrtoolkit/console/platform/transport/NodeProbeBroker.java</include>
             <include>com/hrtoolkit/console/platform/transport/NodeProbeWorker.java</include>
