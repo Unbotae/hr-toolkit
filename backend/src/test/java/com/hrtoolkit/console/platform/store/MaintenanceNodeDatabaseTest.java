@@ -86,7 +86,7 @@ class MaintenanceNodeDatabaseTest {
             assertThat(journal.pendingResults(1)).isEmpty();
         }
         try (ToolkitDatabase migrated = MaintenanceNodeDatabase.open(state)) {
-            assertThat(migrated.schemaVersion()).isEqualTo(7);
+            assertThat(migrated.schemaVersion()).isEqualTo(8);
         }
     }
 }

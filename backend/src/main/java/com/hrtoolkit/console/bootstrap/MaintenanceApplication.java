@@ -106,7 +106,7 @@ public final class MaintenanceApplication {
     private static void runNode(RuntimeOptions options, MaintenanceNodeConfig config, MaintenanceWindow window) throws Exception {
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(
                 options.getWorkDir().resolve("maintenance-journal"), config.getScope().getNodeId())) {
-            journal.settleAbandonedBackupRuns();
+            journal.settleAbandonedRuns();
             runNodeSession(options, config, window, journal);
         }
         Logging.LOG.info("Maintenance node window closed");
@@ -117,7 +117,8 @@ public final class MaintenanceApplication {
         try (NodeRuntime node = NodeRuntime.start(options.getConfigPath(), RuntimeEdition.MAINTENANCE,
                      options.getScopeConfigPath(), options.getWorkDir(), journal.getNodeId());
              NodeMaintenanceRunner runner = new NodeMaintenanceRunner(node.connector(), journal,
-                     config.getScope(), window::isOpen, config.getReaders(), config.getBackupMailboxes())) {
+                     config.getScope(), window::isOpen, config.getReaders(), config.getBackupMailboxes(),
+                     config.getMiddlewareControls())) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
                     journal, config.getScope(), window::isOpen, true);
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);

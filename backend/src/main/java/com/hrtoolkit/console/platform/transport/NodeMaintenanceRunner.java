@@ -9,6 +9,7 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
+import com.hrtoolkit.console.platform.maintenance.SystemdMiddlewareControl;
 import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -47,6 +48,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     private final BooleanSupplier windowOpen;
     private final Map<String, JdbcRelationOverview> readers;
     private final Map<String, NodeBackupMailbox> backupMailboxes;
+    private final Map<String, SystemdMiddlewareControl> middlewareControls;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicReference<Attempt> active = new AtomicReference<>();
@@ -61,17 +63,25 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     public NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
                                  BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
                                  Map<String, NodeBackupMailbox> backupMailboxes) {
-        this(connector, journal, scope, windowOpen, readers, backupMailboxes, DEFAULT_READ_DEADLINE);
+        this(connector, journal, scope, windowOpen, readers, backupMailboxes, Collections.emptyMap());
+    }
+
+    public NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
+                                 BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
+                                 Map<String, NodeBackupMailbox> backupMailboxes,
+                                 Map<String, SystemdMiddlewareControl> middlewareControls) {
+        this(connector, journal, scope, windowOpen, readers, backupMailboxes, middlewareControls, DEFAULT_READ_DEADLINE);
     }
 
     NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
                           BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers, Duration deadline) {
-        this(connector, journal, scope, windowOpen, readers, Collections.emptyMap(), deadline);
+        this(connector, journal, scope, windowOpen, readers, Collections.emptyMap(), Collections.emptyMap(), deadline);
     }
 
     private NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
                                   BooleanSupplier windowOpen, Map<String, JdbcRelationOverview> readers,
-                                  Map<String, NodeBackupMailbox> backupMailboxes, Duration deadline) {
+                                  Map<String, NodeBackupMailbox> backupMailboxes,
+                                  Map<String, SystemdMiddlewareControl> middlewareControls, Duration deadline) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.downloadSender = new NodeBackupStreamSender(connector);
         this.journal = Objects.requireNonNull(journal, "journal");
@@ -79,6 +89,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         this.windowOpen = Objects.requireNonNull(windowOpen, "windowOpen");
         this.readers = new HashMap<>(readers);
         this.backupMailboxes = new HashMap<>(backupMailboxes);
+        this.middlewareControls = new HashMap<>(middlewareControls);
         if (!connector.nodeId().equals(scope.getNodeId()) || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance execution requires a matching local identity");
         }
@@ -106,7 +117,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
 
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos)
             throws SQLException {
-        if (dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD && dispatch.getLeaseGeneration() == 0) {
+        if ((dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getOperation().isMiddleware())
+                && dispatch.getLeaseGeneration() == 0) {
             return failBeforeStart(dispatch);
         }
         return execute(dispatch, remainingNanos, null);
@@ -126,8 +138,9 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         Operation operation = dispatch.getOperation();
         JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW ? readers.get(dispatch.getResourceId()) : null;
         NodeBackupMailbox mailbox = operation.isBackup() ? backupMailboxes.get(dispatch.getResourceId()) : null;
+        SystemdMiddlewareControl middleware = operation.isMiddleware() ? middlewareControls.get(dispatch.getResourceId()) : null;
         if (closed.get() || remainingNanos.getAsLong() <= 0 || !windowOpen.getAsBoolean() || !scope.allows(dispatch)
-                || (reader == null && mailbox == null)) return failBeforeStart(dispatch);
+                || (reader == null && mailbox == null && middleware == null)) return failBeforeStart(dispatch);
         if (!running.compareAndSet(false, true)) return Optional.empty();
         boolean interrupted = false;
         try {
@@ -145,7 +158,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             BackupAttempt backup = mailbox == null ? null : new BackupAttempt(dispatch, mailbox, receipt, remainingNanos, destination);
             MaintenanceResult result;
             try {
-                result = backup == null ? run(dispatch, reader, receipt, remainingNanos) : backup.run();
+                if (middleware != null) result = runMiddleware(dispatch, middleware, eligible);
+                else result = backup == null ? run(dispatch, reader, receipt, remainingNanos) : backup.run();
             } catch (InterruptedException stop) {
                 interrupted = true;
                 result = backup == null ? result(dispatch, Outcome.UNKNOWN, null) : backup.unavailable();
@@ -156,6 +170,23 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             running.set(false);
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    private static MaintenanceResult runMiddleware(MaintenanceDispatch dispatch, SystemdMiddlewareControl middleware,
+                                                   BooleanSupplier eligible) {
+        SystemdMiddlewareControl.Action action;
+        switch (dispatch.getOperation()) {
+            case MIDDLEWARE_START: action = SystemdMiddlewareControl.Action.START; break;
+            case MIDDLEWARE_STOP: action = SystemdMiddlewareControl.Action.STOP; break;
+            case MIDDLEWARE_RESTART: action = SystemdMiddlewareControl.Action.RESTART; break;
+            default: throw new IllegalArgumentException("Expected a middleware action");
+        }
+        // After handoff systemd owns the action. Let its client finish within the configured timeout.
+        SystemdMiddlewareControl.Outcome observed = middleware.execute(action, eligible);
+        Outcome outcome = observed == SystemdMiddlewareControl.Outcome.COMPLETED ? Outcome.SUCCEEDED
+                : observed == SystemdMiddlewareControl.Outcome.NOT_STARTED ? Outcome.FAILED_SAFE : Outcome.UNKNOWN;
+        return MaintenanceResult.middleware(dispatch.getTaskId(), dispatch.getDispatchId(), dispatch.getOperation(),
+                outcome, null);
     }
 
     private Optional<MaintenanceResult> failBeforeStart(MaintenanceDispatch dispatch) throws SQLException {

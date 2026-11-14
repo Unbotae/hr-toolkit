@@ -41,6 +41,39 @@ class NodeMaintenanceJournalTest {
 
     @TempDir Path directory;
 
+    @Test void keepsTypedMiddlewareResultsAcrossRestartAndNeverReplaysAnInterruptedAction() throws Exception {
+        MaintenanceDispatch completed = middlewareOffer(TASK, DISPATCH);
+        MaintenanceDispatch interrupted = middlewareOffer(UUID.randomUUID().toString(), UUID.randomUUID().toString());
+        MaintenanceResult success = MaintenanceResult.middleware(TASK, DISPATCH, Operation.MIDDLEWARE_RESTART,
+                Outcome.SUCCEEDED, null);
+        MaintenanceResult unknown = MaintenanceResult.middleware(interrupted.getTaskId(), interrupted.getDispatchId(),
+                Operation.MIDDLEWARE_RESTART, Outcome.UNKNOWN, null);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.recordOffer(completed, () -> true)).isEqualTo(NEW);
+            assertThat(journal.begin(completed.withContinuousLease(1), () -> true)).isFalse();
+            assertThat(journal.authorizeOffer(completed, () -> true)).isTrue();
+            assertThat(journal.begin(completed.withContinuousLease(1), () -> true)).isTrue();
+            assertThat(journal.finish(completed, success)).isTrue();
+            assertThat(journal.recordOffer(interrupted, () -> true)).isEqualTo(NEW);
+            assertThat(journal.authorizeOffer(interrupted, () -> true)).isTrue();
+            assertThat(journal.begin(interrupted.withContinuousLease(1), () -> true)).isTrue();
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.settleAbandonedRuns()).isEqualTo(1);
+            assertThat(journal.settleAbandonedRuns()).isZero();
+            assertThat(journal.pendingResults(10)).containsExactlyInAnyOrder(success, unknown);
+            assertThat(journal.recordOffer(interrupted, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(journal.begin(interrupted.withContinuousLease(1), () -> true)).isFalse();
+            assertThat(journal.acknowledge(unknown)).isTrue();
+            assertThat(journal.pendingResults(10)).containsExactly(success);
+        }
+    }
+
+    private static MaintenanceDispatch middlewareOffer(String task, String dispatch) {
+        return new MaintenanceDispatch(task, dispatch, NODE, 1, TARGET, RESOURCE,
+                Operation.MIDDLEWARE_RESTART, EPOCH, 1, FINGERPRINT, null);
+    }
+
     @Test void recognizesExactReplayAcrossRestart() throws Exception {
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
             assertThat(journal.record(dispatch())).isEqualTo(NEW);
@@ -162,8 +195,8 @@ class NodeMaintenanceJournalTest {
         }
         try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
             assertThat(reopened.recordOffer(current, () -> true)).isEqualTo(NEW);
-            assertThat(reopened.settleAbandonedBackupRuns()).isEqualTo(2);
-            assertThat(reopened.settleAbandonedBackupRuns()).isZero();
+            assertThat(reopened.settleAbandonedRuns()).isEqualTo(2);
+            assertThat(reopened.settleAbandonedRuns()).isZero();
             assertThat(reopened.pendingResults(8)).containsExactlyInAnyOrder(failedRelation, failedBackup);
             assertThat(reopened.acknowledge(failedBackup)).isTrue();
             assertThat(reopened.pendingResults(8)).containsExactly(failedRelation);
@@ -250,8 +283,8 @@ class NodeMaintenanceJournalTest {
         try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
             MaintenanceDispatch current = otherBackup(Operation.BACKUP_PLAN_UPDATE);
             assertThat(reopened.record(current)).isEqualTo(NEW);
-            assertThat(reopened.settleAbandonedBackupRuns()).isEqualTo(3);
-            assertThat(reopened.settleAbandonedBackupRuns()).isZero();
+            assertThat(reopened.settleAbandonedRuns()).isEqualTo(3);
+            assertThat(reopened.settleAbandonedRuns()).isZero();
             assertThat(reopened.pendingResults(8)).containsExactlyInAnyOrder(recorded,
                     backupResult(possibleWrite, Outcome.UNKNOWN), backupResult(neverStarted, Outcome.FAILED_SAFE),
                     backupResult(read, Outcome.FAILED_SAFE));
@@ -284,7 +317,7 @@ class NodeMaintenanceJournalTest {
             assertThat(journal.finish(refused, busy)).isTrue();
         }
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
-            assertThat(journal.settleAbandonedBackupRuns()).isEqualTo(1);
+            assertThat(journal.settleAbandonedRuns()).isEqualTo(1);
             assertThat(journal.pendingResults(8)).containsExactlyInAnyOrder(backupResult(started, Outcome.UNKNOWN), busy);
             assertThat(journal.recordOffer(started, () -> true)).isEqualTo(DUPLICATE);
             assertThat(journal.begin(started.withContinuousLease(1), () -> true)).isFalse();
@@ -306,7 +339,7 @@ class NodeMaintenanceJournalTest {
                     download.getDispatchId(), operation, Outcome.SUCCEEDED, wrongLength, null))).isFalse();
         }
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
-            assertThat(journal.settleAbandonedBackupRuns()).isEqualTo(1);
+            assertThat(journal.settleAbandonedRuns()).isEqualTo(1);
             assertThat(journal.pendingResults(8)).containsExactly(backupResult(download, Outcome.FAILED_SAFE));
             assertThat(journal.begin(download, () -> true)).isFalse();
         }
@@ -613,6 +646,7 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_middleware_result");
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_download_parameters");
@@ -621,8 +655,8 @@ class NodeMaintenanceJournalTest {
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(6);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(6);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(7);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(7);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {
