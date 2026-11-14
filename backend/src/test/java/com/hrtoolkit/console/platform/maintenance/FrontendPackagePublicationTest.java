@@ -33,6 +33,13 @@ class FrontendPackagePublicationTest {
         assertThat(target.resolve("old.js")).doesNotExist();
         assertThatThrownBy(() -> publish(archive, target, task, () -> true)).isInstanceOf(IOException.class);
         assertThat(history.resolve("old.js")).exists();
+        assertThat(FrontendPackagePublication.inspect(target, task))
+                .isEqualTo(FrontendPackagePublication.SwitchState.APPLIED);
+        Path later = Files.createDirectory(parent.resolve("later"));
+        Files.move(target, parent.resolve("earlier"));
+        Files.move(later, target);
+        assertThat(FrontendPackagePublication.inspect(target, task))
+                .isEqualTo(FrontendPackagePublication.SwitchState.UNKNOWN);
     }
 
     @Test void cancellationBeforeTheSwitchLeavesTheLiveDirectoryAndAllowsASeparateAttempt() throws Exception {
@@ -48,6 +55,18 @@ class FrontendPackagePublicationTest {
                     .noneMatch(name -> name.startsWith(".hr-toolkit-stage-"));
         }
         assertThat(publish(archive, target, UUID.randomUUID(), () -> true).resolve("old.js")).exists();
+    }
+
+    @Test void reportsUnknownForMissingOrMalformedEvidence() throws Exception {
+        Path parent = parent();
+        Path target = Files.createDirectory(parent.resolve("webapp"));
+        UUID task = UUID.randomUUID();
+        assertThat(FrontendPackagePublication.inspect(target, task))
+                .isEqualTo(FrontendPackagePublication.SwitchState.UNKNOWN);
+        Path history = Files.createDirectory(parent.resolve(".hr-toolkit-version-" + task));
+        Files.write(history.resolve("intent"), new byte[513]);
+        assertThat(FrontendPackagePublication.inspect(target, task))
+                .isEqualTo(FrontendPackagePublication.SwitchState.UNKNOWN);
     }
 
     private Path parent() throws IOException {

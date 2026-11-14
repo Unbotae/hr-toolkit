@@ -4,6 +4,8 @@ import com.sun.jna.Library;
 import com.sun.jna.Native;
 import com.sun.jna.Platform;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -22,15 +24,14 @@ final class FrontendPackagePublication {
     private static final int RENAME_EXCHANGE = 2;
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
 
+    enum SwitchState { APPLIED, NOT_APPLIED, UNKNOWN }
+
     private FrontendPackagePublication() { }
 
     static Path publish(Path archive, Path target, UUID task, long limit, Set<PosixFilePermission> directoryMode,
                         Set<PosixFilePermission> fileMode, BooleanSupplier eligible) throws IOException {
         if (!Platform.isLinux()) throw new IOException("Atomic front-end publication requires Linux");
-        if (!target.isAbsolute() || !target.equals(target.normalize()) || target.getParent() == null
-                || !target.equals(target.toRealPath()) || !Files.isDirectory(target, NOFOLLOW)) {
-            throw new IOException("Expected an existing canonical publication directory");
-        }
+        requireTarget(target);
         Path parent = target.getParent();
         Path history = Files.createDirectory(parent.resolve(".hr-toolkit-version-" + task),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
@@ -42,16 +43,30 @@ final class FrontendPackagePublication {
             prepared = FrontendPackageStaging.prepare(archive, parent, limit, directoryMode, fileMode);
             wrapper = prepared.getParent();
             if ("webapp".equals(prepared.getFileName().toString())) wrapper = wrapper.getParent();
+            forceTree(prepared);
             Files.move(prepared, previous, StandardCopyOption.ATOMIC_MOVE);
-            String original = Files.readAttributes(target, "unix:dev,ino", NOFOLLOW).toString();
-            String replacement = Files.readAttributes(previous, "unix:dev,ino", NOFOLLOW).toString();
-            Files.write(history.resolve("intent"), (original + "\n" + replacement + "\n").getBytes(StandardCharsets.US_ASCII),
-                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            String original = identity(target);
+            String replacement = identity(previous);
+            byte[] intent = (target.getFileName() + "\n" + original + "\n" + replacement + "\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            try (FileChannel channel = FileChannel.open(history.resolve("intent"), StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE)) {
+                ByteBuffer bytes = ByteBuffer.wrap(intent);
+                while (bytes.hasRemaining()) channel.write(bytes);
+                channel.force(true);
+            }
             FrontendPackageStaging.removeTree(wrapper);
             wrapper = null;
+            forcePath(history);
+            forcePath(parent);
             if (!eligible.getAsBoolean()) throw new IOException("Publication eligibility expired");
+            if (!original.equals(identity(target)) || !replacement.equals(identity(previous))) {
+                throw new IOException("Publication directory changed before exchange");
+            }
             exchange(target, previous);
             exchanged = true;
+            forcePath(history);
+            forcePath(parent);
             return previous;
         } catch (IOException | RuntimeException failure) {
             if (!exchanged) {
@@ -63,6 +78,67 @@ final class FrontendPackagePublication {
                 }
             }
             throw failure;
+        }
+    }
+
+    /** Classifies the current directory pair without changing either tree. */
+    static SwitchState inspect(Path target, UUID task) {
+        try {
+            requireTarget(target);
+            Path history = target.getParent().resolve(".hr-toolkit-version-" + task);
+            Path intent = history.resolve("intent");
+            if (!Files.isDirectory(history, NOFOLLOW) || !Files.isRegularFile(intent, NOFOLLOW)) return SwitchState.UNKNOWN;
+            ByteBuffer buffer = ByteBuffer.allocate(513);
+            try (FileChannel channel = FileChannel.open(intent, StandardOpenOption.READ, NOFOLLOW)) {
+                while (buffer.hasRemaining() && channel.read(buffer) > 0) { /* bounded read */ }
+            }
+            if (!buffer.hasRemaining()) return SwitchState.UNKNOWN;
+            String[] lines = new String(buffer.array(), 0, buffer.position(), StandardCharsets.UTF_8).split("\n", -1);
+            if (lines.length != 4 || !lines[0].equals(target.getFileName().toString()) || !lines[3].isEmpty()
+                    || lines[1].equals(lines[2])) return SwitchState.UNKNOWN;
+            String live = identity(target);
+            String previous = identity(history.resolve("previous"));
+            if (live.equals(lines[2]) && previous.equals(lines[1])) return SwitchState.APPLIED;
+            if (live.equals(lines[1]) && previous.equals(lines[2])) return SwitchState.NOT_APPLIED;
+        } catch (IOException | RuntimeException unavailable) {
+            return SwitchState.UNKNOWN;
+        }
+        return SwitchState.UNKNOWN;
+    }
+
+    private static void requireTarget(Path target) throws IOException {
+        if (!target.isAbsolute() || !target.equals(target.normalize()) || target.getParent() == null
+                || !target.equals(target.toRealPath()) || !Files.isDirectory(target, NOFOLLOW)
+                || !target.getFileName().toString().matches("[^\\p{Cntrl}]+")) {
+            throw new IOException("Expected an existing canonical publication directory");
+        }
+    }
+
+    private static String identity(Path directory) throws IOException {
+        if (!Files.isDirectory(directory, NOFOLLOW)) throw new IOException("Publication tree is unavailable");
+        java.util.Map<String, Object> attributes = Files.readAttributes(directory, "unix:dev,ino", NOFOLLOW);
+        return attributes.get("dev") + ":" + attributes.get("ino");
+    }
+
+    private static void forceTree(Path root) throws IOException {
+        Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<Path>() {
+            @Override public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
+                    throws IOException {
+                forcePath(file);
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+
+            @Override public java.nio.file.FileVisitResult postVisitDirectory(Path directory, IOException error) throws IOException {
+                if (error != null) throw error;
+                forcePath(directory);
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static void forcePath(Path directory) throws IOException {
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ, NOFOLLOW)) {
+            channel.force(true);
         }
     }
 
