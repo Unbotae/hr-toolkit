@@ -47,6 +47,10 @@ public final class FrontendPackagePublication {
         return publish(archive, target, task, expandedLimit, directoryMode, fileMode, eligible);
     }
 
+    public Path publish(Path archive, UUID task, BooleanSupplier eligible, Runnable enteringExchange) throws IOException {
+        return publish(archive, target, task, expandedLimit, directoryMode, fileMode, eligible, enteringExchange);
+    }
+
     private static Set<PosixFilePermission> mode(String octal) {
         StringBuilder permissions = new StringBuilder(9);
         for (int i = 1; i < octal.length(); i++) {
@@ -60,7 +64,14 @@ public final class FrontendPackagePublication {
 
     static Path publish(Path archive, Path target, UUID task, long limit, Set<PosixFilePermission> directoryMode,
                         Set<PosixFilePermission> fileMode, BooleanSupplier eligible) throws IOException {
+        return publish(archive, target, task, limit, directoryMode, fileMode, eligible, () -> { });
+    }
+
+    private static Path publish(Path archive, Path target, UUID task, long limit, Set<PosixFilePermission> directoryMode,
+                                Set<PosixFilePermission> fileMode, BooleanSupplier eligible, Runnable enteringExchange)
+            throws IOException {
         if (!Platform.isLinux()) throw new IOException("Atomic front-end publication requires Linux");
+        FrontendPackageStaging.requireEligible(eligible);
         requireTarget(target);
         Path parent = target.getParent();
         Path history = Files.createDirectory(parent.resolve(".hr-toolkit-version-" + task),
@@ -70,10 +81,10 @@ public final class FrontendPackagePublication {
         Path wrapper = null;
         boolean exchanged = false;
         try {
-            prepared = FrontendPackageStaging.prepare(archive, parent, limit, directoryMode, fileMode);
+            prepared = FrontendPackageStaging.prepare(archive, parent, limit, directoryMode, fileMode, eligible);
             wrapper = prepared.getParent();
             if ("webapp".equals(prepared.getFileName().toString())) wrapper = wrapper.getParent();
-            forceTree(prepared);
+            forceTree(prepared, eligible);
             Files.move(prepared, previous, StandardCopyOption.ATOMIC_MOVE);
             String original = identity(target);
             String replacement = identity(previous);
@@ -89,10 +100,11 @@ public final class FrontendPackagePublication {
             wrapper = null;
             forcePath(history);
             forcePath(parent);
-            if (!eligible.getAsBoolean()) throw new IOException("Publication eligibility expired");
             if (!original.equals(identity(target)) || !replacement.equals(identity(previous))) {
                 throw new IOException("Publication directory changed before exchange");
             }
+            FrontendPackageStaging.requireEligible(eligible);
+            enteringExchange.run();
             exchange(target, previous);
             exchanged = true;
             forcePath(history);
@@ -150,16 +162,18 @@ public final class FrontendPackagePublication {
         return attributes.get("dev") + ":" + attributes.get("ino");
     }
 
-    private static void forceTree(Path root) throws IOException {
+    private static void forceTree(Path root, BooleanSupplier eligible) throws IOException {
         Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<Path>() {
             @Override public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
                     throws IOException {
+                FrontendPackageStaging.requireEligible(eligible);
                 forcePath(file);
                 return java.nio.file.FileVisitResult.CONTINUE;
             }
 
             @Override public java.nio.file.FileVisitResult postVisitDirectory(Path directory, IOException error) throws IOException {
                 if (error != null) throw error;
+                FrontendPackageStaging.requireEligible(eligible);
                 forcePath(directory);
                 return java.nio.file.FileVisitResult.CONTINUE;
             }

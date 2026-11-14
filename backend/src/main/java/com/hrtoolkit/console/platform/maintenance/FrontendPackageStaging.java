@@ -14,6 +14,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Enumeration;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -26,7 +27,8 @@ final class FrontendPackageStaging {
 
     /** The returned payload is inside a private wrapper. The caller owns that wrapper and its cleanup. */
     static Path prepare(Path archive, Path parent, long expandedLimit, Set<PosixFilePermission> directoryMode,
-                        Set<PosixFilePermission> fileMode) throws IOException {
+                        Set<PosixFilePermission> fileMode, BooleanSupplier eligible) throws IOException {
+        requireEligible(eligible);
         if (expandedLimit < 1) throw new IllegalArgumentException("Invalid package expansion limit");
         if (!directoryMode.containsAll(PosixFilePermissions.fromString("rwx------"))
                 || !fileMode.contains(PosixFilePermission.OWNER_READ)) {
@@ -39,7 +41,7 @@ final class FrontendPackageStaging {
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         try {
             Path payload = Files.createDirectory(wrapper.resolve("payload"));
-            extract(archive, payload, expandedLimit);
+            extract(archive, payload, expandedLimit, eligible);
             Path webapp = payload.resolve("webapp");
             try (java.nio.file.DirectoryStream<Path> children = Files.newDirectoryStream(payload)) {
                 java.util.Iterator<Path> entries = children.iterator();
@@ -47,7 +49,7 @@ final class FrontendPackageStaging {
                     payload = webapp;
                 }
             }
-            applyModes(payload, directoryMode, fileMode);
+            applyModes(payload, directoryMode, fileMode, eligible);
             return payload;
         } catch (IOException | RuntimeException failure) {
             try {
@@ -75,12 +77,17 @@ final class FrontendPackageStaging {
         });
     }
 
-    private static void extract(Path archive, Path payload, long remaining) throws IOException {
+    static void requireEligible(BooleanSupplier eligible) throws IOException {
+        if (!eligible.getAsBoolean()) throw new IOException("Publication eligibility expired");
+    }
+
+    private static void extract(Path archive, Path payload, long remaining, BooleanSupplier eligible) throws IOException {
         byte[] buffer = new byte[64 * 1024];
         try (ZipFile zip = new ZipFile(archive.toFile(), StandardCharsets.UTF_8)) {
             if (zip.size() < 1 || zip.size() > MAX_ENTRIES) throw new IOException("Invalid ZIP entry count");
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
+                requireEligible(eligible);
                 ZipEntry entry = entries.nextElement();
                 Path destination = resolveEntry(payload, entry.getName(), entry.isDirectory());
                 if (entry.isDirectory()) {
@@ -95,6 +102,7 @@ final class FrontendPackageStaging {
                     long bytes = 0;
                     int count;
                     while ((count = in.read(buffer)) != -1) {
+                        requireEligible(eligible);
                         if (count > remaining) throw new IOException("Expanded package exceeds configured limit");
                         out.write(buffer, 0, count);
                         crc.update(buffer, 0, count);
@@ -120,16 +128,19 @@ final class FrontendPackageStaging {
         return payload.resolve(path);
     }
 
-    private static void applyModes(Path payload, Set<PosixFilePermission> directories, Set<PosixFilePermission> files)
+    private static void applyModes(Path payload, Set<PosixFilePermission> directories, Set<PosixFilePermission> files,
+                                   BooleanSupplier eligible)
             throws IOException {
         Files.walkFileTree(payload, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                requireEligible(eligible);
                 Files.setPosixFilePermissions(file, files);
                 return FileVisitResult.CONTINUE;
             }
 
             @Override public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
                 if (error != null) throw error;
+                requireEligible(eligible);
                 Files.setPosixFilePermissions(dir, directories);
                 return FileVisitResult.CONTINUE;
             }

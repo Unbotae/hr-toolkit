@@ -17,12 +17,30 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class FrontendPackageStagingTest {
     @TempDir Path directory;
 
+    @Test void expiredWindowStopsBeforeOpeningTheArchive() {
+        assertThatThrownBy(() -> FrontendPackageStaging.prepare(directory.resolve("missing.zip"), directory, 20,
+                PosixFilePermissions.fromString("rwxr-xr-x"), PosixFilePermissions.fromString("rw-r--r--"),
+                () -> false)).isInstanceOf(IOException.class).hasMessage("Publication eligibility expired");
+    }
+
+    @Test void cancellationDuringExtractionRemovesTheStagingTree() throws Exception {
+        assumeTrue(Files.getFileAttributeView(directory, PosixFileAttributeView.class) != null);
+        Path archive = zip("first", "second");
+        java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+        assertThatThrownBy(() -> FrontendPackageStaging.prepare(archive, directory, 20,
+                PosixFilePermissions.fromString("rwxr-xr-x"), PosixFilePermissions.fromString("rw-r--r--"),
+                () -> checks.incrementAndGet() < 3)).isInstanceOf(IOException.class).hasMessage("Publication eligibility expired");
+        try (java.util.stream.Stream<Path> paths = Files.list(directory)) {
+            assertThat(paths).containsExactly(archive);
+        }
+    }
+
     @Test void extractsPackageWithoutBusinessMarkersAndAppliesExplicitModes() throws Exception {
         assumeTrue(Files.getFileAttributeView(directory, PosixFileAttributeView.class) != null);
         Path live = Files.createDirectory(directory.resolve("webapp"));
         Files.write(live.resolve("old"), new byte[]{1});
         Path stage = FrontendPackageStaging.prepare(zip("webapp/assets/file"), directory, 20,
-                PosixFilePermissions.fromString("rwxr-x---"), PosixFilePermissions.fromString("rw-r-----"));
+                PosixFilePermissions.fromString("rwxr-x---"), PosixFilePermissions.fromString("rw-r-----"), () -> true);
         assertThat(Files.readAllBytes(stage.resolve("assets/file"))).containsExactly((byte) 1);
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(stage.resolve("assets")))).isEqualTo("rwxr-x---");
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(stage.resolve("assets/file")))).isEqualTo("rw-r-----");
@@ -41,7 +59,7 @@ class FrontendPackageStagingTest {
 
     private void prepare(Path zip, long limit) throws IOException {
         FrontendPackageStaging.prepare(zip, directory, limit, PosixFilePermissions.fromString("rwxr-xr-x"),
-                PosixFilePermissions.fromString("rw-r--r--"));
+                PosixFilePermissions.fromString("rw-r--r--"), () -> true);
     }
 
     private Path zip(String... names) throws IOException {

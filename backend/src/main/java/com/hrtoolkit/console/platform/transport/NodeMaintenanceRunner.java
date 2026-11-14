@@ -206,10 +206,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         Outcome outcome;
         try {
             java.nio.file.Path archive = frontendReceiver.receive(dispatch, eligible, remainingNanos);
-            publication.publish(archive, java.util.UUID.fromString(dispatch.getTaskId()), () -> {
-                atExchange[0] = eligible.getAsBoolean();
-                return atExchange[0];
-            });
+            publication.publish(archive, java.util.UUID.fromString(dispatch.getTaskId()), eligible, () -> atExchange[0] = true);
             outcome = Outcome.SUCCEEDED;
         } catch (IOException | RuntimeException failed) {
             outcome = atExchange[0] ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
