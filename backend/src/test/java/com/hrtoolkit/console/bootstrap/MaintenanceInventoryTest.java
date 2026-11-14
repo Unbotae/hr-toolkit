@@ -3,6 +3,7 @@ package com.hrtoolkit.console.bootstrap;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskViews;
 import com.hrtoolkit.console.platform.registration.Invitation;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
@@ -86,9 +87,12 @@ class MaintenanceInventoryTest {
                 "{\"username\":\"observer-user\",\"password\":\"observer-fixture-password\"}");
         Path center = root.resolve("observation-center");
         String executor;
+        String entry;
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(center, RuntimeRole.CENTER);
              ToolkitDatabase db = MaintenanceDatabase.open(center.resolve("data"))) {
-            executor = pair(new NodeRegistrationService(db), "observer");
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            executor = pair(registration, "observer");
+            entry = pair(registration, "application");
         }
         ObjectNode config = JSON.createObjectNode().put("nodeId", executor).put("revision", 1).put("scopeKey", key);
         config.putArray("targets");
@@ -110,6 +114,27 @@ class MaintenanceInventoryTest {
         Path exported = root.resolve("observation-execution.json");
         MaintenanceApplicationTest.writePrivate(exported, result.toString());
         assertThat(publish("publish-execution", center, exported).path("revision").longValue()).isEqualTo(1);
+        ObjectNode binding = JSON.createObjectNode().put("nodeId", entry).put("expectedRevision", 0);
+        binding.putArray("targets").addObject().put("targetId", "app-sql").put("executorNodeId", executor)
+                .put("executorRevision", 1).put("executorTargetId", "observe-hr").put("operation", "SQL_OBSERVATION");
+        Path bindingPath = root.resolve("observation-entry.json");
+        MaintenanceApplicationTest.writePrivate(bindingPath, binding.toString());
+        publish("publish-entry", center, bindingPath);
+        try (ToolkitDatabase db = MaintenanceDatabase.open(center.resolve("data"))) {
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+            MaintenanceTaskViews.ObservationTarget resolved = views.currentObservationTarget(entry, "app-sql", 1).get();
+            assertThat(resolved.getNodeId()).isEqualTo(executor);
+            assertThat(resolved.getTargetId()).isEqualTo("observe-hr");
+            assertThat(resolved.getScopeFingerprint()).isEqualTo(target.path("scopeFingerprint").asText());
+            assertThat(views.currentObservationTarget(entry, "app-sql", 2)).isEmpty();
+            assertThat(views.currentObservationTarget(executor, "app-sql", 1)).isEmpty();
+        }
+        config.put("revision", 2);
+        Files.write(exported, export("revision-two", config.toString()).toString().getBytes(StandardCharsets.UTF_8));
+        publish("publish-execution", center, exported);
+        try (ToolkitDatabase db = MaintenanceDatabase.open(center.resolve("data"))) {
+            assertThat(new MaintenanceTaskViews(db).currentObservationTarget(entry, "app-sql", 1)).isEmpty();
+        }
         config.remove("scopeKey");
         assertThatThrownBy(() -> export("no-key", config.toString())).hasMessageContaining("scope key");
     }

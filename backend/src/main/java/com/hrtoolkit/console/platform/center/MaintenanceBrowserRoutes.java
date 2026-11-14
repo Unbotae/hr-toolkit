@@ -41,6 +41,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                     + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart|frontend-publish)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
+    private static final Pattern OBSERVATION_TARGETS = Pattern.compile(
+            "/api/maintenance/nodes/(" + ID + ")/sql-observation-targets");
     private static final Pattern UPLOAD = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-source");
     private static final Pattern UPLOAD_TARGETS = Pattern.compile(UPLOAD.pattern() + "-targets");
     private static final Pattern FRONTEND_HISTORY = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-publish-history");
@@ -169,6 +171,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     }
 
     @Override public String allowedMethod(String path) {
+        if (OBSERVATION_TARGETS.matcher(path).matches()) return "GET";
         if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || FRONTEND_HISTORY.matcher(path).matches())) return "GET";
         Matcher match = ROUTE.matcher(path);
         if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))
@@ -182,6 +185,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         Matcher match = ROUTE.matcher(path);
         if (allowedMethod(path) == null) return error(404, "NOT_FOUND", "接口不存在");
         if (request.uri().indexOf('?') >= 0) return error(400, "INVALID_QUERY", "该接口不接受查询参数");
+        Matcher observation = OBSERVATION_TARGETS.matcher(path);
+        if (observation.matches()) return observationTargets(observation.group(1), session);
         Matcher history = FRONTEND_HISTORY.matcher(path);
         boolean frontendHistory = history.matches();
         Matcher source = UPLOAD_TARGETS.matcher(path);
@@ -212,6 +217,17 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             return taskId == null ? denied(operation) : missingJob();
         } catch (SQLException | IllegalStateException unavailable) {
             return error(503, "MAINTENANCE_UNAVAILABLE", featureLabel(operation) + "任务暂不可用，请稍后重试");
+        }
+    }
+
+    private FullHttpResponse observationTargets(String node, CenterSessionService.Session session) {
+        Operation operation = Operation.SQL_OBSERVATION;
+        if (!authorized(session, node, operation)) return denied(operation);
+        try {
+            ObjectNode result = views.currentTargets(node, operation);
+            return authorized(session, node, operation) ? json(200, result) : denied(operation);
+        } catch (SQLException unavailable) {
+            return error(503, "MAINTENANCE_UNAVAILABLE", "暂时无法读取 SQL 调试目标");
         }
     }
 
@@ -316,6 +332,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     }
 
     private static String featureLabel(Operation operation) {
+        if (operation == Operation.SQL_OBSERVATION) return "SQL 调试";
         if (operation == Operation.FRONTEND_PUBLISH) return "前端包";
         if (operation.isMiddleware()) return "中间件控制";
         return operation.isBackup() ? "数据库备份" : "数据库关系";

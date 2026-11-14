@@ -12,13 +12,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Browser projections for one authorized entry and its requesting account. */
 public final class MaintenanceTaskViews {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Operation RELATIONS = Operation.RELATIONS_OVERVIEW;
-    private static final String CURRENT_TARGETS =
-            "SELECT b.target_id,b.settings_revision FROM maintenance_target_bindings b "
+    private static final String CURRENT_TARGETS_FROM =
+            " FROM maintenance_target_bindings b "
             + "JOIN nodes a ON a.id=b.node_id AND a.deleted_at IS NULL "
             + "JOIN nodes d ON d.id=b.executor_node_id AND d.deleted_at IS NULL "
             + "JOIN node_enrollments ae ON ae.node_id=a.id AND ae.enrollment_state='PAIRED' "
@@ -29,6 +30,7 @@ public final class MaintenanceTaskViews {
             + "AND b.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=b.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id)";
+    private static final String CURRENT_TARGETS = "SELECT b.target_id,b.settings_revision" + CURRENT_TARGETS_FROM;
     private static final String OWN_JOB =
             "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome),r.table_count,"
             + "COALESCE(r.reason,b.reason,s.reason,f.reason),b.data_json,v.verified_outcome,COALESCE(mr.task_id,fr.task_id) "
@@ -82,6 +84,45 @@ public final class MaintenanceTaskViews {
                 return r.next();
             }
         }
+    }
+
+    /** Resolves a registered observation binding without exposing connection details. */
+    public Optional<ObservationTarget> currentObservationTarget(String entryNodeId, String targetId, long revision)
+            throws SQLException {
+        String sql = "SELECT b.executor_node_id,b.executor_revision,b.executor_target_id,b.resource_id,e.scope_fingerprint"
+                + CURRENT_TARGETS_FROM + " AND b.target_id=? AND b.settings_revision=?";
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1, entryNodeId);
+            s.setString(2, Operation.SQL_OBSERVATION.name());
+            s.setBoolean(3, false);
+            s.setString(4, targetId);
+            s.setLong(5, revision);
+            try (ResultSet r = s.executeQuery()) {
+                return r.next() ? Optional.of(new ObservationTarget(r)) : Optional.empty();
+            }
+        }
+    }
+
+    public static final class ObservationTarget {
+        private final String nodeId;
+        private final long revision;
+        private final String targetId;
+        private final String resourceId;
+        private final String scopeFingerprint;
+
+        private ObservationTarget(ResultSet row) throws SQLException {
+            nodeId = row.getString(1);
+            revision = row.getLong(2);
+            targetId = row.getString(3);
+            resourceId = row.getString(4);
+            scopeFingerprint = row.getString(5);
+        }
+
+        public String getNodeId() { return nodeId; }
+        public long getRevision() { return revision; }
+        public String getTargetId() { return targetId; }
+        public String getResourceId() { return resourceId; }
+        public String getScopeFingerprint() { return scopeFingerprint; }
     }
 
     public ObjectNode findRelationsJob(String entryNodeId, String accountId, String taskId) throws SQLException {

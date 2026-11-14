@@ -86,6 +86,20 @@ class MaintenanceBrowserRoutesTest {
         if (database != null) database.close();
     }
 
+    @Test void listsSqlObservationTargetsOnlyForTheDedicatedFeature() throws Exception {
+        Operation operation = Operation.SQL_OBSERVATION;
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("private-target", operation, "private-resource", fingerprint)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("app-sql", operation, executor, 2, "private-target")));
+        CenterSessionService.Session observer = operator("sql-observer", "db.debug");
+        String route = base + "/sql-observation-targets";
+        assertThat(call(HttpMethod.GET, route, observer, null, null, 200)).isEqualTo(JSON.readTree(
+                "{\"targets\":[{\"targetId\":\"app-sql\",\"settingsRevision\":2}]}"));
+        call(HttpMethod.GET, route, owner, null, null, 403);
+    }
+
     @Test void middlewareRequiresUnlockAndReadsOnlyTheExactOwnedAction() throws Exception {
         Operation operation = Operation.MIDDLEWARE_RESTART;
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
