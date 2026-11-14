@@ -189,6 +189,10 @@ public final class MachineControlServer implements AutoCloseable {
                             channel.pipeline().addLast(new ReadTimeoutHandler(10));
                             channel.pipeline().addLast(new HttpServerCodec());
                             if (backupStreamWorkers != null) {
+                                // Leave room below the stream buffer cap for TLS records already read in this event.
+                                FixedRecvByteBufAllocator receive = new FixedRecvByteBufAllocator(16 * 1024);
+                                receive.maxMessagesPerRead(1);
+                                channel.config().setRecvByteBufAllocator(receive);
                                 channel.pipeline().addLast(new MachineBackupStream(backupStreamWorkers,
                                         MachineControlServer.this::receiveBackupStream));
                             }

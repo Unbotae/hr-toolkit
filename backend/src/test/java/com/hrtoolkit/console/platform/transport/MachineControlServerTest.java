@@ -1148,6 +1148,24 @@ class MachineControlServerTest {
 
     private int uploadBackupStream(MachineControlServer server, TlsIdentity identity, NodeCredential node,
                                    JsonNode lease, String token, int bytes) throws Exception {
+        if (bytes == 0) {
+            // Authentication is decided from headers. A rejected producer need not finish sending a body.
+            try (javax.net.ssl.SSLSocket socket = (javax.net.ssl.SSLSocket) TlsIdentity
+                    .pinnedClient(identity.fingerprint()).getSocketFactory().createSocket("127.0.0.1", server.port())) {
+                socket.setSoTimeout(3000);
+                String headers = "POST " + MachineBackupStream.PATH + " HTTP/1.1\r\nHost: 127.0.0.1"
+                        + "\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer " + token
+                        + "\r\nX-HR-Node: " + node.getNodeId()
+                        + "\r\nX-HR-Center-Epoch: " + lease.path("centerSessionId").textValue()
+                        + "\r\nX-HR-Lease: " + lease.path("leaseId").textValue()
+                        + "\r\nX-HR-Dispatch: " + UUID.randomUUID() + "\r\n\r\n";
+                socket.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
+                socket.getOutputStream().flush();
+                String status = new java.io.BufferedReader(new java.io.InputStreamReader(
+                        socket.getInputStream(), StandardCharsets.US_ASCII)).readLine();
+                return Integer.parseInt(status.split(" ")[1]);
+            }
+        }
         URL url = new URL("https://127.0.0.1:" + server.port() + MachineBackupStream.PATH);
         HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
         connection.setSSLSocketFactory(TlsIdentity.pinnedClient(identity.fingerprint()).getSocketFactory());
