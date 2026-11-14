@@ -42,6 +42,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private static final Pattern UPLOAD = Pattern.compile("/api/maintenance/nodes/(" + ID + ")/frontend-source");
+    private static final Pattern UPLOAD_TARGETS = Pattern.compile(UPLOAD.pattern() + "-targets");
     private final MaintenancePackageStore packages;
     private final Semaphore uploadSlots = new Semaphore(2);
     private final AccountService accounts;
@@ -167,6 +168,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     }
 
     @Override public String allowedMethod(String path) {
+        if (packages != null && UPLOAD_TARGETS.matcher(path).matches()) return "GET";
         Matcher match = ROUTE.matcher(path);
         if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))) return null;
         return "jobs".equals(match.group(3)) ? "POST" : "GET";
@@ -176,18 +178,21 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                                              CenterSessionService.Session session, JsonNode body,
                                              PersonalUnlockService unlocks) {
         Matcher match = ROUTE.matcher(path);
-        if (allowedMethod(path) == null || !match.matches()) return error(404, "NOT_FOUND", "接口不存在");
+        if (allowedMethod(path) == null) return error(404, "NOT_FOUND", "接口不存在");
         if (request.uri().indexOf('?') >= 0) return error(400, "INVALID_QUERY", "该接口不接受查询参数");
-        String entryNode = match.group(1);
-        Operation operation = operation(match.group(2));
-        String taskId = match.group(4);
+        boolean uploadTargets = !match.matches();
+        Matcher source = UPLOAD_TARGETS.matcher(path);
+        if (uploadTargets && !source.matches()) return error(404, "NOT_FOUND", "接口不存在");
+        String entryNode = uploadTargets ? source.group(1) : match.group(1);
+        Operation operation = uploadTargets ? Operation.FRONTEND_PUBLISH : operation(match.group(2));
+        String taskId = uploadTargets ? null : match.group(4);
         try {
             if (!authorized(session, entryNode, operation)) return taskId == null ? denied(operation) : missingJob();
             if (taskId != null) {
                 ObjectNode result = views.findJob(entryNode, session.getAccountId(), taskId, operation);
                 return result != null && authorized(session, entryNode, operation) ? json(200, result) : missingJob();
             }
-            if ("targets".equals(match.group(3))) {
+            if (uploadTargets || "targets".equals(match.group(3))) {
                 ObjectNode result = views.currentTargets(entryNode, operation);
                 return authorized(session, entryNode, operation) ? json(200, result) : denied(operation);
             }
@@ -288,6 +293,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     }
 
     private static String featureLabel(Operation operation) {
+        if (operation == Operation.FRONTEND_PUBLISH) return "前端包";
         if (operation.isMiddleware()) return "中间件控制";
         return operation.isBackup() ? "数据库备份" : "数据库关系";
     }

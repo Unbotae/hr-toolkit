@@ -55,6 +55,7 @@ describe("CenterApp", () => {
     expect(menu.queryByRole("button", { name: "WAR 升级" })).not.toBeInTheDocument();
     expect(menu.getByRole("link", { name: "服务器状态" })).toHaveAttribute("href", "/server/status");
     expect(menu.getByRole("link", { name: "日志中心" })).toHaveAttribute("href", "/logs");
+    expect(menu.getByRole("link", { name: "程序包升级" })).toHaveAttribute("href", "/packages");
     expect(menu.getByRole("link", { name: "数据库备份" })).toHaveAttribute("href", "/database/backup");
     expect(menu.getByRole("link", { name: "数据库关系" })).toHaveAttribute("href", "/database/relations");
     expect(fetchMock.mock.calls.every(([url]) => new URL(String(url)).pathname.startsWith("/api/nodes"))).toBe(true);

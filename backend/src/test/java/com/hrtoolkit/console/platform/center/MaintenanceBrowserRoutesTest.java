@@ -175,6 +175,19 @@ class MaintenanceBrowserRoutesTest {
                 null, null, null, com.hrtoolkit.console.platform.security.RuntimeEdition.MAINTENANCE, extension)) {
             server.start(new java.net.InetSocketAddress("127.0.0.1", 0));
             int port = server.port();
+            java.net.URL targetList = new java.net.URL("http://127.0.0.1:" + port + "/toolkit" + base + "/frontend-source-targets");
+            java.net.HttpURLConnection list = (java.net.HttpURLConnection) targetList.openConnection();
+            list.setReadTimeout(5000);
+            assertThat(list.getResponseCode()).isEqualTo(401);
+            list.disconnect();
+            list = (java.net.HttpURLConnection) targetList.openConnection();
+            list.setReadTimeout(5000);
+            list.setRequestProperty("Cookie", CenterRoutes.SESSION_COOKIE + "=" + publisher.getToken());
+            try (java.io.InputStream input = list.getInputStream()) {
+                JsonNode offered = JSON.readTree(input).path("targets").path(0);
+                assertThat(offered.path("targetId").asText()).isEqualTo("app");
+                assertThat(offered.path("settingsRevision").asLong()).isEqualTo(2);
+            } finally { list.disconnect(); }
             java.net.URL endpoint = new java.net.URL("http://127.0.0.1:" + port + "/toolkit/api/security/unlock");
             java.net.HttpURLConnection unlock = (java.net.HttpURLConnection) endpoint.openConnection();
             unlock.setReadTimeout(5000);

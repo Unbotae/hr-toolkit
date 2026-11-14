@@ -22,6 +22,8 @@ const MaintenanceBackupPage = (import.meta.env.MODE === "maintenance" || import.
 
 const MaintenanceMiddlewarePage = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test") ? lazy(() =>
   import("./MaintenanceMiddlewarePage").then(module => ({ default: module.MaintenanceMiddlewarePage }))) : null;
+const MaintenancePackagePage = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test") ? lazy(() =>
+  import("./MaintenancePackagePage").then(module => ({ default: module.MaintenancePackagePage }))) : null;
 
 const adminItems: CenterNavigationItem[] = [
   { id: "nodes", label: "服务器", icon: Server, path: "/admin/nodes" },
@@ -64,14 +66,15 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const canDownloadBackup = canReadBackupHistory && !!account?.features.includes("db.backup.download");
   const canDeleteBackup = canReadBackupHistory && !!account?.features.includes("db.backup.delete");
   const middleware = maintenance && !!MaintenanceMiddlewarePage && !!account?.features.includes("tomcat.control");
+  const packages = maintenance && !!MaintenancePackagePage && !!account?.features.includes("package.frontend");
   const backup = maintenance && (canScheduleBackup || canReadBackupHistory);
   const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }]
-    : operatorNavigation(account.features, relations, backup, middleware);
+    : operatorNavigation(account.features, relations, backup, middleware, packages);
   const previousNode = account ? nodeSelections.get(account.id) : undefined;
   const selectedNode = previousNode ?? "";
   const defaultPath = account?.features.includes("metrics.read") ? "/server/status" : account?.features.includes("host.read") ? "/server/environment"
     : account?.features.includes("logs.read") ? "/logs" : relations ? "/database/relations" : backup && backupPath ? backupPath
-      : middleware ? "/operations/middleware" : "/workspace";
+      : middleware ? "/operations/middleware" : packages ? "/packages" : "/workspace";
   function selectNode(nodeId: string) {
     if (!account) return;
     setNodeSelections(previous => new Map(previous).set(account.id, nodeId));
@@ -115,6 +118,12 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
           <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
             hasFeatures features={account.features} maintenanceView={{ title: "中间件控制", render: nodeId => <Suspense fallback={<p role="status">正在加载中间件控制</p>}>
               <MaintenanceMiddlewarePage nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} />
+            </Suspense> }} />
+        } />}
+        {packages && MaintenancePackagePage && <Route path="/packages" element={
+          <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
+            hasFeatures features={account.features} maintenanceView={{ title: "程序包升级", render: nodeId => <Suspense fallback={<p role="status">正在加载程序包</p>}>
+              <MaintenancePackagePage key={JSON.stringify([nodeId, bootstrap.csrfToken])} nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} />
             </Suspense> }} />
         } />}
         {LinuxReferencePage && bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<Suspense fallback={null}><LinuxReferencePage /></Suspense>} />}

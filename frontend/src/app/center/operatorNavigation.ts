@@ -22,13 +22,14 @@ const operations: Module[] = import.meta.env.MODE === "regular" ? [] : [
   ] satisfies Module[]),
 ];
 
-export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean): CenterNavigationGroup[] {
+export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean, packages?: boolean): CenterNavigationGroup[] {
   const items = (modules: Module[]) => modules.filter(module => (module.id !== "backup" || backup) && module.features.some(feature => features.includes(feature)))
     .map(({ id, label, icon }) => id === "status"
       ? { id, label, icon, path: features.includes("metrics.read") ? "/server/status" : "/server/environment" }
       : id === "logs" ? { id, label, icon, path: "/logs" }
       : id === "relations" && relations ? { id, label, icon, path: "/database/relations" }
       : id === "middleware" && middleware ? { id, label, icon, path: "/operations/middleware" }
+      : id === "packages" && packages ? { id, label, icon, path: "/packages" }
       : id === "backup" && backupPath ? { id, label, icon, path: backupPath }
       : { id, label, icon, disabledReason: "节点执行通道尚未接入" });
   return [

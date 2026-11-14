@@ -64,7 +64,7 @@ describe("real center server flow", () => {
     await waitFor(() => expect(createUrl).toHaveBeenCalledTimes(1));
     expect(createUrl.mock.calls[0][0]).toBeInstanceOf(Blob);
     const text = await new Promise<string>(resolve => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.readAsText(createUrl.mock.calls[0][0]); });
-    expect(JSON.parse(text)).toEqual(enrollment);
+    expect(JSON.parse(text)).toEqual({ ...enrollment, edition: "maintenance" });
     await waitFor(() => expect(revokeUrl).toHaveBeenCalledWith("blob:fixture"));
     expect(storage).not.toHaveBeenCalled();
     expect(fetch.mock.calls.every(([url]) => !String(url).includes("ephemeral-secret"))).toBe(true);
