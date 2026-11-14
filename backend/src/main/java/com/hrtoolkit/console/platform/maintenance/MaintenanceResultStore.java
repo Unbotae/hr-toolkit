@@ -88,15 +88,21 @@ public final class MaintenanceResultStore {
 
     /** Releases a held middleware task after a trusted local operator checks the service manager. */
     public boolean reconcileMiddleware(JsonNode review) {
-        return reconcileInspection(review, false);
+        return reconcileInspection(review, Operation.MIDDLEWARE_START);
     }
 
     public boolean reconcileFrontend(JsonNode review) {
-        return reconcileInspection(review, true);
+        return reconcileInspection(review, Operation.FRONTEND_PUBLISH);
     }
 
-    private boolean reconcileInspection(JsonNode review, boolean frontend) {
-        if (review == null || !review.isObject() || review.size() != 5
+    public boolean reconcileDatabaseUpgrade(JsonNode review) {
+        return reconcileInspection(review, Operation.DATABASE_UPGRADE);
+    }
+
+    private boolean reconcileInspection(JsonNode review, Operation kind) {
+        boolean upgrade = kind == Operation.DATABASE_UPGRADE;
+        boolean frontend = kind == Operation.FRONTEND_PUBLISH;
+        if (review == null || !review.isObject() || review.size() != (upgrade ? 10 : 5)
                 || !review.path("inspectionReference").isTextual()) return false;
         String reference = review.path("inspectionReference").textValue();
         if (!reference.matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")) return false;
@@ -107,20 +113,23 @@ public final class MaintenanceResultStore {
             String operation = review.path("operation").textValue();
             if (operation == null) return false;
             Operation typed = Operation.valueOf(operation);
-            if (frontend != (typed == Operation.FRONTEND_PUBLISH)) return false;
+            if (kind.isMiddleware() ? !typed.isMiddleware() : typed != kind) return false;
             String task = review.path("taskId").textValue();
             String dispatch = review.path("dispatchId").textValue();
-            result = frontend ? MaintenanceResult.frontend(task, dispatch, Outcome.UNKNOWN, null)
+            result = upgrade ? MaintenanceResult.databaseUpgrade(task, dispatch, Outcome.UNKNOWN, null)
+                    : frontend ? MaintenanceResult.frontend(task, dispatch, Outcome.UNKNOWN, null)
                     : MaintenanceResult.middleware(task, dispatch, typed, Outcome.UNKNOWN, null);
         } catch (IllegalArgumentException invalid) {
             return false;
         }
-        String table = frontend ? "maintenance_frontend_reconciliations" : "maintenance_middleware_reconciliations";
-        String event = frontend ? "FRONTEND_RECONCILED" : "MIDDLEWARE_RECONCILED";
+        String table = upgrade ? "maintenance_database_upgrade_reconciliations"
+                : frontend ? "maintenance_frontend_reconciliations" : "maintenance_middleware_reconciliations";
+        String event = upgrade ? "DATABASE_UPGRADE_RECONCILED"
+                : frontend ? "FRONTEND_RECONCILED" : "MIDDLEWARE_RECONCILED";
         return accounts.withTaskCompletion((session, complete) -> repository.withConnection(session, c -> {
             Dispatch original = dispatch(c, executor, result);
             if (original == null || !"UNKNOWN".equals(original.outcome) || !"UNKNOWN".equals(original.taskState)
-                    || original.queued) return false;
+                    || original.queued || (upgrade && !matchesRecoveryScope(c, review, result))) return false;
             try (PreparedStatement s = c.prepareStatement(
                     "SELECT inspection_reference FROM " + table + " WHERE task_id=?")) {
                 s.setString(1, result.getTaskId());

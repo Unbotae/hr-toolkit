@@ -54,7 +54,11 @@ final class MaintenanceInventory {
         boolean recover = "reconcile-backup-hold".equals(action);
         boolean review = "reconcile-middleware-hold".equals(action);
         boolean frontendReview = "reconcile-frontend-hold".equals(action);
-        if (options.containsKey(TASK) != (verify || recover || review || frontendReview)) throw new IllegalArgumentException("Unexpected or missing inventory task ID");
+        boolean upgradeVerify = "verify-database-upgrade-hold".equals(action);
+        boolean upgradeReview = "reconcile-database-upgrade-hold".equals(action);
+        if (options.containsKey(TASK) != (verify || recover || review || frontendReview || upgradeVerify || upgradeReview)) {
+            throw new IllegalArgumentException("Unexpected or missing inventory task ID");
+        }
         if ("export-execution".equals(action)) {
             if (options.containsKey(WORK)) throw new IllegalArgumentException("Execution export does not use a work directory");
             System.out.println(executionManifest(MaintenanceNodeConfig.load(config).getScope()));
@@ -63,15 +67,41 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
-        } else if (verify || recover || review || frontendReview) {
+        } else if (verify || recover || review || frontendReview || upgradeVerify || upgradeReview) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = requiredOption(options, TASK);
-            if (review || frontendReview) System.out.println(reconcileInspectedHold(work, config, taskId, frontendReview));
+            if (upgradeVerify) System.out.println(verifyUpgradeHold(work, config, taskId));
+            else if (review || frontendReview || upgradeReview) {
+                System.out.println(reconcileInspectedHold(work, config, taskId, upgradeReview ? Operation.DATABASE_UPGRADE
+                        : frontendReview ? Operation.FRONTEND_PUBLISH : Operation.MIDDLEWARE_START));
+            }
             else System.out.println(verify ? verifyBackupHold(work, config, taskId) : reconcileBackupHold(work, config, taskId));
         } else {
             throw new IllegalArgumentException("Unsupported maintenance inventory action");
         }
         return true;
+    }
+
+    private static ObjectNode verifyUpgradeHold(Path work, Path inventory, String taskId) throws Exception {
+        if (!java.util.UUID.fromString(taskId).toString().equals(taskId)) throw new IOException("Invalid task ID");
+        Path journalPath = work.resolve("maintenance-journal");
+        requireExistingState(work, journalPath, "Inventory action requires an existing maintenance node work directory");
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE)) {
+            Path review = work.resolve("reconciliation").resolve(taskId + ".json");
+            JsonNode request = readYaml(requireLocalEvidence(work, review), 4096);
+            requireFields(request, "taskId", "inspectionReference");
+            if (!taskId.equals(request.path("taskId").textValue())) throw new IOException("Review task ID differs");
+            MaintenanceNodeConfig node = MaintenanceNodeConfig.load(inventory);
+            try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, node.getScope().getNodeId())) {
+                MaintenanceDispatch dispatch = journal.findUnknownDatabaseUpgrade(taskId)
+                        .orElseThrow(() -> new IOException("No started database upgrade with an unknown result"));
+                com.hrtoolkit.console.platform.maintenance.UpdTabNodeRuntime.Target target =
+                        node.getUpgradeTargets().get(dispatch.getResourceId());
+                if (target == null || !node.getScope().allows(dispatch)) throw new IOException("Original upgrade scope is unavailable");
+                return target.review(dispatch, work.resolve("database-upgrade-jobs"),
+                        requiredText(request.get("inspectionReference"), 64));
+            }
+        }
     }
 
     private static Map<String, String> options(String[] arguments) {
@@ -166,7 +196,7 @@ final class MaintenanceInventory {
         }
     }
 
-    private static ObjectNode reconcileInspectedHold(Path work, Path evidence, String taskId, boolean frontend) throws Exception {
+    private static ObjectNode reconcileInspectedHold(Path work, Path evidence, String taskId, Operation operation) throws Exception {
         requireExistingCenter(work);
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.CENTER)) {
             requireExistingCenter(work);
@@ -176,7 +206,10 @@ final class MaintenanceInventory {
                 JdbcAccountRepository repository = new JdbcAccountRepository(database);
                 AccountService accounts = new AccountService(repository, new SecretHasher(), accountId -> { });
                 MaintenanceResultStore results = new MaintenanceResultStore(accounts, repository);
-                if (!(frontend ? results.reconcileFrontend(review) : results.reconcileMiddleware(review))) {
+                boolean recorded = operation == Operation.DATABASE_UPGRADE ? results.reconcileDatabaseUpgrade(review)
+                        : operation == Operation.FRONTEND_PUBLISH ? results.reconcileFrontend(review)
+                        : results.reconcileMiddleware(review);
+                if (!recorded) {
                     throw new IOException("Review does not match an unknown task");
                 }
                 return JsonNodeFactory.instance.objectNode().put("taskId", taskId).put("reviewed", true);

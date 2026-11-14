@@ -225,6 +225,12 @@ public final class MaintenanceDatabase {
                         + "recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, "
                         + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(21, "audited database upgrade reconciliation", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_database_upgrade_reconciliations ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_database_upgrade_results(task_id), "
+                        + "inspection_reference VARCHAR(128) NOT NULL, "
+                        + "reviewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
+        ), c -> { }));
         return migrations;
     }
 }

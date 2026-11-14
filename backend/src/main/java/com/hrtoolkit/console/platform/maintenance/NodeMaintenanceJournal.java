@@ -368,14 +368,24 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
 
     /** The offline caller holds the node work-directory lock. This never changes the original journal. */
     public Optional<MaintenanceDispatch> findUnknownBackupMutation(String taskId) throws SQLException {
+        return findUnknownMutation(taskId, false);
+    }
+
+    public Optional<MaintenanceDispatch> findUnknownDatabaseUpgrade(String taskId) throws SQLException {
+        return findUnknownMutation(taskId, true);
+    }
+
+    private Optional<MaintenanceDispatch> findUnknownMutation(String taskId, boolean upgrade) throws SQLException {
         MaintenanceDispatch.canonicalUuid(taskId, "task ID");
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(
                 "SELECT a.* FROM maintenance_node_acceptance a "
                         + "JOIN maintenance_node_run r ON r.task_id=a.task_id AND r.started_at IS NOT NULL "
                         + "JOIN maintenance_node_offer o ON o.task_id=a.task_id AND o.authorized_at IS NOT NULL "
-                        + "JOIN maintenance_node_backup_result b ON b.task_id=a.task_id AND b.outcome='UNKNOWN' "
+                        + "JOIN " + (upgrade ? "maintenance_node_upgrade_result" : "maintenance_node_backup_result")
+                        + " b ON b.task_id=a.task_id AND b.outcome='UNKNOWN' "
                         + "WHERE a.task_id=? AND a.executor_node_id=? "
-                        + "AND a.operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE')")) {
+                        + (upgrade ? "AND a.operation_id='DATABASE_UPGRADE'"
+                        : "AND a.operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE')"))) {
             s.setString(1, taskId);
             s.setString(2, nodeId);
             try (ResultSet row = s.executeQuery()) {
@@ -386,7 +396,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                         row.getLong("lease_sequence"), row.getString("scope_fingerprint"), JSON.readTree(row.getString("update_json"))));
             }
         } catch (IOException | IllegalArgumentException invalid) {
-            throw new SQLException("Invalid stored backup reconciliation dispatch");
+            throw new SQLException("Invalid stored reconciliation dispatch");
         }
     }
 

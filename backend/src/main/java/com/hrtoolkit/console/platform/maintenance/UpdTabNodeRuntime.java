@@ -102,6 +102,32 @@ public final class UpdTabNodeRuntime {
             }
             return MaintenanceResult.databaseUpgrade(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, null);
         }
+
+        public com.fasterxml.jackson.databind.node.ObjectNode review(MaintenanceDispatch dispatch, Path jobs,
+                                                                      String reference) throws IOException {
+            UUID task = UUID.fromString(dispatch.getTaskId());
+            Path job = jobs.resolve(task.toString());
+            if (!job.equals(job.toRealPath()) || !Files.isDirectory(job, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Original database upgrade job is unavailable");
+            }
+            Path exitFile = job.resolve("updtab.exit");
+            if (!Files.isRegularFile(exitFile, LinkOption.NOFOLLOW_LINKS) || Files.size(exitFile) > 12
+                    || !Files.notExists(job.resolve(CONFIG), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Database upgrade exit has not been confirmed");
+            }
+            String exit = new String(Files.readAllBytes(exitFile), StandardCharsets.US_ASCII);
+            if (!exit.matches("(0|[1-9][0-9]{0,2})\\n")) throw new IOException("Invalid database upgrade exit evidence");
+            try (LocalDatabaseLock.Lease lease = lock.tryAcquire(port, schema)
+                    .orElseThrow(() -> new IOException("Database operation already in progress"))) {
+                lease.archiveUpgradeMarker(task, reference);
+            }
+            return JSON.createObjectNode().put("taskId", dispatch.getTaskId())
+                    .put("dispatchId", dispatch.getDispatchId()).put("executorNodeId", dispatch.getExecutorNodeId())
+                    .put("operation", dispatch.getOperation().name()).put("centerEpoch", dispatch.getCenterEpoch())
+                    .put("executorRevision", dispatch.getExecutorRevision())
+                    .put("executorTargetId", dispatch.getExecutorTargetId()).put("resourceId", dispatch.getResourceId())
+                    .put("scopeFingerprint", dispatch.getScopeFingerprint()).put("inspectionReference", reference);
+        }
     }
 
     UpdTabNodeRuntime(Path runtime) {

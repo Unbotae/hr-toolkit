@@ -222,6 +222,27 @@ class LocalDatabaseLockTest {
 
     @Test
     @EnabledOnOs(OS.LINUX)
+    void archivesOnlyTheMatchingUpgradeMarkerAndAllowsExactRetry() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", 65533);
+        setMode(upgrade, 0750);
+        UUID task = UUID.randomUUID();
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            assertThatThrownBy(() -> lease.runUpgradeProcess(task, new ProcessBuilder("/bin/false").inheritIO(), exit -> {
+                throw new IOException("Review required");
+            })).hasMessage("Review required");
+            assertThatThrownBy(() -> lease.archiveUpgradeMarker(UUID.randomUUID(), "review-1")).isInstanceOf(IOException.class);
+            assertThat(lease.hasPending()).isTrue();
+            lease.archiveUpgradeMarker(task, "review-1");
+            assertThat(lease.hasPending()).isFalse();
+            lease.archiveUpgradeMarker(task, "review-1");
+            assertThatThrownBy(() -> lease.archiveUpgradeMarker(task, "review-2")).isInstanceOf(IOException.class);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
     void rejectsUpgradeStateThatSharesTheBackupOwnerOrCannotBeTrusted() throws Exception {
         LocalDatabaseLock lock = provisionRegistry();
         Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));

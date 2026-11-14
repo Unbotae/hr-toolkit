@@ -56,6 +56,7 @@ class NodeMaintenanceJournalTest {
             assertThat(journal.settleAbandonedRuns()).isEqualTo(1);
             assertThat(journal.settleAbandonedRuns()).isZero();
             assertThat(journal.pendingResults(10)).containsExactly(unknown);
+            assertThat(journal.findUnknownDatabaseUpgrade(TASK).get().getDispatchId()).isEqualTo(DISPATCH);
             assertThat(journal.begin(dispatch.withContinuousLease(1), () -> true)).isFalse();
             assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(unknown))).isEqualTo(unknown);
             assertThat(journal.acknowledge(unknown)).isTrue();

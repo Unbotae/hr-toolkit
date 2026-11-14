@@ -207,6 +207,39 @@ public final class LocalDatabaseLock {
             return target.state.resolve("backup.pending.json");
         }
 
+        synchronized void archiveUpgradeMarker(UUID task, String inspectionReference) throws IOException {
+            if (closed || target.upgradeAttributes == null
+                    || !target.upgradeAttributes.equals(attributes(target.upgrade))) {
+                throw new IOException("Database upgrade state directory is unavailable");
+            }
+            if (!inspectionReference.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) {
+                throw new IOException("Invalid inspection reference");
+            }
+            Path marker = target.upgrade.resolve(UPGRADE_MARKER);
+            Path archived = target.upgrade.resolve(task + "." + inspectionReference + ".reviewed.json");
+            byte[] expected = ("{\"taskId\":\"" + task + "\"}\n").getBytes(StandardCharsets.UTF_8);
+            if (Files.notExists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                requireMarker(archived, expected);
+            } else {
+                requireMarker(marker, expected);
+                if (!Files.notExists(archived, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Database upgrade review archive already exists");
+                }
+                Files.move(marker, archived, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            }
+            try (FileChannel directory = FileChannel.open(target.upgrade, StandardOpenOption.READ,
+                    LinkOption.NOFOLLOW_LINKS)) {
+                directory.force(true);
+            }
+        }
+
+        private static void requireMarker(Path file, byte[] expected) throws IOException {
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) != expected.length
+                    || !Arrays.equals(Files.readAllBytes(file), expected)) {
+                throw new IOException("Database upgrade marker does not match the task");
+            }
+        }
+
         /** Any entry at the marker path, or an indeterminate lookup, is treated as pending. */
         public synchronized boolean hasPending() {
             if (closed) return true;

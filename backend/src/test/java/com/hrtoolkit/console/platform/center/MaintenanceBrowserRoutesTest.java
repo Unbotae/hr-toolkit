@@ -246,17 +246,29 @@ class MaintenanceBrowserRoutesTest {
         assertThat(endpoint.poll(executor, epoch, lease, chunk, () -> true).path("bytes").binaryValue()).containsExactly(bytes);
         com.hrtoolkit.console.platform.maintenance.MaintenanceResult result =
                 com.hrtoolkit.console.platform.maintenance.MaintenanceResult.databaseUpgrade(taskId, dispatchId,
-                        com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome.SUCCEEDED, null);
-        assertThat(new com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore(accounts, repository)
-                .accept(executor, result)).isTrue();
-        assertThat(call(HttpMethod.GET, job, operator, null, null, 200).path("status").asText()).isEqualTo("SUCCEEDED");
+                        com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome.UNKNOWN, null);
+        com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore results =
+                new com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore(accounts, repository);
+        assertThat(results.accept(executor, result)).isTrue();
+        ObjectNode review = JSON.createObjectNode().put("taskId", taskId).put("dispatchId", dispatchId)
+                .put("executorNodeId", executor).put("operation", operation.name()).put("centerEpoch", epoch)
+                .put("executorRevision", 2).put("executorTargetId", "database").put("resourceId", "database-resource")
+                .put("scopeFingerprint", fingerprint).put("inspectionReference", "fixture-review");
+        assertThat(results.reconcileDatabaseUpgrade(review.deepCopy().put("executorRevision", 1))).isFalse();
+        assertThat(results.reconcileDatabaseUpgrade(review)).isTrue();
+        assertThat(results.reconcileDatabaseUpgrade(review)).isTrue();
+        assertThat(results.reconcileDatabaseUpgrade(review.deepCopy().put("inspectionReference", "another"))).isFalse();
+        JsonNode reviewed = call(HttpMethod.GET, job, operator, null, null, 200);
+        assertThat(reviewed.path("status").asText()).isEqualTo("UNKNOWN");
+        assertThat(reviewed.path("reviewed").booleanValue()).isTrue();
         String history = route + "-history";
         call(HttpMethod.GET, history, publisher, null, null, 403);
         assertThat(call(HttpMethod.GET, history, operator("other-upgrade", "db.update"), null, null, 200)
                 .path("jobs").size()).isZero();
         JsonNode row = call(HttpMethod.GET, history, operator, null, null, 200).path("jobs").get(0);
         assertThat(row.path("taskId").asText()).isEqualTo(taskId);
-        assertThat(row.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(row.path("status").asText()).isEqualTo("UNKNOWN");
+        assertThat(row.path("reviewed").booleanValue()).isTrue();
         assertThat(row.path("upgrade").path("dryRun").booleanValue()).isTrue();
         assertThat(row.path("upgrade").path("begin").asText()).isEqualTo("2026-11-01 00:00:00");
     }
