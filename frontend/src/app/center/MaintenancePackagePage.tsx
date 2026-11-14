@@ -4,7 +4,8 @@ import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession } 
 import "./maintenance-relations.css";
 
 type Target = { targetId: string; settingsRevision: number };
-type Receipt = Target & { name: string; digest: string; sizeBytes: number; requestKey: string };
+type UpgradeOptions = { begin: string; end: string; dryRun: boolean };
+type Receipt = Target & { name: string; digest: string; sizeBytes: number; requestKey: string; upgrade?: UpgradeOptions };
 const jobLabels = {
   QUEUED: "等待节点领取",
   DISPATCHED: "节点正在处理",
@@ -18,10 +19,19 @@ type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; creat
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
-export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; csrfToken: string }) {
+export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = false }:
+  { nodeId: string; csrfToken: string; databaseUpgrade?: boolean }) {
   const nodePath = `api/maintenance/nodes/${encodeURIComponent(nodeId)}`;
-  const base = `${nodePath}/frontend-source`;
-  const jobs = `${nodePath}/frontend-publish-jobs`;
+  const base = `${nodePath}/${databaseUpgrade ? "database-upgrade" : "frontend"}-source`;
+  const targetsPath = databaseUpgrade ? `${nodePath}/database-upgrade-targets` : `${base}-targets`;
+  const jobs = `${nodePath}/${databaseUpgrade ? "database-upgrade" : "frontend-publish"}-jobs`;
+  const packageLabel = databaseUpgrade ? "升级包" : "前端包";
+  const targetLabel = databaseUpgrade ? "数据库升级目标" : "前端目标";
+  const [begin, setBegin] = useState("");
+  const [end, setEnd] = useState("");
+  const [dryRun, setDryRun] = useState(true);
+  const validRange = !databaseUpgrade || (/^\d{4}-\d{2}-\d{2}$/.test(begin)
+    && /^\d{4}-\d{2}-\d{2}$/.test(end) && begin <= end);
   const [targets, setTargets] = useState<Target[]>();
   const [selected, setSelected] = useState("");
   const [retry, setRetry] = useState(0);
@@ -43,11 +53,16 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
   const access = maintenanceWindowSession(csrfToken);
   const jobActive = !!jobId && (!jobStatus || jobStatus === "QUEUED" || jobStatus === "DISPATCHED");
   const formLocked = !!phase || jobActive || (!!receipt && !!submitError);
+  const action = receipt?.upgrade ? receipt.upgrade.dryRun ? "开始试跑" : "确认升级" : "确认发布";
+  const statusLabel = databaseUpgrade && jobStatus === "SUCCEEDED" ? receipt?.upgrade?.dryRun ? "试跑完成" : "数据库升级完成"
+    : databaseUpgrade && jobStatus === "FAILED_SAFE" ? "任务未执行数据库修改"
+    : databaseUpgrade && jobStatus === "UNKNOWN" ? "升级结果未知，请在执行节点核查日志"
+    : jobStatus ? jobLabels[jobStatus] : "正在查询任务状态";
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
     const controller = new AbortController();
-    void request<{ targets: Target[] }>(`${base}-targets`, { signal: controller.signal }).then(result => {
+    void request<{ targets: Target[] }>(targetsPath, { signal: controller.signal }).then(result => {
       if (!Array.isArray(result?.targets) || result.targets.some(candidate =>
         typeof candidate?.targetId !== "string" || !identifier.test(candidate.targetId)
           || !Number.isSafeInteger(candidate.settingsRevision) || candidate.settingsRevision < 1)) {
@@ -56,7 +71,7 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
       if (!controller.signal.aborted) setTargets(result.targets);
     }).catch(() => { if (!controller.signal.aborted) setTargetError(true); });
     return () => controller.abort();
-  }, [base, retry]);
+  }, [targetsPath, retry]);
 
   useEffect(() => {
     if (!jobActive || pollError) return;
@@ -99,11 +114,12 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
       if (!access.proof) { setUnlockRequired(true); return; }
       setUnlockRequired(false);
       submitting = true;
-      const { targetId, settingsRevision, digest, sizeBytes, requestKey } = receipt;
+      const { targetId, settingsRevision, digest, sizeBytes, requestKey, upgrade } = receipt;
       const result = await request<{ taskId: string }>(jobs, {
         method: "POST", signal: controller.signal,
         headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": access.proof },
-        body: JSON.stringify({ targetId, settingsRevision, requestKey, windowId: access.windowId, source: { sha256: digest, sizeBytes } }),
+        body: JSON.stringify({ targetId, settingsRevision, requestKey, windowId: access.windowId,
+          source: { sha256: digest, sizeBytes, ...upgrade } }),
       });
       if (controller.signal.aborted) return;
       if (typeof result?.taskId !== "string" || !identifier.test(result.taskId)) throw new Error("Invalid publication task");
@@ -129,7 +145,8 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
 
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!file?.size || !target || pending.current) return;
+    if (!file?.size || !target || !validRange || pending.current) return;
+    const upgrade = databaseUpgrade ? { begin: `${begin} 00:00:00`, end: `${end} 23:59:59`, dryRun } : undefined;
     const field = event.currentTarget.elements.namedItem("secondary") as HTMLInputElement;
     const password = field.value;
     field.value = "";
@@ -153,7 +170,7 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
       const digest = await sendFile(base, target, file, csrfToken, access.windowId, proof, controller.signal, setProgress);
       if (!controller.signal.aborted) {
         access.proof = proof;
-        setReceipt({ ...target, name: file.name, digest, sizeBytes: file.size, requestKey: maintenanceRequestId() });
+        setReceipt({ ...target, name: file.name, digest, sizeBytes: file.size, requestKey: maintenanceRequestId(), upgrade });
       }
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "上传失败，请重新选择文件");
@@ -169,31 +186,39 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
     if (input.current) input.current.value = "";
   }
 
-  return <section className="maintenance-relations" aria-label="前端包发布">
-    <h2>上传前端包</h2>
-    {targetError ? <div className="center-error" role="alert">前端目标读取失败
+  return <section className="maintenance-relations" aria-label={databaseUpgrade ? "数据库升级" : "前端包发布"}>
+    <h2>上传{packageLabel}</h2>
+    {targetError ? <div className="center-error" role="alert">{targetLabel}读取失败
       <button type="button" className="center-button" onClick={() => {
         setTargetError(false);
         setRetry(value => value + 1);
       }}>重试读取目标</button>
-    </div> : !targets ? <p role="status">正在读取前端目标</p>
-      : !target ? <p className="center-empty" role="status">当前服务器暂无可用的前端发布目标</p>
+    </div> : !targets ? <p role="status">正在读取{targetLabel}</p>
+      : !target ? <p className="center-empty" role="status">当前服务器暂无可用的{targetLabel}</p>
       : <form className="maintenance-relations-challenge" onSubmit={event => void upload(event)}>
       <div className="maintenance-relations-controls">
-        <label className="center-node-select">前端目标
+        <label className="center-node-select">{targetLabel}
           <select value={target.targetId} disabled={formLocked} onChange={event => {
             setSelected(event.target.value); setReceipt(undefined);
           }}>
             {targets.map(candidate => <option key={candidate.targetId}>{candidate.targetId}</option>)}
           </select>
         </label>
-        <label>前端包<input ref={input} type="file" required disabled={formLocked} onChange={event => {
+        <label>{packageLabel}<input ref={input} type="file" required disabled={formLocked} onChange={event => {
           setFile(event.target.files?.[0]); setReceipt(undefined); setError("");
         }} /></label>
       </div>
+      {databaseUpgrade && <div className="maintenance-relations-controls maintenance-upgrade-options">
+        <label>起始日期<input type="date" required value={begin} disabled={formLocked}
+          onChange={event => { setBegin(event.target.value); setReceipt(undefined); }} /></label>
+        <label>截止日期<input type="date" required min={begin || undefined} value={end} disabled={formLocked}
+          onChange={event => { setEnd(event.target.value); setReceipt(undefined); }} /></label>
+        <label className="maintenance-upgrade-trial"><input type="checkbox" checked={dryRun} disabled={formLocked}
+          onChange={event => { setDryRun(event.target.checked); setReceipt(undefined); }} />仅试跑</label>
+      </div>}
       <div className="maintenance-relations-controls maintenance-relations-challenge">
         <label>二级密码<input name="secondary" type="password" autoComplete="off" required disabled={formLocked} /></label>
-        <button className="center-button center-button--primary" type="submit" disabled={!file?.size || formLocked}>解锁并上传</button>
+        <button className="center-button center-button--primary" type="submit" disabled={!file?.size || !validRange || formLocked}>解锁并上传</button>
         {(phase === "unlock" || phase === "upload") && <button className="center-button" type="button" onClick={() => {
           pending.current?.abort(); reset(); setError("已取消，请重新选择文件上传");
         }}>取消上传</button>}
@@ -202,12 +227,13 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
     {phase === "unlock" && <p role="status">正在验证二级密码</p>}
     {phase === "upload" && <div role="status">
       <p>{progress < 100 ? `正在上传 ${progress}%` : "正在等待主控确认入库"}</p>
-      <progress aria-label="前端包上传进度" value={progress} max={100} />
+      <progress aria-label={`${packageLabel}上传进度`} value={progress} max={100} />
     </div>}
     {error && <p className="center-error" role="alert">{error}</p>}
     {receipt && <div className="maintenance-relations-task">
       <p>{receipt.name} 已上传到主控。</p>
-      <p>发布目标 {receipt.targetId}</p>
+      <p>{databaseUpgrade ? "升级目标" : "发布目标"} {receipt.targetId}</p>
+      {receipt.upgrade && <p>{receipt.upgrade.dryRun ? "仅试跑" : "正式升级"} · {receipt.upgrade.begin} 至 {receipt.upgrade.end}</p>}
       <p style={{ overflowWrap: "anywhere" }}>SHA-256 <code>{receipt.digest}</code></p>
       {!jobId && (mustReloadTargets ? <button className="center-button" type="button" onClick={() => {
         setReceipt(undefined);
@@ -222,21 +248,21 @@ export function MaintenancePackagePage({ nodeId, csrfToken }: { nodeId: string; 
         field.value = "";
         if (password) void publish(password);
       }}>
-        <label>发布二级密码<input name="publishPassword" type="password" autoComplete="off" required disabled={!!phase} /></label>
-        <button className="center-button center-button--primary" type="submit" disabled={!!phase}>解锁并发布</button>
+        <label>{databaseUpgrade ? "任务二级密码" : "发布二级密码"}<input name="publishPassword" type="password" autoComplete="off" required disabled={!!phase} /></label>
+        <button className="center-button center-button--primary" type="submit" disabled={!!phase}>{databaseUpgrade ? "解锁并提交" : "解锁并发布"}</button>
       </form> : <button className="center-button center-button--primary" type="button" disabled={!!phase}
-        onClick={() => void publish()}>{submitError ? "重试提交" : "确认发布"}</button>)}
-      {phase === "publish" && <p role="status">正在提交发布任务</p>}
+        onClick={() => void publish()}>{submitError ? "重试提交" : action}</button>)}
+      {phase === "publish" && <p role="status">{databaseUpgrade ? "正在提交升级任务" : "正在提交发布任务"}</p>}
       {submitError && <p className="center-error" role="alert">{submitError}</p>}
       {jobId && <div role="status">
         <p>任务编号 <code>{jobId}</code></p>
-        <p>{jobStatus ? jobLabels[jobStatus] : "正在查询任务状态"}</p>
+        <p>{statusLabel}</p>
       </div>}
       {pollError && <div className="center-error" role="alert">任务状态暂时无法读取
         <button className="center-button" type="button" onClick={() => setPollError(false)}>重新查询状态</button>
       </div>}
     </div>}
-    <PublicationHistory path={`${nodePath}/frontend-publish-history`} jobId={jobId} jobStatus={jobStatus} />
+    {!databaseUpgrade && <PublicationHistory path={`${nodePath}/frontend-publish-history`} jobId={jobId} jobStatus={jobStatus} />}
   </section>;
 }
 

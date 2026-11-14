@@ -48,6 +48,28 @@
   border-color: var(--color-primary);
 }
 
+.maintenance-upgrade-options {
+  margin-block-start: 12px;
+}
+
+.maintenance-upgrade-options label {
+  flex-basis: 150px;
+  max-width: 180px;
+}
+
+.maintenance-upgrade-options .maintenance-upgrade-trial {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-height: 36px;
+}
+
+.maintenance-upgrade-trial input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-primary);
+}
+
 .maintenance-relations-task {
   margin-block-start: 24px;
   padding-block-start: 16px;

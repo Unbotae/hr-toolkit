@@ -71,14 +71,16 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const canDeleteBackup = canReadBackupHistory && !!account?.features.includes("db.backup.delete");
   const middleware = maintenance && !!MaintenanceMiddlewarePage && !!account?.features.includes("tomcat.control");
   const packages = maintenance && !!MaintenancePackagePage && !!account?.features.includes("package.frontend");
+  const databaseUpgrade = maintenance && !!MaintenancePackagePage && !!account?.features.includes("db.update");
   const backup = maintenance && (canScheduleBackup || canReadBackupHistory);
   const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }]
-    : operatorNavigation(account.features, relations, backup, middleware, packages, debug);
+    : operatorNavigation(account.features, relations, backup, middleware, packages, debug, databaseUpgrade);
   const previousNode = account ? nodeSelections.get(account.id) : undefined;
   const selectedNode = previousNode ?? "";
   const defaultPath = account?.features.includes("metrics.read") ? "/server/status" : account?.features.includes("host.read") ? "/server/environment"
     : account?.features.includes("logs.read") ? "/logs" : relations ? "/database/relations" : backup && backupPath ? backupPath
-      : middleware ? "/operations/middleware" : packages ? "/packages" : debug && sqlDebugPath ? sqlDebugPath : "/workspace";
+      : middleware ? "/operations/middleware" : packages ? "/packages" : databaseUpgrade ? "/database/upgrade"
+        : debug && sqlDebugPath ? sqlDebugPath : "/workspace";
   function selectNode(nodeId: string) {
     if (!account) return;
     setNodeSelections(previous => new Map(previous).set(account.id, nodeId));
@@ -128,6 +130,13 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
           <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
             hasFeatures features={account.features} maintenanceView={{ title: "中间件控制", render: nodeId => <Suspense fallback={<p role="status">正在加载中间件控制</p>}>
               <MaintenanceMiddlewarePage nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} />
+            </Suspense> }} />
+        } />}
+        {databaseUpgrade && MaintenancePackagePage && <Route path="/database/upgrade" element={
+          <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
+            hasFeatures features={account.features} maintenanceView={{ title: "数据库升级", render: nodeId => <Suspense fallback={<p role="status">正在加载数据库升级</p>}>
+              <MaintenancePackagePage key={JSON.stringify(["database", nodeId, bootstrap.csrfToken])}
+                nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} databaseUpgrade />
             </Suspense> }} />
         } />}
         {packages && MaintenancePackagePage && <Route path="/packages" element={

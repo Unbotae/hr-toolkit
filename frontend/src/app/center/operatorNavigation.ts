@@ -23,7 +23,7 @@ const operations: Module[] = import.meta.env.MODE === "regular" ? [] : [
   ] satisfies Module[]),
 ];
 
-export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean, packages?: boolean, debug?: boolean): CenterNavigationGroup[] {
+export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean, packages?: boolean, debug?: boolean, databaseUpgrade?: boolean): CenterNavigationGroup[] {
   const items = (modules: Module[]) => modules.filter(module => (module.id !== "backup" || backup) && module.features.some(feature => features.includes(feature)))
     .map(({ id, label, icon }) => id === "status"
       ? { id, label, icon, path: features.includes("metrics.read") ? "/server/status" : "/server/environment" }
@@ -32,6 +32,7 @@ export function operatorNavigation(features: readonly AccountFeature[], relation
       : id === "relations" && relations ? { id, label, icon, path: "/database/relations" }
       : id === "middleware" && middleware ? { id, label, icon, path: "/operations/middleware" }
       : id === "packages" && packages ? { id, label, icon, path: "/packages" }
+      : id === "database-upgrade" && databaseUpgrade ? { id, label, icon, path: "/database/upgrade" }
       : id === "backup" && backupPath ? { id, label, icon, path: backupPath }
       : { id, label, icon, disabledReason: "节点执行通道尚未接入" });
   return [

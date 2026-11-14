@@ -5,6 +5,44 @@ import { MaintenancePackagePage } from "./MaintenancePackagePage";
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("binds the database upgrade dates and default dry run to the uploaded source", async () => {
+  const submissions: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+    if (url.endsWith("database-upgrade-targets")) return reply({ targets: [{ targetId: "hr2", settingsRevision: 2 }] });
+    if (url.endsWith("database-upgrade-jobs")) {
+      submissions.push(JSON.parse(String(init?.body)));
+      return reply({ taskId: "trial-1" });
+    }
+    if (url.endsWith("database-upgrade-jobs/trial-1")) return reply({ taskId: "trial-1", status: "SUCCEEDED", outcome: "SUCCEEDED" });
+    return reply({ unlocked: true, unlockToken: "proof" });
+  }));
+  const open = vi.fn();
+  class UploadRequest extends EventTarget {
+    upload = new EventTarget();
+    status = 201;
+    response = { sha256: "c".repeat(64) };
+    open = open;
+    setRequestHeader() {}
+    send() { this.dispatchEvent(new Event("load")); }
+  }
+  vi.stubGlobal("XMLHttpRequest", UploadRequest);
+  render(<MaintenancePackagePage nodeId="node-db" csrfToken="db-csrf" databaseUpgrade />);
+  await userEvent.setup().upload(await screen.findByLabelText("升级包"), new File(["db"], "UpdTabSql.db"));
+  expect(screen.getByLabelText("仅试跑")).toBeChecked();
+  fireEvent.change(screen.getByLabelText("起始日期"), { target: { value: "2026-11-01" } });
+  fireEvent.change(screen.getByLabelText("截止日期"), { target: { value: "2026-11-14" } });
+  fireEvent.change(screen.getByLabelText("二级密码"), { target: { value: "fixture" } });
+  const upload = screen.getByRole("button", { name: "解锁并上传" }) as HTMLButtonElement;
+  fireEvent.submit(upload.form!);
+  fireEvent.click(await screen.findByRole("button", { name: "开始试跑" }));
+  await screen.findByText("试跑完成");
+  expect(open.mock.calls[0][1]).toMatch(/\/node-db\/database-upgrade-source$/);
+  expect(submissions).toEqual([expect.objectContaining({ targetId: "hr2", source: {
+    sha256: "c".repeat(64), sizeBytes: 2, begin: "2026-11-01 00:00:00", end: "2026-11-14 23:59:59", dryRun: true,
+  } })]);
+});
+
 it.each(["received", "canceled"])("sends the original file and reports the %s state", async outcome => {
   const submissions: string[] = [];
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
