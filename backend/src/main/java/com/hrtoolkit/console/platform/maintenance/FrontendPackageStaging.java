@@ -51,23 +51,28 @@ final class FrontendPackageStaging {
             return payload;
         } catch (IOException | RuntimeException failure) {
             try {
-                Files.walkFileTree(wrapper, new SimpleFileVisitor<Path>() {
-                    @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
-                        Files.delete(file);
-                        return FileVisitResult.CONTINUE;
-                    }
-
-                    @Override public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
-                        if (error != null) throw error;
-                        Files.delete(dir);
-                        return FileVisitResult.CONTINUE;
-                    }
-                });
+                removeTree(wrapper);
             } catch (IOException cleanup) {
                 failure.addSuppressed(cleanup);
             }
             throw failure;
         }
+    }
+
+    static void removeTree(Path root) throws IOException {
+        if (!Files.exists(root, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
+                if (error != null) throw error;
+                Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     private static void extract(Path archive, Path payload, long remaining) throws IOException {

@@ -1,0 +1,72 @@
+package com.hrtoolkit.console.platform.maintenance;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+class FrontendPackagePublicationTest {
+    @TempDir Path directory;
+
+    @Test void publishesThePreparedTreeAndKeepsTheOriginalWithItsPermissions() throws Exception {
+        Path parent = parent();
+        Path target = Files.createDirectory(parent.resolve("webapp"));
+        Path old = Files.write(target.resolve("old.js"), new byte[]{1});
+        Files.setPosixFilePermissions(old, PosixFilePermissions.fromString("rw-------"));
+        UUID task = UUID.randomUUID();
+        Path archive = archive(parent);
+        Path history = publish(archive, target, task, () -> true);
+        assertThat(Files.readAllBytes(history.resolve("old.js"))).containsExactly((byte) 1);
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(history.resolve("old.js"))))
+                .isEqualTo("rw-------");
+        assertThat(Files.readAllBytes(target.resolve("new.js"))).containsExactly((byte) 2);
+        assertThat(target.resolve("old.js")).doesNotExist();
+        assertThatThrownBy(() -> publish(archive, target, task, () -> true)).isInstanceOf(IOException.class);
+        assertThat(history.resolve("old.js")).exists();
+    }
+
+    @Test void cancellationBeforeTheSwitchLeavesTheLiveDirectoryAndAllowsASeparateAttempt() throws Exception {
+        Path parent = parent();
+        Path target = Files.createDirectory(parent.resolve("webapp"));
+        Path old = Files.write(target.resolve("old.js"), new byte[]{1});
+        Path archive = archive(parent);
+        UUID task = UUID.randomUUID();
+        assertThatThrownBy(() -> publish(archive, target, task, () -> false)).isInstanceOf(IOException.class);
+        assertThat(old).exists();
+        try (java.util.stream.Stream<Path> paths = Files.list(parent)) {
+            assertThat(paths.map(path -> path.getFileName().toString()))
+                    .noneMatch(name -> name.startsWith(".hr-toolkit-stage-"));
+        }
+        assertThat(publish(archive, target, UUID.randomUUID(), () -> true).resolve("old.js")).exists();
+    }
+
+    private Path parent() throws IOException {
+        assumeTrue(Files.getFileAttributeView(directory, PosixFileAttributeView.class) != null);
+        return directory.toRealPath();
+    }
+
+    private static Path archive(Path parent) throws IOException {
+        Path file = parent.resolve("package.zip");
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(file))) {
+            out.putNextEntry(new ZipEntry("webapp/new.js"));
+            out.write(2);
+        }
+        return file;
+    }
+
+    private static Path publish(Path archive, Path target, UUID task, java.util.function.BooleanSupplier eligible)
+            throws IOException {
+        return FrontendPackagePublication.publish(archive, target, task, 4096,
+                PosixFilePermissions.fromString("rwxr-xr-x"), PosixFilePermissions.fromString("rw-r--r--"), eligible);
+    }
+}
