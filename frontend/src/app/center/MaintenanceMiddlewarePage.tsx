@@ -6,7 +6,7 @@ const actions = { start: "启动", stop: "停止", restart: "重启" } as const;
 type Action = keyof typeof actions;
 type Target = { targetId: string; settingsRevision: number };
 type Draft = Target & { action: Action; requestKey: string };
-type Job = Draft & { taskId: string; status?: string };
+type Job = Draft & { taskId: string; status?: string; reviewed?: boolean };
 type Work = Draft | Job;
 const labels: Record<string, string> = {
   QUEUED: "等待派发", DISPATCHED: "已派发", SUCCEEDED: "服务管理器已完成操作",
@@ -74,16 +74,17 @@ function Workspace({ nodeId, csrfToken }: { nodeId: string; csrfToken: string })
     let timer: number | undefined;
     const poll = async () => {
       try {
-        const result = await request<{ taskId: string; status: string; outcome: string | null }>(
+        const result = await request<{ taskId: string; status: string; outcome: string | null; reviewed?: true }>(
           `${base}${pollAction}-jobs/${encodeURIComponent(pollId)}`, { signal: controller.signal });
         if (controller.signal.aborted) return;
         if (result?.taskId !== pollId || !Object.prototype.hasOwnProperty.call(labels, result.status)
+            || (result.reviewed !== undefined && (result.reviewed !== true || result.status !== "UNKNOWN"))
             || result.outcome !== (["SUCCEEDED", "FAILED_SAFE", "UNKNOWN"].includes(result.status) ? result.status : null)) {
           throw new Error("Invalid status");
         }
         const current = state.entries.get(nodeId);
         if (!current || !("taskId" in current) || current.taskId !== pollId) return;
-        const next = { ...current, status: result.status };
+        const next = { ...current, status: result.status, reviewed: result.reviewed };
         state.entries.set(nodeId, next);
         setWork(next);
         if (!terminal(result.status)) timer = window.setTimeout(() => void poll(), 1500);
@@ -173,7 +174,7 @@ function Workspace({ nodeId, csrfToken }: { nodeId: string; csrfToken: string })
       </label>
       {targets.filter(target => target.targetId === targetId).map(target => (
         <button key={target.action} type="button" className="center-button"
-          disabled={blocked || (job?.status === "UNKNOWN" && job.targetId === targetId)}
+          disabled={blocked || (job?.status === "UNKNOWN" && !job.reviewed && job.targetId === targetId)}
           onClick={() => setChallenge({ ...target, requestKey: maintenanceRequestId() })}>
           {actions[target.action]}
         </button>
@@ -197,9 +198,13 @@ function Workspace({ nodeId, csrfToken }: { nodeId: string; csrfToken: string })
       <dl className="maintenance-relations-details">
         <div><dt>服务目标</dt><dd>{job.targetId}</dd></div>
         <div><dt>动作</dt><dd>{actions[job.action]}</dd></div>
-        <div><dt>状态</dt><dd role="status">{job.status ? labels[job.status] : "正在查询任务状态"}</dd></div>
+        <div><dt>状态</dt><dd role="status">{job.reviewed ? "结果未知，已核查并解除占用" : job.status ? labels[job.status] : "正在查询任务状态"}</dd></div>
       </dl>
-      {pollError && <button type="button" className="center-button" onClick={() => setPollError(false)}>重试查询状态</button>}
+      {(pollError || (job.status === "UNKNOWN" && !job.reviewed)) &&
+        <button type="button" className="center-button" onClick={() => {
+          setPollError(false);
+          save({ ...job, status: undefined });
+        }}>重新查询状态</button>}
     </div>}
   </div>;
 }

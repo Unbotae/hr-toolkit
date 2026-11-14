@@ -83,6 +83,53 @@ public final class MaintenanceResultStore {
         }
     }
 
+    /** Releases a held middleware task after a trusted local operator checks the service manager. */
+    public boolean reconcileMiddleware(JsonNode review) {
+        if (review == null || !review.isObject() || review.size() != 5
+                || !review.path("inspectionReference").isTextual()) return false;
+        String reference = review.path("inspectionReference").textValue();
+        if (!reference.matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")) return false;
+        final MaintenanceResult result;
+        final String executor;
+        try {
+            executor = MaintenanceTaskRequest.identifier(review.path("executorNodeId").textValue());
+            String operation = review.path("operation").textValue();
+            if (operation == null) return false;
+            result = MaintenanceResult.middleware(review.path("taskId").textValue(), review.path("dispatchId").textValue(),
+                    Operation.valueOf(operation), Outcome.UNKNOWN, null);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+        return accounts.withTaskCompletion((session, complete) -> repository.withConnection(session, c -> {
+            Dispatch original = dispatch(c, executor, result);
+            if (original == null || !"UNKNOWN".equals(original.outcome) || !"UNKNOWN".equals(original.taskState)
+                    || original.queued) return false;
+            try (PreparedStatement s = c.prepareStatement(
+                    "SELECT inspection_reference FROM maintenance_middleware_reconciliations WHERE task_id=?")) {
+                s.setString(1, result.getTaskId());
+                try (ResultSet row = s.executeQuery()) {
+                    // A later task can hold the same resource, but this task must no longer own it.
+                    if (row.next()) return reference.equals(row.getString(1)) && !original.resourceHeld && !original.accountHeld;
+                }
+            }
+            if (!original.resourceHeld || !original.accountHeld) return false;
+            try (PreparedStatement s = c.prepareStatement(
+                    "INSERT INTO maintenance_middleware_reconciliations (task_id,inspection_reference) VALUES (?,?)")) {
+                s.setString(1, result.getTaskId());
+                s.setString(2, reference);
+                s.executeUpdate();
+            }
+            release(c, result.getTaskId(), original);
+            complete.accept(original.accountId, result.getTaskId());
+            ObjectNode details = JsonNodeFactory.instance.objectNode().put("taskId", result.getTaskId())
+                    .put("dispatchId", result.getDispatchId()).put("executorNodeId", executor)
+                    .put("operation", result.getOperation().name()).put("inspectionReference", reference)
+                    .put("source", "OFFLINE_OPERATOR");
+            appendEvents(c, original, result.getTaskId(), "MIDDLEWARE_RECONCILED", "MAINTENANCE_MIDDLEWARE_RECONCILED", details);
+            return true;
+        }));
+    }
+
     /** Only the stopped center's local maintenance command imports operator-transferred evidence. */
     public boolean recoverBackup(JsonNode rawEvidence) {
         ObjectNode evidence;

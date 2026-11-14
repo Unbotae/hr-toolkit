@@ -258,6 +258,35 @@ class MaintenanceResultStoreTest {
         }
     }
 
+    @Test void offlineMiddlewareReviewReleasesOnlyTheExactUnknownTask() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db, Operation.MIDDLEWARE_STOP);
+            String task = fixture.dispatch.getTaskId();
+            String dispatch = fixture.dispatch.getDispatchId();
+            MaintenanceResult unknown = MaintenanceResult.middleware(task, dispatch, Operation.MIDDLEWARE_STOP,
+                    Outcome.UNKNOWN, null);
+            ObjectNode review = new ObjectMapper().createObjectNode().put("taskId", task).put("dispatchId", dispatch)
+                    .put("executorNodeId", fixture.executor).put("operation", "MIDDLEWARE_STOP")
+                    .put("inspectionReference", "CHG-2026-007");
+            assertThat(fixture.results.reconcileMiddleware(review)).isFalse();
+            assertThat(fixture.results.accept(fixture.executor, unknown)).isTrue();
+            assertThat(fixture.results.reconcileMiddleware(review.deepCopy().put("operation", "MIDDLEWARE_START"))).isFalse();
+            assertThat(fixture.results.reconcileMiddleware(review.deepCopy().put("status", "SUCCEEDED"))).isFalse();
+            assertCount(db, "maintenance_resource_locks", 1);
+            assertThat(fixture.results.reconcileMiddleware(review)).isTrue();
+            assertThat(fixture.results.reconcileMiddleware(review)).isTrue();
+            assertThat(fixture.results.reconcileMiddleware(review.deepCopy().put("inspectionReference", "OTHER"))).isFalse();
+            assertThat(fixture.results.accept(fixture.executor, unknown)).isTrue();
+            assertCount(db, "tasks WHERE task_state='UNKNOWN'", 1);
+            assertCount(db, "maintenance_middleware_results WHERE outcome='UNKNOWN'", 1);
+            assertCount(db, "maintenance_resource_locks", 0);
+            assertCount(db, "account_active_tasks", 0);
+            assertCount(db, "audit_events WHERE event_type='MAINTENANCE_MIDDLEWARE_RECONCILED'", 1);
+            assertThat(new MaintenanceTaskViews(db).findJob(fixture.entry, fixture.account, task, Operation.MIDDLEWARE_STOP)
+                    .path("reviewed").asBoolean()).isTrue();
+        }
+    }
+
     private static void sql(ToolkitDatabase db, String sql) throws SQLException {
         try (Connection c = db.openConnection(); Statement s = c.createStatement()) {
             s.execute(sql);

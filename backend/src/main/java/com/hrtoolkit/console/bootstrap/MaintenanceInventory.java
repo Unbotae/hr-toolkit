@@ -52,7 +52,8 @@ final class MaintenanceInventory {
         String action = options.get(ACTION);
         boolean verify = "verify-backup-hold".equals(action);
         boolean recover = "reconcile-backup-hold".equals(action);
-        if (options.containsKey(TASK) != (verify || recover)) throw new IllegalArgumentException("Unexpected or missing inventory task ID");
+        boolean review = "reconcile-middleware-hold".equals(action);
+        if (options.containsKey(TASK) != (verify || recover || review)) throw new IllegalArgumentException("Unexpected or missing inventory task ID");
         if ("export-execution".equals(action)) {
             if (options.containsKey(WORK)) throw new IllegalArgumentException("Execution export does not use a work directory");
             System.out.println(executionManifest(MaintenanceNodeConfig.load(config).getScope()));
@@ -61,10 +62,11 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
-        } else if (verify || recover) {
+        } else if (verify || recover || review) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = requiredOption(options, TASK);
-            System.out.println(verify ? verifyBackupHold(work, config, taskId) : reconcileBackupHold(work, config, taskId));
+            if (review) System.out.println(reconcileMiddlewareHold(work, config, taskId));
+            else System.out.println(verify ? verifyBackupHold(work, config, taskId) : reconcileBackupHold(work, config, taskId));
         } else {
             throw new IllegalArgumentException("Unsupported maintenance inventory action");
         }
@@ -163,19 +165,36 @@ final class MaintenanceInventory {
         }
     }
 
+    private static ObjectNode reconcileMiddlewareHold(Path work, Path evidence, String taskId) throws Exception {
+        requireExistingCenter(work);
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.CENTER)) {
+            requireExistingCenter(work);
+            JsonNode review = readYaml(requireLocalEvidence(work, evidence), 4096);
+            if (!taskId.equals(review.path("taskId").textValue())) throw new IOException("Middleware review task ID differs");
+            try (ToolkitDatabase database = MaintenanceDatabase.open(work.resolve("data"))) {
+                JdbcAccountRepository repository = new JdbcAccountRepository(database);
+                AccountService accounts = new AccountService(repository, new SecretHasher(), accountId -> { });
+                if (!new MaintenanceResultStore(accounts, repository).reconcileMiddleware(review)) {
+                    throw new IOException("Middleware review does not match an unknown task");
+                }
+                return JsonNodeFactory.instance.objectNode().put("taskId", taskId).put("reviewed", true);
+            }
+        }
+    }
+
     private static Path requireLocalEvidence(Path work, Path evidence) throws IOException {
         Path staging = work.resolve("reconciliation");
         if (!staging.equals(evidence.getParent()) || !Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS)
                 || !staging.equals(staging.toRealPath())
                 || !Files.isRegularFile(evidence, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Backup evidence must be staged in the private center reconciliation directory");
+            throw new IOException("Evidence must be staged in the private center reconciliation directory");
         }
         if (Files.getFileAttributeView(staging, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS) != null
                 && (!Files.getPosixFilePermissions(staging, LinkOption.NOFOLLOW_LINKS)
                         .equals(PosixFilePermissions.fromString("rwx------"))
                     || !Files.getOwner(work, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(staging, LinkOption.NOFOLLOW_LINKS))
                     || !Files.getOwner(staging, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(evidence, LinkOption.NOFOLLOW_LINKS)))) {
-            throw new IOException("Backup evidence staging must belong to the maintenance center identity");
+            throw new IOException("Evidence staging must belong to the maintenance center identity");
         }
         return evidence;
     }

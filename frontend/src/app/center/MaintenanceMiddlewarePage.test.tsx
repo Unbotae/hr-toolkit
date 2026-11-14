@@ -6,6 +6,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 it("only offers enabled actions and preserves the same request after a lost response", async () => {
   const bodies: string[] = [];
+  let statusReads = 0;
   const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
     const route = String(input);
     const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
@@ -17,7 +18,10 @@ it("only offers enabled actions and preserves the same request after a lost resp
       if (bodies.length === 1) throw new Error("lost response");
       return json({ taskId: "task-1" });
     }
-    if (route.endsWith("/task-1")) return json({ taskId: "task-1", status: "UNKNOWN", outcome: "UNKNOWN" });
+    if (route.endsWith("/task-1")) {
+      return json({ taskId: "task-1", status: "UNKNOWN", outcome: "UNKNOWN",
+        ...(statusReads++ > 0 ? { reviewed: true } : {}) });
+    }
     throw new Error(route);
   });
   vi.stubGlobal("fetch", fetcher);
@@ -31,4 +35,8 @@ it("only offers enabled actions and preserves the same request after a lost resp
   expect(bodies).toHaveLength(2);
   expect(bodies[0]).toBe(bodies[1]);
   await waitFor(() => expect(screen.getByRole("button", { name: "重启" })).toBeDisabled());
+  fireEvent.click(screen.getByRole("button", { name: "重新查询状态" }));
+  await screen.findByText("结果未知，已核查并解除占用");
+  expect(screen.getByRole("button", { name: "重启" })).toBeEnabled();
+  expect(bodies).toHaveLength(2);
 });

@@ -173,3 +173,9 @@ Files: CenterHostProbes.java（兼容既有host API、扩展typed reads）、Cen
 主控只允许在连续租约的 offer/authorize 流程领取中间件动作。回执使用动作枚举及终态，通过派发身份及操作校验后持久化。重复回执必须精确一致。结果未知保留资源和账号占用，后续补节点断电恢复与现场核查解除占用的操作路径。
 
 节点在执行前持久化开始记录，并在交给本机管理器前复查窗口和连续租约。动作发出后等待管理器返回或本机超时，不因窗口关闭或续租失败主动撤销系统任务。回执持久化后通过既有认证通道补交。节点重启时，已开始但无终态的中间件任务落为 UNKNOWN；已接受未开始的任务仍沿用现有安全拒绝流程。
+
+### 中间件任务结果未知的现场核查
+
+现场人员先在执行节点检查对应 systemd 作业和服务状态，确认动作已收尾，并保留工单或核查记录。停维护主控后，以主控运行身份把五字段 JSON 放入主控工作目录的 reconciliation 子目录。Linux 上目录权限为 0700，文件权限为 0600，属主与主控工作目录一致。字段为 taskId、dispatchId、executorNodeId、operation 和 inspectionReference。前四项从对应的 MAINTENANCE_TASK_RESULT_RECORDED 审计记录取得。inspectionReference 填工单或核查记录编号，限 128 字符。
+
+运行 java -jar hr-toolkit-maintenance.jar --inventory-action=reconcile-middleware-hold --work-dir=<主控工作目录> --config=<该目录下的 reconciliation 文件> --task-id=<任务 ID>。命令仅解除这笔 UNKNOWN 任务的资源和账号占用，保留原结果及独立核查记录。重启主控后页面可重新查询核查状态。此操作以现场人工核查为依据，命令自身不连接或操作节点。
