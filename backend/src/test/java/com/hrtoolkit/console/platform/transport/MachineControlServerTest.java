@@ -69,6 +69,44 @@ class MachineControlServerTest {
     @TempDir Path directory;
     private final ObjectMapper json = new ObjectMapper();
 
+    @Test void servesASeparateLeasedObservationEndpointWithoutReplacingMaintenancePolling() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory);
+        AtomicLong clock = new AtomicLong();
+        MachineControlServer.LeasedEndpoint maintenance = fixtureEndpoint("/v1/maintenance/poll", "maintenance", false);
+        MachineControlServer.LeasedEndpoint observation = fixtureEndpoint("/v1/maintenance/observation", "observation", true);
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential node = enroll(registration, "node");
+            try (MachineControlServer server = new MachineControlServer(identity, registration, maintenance, clock::get)) {
+                server.enableObservationEndpoint(observation);
+                assertThatThrownBy(() -> server.enableObservationEndpoint(observation)).isInstanceOf(IllegalStateException.class);
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        node.getNodeId(), node.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeConnector.LeaseReceipt receipt = connector.currentLeaseReceipt().get();
+                    assertThat(connector.postLeased(receipt, maintenance.path()).get().path("claim").asText())
+                            .isEqualTo("maintenance");
+                    assertThat(connector.postLeased(receipt, observation.path(), json.createObjectNode()).get()
+                            .path("claim").asText()).isEqualTo("observation");
+                    clock.set(Duration.ofSeconds(30).toNanos());
+                    assertThat(connector.postLeased(receipt, observation.path(), json.createObjectNode())).isEmpty();
+                }
+            }
+        }
+    }
+
+    private static MachineControlServer.LeasedEndpoint fixtureEndpoint(String path, String reply, boolean payload) {
+        return new MachineControlServer.LeasedEndpoint() {
+            @Override public String path() { return path; }
+            @Override public boolean requiresPayload() { return payload; }
+            @Override public JsonNode poll(String node, String epoch, BooleanSupplier eligible) {
+                assertThat(eligible.getAsBoolean()).isTrue();
+                return JsonNodeFactory.instance.textNode(reply);
+            }
+        };
+    }
+
     @Test void frontendNodeReceivesVerifiedChunksOverPinnedTls() throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory);
         byte[] bytes = new byte[70_001];

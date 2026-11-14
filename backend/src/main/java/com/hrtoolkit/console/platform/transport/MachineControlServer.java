@@ -65,7 +65,9 @@ public final class MachineControlServer implements AutoCloseable {
     private final String session = UUID.randomUUID().toString();
     private final ConcurrentHashMap<String, Heartbeat> heartbeats = new ConcurrentHashMap<>();
     private LongSupplier nanoTime = System::nanoTime;
+    public static final String OBSERVATION_PATH = "/v1/maintenance/observation";
     private LeasedEndpoint leasedEndpoint;
+    private LeasedEndpoint observationEndpoint;
     private LeasedSubmission leasedSubmission;
     private BooleanSupplier enrollmentOpen = () -> true;
     private final ObjectMapper json = new ObjectMapper()
@@ -132,6 +134,18 @@ public final class MachineControlServer implements AutoCloseable {
         this(identity, registration, endpoint, nanoTime);
         this.leasedSubmission = Objects.requireNonNull(submission, "submission");
         if (endpoint.path().equals(submission.path())) throw new IllegalArgumentException("Duplicate machine path");
+    }
+
+    /** Installs the fixed maintenance observation route before the machine listener starts. */
+    public synchronized void enableObservationEndpoint(LeasedEndpoint endpoint) {
+        Objects.requireNonNull(endpoint, "endpoint");
+        if (listener != null || observationEndpoint != null || leasedEndpoint == null
+                || !OBSERVATION_PATH.equals(endpoint.path())
+                || OBSERVATION_PATH.equals(leasedEndpoint.path())
+                || (leasedSubmission != null && OBSERVATION_PATH.equals(leasedSubmission.path()))) {
+            throw new IllegalStateException("Machine observation endpoint cannot be installed");
+        }
+        observationEndpoint = endpoint;
     }
 
     public synchronized void enableBackupStream(BackupStreamReceiver receiver) {
@@ -213,9 +227,10 @@ public final class MachineControlServer implements AutoCloseable {
     private void respond(ChannelHandlerContext ctx, FullHttpRequest request) {
         int status = 200;
         ObjectNode result = json.createObjectNode();
-        boolean leasedPoll = leasedEndpoint != null && leasedEndpoint.path().equals(request.uri());
+        LeasedEndpoint poll = leasedEndpoint != null && leasedEndpoint.path().equals(request.uri()) ? leasedEndpoint : null;
+        if (observationEndpoint != null && OBSERVATION_PATH.equals(request.uri())) poll = observationEndpoint;
         boolean leasedSubmit = leasedSubmission != null && leasedSubmission.path().equals(request.uri());
-        boolean leasedOperation = leasedPoll || leasedSubmit;
+        boolean leasedOperation = poll != null || leasedSubmit;
         try {
             if (!request.decoderResult().isSuccess() || request.method() != HttpMethod.POST) {
                 status = 400; result.put("message", "Invalid machine request");
@@ -260,7 +275,7 @@ public final class MachineControlServer implements AutoCloseable {
                         result.put("leaseId", heartbeat.continuity.toString());
                     }
                 } else if (leasedOperation) {
-                    status = handleLeased(node, body, result, leasedSubmit);
+                    status = handleLeased(node, body, result, poll, leasedSubmit);
                 } else if (!session.equals(body.path("centerSessionId").asText())) {
                     status = 409; result.put("message", "Center epoch changed");
                 } else if ("/v1/probe/poll".equals(request.uri())) {
@@ -300,9 +315,10 @@ public final class MachineControlServer implements AutoCloseable {
         ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
     }
 
-    private int handleLeased(String node, JsonNode body, ObjectNode result, boolean submitting) throws SQLException {
+    private int handleLeased(String node, JsonNode body, ObjectNode result, LeasedEndpoint poll,
+                             boolean submitting) throws SQLException {
         JsonNode sequence = body.path("sequence");
-        boolean requiresPayload = submitting || leasedEndpoint.requiresPayload();
+        boolean requiresPayload = submitting || poll.requiresPayload();
         if (body.size() != (requiresPayload ? 4 : 3) || (requiresPayload && !body.path("payload").isObject())
                 || !body.path("centerSessionId").isTextual()
                 || !sequence.isIntegralNumber() || !sequence.canConvertToLong() || sequence.asLong() < 1) {
@@ -310,7 +326,7 @@ public final class MachineControlServer implements AutoCloseable {
             return 400;
         }
         Heartbeat issued = heartbeats.get(node);
-        boolean permitRenewal = !submitting && leasedEndpoint.permitsRenewal();
+        boolean permitRenewal = !submitting && poll.permitsRenewal();
         long requestedSequence = sequence.longValue();
         BooleanSupplier eligible = permitRenewal ? () -> leaseContinues(node, issued) : () -> leaseCurrent(node, issued);
         if (!session.equals(body.path("centerSessionId").asText()) || issued == null
@@ -322,7 +338,7 @@ public final class MachineControlServer implements AutoCloseable {
         }
         JsonNode reply = submitting
                 ? com.fasterxml.jackson.databind.node.BooleanNode.valueOf(leasedSubmission.submit(node, body.get("payload"), eligible))
-                : leasedEndpoint.poll(node, session, issued.continuity.toString(), body.get("payload"), eligible);
+                : poll.poll(node, session, issued.continuity.toString(), body.get("payload"), eligible);
         if (!eligible.getAsBoolean()) {
             result.put("message", "Node lease is no longer current");
             return 409;
