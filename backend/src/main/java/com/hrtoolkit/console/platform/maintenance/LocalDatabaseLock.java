@@ -221,7 +221,7 @@ public final class LocalDatabaseLock {
          * child has exited and its confirmed result is durable. An exception leaves the
          * marker for recovery, including when the work cannot determine whether a child started.
          */
-        synchronized <T> T runUpgrade(UUID taskId, UpgradeWork<T> work) throws IOException {
+        private synchronized <T> T runUpgrade(UUID taskId, UpgradeWork<T> work) throws IOException {
             Objects.requireNonNull(taskId, "taskId");
             Objects.requireNonNull(work, "work");
             if (target.upgradeAttributes == null || hasPending()) {
@@ -245,6 +245,39 @@ public final class LocalDatabaseLock {
             }
         }
 
+        /**
+         * Waits for the directly launched upgrade process even if the worker is interrupted.
+         * The result writer must durably record the exit and any diagnostics before returning.
+         */
+        <T> T runUpgradeProcess(UUID taskId, ProcessBuilder command, UpgradeResult<T> resultWriter)
+                throws IOException {
+            Objects.requireNonNull(command, "command");
+            Objects.requireNonNull(resultWriter, "resultWriter");
+            if (command.redirectInput() == ProcessBuilder.Redirect.PIPE
+                    || command.redirectOutput() == ProcessBuilder.Redirect.PIPE
+                    || (!command.redirectErrorStream() && command.redirectError() == ProcessBuilder.Redirect.PIPE)) {
+                throw new IllegalArgumentException("Redirect database upgrade input and output before launching");
+            }
+            boolean[] interrupted = {Thread.interrupted()};
+            try {
+                return runUpgrade(taskId, () -> {
+                    Process child = command.start();
+                    int exit;
+                    for (;;) {
+                        try {
+                            exit = child.waitFor();
+                            break;
+                        } catch (InterruptedException waitInterrupted) {
+                            interrupted[0] = true;
+                        }
+                    }
+                    return resultWriter.record(exit);
+                });
+            } finally {
+                if (interrupted[0]) Thread.currentThread().interrupt();
+            }
+        }
+
         @Override
         public synchronized void close() throws IOException {
             if (closed) return;
@@ -258,7 +291,12 @@ public final class LocalDatabaseLock {
     }
 
     @FunctionalInterface
-    interface UpgradeWork<T> {
+    private interface UpgradeWork<T> {
         T run() throws IOException;
+    }
+
+    @FunctionalInterface
+    interface UpgradeResult<T> {
+        T record(int exitCode) throws IOException;
     }
 }

@@ -149,24 +149,54 @@ class LocalDatabaseLockTest {
         UUID task = UUID.randomUUID();
 
         try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
-            assertThat(lease.runUpgrade(task, () -> {
+            String result = lease.runUpgradeProcess(task, new ProcessBuilder("/bin/true").inheritIO(), exit -> {
+                assertThat(exit).isZero();
                 assertThat(lease.hasPending()).isTrue();
                 assertThat(new String(Files.readAllBytes(marker), java.nio.charset.StandardCharsets.UTF_8))
                         .contains(task.toString());
                 assertThat(lock.tryAcquire(PORT, SCHEMA)).isEmpty();
                 return "durable result";
-            })).isEqualTo("durable result");
+            });
+            assertThat(result).isEqualTo("durable result");
             assertThat(lease.hasPending()).isFalse();
 
-            assertThatThrownBy(() -> lease.runUpgrade(task, () -> {
+            assertThatThrownBy(() -> lease.runUpgradeProcess(task, new ProcessBuilder("/bin/false").inheritIO(), exit -> {
+                assertThat(exit).isEqualTo(1);
                 throw new IOException("No confirmed result");
             })).hasMessage("No confirmed result");
         }
         try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
             assertThat(lease.hasPending()).isTrue();
-            assertThatThrownBy(() -> lease.runUpgrade(UUID.randomUUID(), () -> {
+            assertThatThrownBy(() -> lease.runUpgradeProcess(UUID.randomUUID(),
+                    new ProcessBuilder("/bin/true").inheritIO(), exit -> {
                 throw new AssertionError("Must not run");
             })).isInstanceOf(IOException.class);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void interruptedWaitKeepsTheLeaseUntilTheChildExitsAndTheResultIsRecorded() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", 65533);
+        setMode(upgrade, 0750);
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            Thread.currentThread().interrupt();
+            try {
+                int result = lease.runUpgradeProcess(UUID.randomUUID(),
+                        new ProcessBuilder("/bin/sleep", "0.3").inheritIO(), exit -> {
+                    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+                    assertThat(lease.hasPending()).isTrue();
+                    assertThat(lock.tryAcquire(PORT, SCHEMA)).isEmpty();
+                    return exit;
+                });
+                assertThat(result).isZero();
+                assertThat(Thread.currentThread().isInterrupted()).isTrue();
+                assertThat(lease.hasPending()).isFalse();
+            } finally {
+                Thread.interrupted();
+            }
         }
     }
 
