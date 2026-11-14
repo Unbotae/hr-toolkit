@@ -243,6 +243,27 @@ class LocalDatabaseLockTest {
 
     @Test
     @EnabledOnOs(OS.LINUX)
+    void recordsConfirmedExitEvenWhenOutputCaptureFailsAndKeepsTheHold() throws Exception {
+        LocalDatabaseLock registry = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", 65533);
+        setMode(upgrade, 0750);
+        AtomicInteger recorded = new AtomicInteger(-1);
+        try (LocalDatabaseLock.Lease lease = registry.tryAcquire(PORT, SCHEMA).get()) {
+            ProcessBuilder command = new ProcessBuilder("/bin/true")
+                    .redirectInput(Paths.get("/dev/null").toFile()).redirectErrorStream(true);
+            assertThatThrownBy(() -> lease.runUpgradeProcess(UUID.randomUUID(), command, () -> true,
+                    () -> { }, stream -> { throw new IOException("Cannot capture output"); }, exit -> {
+                        recorded.set(exit);
+                        return exit;
+                    })).hasMessage("Cannot capture output");
+            assertThat(recorded).hasValue(0);
+            assertThat(lease.hasPending()).isTrue();
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
     void consumesPipedOutputWhileHoldingTheUpgradeLease() throws Exception {
         LocalDatabaseLock registry = provisionRegistry();
         Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));

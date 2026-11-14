@@ -206,7 +206,6 @@ public final class UpdTabNodeRuntime {
                 try (FileChannel log = createPrivate(directory.resolve(LOG))) {
                     return lease.runUpgradeProcess(task, command, eligible, launching,
                             stream -> captureOutput(stream, log, LOG_LIMIT), exit -> {
-                        log.force(true);
                         try (FileChannel result = createPrivate(directory.resolve("updtab.exit"))) {
                             writeAndSync(result, (exit + "\n").getBytes(StandardCharsets.US_ASCII));
                         }
@@ -215,6 +214,7 @@ public final class UpdTabNodeRuntime {
                                 LinkOption.NOFOLLOW_LINKS)) {
                             job.force(true);
                         }
+                        log.force(true);
                         if (exit != 0 && !dryRun) throw new IOException("Database upgrade requires verification");
                         return exit;
                     });

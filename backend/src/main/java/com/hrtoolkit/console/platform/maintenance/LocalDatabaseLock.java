@@ -344,8 +344,17 @@ public final class LocalDatabaseLock {
                             interrupted[0] = true;
                         }
                     }
+                    T result;
+                    try {
+                        result = resultWriter.record(exit);
+                    } catch (IOException recordFailure) {
+                        if (captureFailure != null && captureFailure != recordFailure) {
+                            recordFailure.addSuppressed(captureFailure);
+                        }
+                        throw recordFailure;
+                    }
                     if (captureFailure != null) throw captureFailure;
-                    return resultWriter.record(exit);
+                    return result;
                 });
             } finally {
                 if (interrupted[0]) Thread.currentThread().interrupt();
