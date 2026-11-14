@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 
@@ -31,6 +33,20 @@ class UpdTabNodeRuntimeTest {
     @Test
     void rejectsMissingRuntimeBeforeStartingAnUpgrade() {
         assertThatThrownBy(() -> new UpdTabNodeRuntime(work.resolve("missing")).verifyRuntime())
+                .isInstanceOf(IOException.class);
+    }
+
+    @Test
+    void checksClaimedReleaseSizeDigestAndEligibilityBeforeExecution() throws IOException {
+        Path release = Files.write(work.resolve("release.pkg"), "abc".getBytes(StandardCharsets.US_ASCII));
+        String digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        UpdTabNodeRuntime.verifyRelease(release, 3, digest, () -> true);
+        assertThatThrownBy(() -> UpdTabNodeRuntime.verifyRelease(release, 2, digest, () -> true))
+                .isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> UpdTabNodeRuntime.verifyRelease(release, 3, digest, () -> false))
+                .isInstanceOf(IOException.class);
+        Files.write(release, "abd".getBytes(StandardCharsets.US_ASCII));
+        assertThatThrownBy(() -> UpdTabNodeRuntime.verifyRelease(release, 3, digest, () -> true))
                 .isInstanceOf(IOException.class);
     }
 }

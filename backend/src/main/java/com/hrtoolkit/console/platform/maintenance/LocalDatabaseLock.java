@@ -19,6 +19,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
@@ -221,12 +222,14 @@ public final class LocalDatabaseLock {
          * child has exited and its confirmed result is durable. An exception leaves the
          * marker for recovery, including when the work cannot determine whether a child started.
          */
-        private synchronized <T> T runUpgrade(UUID taskId, UpgradeWork<T> work) throws IOException {
+        private synchronized <T> T runUpgrade(UUID taskId, BooleanSupplier eligible, UpgradeWork<T> work)
+                throws IOException {
             Objects.requireNonNull(taskId, "taskId");
             Objects.requireNonNull(work, "work");
             if (target.upgradeAttributes == null || hasPending()) {
                 throw new IOException("Database upgrade state is unavailable or an operation needs recovery");
             }
+            requireUpgradeEligibility(eligible);
             Path marker = target.upgrade.resolve(UPGRADE_MARKER);
             ByteBuffer payload = StandardCharsets.UTF_8.encode("{\"taskId\":\"" + taskId + "\"}\n");
             try (FileChannel file = FileChannel.open(marker, new HashSet<>(Arrays.asList(
@@ -238,6 +241,11 @@ public final class LocalDatabaseLock {
             try (FileChannel directory = FileChannel.open(target.upgrade, StandardOpenOption.READ,
                     LinkOption.NOFOLLOW_LINKS)) {
                 directory.force(true);
+                if (!eligible.getAsBoolean()) {
+                    Files.delete(marker);
+                    directory.force(true);
+                    throw new IOException("Database upgrade eligibility expired");
+                }
                 T result = work.run();
                 Files.delete(marker);
                 directory.force(true);
@@ -251,6 +259,11 @@ public final class LocalDatabaseLock {
          */
         <T> T runUpgradeProcess(UUID taskId, ProcessBuilder command, UpgradeResult<T> resultWriter)
                 throws IOException {
+            return runUpgradeProcess(taskId, command, () -> true, resultWriter);
+        }
+
+        <T> T runUpgradeProcess(UUID taskId, ProcessBuilder command, BooleanSupplier eligible,
+                                UpgradeResult<T> resultWriter) throws IOException {
             Objects.requireNonNull(command, "command");
             Objects.requireNonNull(resultWriter, "resultWriter");
             if (command.redirectInput() == ProcessBuilder.Redirect.PIPE
@@ -260,7 +273,7 @@ public final class LocalDatabaseLock {
             }
             boolean[] interrupted = {Thread.interrupted()};
             try {
-                return runUpgrade(taskId, () -> {
+                return runUpgrade(taskId, eligible, () -> {
                     Process child = command.start();
                     int exit;
                     for (;;) {
@@ -288,6 +301,10 @@ public final class LocalDatabaseLock {
                 ACTIVE_INODES.remove(inode);
             }
         }
+    }
+
+    static void requireUpgradeEligibility(BooleanSupplier eligible) throws IOException {
+        if (!eligible.getAsBoolean()) throw new IOException("Database upgrade eligibility expired");
     }
 
     @FunctionalInterface

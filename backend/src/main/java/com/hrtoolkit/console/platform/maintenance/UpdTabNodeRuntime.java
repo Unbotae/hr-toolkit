@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /** Launches the pinned UpdTab runner for a locally bound Dameng database. */
@@ -60,13 +61,17 @@ final class UpdTabNodeRuntime {
                 requireRootOwned(directory, true);
             }
             requireRootOwned(file, false);
-            if (!entry[1].equals(sha256(file))) throw new IOException("Unexpected UpdTab JAR: " + entry[0]);
+            if (!entry[1].equals(sha256(file, Long.MAX_VALUE, () -> true))) {
+                throw new IOException("Unexpected UpdTab JAR: " + entry[0]);
+            }
         }
     }
 
     int execute(LocalDatabaseLock lock, UUID task, int port, String schema, String username, String password,
-                Path directory, Path release, LocalDateTime begin, LocalDateTime end, boolean dryRun)
+                Path directory, Path release, long releaseSize, String releaseDigest,
+                LocalDateTime begin, LocalDateTime end, boolean dryRun, BooleanSupplier eligible)
             throws IOException {
+        LocalDatabaseLock.requireUpgradeEligibility(eligible);
         verifyRuntime();
         if (!schema.equals(username) || !directory.isAbsolute() || !directory.equals(directory.normalize())
                 || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
@@ -75,6 +80,7 @@ final class UpdTabNodeRuntime {
                 || !directory.equals(release.getParent()) || !Files.isRegularFile(release, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Expected a private job directory, staged release and matching Dameng account");
         }
+        verifyRelease(release, releaseSize, releaseDigest, eligible);
         ProcessBuilder command = command(directory, release, begin, end, dryRun);
         Path config = directory.resolve(CONFIG);
         Map<String, String> datasource = new LinkedHashMap<>();
@@ -91,7 +97,7 @@ final class UpdTabNodeRuntime {
             try (FileChannel file = configFile) {
                 writeAndSync(file, credentials);
                 try (FileChannel log = createPrivate(directory.resolve(LOG))) {
-                    return lease.runUpgradeProcess(task, command, exit -> {
+                    return lease.runUpgradeProcess(task, command, eligible, exit -> {
                         log.force(true);
                         try (FileChannel result = createPrivate(directory.resolve("updtab.exit"))) {
                             writeAndSync(result, (exit + "\n").getBytes(StandardCharsets.US_ASCII));
@@ -110,6 +116,13 @@ final class UpdTabNodeRuntime {
             }
         } finally {
             Arrays.fill(credentials, (byte) 0);
+        }
+    }
+
+    static void verifyRelease(Path release, long size, String digest, BooleanSupplier eligible) throws IOException {
+        if (size <= 0 || !Files.isRegularFile(release, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(release) != size || !sha256(release, size, eligible).equals(digest)) {
+            throw new IOException("Staged UpdTab file does not match the authorized source");
         }
     }
 
@@ -159,7 +172,7 @@ final class UpdTabNodeRuntime {
         }
     }
 
-    private static String sha256(Path file) throws IOException {
+    private static String sha256(Path file, long limit, BooleanSupplier eligible) throws IOException {
         MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
@@ -168,8 +181,14 @@ final class UpdTabNodeRuntime {
         }
         try (InputStream stream = new DigestInputStream(Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), digest)) {
             byte[] block = new byte[65536];
-            while (stream.read(block) != -1) { /* stream into digest */ }
+            int count;
+            while ((count = stream.read(block)) != -1) {
+                LocalDatabaseLock.requireUpgradeEligibility(eligible);
+                limit -= count;
+                if (limit < 0) throw new IOException("UpdTab file exceeded the expected size");
+            }
         }
+        LocalDatabaseLock.requireUpgradeEligibility(eligible);
         StringBuilder hex = new StringBuilder(64);
         for (byte value : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", value & 255));
         return hex.toString();

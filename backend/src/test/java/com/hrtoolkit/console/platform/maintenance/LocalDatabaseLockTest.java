@@ -15,6 +15,7 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -197,6 +198,25 @@ class LocalDatabaseLockTest {
             } finally {
                 Thread.interrupted();
             }
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void discardsTheIntentWhenEligibilityExpiresBeforeProcessStart() throws Exception {
+        LocalDatabaseLock lock = provisionRegistry();
+        Path upgrade = Files.createDirectory(target.resolve("upgrade-state"));
+        Files.setAttribute(upgrade, "unix:uid", 65533);
+        setMode(upgrade, 0750);
+        Path childOutput = tempDir.resolve("child-output");
+        AtomicInteger checks = new AtomicInteger();
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(PORT, SCHEMA).get()) {
+            assertThatThrownBy(() -> lease.runUpgradeProcess(UUID.randomUUID(),
+                    new ProcessBuilder("/bin/echo", "started").inheritIO().redirectOutput(childOutput.toFile()),
+                    () -> checks.incrementAndGet() == 1, exit -> exit))
+                    .hasMessage("Database upgrade eligibility expired");
+            assertThat(childOutput).doesNotExist();
+            assertThat(lease.hasPending()).isFalse();
         }
     }
 
