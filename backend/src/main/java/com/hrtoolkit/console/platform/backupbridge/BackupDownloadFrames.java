@@ -5,11 +5,14 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.MessageDigest;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
 /** Bounded backup body framing. Connection owners must enforce I/O deadlines and close on cancellation. */
 public final class BackupDownloadFrames {
+    private static final int STREAM_VERSION = 0x48524401;
+    private static final int DIGEST_BYTES = 32;
     private static final int CHUNK_BYTES = 64 * 1024;
 
     private BackupDownloadFrames() { }
@@ -20,10 +23,15 @@ public final class BackupDownloadFrames {
         private long remaining;
         private boolean ended;
 
-        public Writer(OutputStream destination, long size, BooleanSupplier eligible) {
+        public Writer(OutputStream destination, long size, byte[] requestDigest, BooleanSupplier eligible) throws IOException {
             if (size <= 0) throw new IllegalArgumentException("Expected a positive backup length");
             this.wire = new DataOutputStream(Objects.requireNonNull(destination));
             this.eligible = Objects.requireNonNull(eligible);
+            requireDigest(requestDigest);
+            check(eligible);
+            wire.writeInt(STREAM_VERSION);
+            wire.write(requestDigest);
+            wire.writeLong(size);
             this.remaining = size;
         }
 
@@ -60,10 +68,18 @@ public final class BackupDownloadFrames {
         }
     }
 
-    public static void relay(InputStream source, OutputStream destination, long size, BooleanSupplier eligible)
+    public static void relay(InputStream source, OutputStream destination, long size, byte[] requestDigest, BooleanSupplier eligible)
             throws IOException {
         if (size <= 0) throw new IllegalArgumentException("Expected a positive backup length");
         DataInputStream wire = new DataInputStream(source);
+        requireDigest(requestDigest);
+        check(eligible);
+        if (wire.readInt() != STREAM_VERSION) throw new IOException("Invalid backup stream version");
+        byte[] actualDigest = new byte[DIGEST_BYTES];
+        wire.readFully(actualDigest);
+        if (!MessageDigest.isEqual(actualDigest, requestDigest) || wire.readLong() != size) {
+            throw new IOException("Backup stream does not match the request");
+        }
         byte[] bytes = new byte[(int) Math.min(CHUNK_BYTES, size)];
         long remaining = size;
         while (remaining > 0) {
@@ -79,6 +95,10 @@ public final class BackupDownloadFrames {
             check(eligible);
             destination.write(bytes, 0, count);
         }
+    }
+
+    private static void requireDigest(byte[] digest) {
+        if (digest.length != DIGEST_BYTES) throw new IllegalArgumentException("Expected a SHA-256 request digest");
     }
 
     private static void check(BooleanSupplier eligible) throws IOException {

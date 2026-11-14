@@ -154,8 +154,8 @@ final class BackupArtifact {
 
         long size() { return identity.size; }
 
-        void transferFramedTo(OutputStream destination) throws IOException {
-            BackupDownloadFrames.Writer frames = new BackupDownloadFrames.Writer(destination, size(), eligible);
+        void transferFramedTo(OutputStream destination, byte[] requestDigest) throws IOException {
+            BackupDownloadFrames.Writer frames = new BackupDownloadFrames.Writer(destination, size(), requestDigest, eligible);
             transferTo(frames);
             frames.finish();
         }

@@ -78,14 +78,16 @@ class BackupCatalogueTest {
         String token = history(plan, id(100)).path("artifactToken").textValue();
         BackupArtifact.Reference reference = BackupArtifact.Reference.parse(
                 IndependentBackupPlan.JSON.createObjectNode().put("attemptId", id(100)).put("artifactToken", token));
+        byte[] requestDigest = new byte[32];
+        new java.util.Random(43).nextBytes(requestDigest);
         ByteArrayOutputStream framed = new ByteArrayOutputStream();
         try (BackupArtifact.Download download = BackupArtifact.openDownload(plan, reference, () -> true)) {
             assertThat(download.size()).isEqualTo(source.length);
             assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.ARTIFACT_BUSY);
-            download.transferFramedTo(framed);
+            download.transferFramedTo(framed, requestDigest);
         }
         ByteArrayOutputStream received = new ByteArrayOutputStream();
-        BackupDownloadFrames.relay(new ByteArrayInputStream(framed.toByteArray()), received, source.length, () -> true);
+        BackupDownloadFrames.relay(new ByteArrayInputStream(framed.toByteArray()), received, source.length, requestDigest, () -> true);
         assertThat(received.toByteArray()).isEqualTo(source);
         assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.REMOVED);
         assertThatThrownBy(() -> BackupArtifact.openDownload(plan, reference, () -> true)).isInstanceOf(IOException.class);
