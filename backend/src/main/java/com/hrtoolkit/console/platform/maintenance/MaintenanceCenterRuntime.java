@@ -29,14 +29,17 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
     private final String generation;
     private final AtomicBoolean closing;
     private final BackupDownloadBroker downloads;
+    private final SqlObservationEndpoint observations;
 
     private MaintenanceCenterRuntime(CenterRuntime center, MaintenanceQueueRetirement queue,
-                                     String generation, AtomicBoolean closing, BackupDownloadBroker downloads) {
+                                     String generation, AtomicBoolean closing, BackupDownloadBroker downloads,
+                                     SqlObservationEndpoint observations) {
         this.center = center;
         this.queue = queue;
         this.generation = generation;
         this.closing = closing;
         this.downloads = downloads;
+        this.observations = observations;
     }
 
     public static MaintenanceCenterRuntime start(Path work, InetSocketAddress browser, InetSocketAddress machine,
@@ -49,6 +52,7 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
         BooleanSupplier admissionOpen = () -> !closing.get() && windowOpen.getAsBoolean();
         AtomicReference<MaintenanceQueueRetirement> retirement = new AtomicReference<>();
         BackupDownloadBroker downloads = new BackupDownloadBroker();
+        SqlObservationEndpoint observations = new SqlObservationEndpoint(admissionOpen, System::nanoTime);
         CenterRuntime center = CenterRuntime.startMaintenance(work, browser, machine, basePath, new CenterRuntime.Assembly() {
             @Override public ToolkitDatabase openDatabase(Path directory) throws IOException, SQLException {
                 return MaintenanceDatabase.open(directory);
@@ -70,10 +74,11 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
                 MaintenanceResultEndpoint result = new MaintenanceResultEndpoint(new MaintenanceResultStore(accounts, repository));
                 MachineControlServer server = new MachineControlServer(identity, registration, probes, offers, result, admissionOpen);
                 server.enableBackupStream(downloads::receive);
+                server.enableObservationEndpoint(observations);
                 return server;
             }
         });
-        return new MaintenanceCenterRuntime(center, Objects.requireNonNull(retirement.get(), "queue"), generation, closing, downloads);
+        return new MaintenanceCenterRuntime(center, Objects.requireNonNull(retirement.get(), "queue"), generation, closing, downloads, observations);
     }
 
     public String machineFingerprint() throws java.security.GeneralSecurityException {
@@ -81,11 +86,13 @@ public final class MaintenanceCenterRuntime implements AutoCloseable {
     }
 
     public void closeBrowser() {
+        observations.close();
         downloads.close();
         center.closeBrowser();
     }
 
     public int retireExpiredOffers() {
+        observations.expire();
         return queue.retireExpiredOffers(generation);
     }
 
