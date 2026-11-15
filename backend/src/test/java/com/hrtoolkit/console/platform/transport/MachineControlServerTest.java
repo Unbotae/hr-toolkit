@@ -915,6 +915,66 @@ class MachineControlServerTest {
         }
     }
 
+    @Test void backendOfferNeedsAnExecutableLocalTargetEvenWhenTheScopeListsBothKinds() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("backend-identity"));
+        AtomicLong clock = new AtomicLong();
+        AtomicBoolean interfaceOffer = new AtomicBoolean();
+        AtomicInteger approvals = new AtomicInteger();
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        MaintenanceTaskRequest.Operation war = MaintenanceTaskRequest.Operation.WAR_PUBLISH;
+        MaintenanceTaskRequest.Operation api = MaintenanceTaskRequest.Operation.INTERFACE_PUBLISH;
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("backend-center"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential node = enroll(registration, "backend");
+            MaintenanceNodeScope scope = new MaintenanceNodeScope(node.getNodeId(), 1, java.util.Arrays.asList(
+                    new MaintenanceTargets.ExecutionTarget("service", war, "service-a", fingerprint),
+                    new MaintenanceTargets.ExecutionTarget("service", api, "service-a", fingerprint)));
+            MachineControlServer.LeasedEndpoint offer = new MachineControlServer.LeasedEndpoint() {
+                @Override public String path() { return MaintenanceOfferEndpoint.PATH; }
+                @Override public boolean requiresPayload() { return true; }
+                @Override public boolean permitsRenewal() { return true; }
+                @Override public JsonNode poll(String id, String epoch, BooleanSupplier eligible) {
+                    throw new AssertionError("Expected a continuous lease");
+                }
+                @Override public JsonNode poll(String id, String epoch, String lease, JsonNode request,
+                                               BooleanSupplier eligible) {
+                    if (!request.path("backendPackageReady").asBoolean()) return json.nullNode();
+                    if (request.has("dispatchId")) {
+                        approvals.incrementAndGet();
+                        return com.fasterxml.jackson.databind.node.BooleanNode.TRUE;
+                    }
+                    ObjectNode response = json.createObjectNode()
+                            .put("taskId", UUID.randomUUID().toString()).put("dispatchId", UUID.randomUUID().toString())
+                            .put("executorNodeId", id).put("executorRevision", 1)
+                            .put("executorTargetId", "service").put("resourceId", "service-a")
+                            .put("centerEpoch", epoch).put("scopeFingerprint", fingerprint)
+                            .put("operation", (interfaceOffer.get() ? api : war).name());
+                    response.putObject("update").put("sha256", fingerprint).put("sizeBytes", 2);
+                    return response;
+                }
+            };
+            try (MachineControlServer server = new MachineControlServer(identity, registration, offer, clock::get);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("backend-node"), node.getNodeId())) {
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                        node.getNodeId(), node.getCredential(), identity.fingerprint(), clock::get)) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenancePoller poller = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, () -> true, true, false, false,
+                            Collections.singletonMap(war, Collections.singleton("service-a")));
+                    assertThat(poller.pollOnce().get().getOperation()).isEqualTo(war);
+                    interfaceOffer.set(true);
+                    assertThat(poller.pollOnce()).isEmpty();
+                    assertThat(approvals).hasValue(1);
+                    assertThat(journal.pendingResults(1)).singleElement().satisfies(result -> {
+                        assertThat(result.getOperation()).isEqualTo(api);
+                        assertThat(result.getReason()).isEqualTo(MaintenanceResult.Reason.SCOPE_MISMATCH);
+                    });
+                }
+            }
+        }
+    }
+
     @Test void scopedNodeRunsARealReadAndCenterStoresItsDurableResultOnlyOnce() throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
         Path state = directory.resolve("node-state");

@@ -13,8 +13,13 @@ import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator.Lease;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import java.io.IOException;
 import java.sql.SQLException;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
@@ -35,6 +40,7 @@ public final class NodeMaintenancePoller {
     private final boolean confirmedOffers;
     private final boolean frontendReady;
     private final boolean databaseUpgradeReady;
+    private final Map<Operation, Set<String>> readyBackendTargets;
     private final AtomicBoolean polling = new AtomicBoolean();
     private Lease receiverLease;
     private String receiverId;
@@ -58,6 +64,14 @@ public final class NodeMaintenancePoller {
     public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
                                  MaintenanceNodeScope scope, BooleanSupplier windowOpen, boolean confirmedOffers,
                                  boolean frontendReady, boolean databaseUpgradeReady) {
+        this(connector, edition, journal, scope, windowOpen, confirmedOffers, frontendReady, databaseUpgradeReady,
+                Collections.emptyMap());
+    }
+
+    public NodeMaintenancePoller(NodeConnector connector, RuntimeEdition edition, NodeMaintenanceJournal journal,
+                                 MaintenanceNodeScope scope, BooleanSupplier windowOpen, boolean confirmedOffers,
+                                 boolean frontendReady, boolean databaseUpgradeReady,
+                                 Map<Operation, Set<String>> readyBackendTargets) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.journal = Objects.requireNonNull(journal, "journal");
         this.scope = Objects.requireNonNull(scope, "scope");
@@ -65,6 +79,11 @@ public final class NodeMaintenancePoller {
         this.confirmedOffers = confirmedOffers;
         this.frontendReady = frontendReady;
         this.databaseUpgradeReady = databaseUpgradeReady;
+        this.readyBackendTargets = new EnumMap<>(Operation.class);
+        readyBackendTargets.forEach((operation, resources) -> {
+            if (!operation.isBackendPublication()) throw new IllegalArgumentException("Invalid backend operation");
+            if (!resources.isEmpty()) this.readyBackendTargets.put(operation, new HashSet<>(resources));
+        });
         if (edition != RuntimeEdition.MAINTENANCE || !connector.nodeId().equals(scope.getNodeId())
                 || !connector.nodeId().equals(journal.getNodeId())) {
             throw new IllegalArgumentException("Maintenance polling requires a matching local maintenance identity");
@@ -89,7 +108,7 @@ public final class NodeMaintenancePoller {
                 return Optional.empty();
             }
             BooleanSupplier stillEligible = () -> canAccept(receipt);
-            if (!scope.allows(dispatch)) {
+            if (!scope.allows(dispatch) || dispatch.getOperation().isBackendPublication()) {
                 journal.refuseScopeMismatch(dispatch, stillEligible);
                 return Optional.empty();
             }
@@ -114,6 +133,7 @@ public final class NodeMaintenancePoller {
         ObjectNode request = JsonNodeFactory.instance.objectNode().put("receiverId", receiverId);
         if (frontendReady) request.put("frontendReady", true);
         if (databaseUpgradeReady) request.put("databaseUpgradeReady", true);
+        if (!readyBackendTargets.isEmpty()) request.put("backendPackageReady", true);
         Optional<JsonNode> reply = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH, request,
                 remainingNanos);
         if (!reply.isPresent()) return Optional.empty();
@@ -123,8 +143,9 @@ public final class NodeMaintenancePoller {
         if (dispatch == null || !connector.nodeId().equals(dispatch.getExecutorNodeId()) || !eligible.getAsBoolean()) {
             return Optional.empty();
         }
-        // Backend publication stays unadvertised until service ownership and WAR cleanup are verified.
-        if (!scope.allows(dispatch) || dispatch.getOperation().isBackendPublication()
+        if (!scope.allows(dispatch) || (dispatch.getOperation().isBackendPublication()
+                && !readyBackendTargets.getOrDefault(dispatch.getOperation(), Collections.emptySet())
+                        .contains(dispatch.getResourceId()))
                 || (dispatch.getOperation() == Operation.DATABASE_UPGRADE && !databaseUpgradeReady)) {
             journal.refuseScopeMismatch(dispatch, eligible);
             return Optional.empty();

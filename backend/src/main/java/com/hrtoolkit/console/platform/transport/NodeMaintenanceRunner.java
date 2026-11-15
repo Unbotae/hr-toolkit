@@ -22,9 +22,11 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -165,6 +167,19 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     /** A detached driver must finish before the runtime claims more work. */
     public boolean isAvailable() {
         return !closed.get() && !running.get() && worker.getActiveCount() == 0;
+    }
+
+    /** Only locally provisioned executors with a startup probe may be offered backend publication. */
+    public Map<Operation, Set<String>> readyBackendTargets() {
+        Map<Operation, Set<String>> ready = new EnumMap<>(Operation.class);
+        backendTargets.forEach((operation, targets) -> {
+            Set<String> resources = new HashSet<>();
+            targets.forEach((id, target) -> {
+                if (target.hasStartupProbe()) resources.add(id);
+            });
+            if (!resources.isEmpty()) ready.put(operation, resources);
+        });
+        return ready;
     }
 
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch) throws SQLException {

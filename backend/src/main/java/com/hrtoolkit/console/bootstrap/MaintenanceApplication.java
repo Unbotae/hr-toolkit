@@ -137,7 +137,7 @@ public final class MaintenanceApplication {
              NodeSqlObservationWorker observations = new NodeSqlObservationWorker(node.connector(), config, window)) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
                     journal, config.getScope(), window::isOpen, true, !config.getFrontendTargets().isEmpty(),
-                    !config.getUpgradeTargets().isEmpty());
+                    !config.getUpgradeTargets().isEmpty(), runner.readyBackendTargets());
             NodeMaintenanceResultReporter reporter = new NodeMaintenanceResultReporter(node.connector(), journal);
             window.arm();
             observations.start();
