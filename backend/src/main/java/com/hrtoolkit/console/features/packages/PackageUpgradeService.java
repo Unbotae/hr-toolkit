@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.features.packages;
 
+import com.hrtoolkit.console.platform.maintenance.PackageFileReplacement;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.middleware.MiddlewareRuntime;

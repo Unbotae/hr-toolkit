@@ -1,4 +1,4 @@
-package com.hrtoolkit.console.features.packages;
+package com.hrtoolkit.console.platform.maintenance;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -14,7 +14,7 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
 
 /** Stages a complete package beside its destination before making it visible. */
-final class PackageFileReplacement implements AutoCloseable {
+public final class PackageFileReplacement implements AutoCloseable {
     private final Path staged;
     private final Path target;
 
@@ -23,7 +23,7 @@ final class PackageFileReplacement implements AutoCloseable {
         this.target = target;
     }
 
-    static PackageFileReplacement prepare(Path source, Path target) throws IOException {
+    public static PackageFileReplacement prepare(Path source, Path target) throws IOException {
         BasicFileAttributes attributes = Files.exists(target, LinkOption.NOFOLLOW_LINKS)
                 ? Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS) : null;
         if (attributes != null && !attributes.isRegularFile()) {
@@ -68,7 +68,7 @@ final class PackageFileReplacement implements AutoCloseable {
         }
     }
 
-    void publish() throws IOException {
+    public void publish() throws IOException {
         Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 

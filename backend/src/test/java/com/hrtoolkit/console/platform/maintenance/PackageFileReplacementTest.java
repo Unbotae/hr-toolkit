@@ -1,4 +1,4 @@
-package com.hrtoolkit.console.features.packages;
+package com.hrtoolkit.console.platform.maintenance;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
