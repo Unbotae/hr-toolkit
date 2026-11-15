@@ -33,6 +33,8 @@ public final class MaintenanceTaskRequest {
         MIDDLEWARE_STOP("tomcat.control"),
         MIDDLEWARE_RESTART("tomcat.control"),
         FRONTEND_PUBLISH("package.frontend"),
+        WAR_PUBLISH("package.war"),
+        INTERFACE_PUBLISH("package.interface"),
         DATABASE_UPGRADE("db.update");
 
         final String feature;
@@ -45,15 +47,16 @@ public final class MaintenanceTaskRequest {
         public boolean isMiddleware() {
             return this == MIDDLEWARE_START || this == MIDDLEWARE_STOP || this == MIDDLEWARE_RESTART;
         }
-        public boolean usesSourcePackage() { return this == FRONTEND_PUBLISH || this == DATABASE_UPGRADE; }
+        public boolean isBackendPublication() { return this == WAR_PUBLISH || this == INTERFACE_PUBLISH; }
+        public boolean usesSourcePackage() {
+            return this == FRONTEND_PUBLISH || this == DATABASE_UPGRADE || isBackendPublication();
+        }
         boolean requiresScopeFingerprint() {
-            return isBackup() || isMiddleware() || this == FRONTEND_PUBLISH || this == SQL_OBSERVATION
-                    || this == DATABASE_UPGRADE;
+            return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION;
         }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
         public boolean hasParameters() {
-            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || this == FRONTEND_PUBLISH
-                    || this == DATABASE_UPGRADE;
+            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage();
         }
     }
 
@@ -86,9 +89,9 @@ public final class MaintenanceTaskRequest {
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
         if (operation == Operation.BACKUP_ARTIFACT_DELETE) return BackupTaskPayload.artifact(value);
         if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) return BackupTaskPayload.download(value);
-        if (operation == Operation.FRONTEND_PUBLISH) {
+        if (operation == Operation.FRONTEND_PUBLISH || operation.isBackendPublication()) {
             if (value == null || !value.isObject() || value.size() != 2) {
-                throw new IllegalArgumentException("Frontend publication requires a package identity");
+                throw new IllegalArgumentException("Package publication requires a source identity");
             }
             return canonicalSource(value);
         }

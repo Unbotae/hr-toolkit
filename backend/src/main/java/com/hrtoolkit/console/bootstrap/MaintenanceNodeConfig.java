@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.UpdTabNodeRuntime;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
@@ -40,6 +41,7 @@ import java.security.GeneralSecurityException;
 import com.hrtoolkit.console.platform.maintenance.SystemdMiddlewareControl;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.Arrays;
 import java.util.Collections;
@@ -89,6 +91,7 @@ public final class MaintenanceNodeConfig {
     private final Map<String, JdbcRelationOverview> readers;
     private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final Map<String, SystemdMiddlewareControl> middlewareControls;
+    private final Map<Operation, Map<String, BackendPackagePublication>> backendPackages;
     private final Map<String, FrontendPackagePublication> frontendTargets;
     private final Map<String, UpdTabNodeRuntime.Target> upgradeTargets;
     private final Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets;
@@ -96,6 +99,7 @@ public final class MaintenanceNodeConfig {
     private MaintenanceNodeConfig(MaintenanceNodeScope scope, Map<String, JdbcRelationOverview> readers,
                                   Map<String, NodeBackupMailbox> backupMailboxes,
                                   Map<String, SystemdMiddlewareControl> middlewareControls,
+                                  Map<Operation, Map<String, BackendPackagePublication>> backendPackages,
                                   Map<String, FrontendPackagePublication> frontendTargets,
                                   Map<String, UpdTabNodeRuntime.Target> upgradeTargets,
                                   Map<String, MaintenanceSqlObservationTarget> sqlObservationTargets) {
@@ -103,6 +107,9 @@ public final class MaintenanceNodeConfig {
         this.readers = Collections.unmodifiableMap(readers);
         this.backupMailboxes = Collections.unmodifiableMap(backupMailboxes);
         this.middlewareControls = Collections.unmodifiableMap(middlewareControls);
+        this.backendPackages = new EnumMap<>(Operation.class);
+        backendPackages.forEach((operation, targets) ->
+                this.backendPackages.put(operation, Collections.unmodifiableMap(targets)));
         this.frontendTargets = Collections.unmodifiableMap(frontendTargets);
         this.upgradeTargets = Collections.unmodifiableMap(upgradeTargets);
         this.sqlObservationTargets = Collections.unmodifiableMap(sqlObservationTargets);
@@ -113,6 +120,9 @@ public final class MaintenanceNodeConfig {
     public Map<String, NodeBackupMailbox> getBackupMailboxes() { return backupMailboxes; }
 
     public Map<String, SystemdMiddlewareControl> getMiddlewareControls() { return middlewareControls; }
+    Map<String, BackendPackagePublication> backendPackages(Operation operation) {
+        return backendPackages.getOrDefault(operation, Collections.emptyMap());
+    }
 
     public Map<String, FrontendPackagePublication> getFrontendTargets() { return frontendTargets; }
     Map<String, UpdTabNodeRuntime.Target> getUpgradeTargets() { return upgradeTargets; }
@@ -285,15 +295,16 @@ public final class MaintenanceNodeConfig {
             }
             Map<String, NodeBackupMailbox> backupMailboxes = backupMailboxes(inventory.get(BACKUP_TARGETS),
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
+            Map<Operation, Map<String, BackendPackagePublication>> backendPackages = new EnumMap<>(Operation.class);
             Map<String, SystemdMiddlewareControl> controls = middlewareControls(inventory.get(MIDDLEWARE_TARGETS),
-                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
+                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds, backendPackages);
             Map<String, FrontendPackagePublication> frontend = frontendTargets(inventory.get(FRONTEND_TARGETS),
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
             Map<String, MaintenanceSqlObservationTarget> observations = sqlObservationTargets(
                     config.getParent(), inventory.get(SQL_OBSERVATION_TARGETS), targetIds,
                     nodeId, revision.longValue(), scopeKey, executionTargets);
             return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
-                    readers, backupMailboxes, controls, frontend, upgrades, observations);
+                    readers, backupMailboxes, controls, backendPackages, frontend, upgrades, observations);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
         } finally {
@@ -374,7 +385,8 @@ public final class MaintenanceNodeConfig {
     }
 
     private static Map<String, SystemdMiddlewareControl> middlewareControls(JsonNode targets, String nodeId, long revision,
-            byte[] scopeKey, List<ExecutionTarget> executionTargets, Set<String> targetIds) throws IOException {
+            byte[] scopeKey, List<ExecutionTarget> executionTargets, Set<String> targetIds,
+            Map<Operation, Map<String, BackendPackagePublication>> backendPackages) throws IOException {
         Map<String, SystemdMiddlewareControl> controls = new LinkedHashMap<>();
         if (targets == null) return controls;
         if (!targets.isArray() || targets.size() > MAX_TARGETS - executionTargets.size()) {
@@ -385,9 +397,14 @@ public final class MaintenanceNodeConfig {
         }
         Set<String> units = new HashSet<>();
         Set<String> resources = new HashSet<>();
+        Set<Path> packageFiles = new HashSet<>();
         for (ExecutionTarget existing : executionTargets) resources.add(existing.getResourceId());
         for (JsonNode target : targets) {
-            requireFields(target, "targetId", "resourceId", "systemctlPath", "unit", "actions", "timeoutSeconds");
+            List<String> fields = new ArrayList<>(
+                    Arrays.asList("targetId", "resourceId", "systemctlPath", "unit", "actions", "timeoutSeconds"));
+            if (target.has("warPackage")) fields.add("warPackage");
+            if (target.has("interfacePackage")) fields.add("interfacePackage");
+            requireFields(target, fields.toArray(new String[0]));
             String targetId = requiredText(target.get("targetId"), 128);
             String resourceId = requiredText(target.get("resourceId"), 128);
             String unit = requiredText(target.get("unit"), 255);
@@ -404,8 +421,9 @@ public final class MaintenanceNodeConfig {
             if (!targetIds.add(targetId) || !resources.add(resourceId) || !units.add(unit)) {
                 throw new IOException("Duplicate local middleware target, resource or unit");
             }
-            controls.put(resourceId, new SystemdMiddlewareControl(systemctl, unit,
-                    Duration.ofSeconds(timeout.intValue())));
+            SystemdMiddlewareControl control = new SystemdMiddlewareControl(systemctl, unit,
+                    Duration.ofSeconds(timeout.intValue()));
+            controls.put(resourceId, control);
             Set<Operation> enabled = EnumSet.noneOf(Operation.class);
             for (JsonNode action : actions) {
                 Operation operation = Operation.valueOf("MIDDLEWARE_" + requiredText(action, 7));
@@ -416,8 +434,36 @@ public final class MaintenanceNodeConfig {
                         targetId, resourceId, operation.name(), executable, unit, timeout.asText()));
                 executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
             }
+            List<String> serviceScope = Arrays.asList(nodeId, Long.toString(revision), targetId,
+                    resourceId, executable, unit, timeout.asText());
+            registerBackendPackage(target.get("warPackage"), Operation.WAR_PUBLISH, control, targetId,
+                    resourceId, serviceScope, scopeKey, packageFiles, executionTargets, backendPackages);
+            registerBackendPackage(target.get("interfacePackage"), Operation.INTERFACE_PUBLISH, control, targetId,
+                    resourceId, serviceScope, scopeKey, packageFiles, executionTargets, backendPackages);
         }
         return controls;
+    }
+
+    private static void registerBackendPackage(JsonNode packageConfig, Operation operation, SystemdMiddlewareControl control,
+            String targetId, String resourceId, List<String> serviceScope, byte[] scopeKey, Set<Path> packageFiles,
+            List<ExecutionTarget> executionTargets, Map<Operation, Map<String, BackendPackagePublication>> publications)
+            throws IOException {
+        if (packageConfig == null) return;
+        requireFields(packageConfig, "path", "historyDirectory");
+        String file = requiredText(packageConfig.get("path"), 4096);
+        String archive = requiredText(packageConfig.get("historyDirectory"), 4096);
+        Path path = Paths.get(file);
+        Path history = Paths.get(archive);
+        String suffix = operation == Operation.WAR_PUBLISH ? ".war" : ".jar";
+        if (!file.equals(path.toString().replace('\\', '/')) || !archive.equals(history.toString().replace('\\', '/'))
+                || !file.endsWith(suffix) || executionTargets.size() >= MAX_TARGETS || !packageFiles.add(path)) {
+            throw new IOException("Invalid or duplicate backend package target");
+        }
+        BackendPackagePublication publication = new BackendPackagePublication(path, history, control);
+        List<String> scope = new ArrayList<>(serviceScope);
+        scope.addAll(Arrays.asList(operation.name(), file, archive));
+        executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, scopeFingerprint(scopeKey, scope)));
+        publications.computeIfAbsent(operation, ignored -> new LinkedHashMap<>()).put(resourceId, publication);
     }
 
     private static Map<String, FrontendPackagePublication> frontendTargets(JsonNode targets, String nodeId, long revision,

@@ -15,7 +15,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 /** Replaces one locally registered backend package under its existing systemd unit. */
-final class BackendPackagePublication {
+public final class BackendPackagePublication {
     @FunctionalInterface
     interface RecordStopIntent {
         void persist() throws IOException;
@@ -25,7 +25,7 @@ final class BackendPackagePublication {
     private final Path historyDirectory;
     private final SystemdMiddlewareControl service;
 
-    BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service) throws IOException {
+    public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service) throws IOException {
         requireRegisteredPaths(target, historyDirectory);
         this.target = target;
         this.historyDirectory = historyDirectory;

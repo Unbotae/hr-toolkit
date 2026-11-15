@@ -72,6 +72,28 @@ class MaintenanceTaskStoreTest {
         }
     }
 
+    @Test void unpublishedBackendDispatchCannotQueueEvenWithARegisteredTarget() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            MaintenanceTargets targets = new MaintenanceTargets(db);
+            String fingerprint = String.join("", Collections.nCopies(64, "a"));
+            long executionRevision = targets.publishExecution(f.nodeId, 1, Arrays.asList(
+                    new ExecutionTarget("backend", Operation.WAR_PUBLISH, "service-a", fingerprint),
+                    new ExecutionTarget("backend", Operation.INTERFACE_PUBLISH, "service-a", fingerprint)));
+            long entryRevision = targets.publishEntry(f.nodeId, 1, Arrays.asList(
+                    new EntryTarget("backend", Operation.WAR_PUBLISH, f.nodeId, executionRevision, "backend"),
+                    new EntryTarget("backend", Operation.INTERFACE_PUBLISH, f.nodeId, executionRevision, "backend")));
+            for (Operation operation : Arrays.asList(Operation.WAR_PUBLISH, Operation.INTERFACE_PUBLISH)) {
+                MaintenanceTaskRequest request = new MaintenanceTaskRequest(f.nodeId, "backend", entryRevision,
+                        operation.name(), operation, com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                        .objectNode().put("sha256", fingerprint).put("sizeBytes", 3));
+                assertThatThrownBy(() -> f.store.admit(f.login, request))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("TARGET_UNAVAILABLE");
+            }
+            assertRecords(db, 0);
+        }
+    }
+
     @Test void windowExpirationDuringAdmissionRollsBackEveryRecord() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);

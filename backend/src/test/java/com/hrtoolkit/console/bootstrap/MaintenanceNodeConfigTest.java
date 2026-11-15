@@ -264,6 +264,41 @@ class MaintenanceNodeConfigTest {
                 + serviceTarget("other", "other-resource", "hr2-tomcat.service", "[START]"));
     }
 
+    @Test void bindsBackendPackageToTheSameResourceAsItsServiceActions() throws Exception {
+        String base = "nodeId: test-node\nrevision: 1\ntargets: []\nscopeKey: '"
+                + String.join("", Collections.nCopies(64, "b")) + "'\nmiddlewareTargets:\n";
+        String service = serviceTarget("application", "tomcat", "hr2-tomcat.service", "[START, STOP]");
+        Path firstWar = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        Path otherWar = Files.write(directory.resolve("other.war"), new byte[]{2});
+        Path interfaceJar = Files.write(directory.resolve("interface.jar"), new byte[]{3});
+        Path history = Files.createDirectory(directory.resolve("package-history"));
+        String packages = backendPackage("warPackage", firstWar, history)
+                + backendPackage("interfacePackage", interfaceJar, history);
+        String config = base + service + packages;
+        writePrivate(configuration, config);
+        MaintenanceNodeConfig first = MaintenanceNodeConfig.load(configuration);
+        assertThat(first.getScope().getTargets()).extracting(target -> target.getOperation().name())
+                .containsExactlyInAnyOrder("MIDDLEWARE_START", "MIDDLEWARE_STOP", "WAR_PUBLISH", "INTERFACE_PUBLISH");
+        assertThat(first.getScope().getTargets()).extracting(target -> target.getResourceId()).containsOnly("tomcat");
+        assertThat(first.backendPackages(Operation.WAR_PUBLISH)).containsOnlyKeys("tomcat");
+        assertThat(first.backendPackages(Operation.INTERFACE_PUBLISH)).containsOnlyKeys("tomcat");
+
+        String fingerprint = first.getScope().getTargets().stream()
+                .filter(target -> "WAR_PUBLISH".equals(target.getOperation().name())).findFirst().get()
+                .getScopeFingerprint();
+        writePrivate(configuration, base + service + backendPackage("warPackage", otherWar, history));
+        assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets())
+                .extracting(target -> target.getScopeFingerprint()).doesNotContain(fingerprint);
+        reject(config + serviceTarget("other", "other-service", "other.service", "[START]")
+                + backendPackage("warPackage", firstWar, history));
+        reject(base + service + backendPackage("interfacePackage", firstWar, history));
+    }
+
+    private static String backendPackage(String kind, Path path, Path history) {
+        return "    " + kind + ":\n      path: '" + path.toString().replace('\\', '/')
+                + "'\n      historyDirectory: '" + history.toString().replace('\\', '/') + "'\n";
+    }
+
     private String serviceTarget(String target, String resource, String unit, String actions) {
         String executable = directory.resolve("systemctl").toString().replace('\\', '/');
         return "  - targetId: " + target + "\n    resourceId: " + resource
