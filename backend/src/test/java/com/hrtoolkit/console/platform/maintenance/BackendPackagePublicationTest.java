@@ -32,6 +32,39 @@ class BackendPackagePublicationTest {
     }
 
     @Test
+    void requiresMatchingJournalBeforeChangingServiceAndRecordsTypedResult() throws Exception {
+        String node = "local-node";
+        String scope = String.join("", java.util.Collections.nCopies(64, "a"));
+        MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.INTERFACE_PUBLISH;
+        MaintenanceDispatch dispatch = new MaintenanceDispatch(task.toString(), UUID.randomUUID().toString(),
+                node, 1, "interface", "service", operation, UUID.randomUUID().toString(), 1, scope,
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                        .put("sha256", scope).put("sizeBytes", 1));
+        BackendPackagePublication publication = publication((command, timeout) -> {
+            calls.add(command.get(2));
+            return 0;
+        });
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("journal"), node)) {
+            MaintenanceDispatch unmatched = new MaintenanceDispatch(UUID.randomUUID().toString(),
+                    dispatch.getDispatchId(), node, 1, "interface", "service", operation, dispatch.getCenterEpoch(),
+                    1, scope, dispatch.getUpdate());
+            assertThat(publication.execute(unmatched, source, journal, () -> true, () -> true).getOutcome())
+                    .isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+            assertThat(calls).isEmpty();
+            assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+            assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+            assertThat(journal.begin(dispatch.withContinuousLease(1), () -> true)).isTrue();
+            MaintenanceResult result = publication.execute(dispatch.withContinuousLease(1), source, journal,
+                    () -> true, () -> true);
+            assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+            assertThat(result.getOperation()).isEqualTo(operation);
+            assertThat(calls).containsExactly("stop", "start");
+            assertThat(journal.finish(dispatch, result)).isTrue();
+            assertThat(journal.pendingResults(1)).containsExactly(result);
+        }
+    }
+
+    @Test
     void recordsIntentAndRetainsBaselineBeforeStopThenFinishesAfterLeaseExpiry() throws IOException {
         AtomicBoolean lease = new AtomicBoolean(true);
         BackendPackagePublication publication = publication((command, timeout) -> {

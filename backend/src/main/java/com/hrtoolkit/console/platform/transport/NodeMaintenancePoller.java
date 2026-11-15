@@ -123,7 +123,9 @@ public final class NodeMaintenancePoller {
         if (dispatch == null || !connector.nodeId().equals(dispatch.getExecutorNodeId()) || !eligible.getAsBoolean()) {
             return Optional.empty();
         }
-        if (!scope.allows(dispatch) || (dispatch.getOperation() == Operation.DATABASE_UPGRADE && !databaseUpgradeReady)) {
+        // Backend publication stays unadvertised until service ownership and WAR cleanup are verified.
+        if (!scope.allows(dispatch) || dispatch.getOperation().isBackendPublication()
+                || (dispatch.getOperation() == Operation.DATABASE_UPGRADE && !databaseUpgradeReady)) {
             journal.refuseScopeMismatch(dispatch, eligible);
             return Optional.empty();
         }

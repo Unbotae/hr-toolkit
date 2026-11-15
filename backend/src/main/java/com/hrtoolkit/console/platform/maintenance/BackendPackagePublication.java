@@ -1,17 +1,23 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.SystemdMiddlewareControl.Action;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.SQLException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 /** Replaces one locally registered backend package under its existing systemd unit. */
@@ -24,12 +30,75 @@ public final class BackendPackagePublication {
     private final Path target;
     private final Path historyDirectory;
     private final SystemdMiddlewareControl service;
+    private final int startupPort;
+    private final long startupNanos;
 
     public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service) throws IOException {
+        this(target, historyDirectory, service, 0, Duration.ZERO);
+    }
+
+    public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service,
+                                     int startupPort, Duration startupTimeout) throws IOException {
         requireRegisteredPaths(target, historyDirectory);
+        if (startupPort < 0 || startupPort > 65535 || startupTimeout.isNegative()
+                || startupTimeout.compareTo(Duration.ofHours(1)) > 0
+                || (startupPort == 0) != startupTimeout.isZero()) {
+            throw new IllegalArgumentException("Invalid backend startup probe");
+        }
         this.target = target;
         this.historyDirectory = historyDirectory;
         this.service = Objects.requireNonNull(service, "service");
+        this.startupPort = startupPort;
+        this.startupNanos = startupTimeout.toNanos();
+    }
+
+    public boolean hasStartupProbe() { return startupPort != 0; }
+
+    public MaintenanceResult execute(MaintenanceDispatch dispatch, Path source, NodeMaintenanceJournal journal,
+                                     BooleanSupplier eligible) {
+        return execute(dispatch, source, journal, () -> hasStartupProbe() && eligible.getAsBoolean(),
+                () -> awaitStartup(dispatch.getOperation()));
+    }
+
+    MaintenanceResult execute(MaintenanceDispatch dispatch, Path source, NodeMaintenanceJournal journal,
+                              BooleanSupplier eligible, BooleanSupplier applicationReady) {
+        if (!dispatch.getOperation().isBackendPublication()) throw new IllegalArgumentException("Invalid publication operation");
+        Outcome outcome = publish(source, UUID.fromString(dispatch.getTaskId()), eligible, () -> {
+            try {
+                if (!journal.recordBackendStopIntent(dispatch)) throw new IOException("No matching authorized publication");
+            } catch (SQLException unavailable) {
+                throw new IOException("Cannot record backend publication stop intent", unavailable);
+            }
+        }, applicationReady);
+        return MaintenanceResult.backendPublication(dispatch.getTaskId(), dispatch.getDispatchId(),
+                dispatch.getOperation(), outcome, null);
+    }
+
+    private boolean awaitStartup(Operation operation) {
+        long started = System.nanoTime();
+        do {
+            boolean ready = operation == Operation.WAR_PUBLISH ? BackendApplicationProbe.tomcatReady(startupPort)
+                    : interfaceListening();
+            if (ready) return true;
+            long left = startupNanos - (System.nanoTime() - started);
+            if (left <= 0) return false;
+            try {
+                TimeUnit.NANOSECONDS.sleep(Math.min(left, TimeUnit.SECONDS.toNanos(1)));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        } while (System.nanoTime() - started < startupNanos);
+        return false;
+    }
+
+    private boolean interfaceListening() {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress("127.0.0.1", startupPort), 3000);
+            return true;
+        } catch (IOException unavailable) {
+            return false;
+        }
     }
 
     Outcome publish(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,

@@ -123,6 +123,9 @@ public final class MaintenanceNodeConfig {
     Map<String, BackendPackagePublication> backendPackages(Operation operation) {
         return backendPackages.getOrDefault(operation, Collections.emptyMap());
     }
+    Map<Operation, Map<String, BackendPackagePublication>> backendPackageTargets() {
+        return Collections.unmodifiableMap(backendPackages);
+    }
 
     public Map<String, FrontendPackagePublication> getFrontendTargets() { return frontendTargets; }
     Map<String, UpdTabNodeRuntime.Target> getUpgradeTargets() { return upgradeTargets; }
@@ -449,7 +452,9 @@ public final class MaintenanceNodeConfig {
             List<ExecutionTarget> executionTargets, Map<Operation, Map<String, BackendPackagePublication>> publications)
             throws IOException {
         if (packageConfig == null) return;
-        requireFields(packageConfig, "path", "historyDirectory");
+        boolean probeConfigured = packageConfig.has("startupPort") || packageConfig.has("startupTimeoutSeconds");
+        if (probeConfigured) requireFields(packageConfig, "path", "historyDirectory", "startupPort", "startupTimeoutSeconds");
+        else requireFields(packageConfig, "path", "historyDirectory");
         String file = requiredText(packageConfig.get("path"), 4096);
         String archive = requiredText(packageConfig.get("historyDirectory"), 4096);
         Path path = Paths.get(file);
@@ -459,9 +464,24 @@ public final class MaintenanceNodeConfig {
                 || !file.endsWith(suffix) || executionTargets.size() >= MAX_TARGETS || !packageFiles.add(path)) {
             throw new IOException("Invalid or duplicate backend package target");
         }
-        BackendPackagePublication publication = new BackendPackagePublication(path, history, control);
+        int startupPort = 0;
+        int startupTimeout = 0;
+        if (probeConfigured) {
+            JsonNode port = packageConfig.path("startupPort");
+            JsonNode timeout = packageConfig.path("startupTimeoutSeconds");
+            if (!port.isIntegralNumber() || !port.canConvertToInt() || port.intValue() < 1 || port.intValue() > 65535
+                    || !timeout.isIntegralNumber() || !timeout.canConvertToInt()
+                    || timeout.intValue() < 1 || timeout.intValue() > 3600) {
+                throw new IOException("Invalid backend startup probe");
+            }
+            startupPort = port.intValue();
+            startupTimeout = timeout.intValue();
+        }
+        BackendPackagePublication publication = new BackendPackagePublication(path, history, control, startupPort,
+                Duration.ofSeconds(startupTimeout));
         List<String> scope = new ArrayList<>(serviceScope);
         scope.addAll(Arrays.asList(operation.name(), file, archive));
+        if (probeConfigured) scope.addAll(Arrays.asList(Integer.toString(startupPort), Integer.toString(startupTimeout)));
         executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, scopeFingerprint(scopeKey, scope)));
         publications.computeIfAbsent(operation, ignored -> new LinkedHashMap<>()).put(resourceId, publication);
     }

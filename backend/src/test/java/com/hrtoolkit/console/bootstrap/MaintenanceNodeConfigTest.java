@@ -282,10 +282,20 @@ class MaintenanceNodeConfigTest {
         assertThat(first.getScope().getTargets()).extracting(target -> target.getResourceId()).containsOnly("tomcat");
         assertThat(first.backendPackages(Operation.WAR_PUBLISH)).containsOnlyKeys("tomcat");
         assertThat(first.backendPackages(Operation.INTERFACE_PUBLISH)).containsOnlyKeys("tomcat");
+        assertThat(first.backendPackages(Operation.WAR_PUBLISH).get("tomcat").hasStartupProbe()).isFalse();
 
         String fingerprint = first.getScope().getTargets().stream()
                 .filter(target -> "WAR_PUBLISH".equals(target.getOperation().name())).findFirst().get()
                 .getScopeFingerprint();
+        String probe = "      startupPort: 8081\n      startupTimeoutSeconds: 180\n";
+        String withProbe = base + service + backendPackage("warPackage", firstWar, history) + probe;
+        writePrivate(configuration, withProbe);
+        MaintenanceNodeConfig ready = MaintenanceNodeConfig.load(configuration);
+        assertThat(ready.backendPackages(Operation.WAR_PUBLISH).get("tomcat").hasStartupProbe()).isTrue();
+        assertThat(ready.getScope().getTargets()).extracting(target -> target.getScopeFingerprint())
+                .doesNotContain(fingerprint);
+        reject(withProbe.replace("8081", "0"));
+        reject(withProbe.replace("180", "3601"));
         writePrivate(configuration, base + service + backendPackage("warPackage", otherWar, history));
         assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets())
                 .extracting(target -> target.getScopeFingerprint()).doesNotContain(fingerprint);

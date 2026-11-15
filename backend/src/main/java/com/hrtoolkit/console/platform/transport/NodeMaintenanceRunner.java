@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.transport;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
 import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.UpdTabNodeRuntime;
@@ -19,6 +20,7 @@ import java.io.OutputStream;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -53,7 +55,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     private final Map<String, NodeBackupMailbox> backupMailboxes;
     private final Map<String, SystemdMiddlewareControl> middlewareControls;
     private final Map<String, FrontendPackagePublication> frontendTargets;
-    private final NodeMaintenanceSourceReceiver frontendReceiver;
+    private final Map<Operation, Map<String, BackendPackagePublication>> backendTargets;
+    private final NodeMaintenanceSourceReceiver sourceReceiver;
     private final Map<String, UpdTabNodeRuntime.Target> upgradeTargets;
     private final java.nio.file.Path upgradeJobs;
     private final AtomicBoolean running = new AtomicBoolean();
@@ -94,9 +97,10 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                                  Map<String, NodeBackupMailbox> backupMailboxes,
                                  Map<String, SystemdMiddlewareControl> middlewareControls,
                                  Map<String, FrontendPackagePublication> frontendTargets, MaintenancePackageStore packages,
-                                 Map<String, UpdTabNodeRuntime.Target> upgradeTargets, java.nio.file.Path upgradeJobs) {
+                                 Map<String, UpdTabNodeRuntime.Target> upgradeTargets, java.nio.file.Path upgradeJobs,
+                                 Map<Operation, Map<String, BackendPackagePublication>> backendTargets) {
         this(connector, journal, scope, windowOpen, readers, backupMailboxes, middlewareControls, DEFAULT_READ_DEADLINE,
-                frontendTargets, Objects.requireNonNull(packages), upgradeTargets, upgradeJobs);
+                frontendTargets, Objects.requireNonNull(packages), upgradeTargets, upgradeJobs, backendTargets);
     }
 
     NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
@@ -118,7 +122,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                                   Map<String, SystemdMiddlewareControl> middlewareControls, Duration deadline,
                                   Map<String, FrontendPackagePublication> frontendTargets, MaintenancePackageStore packages) {
         this(connector, journal, scope, windowOpen, readers, backupMailboxes, middlewareControls, deadline,
-                frontendTargets, packages, Collections.emptyMap(), null);
+                frontendTargets, packages, Collections.emptyMap(), null, Collections.emptyMap());
     }
 
     private NodeMaintenanceRunner(NodeConnector connector, NodeMaintenanceJournal journal, MaintenanceNodeScope scope,
@@ -126,7 +130,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                                   Map<String, NodeBackupMailbox> backupMailboxes,
                                   Map<String, SystemdMiddlewareControl> middlewareControls, Duration deadline,
                                   Map<String, FrontendPackagePublication> frontendTargets, MaintenancePackageStore packages,
-                                  Map<String, UpdTabNodeRuntime.Target> upgradeTargets, java.nio.file.Path upgradeJobs) {
+                                  Map<String, UpdTabNodeRuntime.Target> upgradeTargets, java.nio.file.Path upgradeJobs,
+                                  Map<Operation, Map<String, BackendPackagePublication>> backendTargets) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.downloadSender = new NodeBackupStreamSender(connector);
         this.journal = Objects.requireNonNull(journal, "journal");
@@ -136,7 +141,9 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         this.backupMailboxes = new HashMap<>(backupMailboxes);
         this.middlewareControls = new HashMap<>(middlewareControls);
         this.frontendTargets = new HashMap<>(frontendTargets);
-        this.frontendReceiver = packages == null ? null : new NodeMaintenanceSourceReceiver(connector, packages);
+        this.backendTargets = new EnumMap<>(Operation.class);
+        backendTargets.forEach((operation, targets) -> this.backendTargets.put(operation, new HashMap<>(targets)));
+        this.sourceReceiver = packages == null ? null : new NodeMaintenanceSourceReceiver(connector, packages);
         this.upgradeTargets = new HashMap<>(upgradeTargets);
         this.upgradeJobs = upgradeTargets.isEmpty() ? null : Objects.requireNonNull(upgradeJobs);
         if (!connector.nodeId().equals(scope.getNodeId()) || !connector.nodeId().equals(journal.getNodeId())) {
@@ -191,10 +198,13 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         SystemdMiddlewareControl middleware = operation.isMiddleware() ? middlewareControls.get(dispatch.getResourceId()) : null;
         FrontendPackagePublication frontend = operation == Operation.FRONTEND_PUBLISH
                 ? frontendTargets.get(dispatch.getResourceId()) : null;
+        BackendPackagePublication backend = operation.isBackendPublication()
+                ? backendTargets.getOrDefault(operation, Collections.emptyMap()).get(dispatch.getResourceId()) : null;
         UpdTabNodeRuntime.Target upgrade = operation == Operation.DATABASE_UPGRADE
                 ? upgradeTargets.get(dispatch.getResourceId()) : null;
         if (closed.get() || remainingNanos.getAsLong() <= 0 || !windowOpen.getAsBoolean() || !scope.allows(dispatch)
-                || (reader == null && mailbox == null && middleware == null && frontend == null && upgrade == null)) {
+                || (backend != null && !backend.hasStartupProbe())
+                || (reader == null && mailbox == null && middleware == null && frontend == null && upgrade == null && backend == null)) {
             return failBeforeStart(dispatch);
         }
         if (!running.compareAndSet(false, true)) return Optional.empty();
@@ -215,6 +225,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             MaintenanceResult result;
             try {
                 if (frontend != null) result = runFrontend(dispatch, frontend, eligible, remainingNanos);
+                else if (backend != null) result = runBackend(dispatch, backend, eligible, remainingNanos);
                 else if (upgrade != null) result = runUpgrade(dispatch, upgrade, eligible, remainingNanos);
                 else if (middleware != null) result = runMiddleware(dispatch, middleware, eligible);
                 else result = backup == null ? run(dispatch, reader, receipt, remainingNanos) : backup.run();
@@ -230,11 +241,23 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         }
     }
 
+    private MaintenanceResult runBackend(MaintenanceDispatch dispatch, BackendPackagePublication backend,
+                                          BooleanSupplier eligible, LongSupplier remainingNanos) {
+        java.nio.file.Path source;
+        try {
+            source = sourceReceiver.receive(dispatch, eligible, remainingNanos);
+        } catch (IOException | RuntimeException unavailable) {
+            return MaintenanceResult.backendPublication(dispatch.getTaskId(), dispatch.getDispatchId(),
+                    dispatch.getOperation(), Outcome.FAILED_SAFE, null);
+        }
+        return backend.execute(dispatch, source, journal, eligible);
+    }
+
     private MaintenanceResult runUpgrade(MaintenanceDispatch dispatch, UpdTabNodeRuntime.Target upgrade,
                                          BooleanSupplier eligible, LongSupplier remainingNanos) {
         java.nio.file.Path source;
         try {
-            source = frontendReceiver.receive(dispatch, eligible, remainingNanos);
+            source = sourceReceiver.receive(dispatch, eligible, remainingNanos);
         } catch (IOException | RuntimeException unavailable) {
             return MaintenanceResult.databaseUpgrade(dispatch.getTaskId(), dispatch.getDispatchId(), Outcome.FAILED_SAFE, null);
         }
@@ -246,7 +269,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         boolean[] atExchange = {false};
         Outcome outcome;
         try {
-            java.nio.file.Path archive = frontendReceiver.receive(dispatch, eligible, remainingNanos);
+            java.nio.file.Path archive = sourceReceiver.receive(dispatch, eligible, remainingNanos);
             publication.publish(archive, java.util.UUID.fromString(dispatch.getTaskId()), eligible, () -> atExchange[0] = true);
             outcome = Outcome.SUCCEEDED;
         } catch (IOException | RuntimeException failed) {
