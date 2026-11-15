@@ -88,6 +88,44 @@ class BackendPackagePublicationTest {
     }
 
     @Test
+    void removesOnlyTheMatchingWarExpansionAfterTheUnitStops() throws IOException {
+        target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        Path expanded = Files.createDirectory(directory.resolve("longshine"));
+        Path stale = Files.write(expanded.resolve("stale.txt"), new byte[]{9});
+        Path other = Files.write(Files.createDirectory(directory.resolve("other")).resolve("keep.txt"), new byte[]{7});
+        BackendPackagePublication publication = publication((command, timeout) -> {
+            String action = command.get(2);
+            calls.add(action);
+            if ("stop".equals(action)) {
+                assertThat(stale).exists();
+                assertThat(Files.readAllBytes(target)).containsExactly(1);
+            } else {
+                assertThat(expanded).doesNotExist();
+                assertThat(Files.readAllBytes(target)).containsExactly(2);
+            }
+            return 0;
+        });
+        assertThat(publication.publish(source, task, () -> true, () -> { }, () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+        assertThat(calls).containsExactly("stop", "start");
+        assertThat(other).exists();
+    }
+
+    @Test
+    void refusesUnexpectedWarExpansionBeforeStoppingAnything() throws IOException {
+        target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        Path unexpected = Files.write(directory.resolve("longshine"), new byte[]{3});
+        BackendPackagePublication publication = publication((command, timeout) -> {
+            calls.add(command.get(2));
+            return 0;
+        });
+        assertThat(publication.publish(source, task, () -> true, () -> { }, () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+        assertThat(calls).isEmpty();
+        assertThat(Files.readAllBytes(unexpected)).containsExactly(3);
+    }
+
+    @Test
     void missingSourceLeavesServiceAndPackageAlone() throws IOException {
         Files.delete(source);
         BackendPackagePublication publication = publication((command, timeout) -> {
@@ -103,6 +141,9 @@ class BackendPackagePublicationTest {
 
     @Test
     void uncertainStopNeverPublishesNewPackage() throws IOException {
+        target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        Path expanded = Files.createDirectory(directory.resolve("longshine"));
+        Path stale = Files.write(expanded.resolve("stale.txt"), new byte[]{9});
         BackendPackagePublication publication = publication((command, timeout) -> {
             calls.add(command.get(2));
             return null;
@@ -112,6 +153,7 @@ class BackendPackagePublicationTest {
                 .isEqualTo(MaintenanceResult.Outcome.UNKNOWN);
         assertThat(calls).containsExactly("journal", "stop");
         assertThat(Files.readAllBytes(target)).containsExactly(1);
+        assertThat(stale).exists();
     }
 
     @Test

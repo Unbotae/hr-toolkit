@@ -8,9 +8,11 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Objects;
@@ -26,6 +28,7 @@ public final class BackendPackagePublication {
     }
 
     private final Path target;
+    private final Path warExpansion;
     private final Path historyDirectory;
     private final SystemdMiddlewareControl service;
     private final int startupPort;
@@ -44,6 +47,10 @@ public final class BackendPackagePublication {
             throw new IllegalArgumentException("Invalid backend startup probe");
         }
         this.target = target;
+        this.warExpansion = expandedWarDirectory(target);
+        if (warExpansion != null && historyDirectory.startsWith(warExpansion)) {
+            throw new IOException("Package history must be outside the expanded WAR directory");
+        }
         this.historyDirectory = historyDirectory;
         this.service = Objects.requireNonNull(service, "service");
         this.startupPort = startupPort;
@@ -89,8 +96,6 @@ public final class BackendPackagePublication {
         } while (System.nanoTime() - started < startupNanos);
         return false;
     }
-
-
     Outcome publish(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,
                     BooleanSupplier applicationReady) {
         boolean stopMayHaveRun = false;
@@ -98,6 +103,7 @@ public final class BackendPackagePublication {
             if (!eligible.getAsBoolean() || target.equals(source)
                     || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) return Outcome.FAILED_SAFE;
             requireRegisteredPaths(target, historyDirectory);
+            requireWarExpansionDirectory();
             try (PackageFileReplacement replacement = PackageFileReplacement.prepare(source, target)) {
                 if (!eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
                 retainBaseline(task);
@@ -109,6 +115,10 @@ public final class BackendPackagePublication {
                 if (stop == SystemdMiddlewareControl.Outcome.NOT_STARTED) return Outcome.FAILED_SAFE;
                 if (stop != SystemdMiddlewareControl.Outcome.COMPLETED) return Outcome.UNKNOWN;
 
+                if (warExpansion != null) {
+                    requireWarExpansionDirectory();
+                    FrontendPackageStaging.removeTree(warExpansion);
+                }
                 replacement.publish();
                 forceDirectory(target.getParent());
                 // Once a stop has completed, losing the admission lease must not strand the service.
@@ -117,6 +127,29 @@ public final class BackendPackagePublication {
             }
         } catch (IOException | RuntimeException failure) {
             return stopMayHaveRun ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
+        }
+    }
+
+    private static Path expandedWarDirectory(Path target) throws IOException {
+        String name = target.getFileName().toString();
+        if (!name.endsWith(".war")) return null;
+        String context = name.substring(0, name.length() - 4);
+        if (context.isEmpty() || ".".equals(context) || "..".equals(context)) {
+            throw new IOException("Invalid WAR context directory");
+        }
+        return target.resolveSibling(context);
+    }
+
+    private void requireWarExpansionDirectory() throws IOException {
+        if (warExpansion == null) return;
+        BasicFileAttributes attributes;
+        try {
+            attributes = Files.readAttributes(warExpansion, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException noExpansion) {
+            return;
+        }
+        if (!attributes.isDirectory() || !warExpansion.equals(warExpansion.toRealPath())) {
+            throw new IOException("WAR expansion is not the registered application's directory");
         }
     }
 
