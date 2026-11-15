@@ -367,7 +367,7 @@ class MaintenanceResultStoreTest {
                     f.dispatch.getDispatchId(), Outcome.SUCCEEDED, null))).isTrue();
             String task = UUID.randomUUID().toString();
             String dispatch = UUID.randomUUID().toString();
-            seedBackendDispatch(db, f, task, dispatch);
+            seedBackendTask(db, f, task, dispatch, String.join("", Collections.nCopies(64, "a")), 4096);
 
             MaintenanceResult result = MaintenanceResult.backendPublication(task, dispatch,
                     Operation.WAR_PUBLISH, Outcome.UNKNOWN, null);
@@ -396,8 +396,48 @@ class MaintenanceResultStoreTest {
         }
     }
 
-    // Seed the eventual dispatch state while browser admission for backend publication is disabled.
-    private static void seedBackendDispatch(ToolkitDatabase db, Fixture f, String task, String dispatch) throws SQLException {
+    @Test void backendSourcesRequireAReadyNodeAndTheAuthorizedContinuousLease() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db, Operation.FRONTEND_PUBLISH);
+            assertThat(f.results.accept(f.executor, MaintenanceResult.frontend(f.dispatch.getTaskId(),
+                    f.dispatch.getDispatchId(), Outcome.SUCCEEDED, null))).isTrue();
+            byte[] bytes = {1, 2, 3, 4};
+            MaintenancePackageStore packages = MaintenancePackageStore.openPrivate(directory.resolve("sources"));
+            String digest = packages.receive(new java.io.ByteArrayInputStream(bytes), bytes.length, () -> true);
+            String task = UUID.randomUUID().toString();
+            seedBackendTask(db, f, task, null, digest, bytes.length);
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            MaintenanceClaimStore claims = new MaintenanceClaimStore(db);
+            MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(claims, () -> true, null, packages);
+            com.fasterxml.jackson.databind.node.ObjectNode poll = com.fasterxml.jackson.databind.node.JsonNodeFactory
+                    .instance.objectNode().put("receiverId", UUID.randomUUID().toString());
+            assertThat(claims.claim(f.executor, epoch, () -> true)).isEmpty();
+            assertThat(endpoint.poll(f.executor, epoch, lease, poll, () -> true).isNull()).isTrue();
+            poll.put("backendPackageReady", true);
+            com.fasterxml.jackson.databind.JsonNode offer = endpoint.poll(f.executor, epoch, lease, poll, () -> true);
+            assertThat(offer.path("taskId").asText()).isEqualTo(task);
+            String dispatch = offer.path("dispatchId").textValue();
+            com.fasterxml.jackson.databind.node.ObjectNode source = com.fasterxml.jackson.databind.node.JsonNodeFactory
+                    .instance.objectNode().put("taskId", task).put("dispatchId", dispatch).put("sourceOffset", 0);
+            assertThat(endpoint.poll(f.executor, epoch, lease, source, () -> true).isNull()).isTrue();
+            com.fasterxml.jackson.databind.node.ObjectNode authorization = poll.deepCopy()
+                    .put("taskId", task).put("dispatchId", dispatch);
+            com.fasterxml.jackson.databind.node.ObjectNode unready = authorization.deepCopy();
+            unready.remove("backendPackageReady");
+            assertThat(endpoint.poll(f.executor, epoch, lease, unready, () -> true).booleanValue()).isFalse();
+            assertThat(endpoint.poll(f.executor, epoch, lease, authorization, () -> true).booleanValue()).isTrue();
+            assertThat(endpoint.poll(f.executor, epoch, UUID.randomUUID().toString(), source, () -> true).isNull()).isTrue();
+            assertThat(endpoint.poll(f.entry, epoch, lease, source, () -> true).isNull()).isTrue();
+            assertThat(endpoint.poll(f.executor, epoch, lease, source, () -> false).isNull()).isTrue();
+            assertThat(endpoint.poll(f.executor, epoch, lease, source, () -> true).path("bytes").binaryValue())
+                    .containsExactly(bytes);
+        }
+    }
+
+    // Seed a task while browser admission for backend publication is disabled.
+    private static void seedBackendTask(ToolkitDatabase db, Fixture f, String task, String dispatch,
+                                        String digest, int size) throws SQLException {
         Operation operation = Operation.WAR_PUBLISH;
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
         MaintenanceTargets targets = new MaintenanceTargets(db);
@@ -406,20 +446,24 @@ class MaintenanceResultStoreTest {
         long settingsRevision = targets.publishEntry(f.entry, 1, Collections.singletonList(
                 new MaintenanceTargets.EntryTarget("database", operation, f.executor, executionRevision, "database")));
         db.transaction(c -> {
-            insert(c, "INSERT INTO tasks (id,node_id,account_id,feature_id,task_state) VALUES (?,?,?,?,'DISPATCHED')",
-                    task, f.entry, f.account, operation.getFeature());
+            insert(c, "INSERT INTO tasks (id,node_id,account_id,feature_id,task_state) VALUES (?,?,?,?,?)",
+                    task, f.entry, f.account, operation.getFeature(), dispatch == null ? "QUEUED" : "DISPATCHED");
             insert(c, "INSERT INTO maintenance_tasks (task_id,account_id,node_id,settings_revision,target_id,"
                             + "operation_id,resource_id,request_key,request_hash,login_revision,update_json) "
                             + "VALUES (?,?,?,?,?,?,?,?,?,1,?)",
                     task, f.account, f.entry, settingsRevision, "database", operation.name(),
                     "resource", "backend-test", new byte[32],
                     com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
-                            .put("sha256", fingerprint).put("sizeBytes", 4096).toString());
+                            .put("sha256", digest).put("sizeBytes", size).toString());
             insert(c, "INSERT INTO maintenance_task_bindings (task_id,node_id,resource_id,operation_id,"
                             + "executor_node_id,executor_revision,executor_target_id) VALUES (?,?,?,?,?,?,?)",
                     task, f.entry, "resource", operation.name(), f.executor, executionRevision, "database");
-            insert(c, "INSERT INTO maintenance_task_dispatches (task_id,dispatch_id,center_epoch) VALUES (?,?,?)",
-                    task, dispatch, UUID.randomUUID().toString());
+            if (dispatch == null) {
+                insert(c, "INSERT INTO maintenance_task_outbox (task_id) VALUES (?)", task);
+            } else {
+                insert(c, "INSERT INTO maintenance_task_dispatches (task_id,dispatch_id,center_epoch) VALUES (?,?,?)",
+                        task, dispatch, UUID.randomUUID().toString());
+            }
             insert(c, "INSERT INTO maintenance_resource_locks (node_id,resource_id,task_id) VALUES (?,?,?)",
                     f.entry, "resource", task);
             insert(c, "INSERT INTO account_active_tasks (account_id,task_id) VALUES (?,?)", f.account, task);

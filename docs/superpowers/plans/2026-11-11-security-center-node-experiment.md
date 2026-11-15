@@ -211,7 +211,9 @@ java -jar hr-toolkit-maintenance.jar \
 
 执行节点数据库 V11 区分任务开始与停服意图。重启发现已开始但无停服意图的任务时写入 `FAILED_SAFE`，已持久化停服意图的未完成任务写入 `UNKNOWN`。两种情况都禁止重复执行。节点将回执保留到主控确认。主控数据库 V22 按任务、派发、执行节点及操作类型保存回执。
 
-后端包结果未知时，先在执行节点核对所登记的服务、正式包、任务备份和启动日志。确认处置完成后，沿用上面的五字段核查文件和主控停机流程，命令中的 `--inventory-action` 改为 `reconcile-backend-package-hold`，核查文件中的 `operation` 使用对应的 `WAR_PUBLISH` 或 `INTERFACE_PUBLISH`。命令仅解除该任务的资源和账号占用，原回执保持 `UNKNOWN`。两种任务的生产派发仍待接通。
+后端包结果未知时，先在执行节点核对所登记的服务、正式包、任务备份和启动日志。确认处置完成后，沿用上面的五字段核查文件和主控停机流程，命令中的 `--inventory-action` 改为 `reconcile-backend-package-hold`，核查文件中的 `operation` 使用对应的 `WAR_PUBLISH` 或 `INTERFACE_PUBLISH`。命令仅解除该任务的资源和账号占用，原回执保持 `UNKNOWN`。
+
+机器派发支持两种后端包操作。主控仅向声明 `backendPackageReady`、目标修订匹配且租约有效的执行节点提供候选任务。节点确认接收后才授权派发，来源包只能通过该派发和原连续租约读取。浏览器提交入口和节点执行运行时仍待启用。
 
 ## EHR 与 111 HR2 跨机验收
 
