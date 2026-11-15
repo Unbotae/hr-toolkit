@@ -3,6 +3,7 @@ package com.hrtoolkit.console.features.middleware;
 import com.hrtoolkit.console.features.components.RuntimeComponentProbe;
 import com.hrtoolkit.console.features.components.TomcatObservation;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.maintenance.BackendApplicationProbe;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -11,10 +12,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
-import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -199,32 +198,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     }
 
     static boolean applicationReady(int port) {
-        HttpURLConnection connection = null;
-        try {
-            connection = (HttpURLConnection) new URL(
-                    "http://127.0.0.1:" + port + "/longshine/api/Com/GetCustTag").openConnection();
-            connection.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
-            connection.setReadTimeout(CONNECT_TIMEOUT_MILLIS);
-            connection.setInstanceFollowRedirects(false);
-            connection.setRequestMethod("POST");
-            String origin = "http://127.0.0.1:" + port;
-            connection.setRequestProperty("Referer", origin + "/longshine/login.html");
-            connection.setRequestProperty("Accept", "text/plain, */*");
-            connection.setDoOutput(true);
-            connection.setFixedLengthStreamingMode(0);
-            connection.getOutputStream().close();
-            if (connection.getResponseCode() != 200) return false;
-            String body = readLimited(connection.getInputStream(), 512).trim();
-            if (body.isEmpty()) return false;
-            // GetCustTag returns a customer tag or registration URL, never an error envelope/document.
-            if (body.startsWith("{") || body.startsWith("[") || body.startsWith("<")) return false;
-            String contentType = connection.getHeaderField("Content-Type");
-            return contentType == null || !contentType.toLowerCase(java.util.Locale.ROOT).contains("text/html");
-        } catch (Exception ignored) {
-            return false;
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
+        return BackendApplicationProbe.tomcatReady(port);
     }
 
     static boolean isTomcatCommandLine(String commandLine, Path home) {
