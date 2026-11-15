@@ -47,9 +47,9 @@ public final class MaintenanceTaskStore {
         Objects.requireNonNull(windowOpen, "windowOpen");
         Objects.requireNonNull(unlockCurrent, "unlockCurrent");
         Objects.requireNonNull(request, "request");
-        // Backend targets are provisioned but stay unavailable until dispatch and result persistence are enabled.
-        if (request.operation == MaintenanceTaskRequest.Operation.SQL_OBSERVATION || request.operation.isBackendPublication()
-                || (request.operation == MaintenanceTaskRequest.Operation.DATABASE_UPGRADE
+        if (request.operation == MaintenanceTaskRequest.Operation.SQL_OBSERVATION
+                || ((request.operation == MaintenanceTaskRequest.Operation.DATABASE_UPGRADE
+                    || request.operation.isBackendPublication())
                     && (generation == null || securityRevision == null))) {
             throw new IllegalStateException("TARGET_UNAVAILABLE");
         }

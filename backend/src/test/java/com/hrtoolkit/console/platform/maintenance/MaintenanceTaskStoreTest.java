@@ -72,7 +72,7 @@ class MaintenanceTaskStoreTest {
         }
     }
 
-    @Test void unpublishedBackendDispatchCannotQueueEvenWithARegisteredTarget() throws Exception {
+    @Test void backendPublicationRequiresWindowScopedAdmissionEvenWithARegisteredTarget() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
             MaintenanceTargets targets = new MaintenanceTargets(db);

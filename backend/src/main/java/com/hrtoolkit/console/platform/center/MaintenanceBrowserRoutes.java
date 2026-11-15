@@ -43,17 +43,17 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final Pattern ROUTE = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history"
                     + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart"
-                    + "|frontend-publish|database-upgrade)"
+                    + "|frontend-publish|war-publish|interface-publish|database-upgrade)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private static final Pattern OBSERVATION_TARGETS = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation-targets");
     private static final Pattern UPLOAD = Pattern.compile(
-            "/api/maintenance/nodes/(" + ID + ")/(frontend|database-upgrade)-source");
+            "/api/maintenance/nodes/(" + ID + ")/(frontend|war|interface|database-upgrade)-source");
     private static final Pattern UPLOAD_TARGETS = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/frontend-source-targets");
     private static final Pattern SOURCE_HISTORY = Pattern.compile(
-            "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|database-upgrade)-history");
+            "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|war-publish|interface-publish|database-upgrade)-history");
     private static final Pattern OBSERVATION_ACTION = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation");
     private final CenterSqlObservations observations;
@@ -176,9 +176,11 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         }
         long length = positiveNumber(header(request, HttpHeaderNames.CONTENT_LENGTH.toString()));
         long revision = positiveNumber(header(request, "X-Settings-Revision"));
+        Operation operation = "database-upgrade".equals(match.group(2)) ? Operation.DATABASE_UPGRADE
+                : operation(match.group(2) + "-publish");
         BooleanSupplier active = authorizePackageUpload(match.group(1), header(request, "X-Target-Id"), revision,
                 session, header(request, "X-Window-Id"), header(request, "X-Unlock-Token"), unlocks,
-                "frontend".equals(match.group(2)) ? Operation.FRONTEND_PUBLISH : Operation.DATABASE_UPGRADE)
+                operation)
                 .orElseThrow(() -> failure(403, "UPLOAD_DENIED", "上传目标或解锁状态不可用"));
         if (!uploadSlots.tryAcquire()) throw failure(429, "UPLOAD_BUSY", "上传通道繁忙，请稍后重试");
         final MaintenancePackageStore.Upload receipt;
@@ -408,6 +410,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "middleware-stop": return Operation.MIDDLEWARE_STOP;
             case "middleware-restart": return Operation.MIDDLEWARE_RESTART;
             case "frontend-publish": return Operation.FRONTEND_PUBLISH;
+            case "war-publish": return Operation.WAR_PUBLISH;
+            case "interface-publish": return Operation.INTERFACE_PUBLISH;
             case "database-upgrade": return Operation.DATABASE_UPGRADE;
             default: throw new AssertionError(route);
         }
@@ -416,6 +420,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static String featureLabel(Operation operation) {
         if (operation == Operation.SQL_OBSERVATION) return "SQL 调试";
         if (operation == Operation.FRONTEND_PUBLISH) return "前端包";
+        if (operation == Operation.WAR_PUBLISH) return "WAR 包";
+        if (operation == Operation.INTERFACE_PUBLISH) return "接口包";
         if (operation == Operation.DATABASE_UPGRADE) return "数据库升级";
         if (operation.isMiddleware()) return "中间件控制";
         return operation.isBackup() ? "数据库备份" : "数据库关系";

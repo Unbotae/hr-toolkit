@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.EntryTarget;
@@ -32,6 +34,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
 import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.BACKUP_PLAN_READ;
@@ -273,14 +277,18 @@ class MaintenanceBrowserRoutesTest {
         assertThat(row.path("upgrade").path("begin").asText()).isEqualTo("2026-11-01 00:00:00");
     }
 
-    @Test void streamsARealHttpBodyLargerThanTheJsonLimitAndDiscardsADisconnect() throws Exception {
-        Operation operation = Operation.FRONTEND_PUBLISH;
+    @ParameterizedTest
+    @EnumSource(value = Operation.class, names = {"FRONTEND_PUBLISH", "WAR_PUBLISH", "INTERFACE_PUBLISH"})
+    void streamsARealHttpBodyLargerThanTheJsonLimitAndDiscardsADisconnect(Operation operation) throws Exception {
+        String stem = operation == Operation.FRONTEND_PUBLISH ? "frontend"
+                : operation == Operation.WAR_PUBLISH ? "war" : "interface";
+        String targetPath = operation == Operation.FRONTEND_PUBLISH ? "/frontend-source-targets" : "/" + stem + "-publish-targets";
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
         targets.publishExecution(executor, 1, Collections.singletonList(
                 new ExecutionTarget("web", operation, "web-resource", fingerprint)));
         targets.publishEntry(entry, 1, Collections.singletonList(
                 new EntryTarget("app", operation, executor, 2, "web")));
-        CenterSessionService.Session publisher = operator("package-upload-http", "package.frontend");
+        CenterSessionService.Session publisher = operator("package-upload-http", operation.getFeature());
         Path packages = directory.resolve("source-packages");
         if (java.nio.file.Files.getFileStore(directory).supportsFileAttributeView("posix")) {
             java.nio.file.Files.createDirectory(packages, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
@@ -288,15 +296,16 @@ class MaintenanceBrowserRoutesTest {
         } else java.nio.file.Files.createDirectory(packages);
         com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore packageStore =
                 new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(packages.toRealPath(), 2_000_000);
+        String generation = operation.isBackendPublication() ? java.util.UUID.randomUUID().toString() : null;
         MaintenanceBrowserRoutes extension = new MaintenanceBrowserRoutes(database, accounts, repository,
-                windowOpen::get, activity::incrementAndGet, null, null, packageStore);
+                windowOpen::get, activity::incrementAndGet, generation, null, packageStore);
         try (CenterHttpServer server = new CenterHttpServer(accounts, sessions,
                 new CenterStaticAssets(getClass().getClassLoader(), "web"),
                 () -> Collections.singletonList(new CenterNodeDirectory.Node(entry, "Entry")), "/toolkit",
                 null, null, null, com.hrtoolkit.console.platform.security.RuntimeEdition.MAINTENANCE, extension)) {
             server.start(new java.net.InetSocketAddress("127.0.0.1", 0));
             int port = server.port();
-            java.net.URL targetList = new java.net.URL("http://127.0.0.1:" + port + "/toolkit" + base + "/frontend-source-targets");
+            java.net.URL targetList = new java.net.URL("http://127.0.0.1:" + port + "/toolkit" + base + targetPath);
             java.net.HttpURLConnection list = (java.net.HttpURLConnection) targetList.openConnection();
             list.setReadTimeout(5000);
             assertThat(list.getResponseCode()).isEqualTo(401);
@@ -326,7 +335,7 @@ class MaintenanceBrowserRoutesTest {
             try (java.io.InputStream input = unlock.getInputStream()) {
                 proof = JSON.readTree(input).path("unlockToken").asText();
             } finally { unlock.disconnect(); }
-            String headers = "POST /toolkit" + base + "/frontend-source HTTP/1.1\r\nHost: 127.0.0.1:" + port
+            String headers = "POST /toolkit" + base + "/" + stem + "-source HTTP/1.1\r\nHost: 127.0.0.1:" + port
                     + "\r\nCookie: " + CenterRoutes.SESSION_COOKIE + "=" + publisher.getToken()
                     + "\r\nX-CSRF-Token: " + publisher.getCsrfToken() + "\r\nX-Unlock-Token: " + proof
                     + "\r\nX-Target-Id: app\r\nX-Settings-Revision: 2\r\nX-Window-Id: upload-window"
@@ -356,7 +365,7 @@ class MaintenanceBrowserRoutesTest {
                 assertThat(entries.map(path -> path.getFileName().toString())).singleElement()
                         .asString().endsWith(".pkg");
             }
-            assertThat(extension.allowedMethod(base + "/frontend-publish-jobs")).isEqualTo("POST");
+            assertThat(extension.allowedMethod(base + "/" + stem + "-publish-jobs")).isEqualTo("POST");
             String digest;
             try (java.util.stream.Stream<Path> entries = java.nio.file.Files.list(packages)) {
                 digest = entries.findFirst().get().getFileName().toString().substring(0, 64);
@@ -364,14 +373,14 @@ class MaintenanceBrowserRoutesTest {
             ObjectNode draft = JSON.createObjectNode().put("targetId", "app").put("settingsRevision", 2)
                     .put("requestKey", "publish-1").put("windowId", "upload-window");
             draft.putObject("source").put("sha256", digest).put("sizeBytes", 1_100_001);
-            java.net.URL submit = new java.net.URL("http://127.0.0.1:" + port + "/toolkit" + base + "/frontend-publish-jobs");
+            java.net.URL submit = new java.net.URL("http://127.0.0.1:" + port + "/toolkit" + base + "/" + stem + "-publish-jobs");
             assertThat(publishRequest(submit, publisher, proof, draft, 409).path("error").path("code").asText())
                     .isEqualTo("PACKAGE_UNAVAILABLE");
             ((ObjectNode) draft.path("source")).put("sizeBytes", 1_100_000);
             publishRequest(submit, publisher, "invalid", draft, 403);
             JsonNode queued = publishRequest(submit, publisher, proof, draft, 202);
             assertThat(publishRequest(submit, publisher, proof, draft, 200)).isEqualTo(queued);
-            String history = base + "/frontend-publish-history";
+            String history = base + "/" + stem + "-publish-history";
             FullHttpRequest historyRequest = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, history);
             try {
                 FullHttpResponse ownHistory = extension.handle(history, historyRequest, publisher, null, unlocks);
@@ -383,12 +392,24 @@ class MaintenanceBrowserRoutesTest {
                     assertThat(row.path("sha256").asText()).isEqualTo(digest);
                 } finally { ownHistory.release(); }
                 FullHttpResponse otherHistory = extension.handle(history, historyRequest,
-                        operator("other-publisher", "package.frontend"), null, unlocks);
+                        operator("other-publisher", operation.getFeature()), null, unlocks);
                 try {
                     assertThat(otherHistory.status().code()).isEqualTo(200);
                     assertThat(JSON.readTree(otherHistory.content().toString(StandardCharsets.UTF_8)).path("jobs").size()).isZero();
                 } finally { otherHistory.release(); }
             } finally { historyRequest.release(); }
+            if (operation.isBackendPublication()) {
+                MaintenanceOfferEndpoint offers = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(database, generation),
+                        windowOpen::get, null, packageStore);
+                String epoch = java.util.UUID.randomUUID().toString();
+                String lease = java.util.UUID.randomUUID().toString();
+                ObjectNode poll = JSON.createObjectNode().put("receiverId", java.util.UUID.randomUUID().toString())
+                        .put("backendPackageReady", true);
+                JsonNode offer = offers.poll(executor, epoch, lease, poll, () -> true);
+                assertThat(offer.path("taskId")).isEqualTo(queued.path("taskId"));
+                assertThat(offer.path("operation").asText()).isEqualTo(operation.name());
+                assertThat(offer.path("update").path("sha256").asText()).isEqualTo(digest);
+            }
             assertThat(activity.get()).isEqualTo(2);
         }
     }
