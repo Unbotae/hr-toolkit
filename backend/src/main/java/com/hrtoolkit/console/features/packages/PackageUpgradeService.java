@@ -139,7 +139,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             replacement.publish();
         }
         job.stage("DEPLOY","SUCCEEDED","新 WAR 已部署",clock.get());if(clearRedis){job.stage("CACHE","RUNNING","正在清理当前 Redis 逻辑库",clock.get());middleware.flushRedis(config.getInitialization().getRedis());job.stage("CACHE","SUCCEEDED","Redis 缓存已清理",clock.get());}
-        job.stage("START","RUNNING","正在启动 Tomcat 和 HR 应用",clock.get());middleware.operateTomcat(config,"START",listener(job));job.stage("START","SUCCEEDED","Tomcat、WAR 和前端入口已验证",clock.get());}
+        job.stage("START","RUNNING","正在启动 Tomcat 和 HR 应用",clock.get());middleware.startTomcatForWar(config,listener(job));job.stage("START","SUCCEEDED","Tomcat 已启动，HR 后端已响应",clock.get());}
     private void deployInterface(MutableJob job,Path source)throws Exception{ToolkitConfig.InterfacePackage cfg=config.getInitialization().getInterfacePackage();Path target=path(cfg.getJarPath());Files.createDirectories(target.getParent());job.stage("UPLOAD","SUCCEEDED","JAR 包检查通过",clock.get());job.stage("BACKUP","RUNNING","正在备份当前接口包",clock.get());job.previousPackage=backupFile(target,"INTERFACE",job.startedAt);job.previousVersion=version(target);job.stage("BACKUP","SUCCEEDED","当前接口包已备份",clock.get());
         try (PackageFileReplacement replacement = PackageFileReplacement.prepare(source, target)) {
             job.stage("STOP","RUNNING","正在停止旧接口进程",clock.get());interfaceRuntime.stop(cfg,job::line);job.stage("STOP","SUCCEEDED","旧接口进程已停止",clock.get());job.stage("DEPLOY","RUNNING","正在替换接口 JAR",clock.get());replacement.publish();

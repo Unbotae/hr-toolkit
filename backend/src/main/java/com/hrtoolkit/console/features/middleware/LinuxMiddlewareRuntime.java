@@ -56,6 +56,16 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
 
     @Override
     public void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception {
+        operateTomcat(config, action, listener, true);
+    }
+
+    @Override
+    public void startTomcatForWar(ToolkitConfig config, OperationListener listener) throws Exception {
+        operateTomcat(config, "START", listener, false);
+    }
+
+    private void operateTomcat(ToolkitConfig config, String action, OperationListener listener,
+                               boolean checkFrontend) throws Exception {
         long applicationTimeout = "STOP".equals(action) ? APPLICATION_TIMEOUT_MILLIS : applicationTimeoutMillis(config);
         Path home = Paths.get(config.getInitialization().getPaths().getTomcatHome()).toAbsolutePath().normalize();
         Path catalina = home.resolve("logs").resolve("catalina.out");
@@ -69,7 +79,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         }
         listener.onStage("TOMCAT", "RUNNING", "正在启动 Tomcat");
         listener.onStage("APPLICATION", "WAITING", "等待 HR 应用响应");
-        listener.onStage("FRONTEND", "WAITING", "等待前端资源就绪");
+        if (checkFrontend) listener.onStage("FRONTEND", "WAITING", "等待前端资源就绪");
         logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
         long startupStartedAt = System.currentTimeMillis();
         runScript(home.resolve("bin").resolve("startup.sh"), home, config, listener);
@@ -78,7 +88,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         listener.onStage("APPLICATION", "RUNNING", "正在等待 HR 应用响应");
         awaitApplication(config, applicationTimeout, home, catalina, logOffset, startupStartedAt, listener);
         listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
-        verifyFrontend(config, listener);
+        if (checkFrontend) verifyFrontend(config, listener);
     }
 
     @Override

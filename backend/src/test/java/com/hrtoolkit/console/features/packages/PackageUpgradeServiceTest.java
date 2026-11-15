@@ -48,8 +48,19 @@ class PackageUpgradeServiceTest {
         config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
         config.getInitialization().getPaths().setTomcatVerified(true);
         config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        MiddlewareRuntime runtime = new FakeMiddleware() {
+            @Override public void operateTomcat(ToolkitConfig ignored, String action, OperationListener listener) {
+                if ("START".equals(action)) {
+                    throw new IllegalStateException("frontend unavailable");
+                }
+            }
+
+            @Override public void startTomcatForWar(ToolkitConfig ignored, OperationListener listener) {
+                listener.onStage("TOMCAT", "SUCCEEDED", "listening");
+            }
+        };
         PackageUpgradeService service = new PackageUpgradeService(config, temporaryDirectory.resolve("stage-work"),
-                new FakeMiddleware(), new FakeInterface(), new ExecutionRecordService(
+                runtime, new FakeInterface(), new ExecutionRecordService(
                 new JsonExecutionRecordRepository(temporaryDirectory.resolve("stage-records"))), Runnable::run, Instant::now);
         Path war = zip("WEB-INF/web.xml", "<web-app/>");
         PackageUpgradeView.Upload upload = service.beginUpload("WAR", "longshine.war", Files.size(war));
@@ -58,6 +69,7 @@ class PackageUpgradeServiceTest {
 
         PackageUpgradeView result = service.start("WAR", false, "admin");
 
+        assertThat(result.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
         assertThat(result.getActiveJob().getStages()).extracting(PackageUpgradeView.Stage::getKey)
                 .containsExactly("UPLOAD", "BACKUP", "STOP", "DEPLOY", "START", "RUNTIME_TOMCAT");
         assertThat(result.getActiveJob().getStages()).filteredOn(stage -> "RUNTIME_TOMCAT".equals(stage.getKey()))
@@ -100,7 +112,7 @@ class PackageUpgradeServiceTest {
     }
 
     @Test
-    void marksUnreachedStartupChecksSkippedAfterNativeApplicationFailure() throws Exception {
+    void reportsNativeApplicationFailureDuringWarStartup() throws Exception {
         Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat-start-failure"));
         Files.createDirectories(tomcat.resolve("webapps"));
         ToolkitConfig config = ToolkitConfig.defaults();
@@ -110,11 +122,9 @@ class PackageUpgradeServiceTest {
         config.getInitialization().getPaths().setTomcatVerified(true);
         config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
         MiddlewareRuntime runtime = new FakeMiddleware() {
-            @Override public void operateTomcat(ToolkitConfig ignored, String action, OperationListener listener) {
-                if (!"START".equals(action)) return;
+            @Override public void startTomcatForWar(ToolkitConfig ignored, OperationListener listener) {
                 listener.onStage("TOMCAT", "SUCCEEDED", "listening");
                 listener.onStage("APPLICATION", "FAILED", "unavailable");
-                listener.onStage("FRONTEND", "WAITING", "not reached");
                 throw new IllegalStateException("application failed");
             }
         };
@@ -129,8 +139,9 @@ class PackageUpgradeServiceTest {
         assertThat(job.getStatus()).isEqualTo("FAILED");
         assertThat(job.getStages()).noneMatch(stage -> "WAITING".equals(stage.getStatus())
                 || "RUNNING".equals(stage.getStatus()));
-        assertThat(job.getStages()).filteredOn(stage -> "RUNTIME_FRONTEND".equals(stage.getKey()))
-                .singleElement().satisfies(stage -> assertThat(stage.getStatus()).isEqualTo("SKIPPED"));
+        assertThat(job.getStages()).filteredOn(stage -> "RUNTIME_APPLICATION".equals(stage.getKey()))
+                .singleElement().satisfies(stage -> assertThat(stage.getStatus()).isEqualTo("FAILED"));
+        assertThat(job.getStages()).noneMatch(stage -> "RUNTIME_FRONTEND".equals(stage.getKey()));
     }
 
     @Test

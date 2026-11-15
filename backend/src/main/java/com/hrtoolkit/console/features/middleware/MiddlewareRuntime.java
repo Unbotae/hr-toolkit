@@ -6,6 +6,9 @@ public interface MiddlewareRuntime {
     TomcatStatus tomcatStatus(ToolkitConfig config);
     RedisStatus redisStatus(ToolkitConfig.Redis config);
     void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception;
+    default void startTomcatForWar(ToolkitConfig config, OperationListener listener) throws Exception {
+        operateTomcat(config, "START", listener);
+    }
     void flushRedis(ToolkitConfig.Redis config) throws Exception;
 
     interface OperationListener {
