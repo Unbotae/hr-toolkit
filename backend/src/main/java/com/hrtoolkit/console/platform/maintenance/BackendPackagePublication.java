@@ -5,8 +5,6 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operati
 import com.hrtoolkit.console.platform.maintenance.SystemdMiddlewareControl.Action;
 
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -77,8 +75,8 @@ public final class BackendPackagePublication {
     private boolean awaitStartup(Operation operation) {
         long started = System.nanoTime();
         do {
-            boolean ready = operation == Operation.WAR_PUBLISH ? BackendApplicationProbe.tomcatReady(startupPort)
-                    : interfaceListening();
+            boolean ready = service.ownsListener(startupPort) && (operation != Operation.WAR_PUBLISH
+                    || (BackendApplicationProbe.tomcatReady(startupPort) && service.ownsListener(startupPort)));
             if (ready) return true;
             long left = startupNanos - (System.nanoTime() - started);
             if (left <= 0) return false;
@@ -92,14 +90,6 @@ public final class BackendPackagePublication {
         return false;
     }
 
-    private boolean interfaceListening() {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress("127.0.0.1", startupPort), 3000);
-            return true;
-        } catch (IOException unavailable) {
-            return false;
-        }
-    }
 
     Outcome publish(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,
                     BooleanSupplier applicationReady) {

@@ -1,6 +1,9 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -71,6 +74,49 @@ public final class SystemdMiddlewareControl {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return Outcome.UNKNOWN;
+        }
+    }
+
+    boolean ownsListener(int port) {
+        try {
+            int pid = currentMainPid();
+            return pid != 0 && LinuxProcessSockets.ownsListener(Paths.get("/proc", Integer.toString(pid)),
+                    port, path -> Files.readSymbolicLink(path).toString(), () -> currentMainPid() == pid);
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    private int currentMainPid() throws IOException {
+        if (Thread.currentThread().isInterrupted()) return 0;
+        java.io.File nullDevice = Paths.get("/dev/null").toFile();
+        ProcessBuilder query = new ProcessBuilder(systemctl.toString(), "--no-ask-password", "show",
+                "--property=MainPID", "--value", "--", unit).directory(Paths.get("/").toFile())
+                .redirectInput(nullDevice).redirectError(nullDevice);
+        query.environment().clear();
+        Process client = query.start();
+        try (InputStream output = client.getInputStream()) {
+            if (!client.waitFor(2, TimeUnit.SECONDS) || client.exitValue() != 0) return 0;
+            byte[] pid = new byte[32];
+            int length = 0;
+            int count;
+            while (length < pid.length && (count = output.read(pid, length, pid.length - length)) > 0) length += count;
+            return length == pid.length ? 0 : parseMainPid(new String(pid, 0, length, StandardCharsets.US_ASCII));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return 0;
+        } finally {
+            if (client.isAlive()) client.destroyForcibly();
+        }
+    }
+
+    static int parseMainPid(String output) {
+        String value = output.trim();
+        if (!value.matches("[1-9][0-9]{0,9}")) return 0;
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException invalid) {
+            return 0;
         }
     }
 

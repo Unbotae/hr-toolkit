@@ -1,9 +1,9 @@
 package com.hrtoolkit.console.features.packages;
 
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.maintenance.LinuxProcessSockets;
 
 import java.io.ByteArrayOutputStream;
-import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
@@ -14,9 +14,7 @@ import java.nio.file.Paths;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -24,18 +22,16 @@ import java.util.concurrent.TimeoutException;
 
 public final class LinuxInterfacePackageRuntime implements InterfacePackageRuntime {
     private final Path proc;
-    private final SocketLinkReader socketLinks;
+    private final LinuxProcessSockets.SocketLinkReader socketLinks;
 
     public LinuxInterfacePackageRuntime() {
         this(Paths.get("/proc"), path -> Files.readSymbolicLink(path).toString());
     }
 
-    LinuxInterfacePackageRuntime(Path proc, SocketLinkReader socketLinks) {
+    LinuxInterfacePackageRuntime(Path proc, LinuxProcessSockets.SocketLinkReader socketLinks) {
         this.proc = proc;
         this.socketLinks = socketLinks;
     }
-
-    interface SocketLinkReader { String read(Path path) throws IOException; }
 
     @Override public Status status(ToolkitConfig.InterfacePackage config) {
         boolean process = false;
@@ -92,54 +88,10 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
 
     private boolean ownsListener(List<String> pids, Path jar, int port) throws IOException {
         for (String pid : pids) {
-            Path directory = proc.resolve(pid);
-            String identity = processIdentity(directory);
-            Set<String> sockets = socketInodes(directory);
-            for (String table : new String[] { "tcp", "tcp6" }) {
-                // These tables belong to the network namespace, not exclusively to this PID.
-                try (BufferedReader reader = Files.newBufferedReader(directory.resolve("net").resolve(table), StandardCharsets.US_ASCII)) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        String[] fields = line.trim().split("\\s+");
-                        if (fields.length == 0 || fields[0].isEmpty() || "sl".equals(fields[0])) continue;
-                        if (fields.length < 10) throw new IOException("Invalid /proc socket table: " + table);
-                        if (!"0A".equals(fields[3]) || !sockets.contains(fields[9])) continue;
-                        int separator = fields[1].lastIndexOf(':');
-                        if (separator < 0) throw new IOException("Invalid /proc local socket address");
-                        int localPort;
-                        try { localPort = Integer.parseInt(fields[1].substring(separator + 1), 16); }
-                        catch (NumberFormatException exception) { throw new IOException("Invalid /proc socket port", exception); }
-                        if (localPort == port && identity.equals(processIdentity(directory))
-                                && matchingPids(proc, jar).contains(pid) && socketInodes(directory).contains(fields[9])) return true;
-                    }
-                } catch (NoSuchFileException ignored) {
-                    // tcp6 can be absent when IPv6 is disabled; a disappearing PID cannot prove readiness.
-                }
-            }
+            if (LinuxProcessSockets.ownsListener(proc.resolve(pid), port, socketLinks,
+                    () -> matchingPids(proc, jar).contains(pid))) return true;
         }
         return false;
-    }
-
-    private Set<String> socketInodes(Path directory) throws IOException {
-        Set<String> sockets = new HashSet<String>();
-        try (java.nio.file.DirectoryStream<Path> descriptors = Files.newDirectoryStream(directory.resolve("fd"))) {
-            for (Path descriptor : descriptors) {
-                String link;
-                try { link = socketLinks.read(descriptor); }
-                catch (NoSuchFileException ignored) { continue; }
-                if (link.matches("socket:\\[[0-9]+\\]")) sockets.add(link.substring(8, link.length() - 1));
-            }
-        }
-        return sockets;
-    }
-
-    private static String processIdentity(Path directory) throws IOException {
-        String stat = new String(Files.readAllBytes(directory.resolve("stat")), StandardCharsets.US_ASCII);
-        int end = stat.lastIndexOf(')');
-        if (end < 0) throw new IOException("Invalid /proc process stat");
-        String[] fields = stat.substring(end + 1).trim().split("\\s+");
-        if (fields.length <= 19 || !fields[19].matches("[0-9]+")) throw new IOException("Missing /proc process start time");
-        return fields[19];
     }
 
     static List<String> matchingPids(Path proc, Path jar) throws IOException {
