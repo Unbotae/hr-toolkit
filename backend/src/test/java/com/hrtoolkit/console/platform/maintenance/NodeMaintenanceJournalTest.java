@@ -41,6 +41,60 @@ class NodeMaintenanceJournalTest {
 
     @TempDir Path directory;
 
+    @Test void backendRecoveryDistinguishesPreparationFromARecordedStopIntent() throws Exception {
+        MaintenanceDispatch preparing = backendOffer(Operation.WAR_PUBLISH);
+        MaintenanceDispatch stopping = backendOffer(Operation.INTERFACE_PUBLISH);
+        MaintenanceResult safe = MaintenanceResult.backendPublication(preparing.getTaskId(), preparing.getDispatchId(),
+                preparing.getOperation(), Outcome.FAILED_SAFE, null);
+        MaintenanceResult unknown = MaintenanceResult.backendPublication(stopping.getTaskId(), stopping.getDispatchId(),
+                stopping.getOperation(), Outcome.UNKNOWN, null);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            for (MaintenanceDispatch task : new MaintenanceDispatch[]{preparing, stopping}) {
+                assertThat(journal.recordOffer(task, () -> true)).isEqualTo(NEW);
+                assertThat(journal.recordBackendStopIntent(task)).isFalse();
+                assertThat(journal.authorizeOffer(task, () -> true)).isTrue();
+                assertThat(journal.begin(task.withContinuousLease(1), () -> true)).isTrue();
+            }
+            assertThat(journal.recordBackendStopIntent(stopping)).isTrue();
+            assertThat(journal.recordBackendStopIntent(stopping)).isFalse();
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.settleAbandonedRuns()).isEqualTo(2);
+            assertThat(journal.settleAbandonedRuns()).isZero();
+            assertThat(journal.pendingResults(10)).containsExactlyInAnyOrder(safe, unknown);
+            for (MaintenanceResult result : new MaintenanceResult[]{safe, unknown}) {
+                assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(result))).isEqualTo(result);
+                assertThat(journal.acknowledge(result)).isTrue();
+            }
+            assertThat(journal.pendingResults(10)).isEmpty();
+            assertThat(journal.begin(stopping.withContinuousLease(1), () -> true)).isFalse();
+        }
+    }
+
+    private static MaintenanceDispatch backendOffer(Operation operation) {
+        return new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE, operation, EPOCH, 1, FINGERPRINT,
+                JsonNodeFactory.instance.objectNode().put("sha256", FINGERPRINT).put("sizeBytes", 4096));
+    }
+
+    @Test void backendCompletionRequiresStopIntentAndKeepsItsResultAcrossRestart() throws Exception {
+        MaintenanceDispatch task = backendOffer(Operation.WAR_PUBLISH);
+        MaintenanceResult success = MaintenanceResult.backendPublication(task.getTaskId(), task.getDispatchId(),
+                task.getOperation(), Outcome.SUCCEEDED, null);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.recordOffer(task, () -> true)).isEqualTo(NEW);
+            assertThat(journal.authorizeOffer(task, () -> true)).isTrue();
+            assertThat(journal.begin(task.withContinuousLease(1), () -> true)).isTrue();
+            assertThat(journal.finish(task, success)).isFalse();
+            assertThat(journal.recordBackendStopIntent(task)).isTrue();
+            assertThat(journal.finish(task, success)).isTrue();
+            assertThat(journal.finish(task, success)).isTrue();
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(journal.settleAbandonedRuns()).isZero();
+            assertThat(journal.pendingResults(10)).containsExactly(success);
+        }
+    }
+
     @Test void databaseUpgradeRecoversAnInterruptedRunAsUnknownWithoutReplayingIt() throws Exception {
         MaintenanceDispatch dispatch = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
                 Operation.DATABASE_UPGRADE, EPOCH, 1, FINGERPRINT, JsonNodeFactory.instance.objectNode()
@@ -701,19 +755,20 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_backend_result");
             s.executeUpdate("DROP TABLE maintenance_node_upgrade_result");
             s.executeUpdate("DROP TABLE maintenance_node_frontend_result");
             s.executeUpdate("DROP TABLE maintenance_node_middleware_result");
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
-            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_upgrade_parameters");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_backend_parameters");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(9);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(9);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(10);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(10);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

@@ -39,6 +39,9 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
                 if (operation == Operation.DATABASE_UPGRADE) {
                     return MaintenanceResult.databaseUpgrade(task, dispatch, outcome, reason);
                 }
+                if (operation.isBackendPublication()) {
+                    return MaintenanceResult.backendPublication(task, dispatch, operation, outcome, reason);
+                }
                 return operation == Operation.FRONTEND_PUBLISH ? MaintenanceResult.frontend(task, dispatch, outcome, reason)
                         : MaintenanceResult.middleware(task, dispatch, operation, outcome, reason);
             }

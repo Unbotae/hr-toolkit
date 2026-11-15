@@ -50,6 +50,14 @@ public final class MaintenanceResult {
         return new MaintenanceResult(taskId, dispatchId, Operation.DATABASE_UPGRADE, outcome, null, null, reason);
     }
 
+    public static MaintenanceResult backendPublication(String taskId, String dispatchId, Operation operation,
+                                                       Outcome outcome, Reason reason) {
+        if (operation == null || !operation.isBackendPublication()) {
+            throw new IllegalArgumentException("Expected a backend publication operation");
+        }
+        return new MaintenanceResult(taskId, dispatchId, operation, outcome, null, null, reason);
+    }
+
     private MaintenanceResult(String taskId, String dispatchId, Operation operation, Outcome outcome, Integer tableCount,
                               JsonNode data, Reason reason) {
         this.taskId = MaintenanceDispatch.canonicalUuid(taskId, "task ID");
