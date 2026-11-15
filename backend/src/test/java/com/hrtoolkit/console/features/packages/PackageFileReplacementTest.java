@@ -19,7 +19,10 @@ class PackageFileReplacementTest {
         Path source = Files.write(directory.resolve("upload"), new byte[]{2, 3});
         Path target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
 
-        PackageFileReplacement.replace(source, target);
+        try (PackageFileReplacement replacement = PackageFileReplacement.prepare(source, target)) {
+            assertThat(Files.readAllBytes(target)).containsExactly(1);
+            replacement.publish();
+        }
 
         assertThat(Files.readAllBytes(target)).containsExactly(2, 3);
         assertThat(Files.readAllBytes(source)).containsExactly(2, 3);
@@ -33,7 +36,7 @@ class PackageFileReplacementTest {
         Path source = Files.write(directory.resolve("upload"), new byte[]{2});
         Path target = Files.createDirectory(directory.resolve("interface.jar"));
 
-        assertThatThrownBy(() -> PackageFileReplacement.replace(source, target))
+        assertThatThrownBy(() -> PackageFileReplacement.prepare(source, target))
                 .isInstanceOf(IOException.class);
         assertThat(Files.isDirectory(target)).isTrue();
     }
@@ -42,7 +45,7 @@ class PackageFileReplacementTest {
     void missingSourceLeavesTheCurrentPackageIntact() throws IOException {
         Path target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
 
-        assertThatThrownBy(() -> PackageFileReplacement.replace(directory.resolve("missing"), target))
+        assertThatThrownBy(() -> PackageFileReplacement.prepare(directory.resolve("missing"), target))
                 .isInstanceOf(IOException.class);
         assertThat(Files.readAllBytes(target)).containsExactly(1);
     }

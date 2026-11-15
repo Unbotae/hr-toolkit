@@ -14,11 +14,16 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
 
 /** Stages a complete package beside its destination before making it visible. */
-final class PackageFileReplacement {
-    private PackageFileReplacement() {
+final class PackageFileReplacement implements AutoCloseable {
+    private final Path staged;
+    private final Path target;
+
+    private PackageFileReplacement(Path staged, Path target) {
+        this.staged = staged;
+        this.target = target;
     }
 
-    static void replace(Path source, Path target) throws IOException {
+    static PackageFileReplacement prepare(Path source, Path target) throws IOException {
         BasicFileAttributes attributes = Files.exists(target, LinkOption.NOFOLLOW_LINKS)
                 ? Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS) : null;
         if (attributes != null && !attributes.isRegularFile()) {
@@ -26,6 +31,7 @@ final class PackageFileReplacement {
         }
 
         Path staged = Files.createTempFile(target.toAbsolutePath().getParent(), ".hr-package-", ".tmp");
+        boolean prepared = false;
         try {
             try (FileChannel file = FileChannel.open(staged, StandardOpenOption.WRITE);
                  InputStream input = Files.newInputStream(source)) {
@@ -53,9 +59,21 @@ final class PackageFileReplacement {
                 }
                 file.force(true);
             }
-            Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            prepared = true;
+            return new PackageFileReplacement(staged, target);
         } finally {
-            Files.deleteIfExists(staged);
+            if (!prepared) {
+                Files.deleteIfExists(staged);
+            }
         }
+    }
+
+    void publish() throws IOException {
+        Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    @Override
+    public void close() throws IOException {
+        Files.deleteIfExists(staged);
     }
 }

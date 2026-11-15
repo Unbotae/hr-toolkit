@@ -65,6 +65,41 @@ class PackageUpgradeServiceTest {
     }
 
     @Test
+    void missingUploadedWarDoesNotStopTomcatOrRemoveExpandedApplication() throws Exception {
+        Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat-missing-upload"));
+        Path webapps = Files.createDirectories(tomcat.resolve("webapps"));
+        Path expanded = Files.createDirectory(webapps.resolve("longshine"));
+        Path marker = Files.write(expanded.resolve("keep.txt"), new byte[]{1});
+        Path current = Files.write(webapps.resolve("longshine.war"), new byte[]{2});
+        Path work = temporaryDirectory.resolve("missing-upload-work");
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        MiddlewareRuntime runtime = new FakeMiddleware() {
+            @Override public void operateTomcat(ToolkitConfig ignored, String action, OperationListener listener) {
+                actions.add(action);
+            }
+        };
+        PackageUpgradeService service = new PackageUpgradeService(config, work, runtime, new FakeInterface(),
+                new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("missing-upload-records"))),
+                Runnable::run, Instant::now);
+        Path war = zip("WEB-INF/web.xml", "<web-app/>");
+        PackageUpgradeView.Upload upload = service.beginUpload("WAR", "longshine.war", Files.size(war));
+        service.appendUpload(upload.getId(), 0L, Files.readAllBytes(war));
+        service.completeUpload(upload.getId());
+        Files.delete(work.resolve("package-upgrade/uploads/war.war"));
+
+        assertThat(service.start("WAR", false, "admin").getActiveJob().getStatus()).isEqualTo("FAILED");
+        assertThat(actions).isEmpty();
+        assertThat(marker).exists();
+        assertThat(Files.readAllBytes(current)).containsExactly(2);
+    }
+
+    @Test
     void marksUnreachedStartupChecksSkippedAfterNativeApplicationFailure() throws Exception {
         Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat-start-failure"));
         Files.createDirectories(tomcat.resolve("webapps"));
