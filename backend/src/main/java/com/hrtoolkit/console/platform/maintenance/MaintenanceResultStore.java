@@ -39,8 +39,8 @@ public final class MaintenanceResultStore {
             + "AND b.operation_id=? AND t.feature_id=? ";
     private static final String DISPATCH =
             "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,"
-            + "COALESCE(r.outcome,br.outcome,sr.outcome,fr.outcome,ur.outcome),r.table_count,"
-            + "COALESCE(r.reason,br.reason,sr.reason,fr.reason,ur.reason),"
+            + "COALESCE(r.outcome,br.outcome,sr.outcome,fr.outcome,ur.outcome,pr.outcome),r.table_count,"
+            + "COALESCE(r.reason,br.reason,sr.reason,fr.reason,ur.reason,pr.reason),"
             + "EXISTS (SELECT 1 FROM maintenance_resource_locks l "
             + "WHERE l.task_id=m.task_id AND l.node_id=m.node_id AND l.resource_id=m.resource_id),"
             + "EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id AND a.account_id=m.account_id),"
@@ -51,6 +51,7 @@ public final class MaintenanceResultStore {
             + "LEFT JOIN maintenance_middleware_results sr ON sr.task_id=m.task_id AND sr.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_frontend_results fr ON fr.task_id=m.task_id AND fr.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_database_upgrade_results ur ON ur.task_id=m.task_id AND ur.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_backend_results pr ON pr.task_id=m.task_id AND pr.operation_id=m.operation_id "
             + EXACT_RESULT;
     private static final String UNGRANTED_OFFER =
             "SELECT t.task_state FROM maintenance_task_offers d " + RESULT_BINDING + EXACT_RESULT
@@ -99,9 +100,20 @@ public final class MaintenanceResultStore {
         return reconcileInspection(review, Operation.DATABASE_UPGRADE);
     }
 
+    public boolean reconcileBackendPublication(JsonNode review) {
+        if (review == null) return false;
+        String operation = review.path("operation").textValue();
+        if (Operation.WAR_PUBLISH.name().equals(operation)) return reconcileInspection(review, Operation.WAR_PUBLISH);
+        if (Operation.INTERFACE_PUBLISH.name().equals(operation)) {
+            return reconcileInspection(review, Operation.INTERFACE_PUBLISH);
+        }
+        return false;
+    }
+
     private boolean reconcileInspection(JsonNode review, Operation kind) {
         boolean upgrade = kind == Operation.DATABASE_UPGRADE;
         boolean frontend = kind == Operation.FRONTEND_PUBLISH;
+        boolean backend = kind.isBackendPublication();
         if (review == null || !review.isObject() || review.size() != (upgrade ? 10 : 5)
                 || !review.path("inspectionReference").isTextual()) return false;
         String reference = review.path("inspectionReference").textValue();
@@ -118,14 +130,16 @@ public final class MaintenanceResultStore {
             String dispatch = review.path("dispatchId").textValue();
             result = upgrade ? MaintenanceResult.databaseUpgrade(task, dispatch, Outcome.UNKNOWN, null)
                     : frontend ? MaintenanceResult.frontend(task, dispatch, Outcome.UNKNOWN, null)
+                    : backend ? MaintenanceResult.backendPublication(task, dispatch, typed, Outcome.UNKNOWN, null)
                     : MaintenanceResult.middleware(task, dispatch, typed, Outcome.UNKNOWN, null);
         } catch (IllegalArgumentException invalid) {
             return false;
         }
         String table = upgrade ? "maintenance_database_upgrade_reconciliations"
-                : frontend ? "maintenance_frontend_reconciliations" : "maintenance_middleware_reconciliations";
+                : frontend ? "maintenance_frontend_reconciliations"
+                : backend ? "maintenance_backend_reconciliations" : "maintenance_middleware_reconciliations";
         String event = upgrade ? "DATABASE_UPGRADE_RECONCILED"
-                : frontend ? "FRONTEND_RECONCILED" : "MIDDLEWARE_RECONCILED";
+                : frontend ? "FRONTEND_RECONCILED" : backend ? "BACKEND_PUBLICATION_RECONCILED" : "MIDDLEWARE_RECONCILED";
         return accounts.withTaskCompletion((session, complete) -> repository.withConnection(session, c -> {
             Dispatch original = dispatch(c, executor, result);
             if (original == null || !"UNKNOWN".equals(original.outcome) || !"UNKNOWN".equals(original.taskState)
@@ -362,9 +376,7 @@ public final class MaintenanceResultStore {
                 s.executeUpdate();
             }
         } else if (result.getOperation().isMiddleware() || result.getOperation().usesSourcePackage()) {
-            String table = result.getOperation() == Operation.DATABASE_UPGRADE ? "maintenance_database_upgrade_results"
-                    : result.getOperation() == Operation.FRONTEND_PUBLISH
-                            ? "maintenance_frontend_results" : "maintenance_middleware_results";
+            String table = executionResultTable(result.getOperation());
             try (PreparedStatement s = c.prepareStatement("INSERT INTO " + table
                     + "(task_id,operation_id,outcome,reason) VALUES (?,?,?,?)")) {
                 s.setString(1, result.getTaskId());
@@ -389,6 +401,16 @@ public final class MaintenanceResultStore {
             s.setString(1, outcome);
             s.setString(2, result.getTaskId());
             if (s.executeUpdate() != 1) throw new SQLException("Maintenance task state changed during completion");
+        }
+    }
+
+    private static String executionResultTable(Operation operation) {
+        switch (operation) {
+            case DATABASE_UPGRADE: return "maintenance_database_upgrade_results";
+            case FRONTEND_PUBLISH: return "maintenance_frontend_results";
+            case WAR_PUBLISH:
+            case INTERFACE_PUBLISH: return "maintenance_backend_results";
+            default: return "maintenance_middleware_results";
         }
     }
 

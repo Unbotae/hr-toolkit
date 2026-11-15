@@ -54,9 +54,11 @@ final class MaintenanceInventory {
         boolean recover = "reconcile-backup-hold".equals(action);
         boolean review = "reconcile-middleware-hold".equals(action);
         boolean frontendReview = "reconcile-frontend-hold".equals(action);
+        boolean backendReview = "reconcile-backend-package-hold".equals(action);
         boolean upgradeVerify = "verify-database-upgrade-hold".equals(action);
         boolean upgradeReview = "reconcile-database-upgrade-hold".equals(action);
-        if (options.containsKey(TASK) != (verify || recover || review || frontendReview || upgradeVerify || upgradeReview)) {
+        boolean inspectedHold = review || frontendReview || backendReview || upgradeReview;
+        if (options.containsKey(TASK) != (verify || recover || inspectedHold || upgradeVerify)) {
             throw new IllegalArgumentException("Unexpected or missing inventory task ID");
         }
         if ("export-execution".equals(action)) {
@@ -67,13 +69,14 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
-        } else if (verify || recover || review || frontendReview || upgradeVerify || upgradeReview) {
+        } else if (verify || recover || inspectedHold || upgradeVerify) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = requiredOption(options, TASK);
             if (upgradeVerify) System.out.println(verifyUpgradeHold(work, config, taskId));
-            else if (review || frontendReview || upgradeReview) {
+            else if (inspectedHold) {
                 System.out.println(reconcileInspectedHold(work, config, taskId, upgradeReview ? Operation.DATABASE_UPGRADE
-                        : frontendReview ? Operation.FRONTEND_PUBLISH : Operation.MIDDLEWARE_START));
+                        : frontendReview ? Operation.FRONTEND_PUBLISH
+                        : backendReview ? Operation.WAR_PUBLISH : Operation.MIDDLEWARE_START));
             }
             else System.out.println(verify ? verifyBackupHold(work, config, taskId) : reconcileBackupHold(work, config, taskId));
         } else {
@@ -208,6 +211,7 @@ final class MaintenanceInventory {
                 MaintenanceResultStore results = new MaintenanceResultStore(accounts, repository);
                 boolean recorded = operation == Operation.DATABASE_UPGRADE ? results.reconcileDatabaseUpgrade(review)
                         : operation == Operation.FRONTEND_PUBLISH ? results.reconcileFrontend(review)
+                        : operation.isBackendPublication() ? results.reconcileBackendPublication(review)
                         : results.reconcileMiddleware(review);
                 if (!recorded) {
                     throw new IOException("Review does not match an unknown task");

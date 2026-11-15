@@ -32,9 +32,9 @@ public final class MaintenanceTaskViews {
             + "WHERE node_id=b.executor_node_id)";
     private static final String CURRENT_TARGETS = "SELECT b.target_id,b.settings_revision" + CURRENT_TARGETS_FROM;
     private static final String OWN_JOB =
-            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome),r.table_count,"
-            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason),b.data_json,v.verified_outcome,"
-            + "COALESCE(mr.task_id,fr.task_id,ur.task_id) "
+            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome,p.outcome),r.table_count,"
+            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason),b.data_json,v.verified_outcome,"
+            + "COALESCE(mr.task_id,fr.task_id,ur.task_id,pr.task_id) "
             + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
@@ -42,9 +42,11 @@ public final class MaintenanceTaskViews {
             + "LEFT JOIN maintenance_middleware_results s ON s.task_id=m.task_id AND s.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_frontend_results f ON f.task_id=m.task_id AND f.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_database_upgrade_results u ON u.task_id=m.task_id AND u.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_backend_results p ON p.task_id=m.task_id AND p.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_middleware_reconciliations mr ON mr.task_id=s.task_id "
             + "LEFT JOIN maintenance_frontend_reconciliations fr ON fr.task_id=f.task_id "
             + "LEFT JOIN maintenance_database_upgrade_reconciliations ur ON ur.task_id=u.task_id "
+            + "LEFT JOIN maintenance_backend_reconciliations pr ON pr.task_id=p.task_id "
             + "LEFT JOIN maintenance_backup_reconciliations v ON v.task_id=b.task_id "
             + "WHERE m.task_id=? AND m.node_id=? AND m.account_id=? AND m.operation_id=? AND t.feature_id=?";
 
@@ -137,9 +139,10 @@ public final class MaintenanceTaskViews {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode jobs = response.putArray("jobs");
         String sql = "SELECT m.task_id,m.target_id,m.update_json,t.task_state,t.created_at "
-                + ",COALESCE(r.task_id,u.task_id) FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
+                + ",COALESCE(r.task_id,u.task_id,p.task_id) FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
                 + "AND t.account_id=m.account_id LEFT JOIN maintenance_frontend_reconciliations r ON r.task_id=m.task_id "
                 + "LEFT JOIN maintenance_database_upgrade_reconciliations u ON u.task_id=m.task_id "
+                + "LEFT JOIN maintenance_backend_reconciliations p ON p.task_id=m.task_id "
                 + "WHERE m.node_id=? AND m.account_id=? "
                 + "AND m.operation_id=? AND t.feature_id=? "
                 + "ORDER BY t.created_at DESC,m.task_id DESC FETCH FIRST 30 ROWS ONLY";

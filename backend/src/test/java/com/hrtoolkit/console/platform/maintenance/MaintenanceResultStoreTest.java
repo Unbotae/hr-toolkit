@@ -360,6 +360,80 @@ class MaintenanceResultStoreTest {
         }
     }
 
+    @Test void backendResultPreservesUnknownAndReleasesOnlyAfterAnExactReview() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db, Operation.FRONTEND_PUBLISH);
+            assertThat(f.results.accept(f.executor, MaintenanceResult.frontend(f.dispatch.getTaskId(),
+                    f.dispatch.getDispatchId(), Outcome.SUCCEEDED, null))).isTrue();
+            String task = UUID.randomUUID().toString();
+            String dispatch = UUID.randomUUID().toString();
+            seedBackendDispatch(db, f, task, dispatch);
+
+            MaintenanceResult result = MaintenanceResult.backendPublication(task, dispatch,
+                    Operation.WAR_PUBLISH, Outcome.UNKNOWN, null);
+            assertThat(f.results.accept(f.entry, result)).isFalse();
+            assertThat(f.results.accept(f.executor, result, () -> false)).isFalse();
+            assertThat(f.results.accept(f.executor, result)).isTrue();
+            assertThat(f.results.accept(f.executor, result)).isTrue();
+            assertThat(f.results.accept(f.executor, MaintenanceResult.backendPublication(
+                    task, dispatch, Operation.WAR_PUBLISH, Outcome.SUCCEEDED, null))).isFalse();
+            assertCount(db, "maintenance_resource_locks", 1);
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+            assertThat(views.findJob(f.entry, f.account, task, Operation.WAR_PUBLISH).path("outcome").asText())
+                    .isEqualTo("UNKNOWN");
+            com.fasterxml.jackson.databind.node.ObjectNode review = com.fasterxml.jackson.databind.node.JsonNodeFactory
+                    .instance.objectNode().put("taskId", task).put("dispatchId", dispatch)
+                    .put("executorNodeId", f.executor).put("operation", "WAR_PUBLISH")
+                    .put("inspectionReference", "CHG-PACKAGE-001");
+            assertThat(f.results.reconcileBackendPublication(review.deepCopy().put("operation", "INTERFACE_PUBLISH")))
+                    .isFalse();
+            assertThat(f.results.reconcileBackendPublication(review)).isTrue();
+            assertThat(f.results.reconcileBackendPublication(review)).isTrue();
+            assertCount(db, "maintenance_resource_locks", 0);
+            assertCount(db, "account_active_tasks", 0);
+            assertThat(views.findJob(f.entry, f.account, task, Operation.WAR_PUBLISH).path("reviewed").asBoolean())
+                    .isTrue();
+        }
+    }
+
+    // Seed the eventual dispatch state while browser admission for backend publication is disabled.
+    private static void seedBackendDispatch(ToolkitDatabase db, Fixture f, String task, String dispatch) throws SQLException {
+        Operation operation = Operation.WAR_PUBLISH;
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        MaintenanceTargets targets = new MaintenanceTargets(db);
+        long executionRevision = targets.publishExecution(f.executor, 1, Collections.singletonList(
+                new MaintenanceTargets.ExecutionTarget("database", operation, "resource", fingerprint)));
+        long settingsRevision = targets.publishEntry(f.entry, 1, Collections.singletonList(
+                new MaintenanceTargets.EntryTarget("database", operation, f.executor, executionRevision, "database")));
+        db.transaction(c -> {
+            insert(c, "INSERT INTO tasks (id,node_id,account_id,feature_id,task_state) VALUES (?,?,?,?,'DISPATCHED')",
+                    task, f.entry, f.account, operation.getFeature());
+            insert(c, "INSERT INTO maintenance_tasks (task_id,account_id,node_id,settings_revision,target_id,"
+                            + "operation_id,resource_id,request_key,request_hash,login_revision,update_json) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,1,?)",
+                    task, f.account, f.entry, settingsRevision, "database", operation.name(),
+                    "resource", "backend-test", new byte[32],
+                    com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                            .put("sha256", fingerprint).put("sizeBytes", 4096).toString());
+            insert(c, "INSERT INTO maintenance_task_bindings (task_id,node_id,resource_id,operation_id,"
+                            + "executor_node_id,executor_revision,executor_target_id) VALUES (?,?,?,?,?,?,?)",
+                    task, f.entry, "resource", operation.name(), f.executor, executionRevision, "database");
+            insert(c, "INSERT INTO maintenance_task_dispatches (task_id,dispatch_id,center_epoch) VALUES (?,?,?)",
+                    task, dispatch, UUID.randomUUID().toString());
+            insert(c, "INSERT INTO maintenance_resource_locks (node_id,resource_id,task_id) VALUES (?,?,?)",
+                    f.entry, "resource", task);
+            insert(c, "INSERT INTO account_active_tasks (account_id,task_id) VALUES (?,?)", f.account, task);
+            return null;
+        });
+    }
+
+    private static void insert(Connection c, String sql, Object... values) throws SQLException {
+        try (java.sql.PreparedStatement statement = c.prepareStatement(sql)) {
+            for (int i = 0; i < values.length; i++) statement.setObject(i + 1, values[i]);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+    }
+
     private static final class Fixture {
         private final NodeRegistrationService registration;
         private final AccountService accounts;
