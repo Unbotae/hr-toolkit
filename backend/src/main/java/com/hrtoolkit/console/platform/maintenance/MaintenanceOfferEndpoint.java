@@ -13,6 +13,7 @@ import java.util.function.BooleanSupplier;
 public final class MaintenanceOfferEndpoint implements MachineControlServer.LeasedEndpoint {
     public static final String PATH = "/v1/maintenance/offer";
     public static final int SOURCE_CHUNK_BYTES = 32768;
+    public static final int SOURCE_BLOCK_BYTES = 256 * 1024;
 
     private final MaintenanceClaimStore store;
     private final BooleanSupplier windowOpen;
@@ -94,8 +95,14 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
     private JsonNode sourceChunk(String nodeId, String epoch, String lease, JsonNode payload, BooleanSupplier eligible)
             throws SQLException {
         JsonNode offset = payload.path("sourceOffset");
-        if (payload.size() != 3 || !offset.isIntegralNumber() || !offset.canConvertToLong()
-                || offset.longValue() < 0 || offset.longValue() % SOURCE_CHUNK_BYTES != 0) {
+        boolean largeBlock = payload.has("sourceBlockBytes");
+        JsonNode requested = payload.path("sourceBlockBytes");
+        int blockBytes = largeBlock ? SOURCE_BLOCK_BYTES : SOURCE_CHUNK_BYTES;
+        if (payload.size() != (largeBlock ? 4 : 3)
+                || (largeBlock && (!requested.isIntegralNumber() || !requested.canConvertToInt()
+                    || requested.intValue() != SOURCE_BLOCK_BYTES))
+                || !offset.isIntegralNumber() || !offset.canConvertToLong()
+                || offset.longValue() < 0 || offset.longValue() % blockBytes != 0) {
             throw new IllegalArgumentException("Invalid maintenance source request");
         }
         String task = id(payload, "taskId");
@@ -108,7 +115,7 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         long size = source.get().path("sizeBytes").longValue();
         if (start >= size) return NullNode.getInstance();
         try {
-            byte[] bytes = packages.readChunk(source.get().path("sha256").textValue(), size, start, SOURCE_CHUNK_BYTES);
+            byte[] bytes = packages.readChunk(source.get().path("sha256").textValue(), size, start, blockBytes);
             return eligible.getAsBoolean() ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
                     .put("offset", start).put("bytes", bytes) : NullNode.getInstance();
         } catch (java.io.IOException unavailable) {

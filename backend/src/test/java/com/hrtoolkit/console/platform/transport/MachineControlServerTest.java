@@ -146,7 +146,7 @@ class MachineControlServerTest {
 
     @Test void frontendNodeReceivesVerifiedChunksOverPinnedTls() throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory);
-        byte[] bytes = new byte[70_001];
+        byte[] bytes = new byte[300_001];
         new java.util.Random(8).nextBytes(bytes);
         String digest = String.format("%064x", new java.math.BigInteger(1,
                 java.security.MessageDigest.getInstance("SHA-256").digest(bytes)));
@@ -162,7 +162,7 @@ class MachineControlServerTest {
                 int offset = payload.path("sourceOffset").intValue();
                 return json.createObjectNode().put("offset", wrongOffset.get() ? offset + 1 : offset)
                         .put("bytes", java.util.Arrays.copyOfRange(bytes, offset, Math.min(bytes.length,
-                                offset + MaintenanceOfferEndpoint.SOURCE_CHUNK_BYTES)));
+                                offset + payload.path("sourceBlockBytes").asInt(32768))));
             }
         };
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
@@ -186,7 +186,7 @@ class MachineControlServerTest {
                                 java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
                     }
                     com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore store =
-                            new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(storePath.toRealPath(), 100_000);
+                            new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(storePath.toRealPath(), 400_000);
                     NodeMaintenanceSourceReceiver receiver = new NodeMaintenanceSourceReceiver(connector, store);
                     assertThatThrownBy(() -> receiver.receive(dispatch, () -> true, () -> Long.MAX_VALUE))
                             .isInstanceOf(IOException.class);
@@ -196,7 +196,7 @@ class MachineControlServerTest {
                     wrongOffset.set(false);
                     assertThat(java.nio.file.Files.readAllBytes(receiver.receive(dispatch, () -> true, () -> Long.MAX_VALUE)))
                             .containsExactly(bytes);
-                    assertThat(requests.get()).isEqualTo(4);
+                    assertThat(requests.get()).isEqualTo(3);
                     MaintenanceDispatch upgrade = new MaintenanceDispatch(UUID.randomUUID().toString(),
                             UUID.randomUUID().toString(), node.getNodeId(), 1, "database", "resource",
                             MaintenanceTaskRequest.Operation.DATABASE_UPGRADE, receipt.centerEpoch, receipt.sequence, digest,
@@ -205,7 +205,11 @@ class MachineControlServerTest {
                                     .put("dryRun", true)).withContinuousLease(receipt.lease.getGeneration());
                     assertThat(java.nio.file.Files.readAllBytes(receiver.receive(upgrade, () -> true, () -> Long.MAX_VALUE)))
                             .containsExactly(bytes);
-                    assertThat(requests.get()).isEqualTo(7);
+                    assertThat(requests.get()).isEqualTo(5);
+                    assertThatThrownBy(() -> connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH,
+                            json.createObjectNode().put("sourceOffset", 0).put("sourceBlockBytes", 262144),
+                            () -> Long.MAX_VALUE))
+                            .isInstanceOf(IOException.class).hasMessageContaining("exceeds size limit");
                     Path live = java.nio.file.Files.createDirectory(directory.resolve("live")).toRealPath();
                     java.nio.file.Files.write(live.resolve("old.js"), new byte[]{7});
                     MaintenanceNodeScope scope = new MaintenanceNodeScope(node.getNodeId(), 1, Collections.singletonList(

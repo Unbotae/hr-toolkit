@@ -101,6 +101,15 @@ class MaintenanceClaimStoreTest {
                     .containsExactly(Arrays.copyOfRange(bytes, 32768, bytes.length));
             assertThat(sourceEndpoint.poll(f.executor, epoch, lease,
                     read.deepCopy().put("sourceOffset", 65536), () -> true).isNull()).isTrue();
+            com.fasterxml.jackson.databind.node.ObjectNode larger = read.deepCopy()
+                    .put("sourceOffset", 0).put("sourceBlockBytes", 262144);
+            assertThat(sourceEndpoint.poll(f.executor, epoch, lease, larger, () -> true)
+                    .path("bytes").binaryValue()).containsExactly(bytes);
+            assertThat(sourceEndpoint.poll(f.entry, epoch, lease, larger, () -> true).isNull()).isTrue();
+            assertThat(sourceEndpoint.poll(f.executor, epoch, lease, larger, () -> false).isNull()).isTrue();
+            assertThatThrownBy(() -> sourceEndpoint.poll(f.executor, epoch, lease,
+                    larger.deepCopy().put("sourceBlockBytes", 262145), () -> true))
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThat(claims.dispatchSource(f.executor, epoch, UUID.randomUUID().toString(),
                     task, offer.getDispatchId(), () -> true)).isEmpty();
             assertThat(claims.dispatchSource(f.entry, epoch, lease, task, offer.getDispatchId(), () -> true)).isEmpty();

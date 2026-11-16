@@ -38,12 +38,13 @@ final class NodeMaintenanceSourceReceiver {
         ObjectNode source = dispatch.getUpdate();
         long size = source.path("sizeBytes").longValue();
         ObjectNode request = JsonNodeFactory.instance.objectNode()
-                .put("taskId", dispatch.getTaskId()).put("dispatchId", dispatch.getDispatchId());
+                .put("taskId", dispatch.getTaskId()).put("dispatchId", dispatch.getDispatchId())
+                .put("sourceBlockBytes", MaintenanceOfferEndpoint.SOURCE_BLOCK_BYTES);
         try (MaintenancePackageStore.Upload upload = store.begin(size, active)) {
             for (long offset = 0; offset < size;) {
                 if (!active.getAsBoolean()) throw new IOException("Maintenance source transfer expired");
                 request.put("sourceOffset", offset);
-                JsonNode response = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH,
+                JsonNode response = connector.postMaintenanceSource(receipt,
                         request, remainingNanos).orElseThrow(() -> new IOException("Maintenance source transfer unavailable"));
                 JsonNode sequence = response.path("leaseSequence");
                 JsonNode chunk = response.path("claim");
@@ -53,7 +54,7 @@ final class NodeMaintenanceSourceReceiver {
                         || !position.isIntegralNumber() || !position.canConvertToLong() || position.longValue() != offset
                         || !chunk.path("bytes").isTextual()) throw new IOException("Invalid maintenance source transfer block");
                 byte[] bytes = chunk.path("bytes").binaryValue();
-                if (bytes.length != Math.min(size - offset, MaintenanceOfferEndpoint.SOURCE_CHUNK_BYTES)) {
+                if (bytes.length != Math.min(size - offset, MaintenanceOfferEndpoint.SOURCE_BLOCK_BYTES)) {
                     throw new IOException("Invalid maintenance source transfer length");
                 }
                 upload.write(bytes, 0, bytes.length);
