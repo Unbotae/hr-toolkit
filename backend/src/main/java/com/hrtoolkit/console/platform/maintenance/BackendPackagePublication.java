@@ -33,6 +33,7 @@ public final class BackendPackagePublication {
     private final SystemdMiddlewareControl service;
     private final int startupPort;
     private final long startupNanos;
+    private final RedisLogicalDatabase redis;
 
     public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service) throws IOException {
         this(target, historyDirectory, service, 0, Duration.ZERO);
@@ -40,6 +41,11 @@ public final class BackendPackagePublication {
 
     public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service,
                                      int startupPort, Duration startupTimeout) throws IOException {
+        this(target, historyDirectory, service, startupPort, startupTimeout, null);
+    }
+
+    public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service,
+                                     int startupPort, Duration startupTimeout, RedisLogicalDatabase redis) throws IOException {
         requireRegisteredPaths(target, historyDirectory);
         if (startupPort < 0 || startupPort > 65535 || startupTimeout.isNegative()
                 || startupTimeout.compareTo(Duration.ofHours(1)) > 0
@@ -48,6 +54,8 @@ public final class BackendPackagePublication {
         }
         this.target = target;
         this.warExpansion = expandedWarDirectory(target);
+        if (redis != null && warExpansion == null) throw new IllegalArgumentException("Redis cleanup requires a WAR target");
+        this.redis = redis;
         if (warExpansion != null && historyDirectory.startsWith(warExpansion)) {
             throw new IOException("Package history must be outside the expanded WAR directory");
         }
@@ -68,13 +76,17 @@ public final class BackendPackagePublication {
     MaintenanceResult execute(MaintenanceDispatch dispatch, Path source, NodeMaintenanceJournal journal,
                               BooleanSupplier eligible, BooleanSupplier applicationReady) {
         if (!dispatch.getOperation().isBackendPublication()) throw new IllegalArgumentException("Invalid publication operation");
-        Outcome outcome = publish(source, UUID.fromString(dispatch.getTaskId()), eligible, () -> {
-            try {
-                if (!journal.recordBackendStopIntent(dispatch)) throw new IOException("No matching authorized publication");
-            } catch (SQLException unavailable) {
-                throw new IOException("Cannot record backend publication stop intent", unavailable);
-            }
-        }, applicationReady);
+        boolean cleanup = dispatch.getOperation() == Operation.WAR_PUBLISH && dispatch.getUpdate().path("clearRedis").asBoolean();
+        Outcome outcome = cleanup && redis == null ? Outcome.FAILED_SAFE
+                : publish(source, UUID.fromString(dispatch.getTaskId()), eligible, () -> {
+                    try {
+                        if (!journal.recordBackendStopIntent(dispatch)) {
+                            throw new IOException("No matching authorized publication");
+                        }
+                    } catch (SQLException unavailable) {
+                        throw new IOException("Cannot record backend publication stop intent", unavailable);
+                    }
+                }, applicationReady, cleanup);
         return MaintenanceResult.backendPublication(dispatch.getTaskId(), dispatch.getDispatchId(),
                 dispatch.getOperation(), outcome, null);
     }
@@ -98,6 +110,11 @@ public final class BackendPackagePublication {
     }
     Outcome publish(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,
                     BooleanSupplier applicationReady) {
+        return publish(source, task, eligible, recordStopIntent, applicationReady, false);
+    }
+
+    private Outcome publish(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,
+                            BooleanSupplier applicationReady, boolean cleanup) {
         boolean stopMayHaveRun = false;
         try {
             if (!eligible.getAsBoolean() || target.equals(source)
@@ -122,7 +139,8 @@ public final class BackendPackagePublication {
                     }
                     replacement.publish();
                     forceDirectory(target.getParent());
-                } catch (IOException | RuntimeException replacementFailure) {
+                    if (cleanup) redis.flush();
+                } catch (IOException | RuntimeException publicationFailure) {
                     // Stop was confirmed. Attempt to bring the unit back with the files now on disk.
                     service.execute(Action.START, () -> true);
                     return Outcome.UNKNOWN;

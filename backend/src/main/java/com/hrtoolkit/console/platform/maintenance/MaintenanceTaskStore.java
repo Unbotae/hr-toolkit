@@ -55,7 +55,8 @@ public final class MaintenanceTaskStore {
         }
         if (generation != null) MaintenanceDispatch.canonicalUuid(generation, "window generation");
         byte[] digest = request.digest();
-        return accounts.withTaskAdmission(login, request.nodeId, request.operation.getFeature(), securityRevision,
+        return accounts.withTaskAdmission(login, request.nodeId, request.operation.getFeature(),
+                request.clearsRedis() ? "redis.flushdb" : null, securityRevision,
                 (session, register) -> repository.withConnection(session,
                         c -> admit(c, login, request, digest, register, windowOpen, unlockCurrent, generation)));
     }

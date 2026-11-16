@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
+import com.hrtoolkit.console.platform.maintenance.RedisLogicalDatabase;
 import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.UpdTabNodeRuntime;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
@@ -453,8 +454,10 @@ public final class MaintenanceNodeConfig {
             throws IOException {
         if (packageConfig == null) return;
         boolean probeConfigured = packageConfig.has("startupPort") || packageConfig.has("startupTimeoutSeconds");
-        if (probeConfigured) requireFields(packageConfig, "path", "historyDirectory", "startupPort", "startupTimeoutSeconds");
-        else requireFields(packageConfig, "path", "historyDirectory");
+        List<String> fields = new ArrayList<>(Arrays.asList("path", "historyDirectory"));
+        if (probeConfigured) fields.addAll(Arrays.asList("startupPort", "startupTimeoutSeconds"));
+        if (operation == Operation.WAR_PUBLISH && packageConfig.has("redis")) fields.add("redis");
+        requireFields(packageConfig, fields.toArray(new String[0]));
         String file = requiredText(packageConfig.get("path"), 4096);
         String archive = requiredText(packageConfig.get("historyDirectory"), 4096);
         Path path = Paths.get(file);
@@ -477,11 +480,26 @@ public final class MaintenanceNodeConfig {
             startupPort = port.intValue();
             startupTimeout = timeout.intValue();
         }
-        BackendPackagePublication publication = new BackendPackagePublication(path, history, control, startupPort,
-                Duration.ofSeconds(startupTimeout));
         List<String> scope = new ArrayList<>(serviceScope);
         scope.addAll(Arrays.asList(operation.name(), file, archive));
         if (probeConfigured) scope.addAll(Arrays.asList(Integer.toString(startupPort), Integer.toString(startupTimeout)));
+        RedisLogicalDatabase redis = null;
+        if (packageConfig.has("redis")) {
+            JsonNode endpoint = packageConfig.get("redis");
+            requireFields(endpoint, "port", "database", "password");
+            JsonNode port = endpoint.path("port");
+            JsonNode database = endpoint.path("database");
+            JsonNode password = endpoint.path("password");
+            if (!port.isIntegralNumber() || !port.canConvertToInt() || port.intValue() < 1 || port.intValue() > 65535
+                    || !database.isIntegralNumber() || !database.canConvertToInt() || database.intValue() < 0
+                    || !password.isTextual() || password.textValue().length() > 1024) {
+                throw new IOException("Invalid local WAR Redis binding");
+            }
+            redis = new RedisLogicalDatabase("127.0.0.1", port.intValue(), database.intValue(), password.textValue());
+            scope.addAll(Arrays.asList("redis", "127.0.0.1", port.asText(), database.asText()));
+        }
+        BackendPackagePublication publication = new BackendPackagePublication(path, history, control, startupPort,
+                Duration.ofSeconds(startupTimeout), redis);
         executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, scopeFingerprint(scopeKey, scope)));
         publications.computeIfAbsent(operation, ignored -> new LinkedHashMap<>()).put(resourceId, publication);
     }

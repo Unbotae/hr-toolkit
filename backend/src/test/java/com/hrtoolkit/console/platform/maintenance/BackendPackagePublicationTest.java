@@ -180,6 +180,55 @@ class BackendPackagePublicationTest {
     }
 
     @Test
+    void requestedCleanupWithoutANodeBindingFailsBeforeStop() throws Exception {
+        target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        BackendPackagePublication publication = publication((command, timeout) -> {
+            calls.add(command.get(2));
+            return 0;
+        });
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("journal"), "local-node")) {
+            MaintenanceDispatch dispatch = warWithCleanup();
+            assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+            assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+            assertThat(journal.begin(dispatch.withContinuousLease(1), () -> true)).isTrue();
+            assertThat(publication.execute(dispatch, source, journal, () -> true, () -> true).getOutcome())
+                    .isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+        }
+        assertThat(calls).isEmpty();
+        assertThat(Files.readAllBytes(target)).containsExactly(1);
+    }
+
+    @Test
+    void startsTheServiceEvenIfRedisCleanupCannotConnect() throws Exception {
+        target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        SystemdMiddlewareControl service = service((command, timeout) -> {
+            calls.add(command.get(2));
+            return 0;
+        });
+        RedisLogicalDatabase redis = new RedisLogicalDatabase("127.0.0.1", 0, 3, "");
+        BackendPackagePublication publication = new BackendPackagePublication(target, history, service, 8081,
+                Duration.ofSeconds(1), redis);
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory.resolve("journal"), "local-node")) {
+            MaintenanceDispatch dispatch = warWithCleanup();
+            assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+            assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+            assertThat(journal.begin(dispatch.withContinuousLease(1), () -> true)).isTrue();
+            assertThat(publication.execute(dispatch, source, journal, () -> true, () -> true).getOutcome())
+                    .isEqualTo(MaintenanceResult.Outcome.UNKNOWN);
+        }
+        assertThat(calls).containsExactly("stop", "start");
+        assertThat(Files.readAllBytes(target)).containsExactly(2);
+    }
+
+    private MaintenanceDispatch warWithCleanup() {
+        String fingerprint = String.join("", java.util.Collections.nCopies(64, "a"));
+        return new MaintenanceDispatch(task.toString(), UUID.randomUUID().toString(), "local-node", 1, "application",
+                "service", MaintenanceTaskRequest.Operation.WAR_PUBLISH, UUID.randomUUID().toString(), 1, fingerprint,
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                        .put("sha256", fingerprint).put("sizeBytes", 1).put("clearRedis", true));
+    }
+
+    @Test
     void failedStartupProbeRetainsBothCurrentPackageAndBaseline() throws IOException {
         BackendPackagePublication publication = publication((command, timeout) -> 0);
 
@@ -190,8 +239,11 @@ class BackendPackagePublicationTest {
     }
 
     private BackendPackagePublication publication(SystemdMiddlewareControl.CommandRunner runner) throws IOException {
-        SystemdMiddlewareControl service = new SystemdMiddlewareControl(
+        return new BackendPackagePublication(target, history, service(runner));
+    }
+
+    private SystemdMiddlewareControl service(SystemdMiddlewareControl.CommandRunner runner) {
+        return new SystemdMiddlewareControl(
                 directory.resolve("systemctl"), "hr-package-test.service", Duration.ofSeconds(1), runner);
-        return new BackendPackagePublication(target, history, service);
     }
 }

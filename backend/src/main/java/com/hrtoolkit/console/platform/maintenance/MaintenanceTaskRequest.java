@@ -85,15 +85,21 @@ public final class MaintenanceTaskRequest {
 
     public ObjectNode getUpdate() { return update == null ? null : update.deepCopy(); }
 
+    boolean clearsRedis() { return operation == Operation.WAR_PUBLISH && update.path("clearRedis").asBoolean(); }
+
     static ObjectNode canonicalUpdate(Operation operation, JsonNode value) {
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
         if (operation == Operation.BACKUP_ARTIFACT_DELETE) return BackupTaskPayload.artifact(value);
         if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) return BackupTaskPayload.download(value);
         if (operation == Operation.FRONTEND_PUBLISH || operation.isBackendPublication()) {
-            if (value == null || !value.isObject() || value.size() != 2) {
+            boolean cleanup = operation == Operation.WAR_PUBLISH && value != null && value.has("clearRedis");
+            if (value == null || !value.isObject() || value.size() != (cleanup ? 3 : 2)
+                    || (cleanup && !value.path("clearRedis").isBoolean())) {
                 throw new IllegalArgumentException("Package publication requires a source identity");
             }
-            return canonicalSource(value);
+            ObjectNode source = canonicalSource(value);
+            if (cleanup && value.path("clearRedis").booleanValue()) source.put("clearRedis", true);
+            return source;
         }
         if (operation == Operation.DATABASE_UPGRADE) {
             if (value == null || !value.isObject() || value.size() != 5 || !value.path("dryRun").isBoolean()) {

@@ -34,6 +34,18 @@ class FrontendTaskContractTest {
         assertThatThrownBy(() -> request(source.deepCopy().put("sha256", "invalid"))).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void onlyWarCanRequestRedisCleanupAndCannotSupplyItsOwnEndpoint() {
+        ObjectNode source = JsonNodeFactory.instance.objectNode().put("sha256", DIGEST).put("sizeBytes", 10L);
+        ObjectNode cleanup = source.deepCopy().put("clearRedis", true);
+        assertThat(MaintenanceTaskRequest.canonicalUpdate(Operation.WAR_PUBLISH, cleanup)).isEqualTo(cleanup);
+        assertThat(MaintenanceTaskRequest.canonicalUpdate(Operation.WAR_PUBLISH,
+                source.deepCopy().put("clearRedis", false))).isEqualTo(source);
+        assertThatThrownBy(() -> MaintenanceTaskRequest.canonicalUpdate(Operation.INTERFACE_PUBLISH, cleanup))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaintenanceTaskRequest.canonicalUpdate(Operation.WAR_PUBLISH,
+                cleanup.deepCopy().put("redisHost", "127.0.0.1"))).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static MaintenanceTaskRequest request(ObjectNode source) {
         return new MaintenanceTaskRequest("entry", "site", 1, "request", Operation.FRONTEND_PUBLISH, source);
     }

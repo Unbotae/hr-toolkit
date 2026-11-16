@@ -94,6 +94,41 @@ class MaintenanceTaskStoreTest {
         }
     }
 
+    @Test void warWithRedisCleanupRequiresBothPermissions() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String fingerprint = String.join("", Collections.nCopies(64, "a"));
+            long execution = f.targets.publishExecution(f.nodeId, 1, Collections.singletonList(
+                    new ExecutionTarget("backend", Operation.WAR_PUBLISH, "service-a", fingerprint)));
+            long revision = f.targets.publishEntry(f.nodeId, 1, Collections.singletonList(
+                    new EntryTarget("backend", Operation.WAR_PUBLISH, f.nodeId, execution, "backend")));
+            String generation = java.util.UUID.randomUUID().toString();
+            MaintenanceTaskRequest request = new MaintenanceTaskRequest(f.nodeId, "backend", revision,
+                    "with-cleanup", Operation.WAR_PUBLISH, com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("sha256", fingerprint).put("sizeBytes", 3).put("clearRedis", true));
+            for (java.util.List<String> permissions : Arrays.asList(
+                    Collections.singletonList("package.war"), Collections.singletonList("redis.flushdb"),
+                    Arrays.asList("package.war", "redis.flushdb"))) {
+                String username = "publisher-" + String.join("-", permissions);
+                String account = f.accounts.createOperator(f.admin, username, INITIAL, Collections.singleton(f.nodeId),
+                        new HashSet<>(permissions)).getId();
+                f.accounts.changeLoginPassword(account, INITIAL, LOGIN);
+                f.accounts.setSecondaryPassword(account, LOGIN, SECONDARY);
+                AccountService.SessionAuthorization session = f.accounts.authenticateForSession(username, LOGIN);
+                long security = f.accounts.get(account).getSecurityRevision();
+                if (permissions.size() == 1) {
+                    assertThatThrownBy(() -> f.store.admit(session, request, () -> true, security, () -> true, generation))
+                            .isInstanceOf(SecurityException.class);
+                    assertRecords(db, 0);
+                } else {
+                    assertThat(f.store.admit(session, request, () -> true, security, () -> true, generation)
+                            .isNewlyQueued()).isTrue();
+                    assertRecords(db, 1);
+                }
+            }
+        }
+    }
+
     @Test void windowExpirationDuringAdmissionRollsBackEveryRecord() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);

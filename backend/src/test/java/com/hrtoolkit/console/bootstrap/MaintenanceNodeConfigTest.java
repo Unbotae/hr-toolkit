@@ -296,6 +296,15 @@ class MaintenanceNodeConfigTest {
                 .doesNotContain(fingerprint);
         reject(withProbe.replace("8081", "0"));
         reject(withProbe.replace("180", "3601"));
+        String redis = "      redis:\n        port: 6380\n        database: 3\n        password: ''\n";
+        writePrivate(configuration, withProbe + redis);
+        String boundScope = MaintenanceNodeConfig.load(configuration).getScope().getTargets().stream()
+                .filter(target -> target.getOperation() == Operation.WAR_PUBLISH).findFirst().get().getScopeFingerprint();
+        writePrivate(configuration, withProbe + redis.replace("database: 3", "database: 4"));
+        assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets())
+                .extracting(target -> target.getScopeFingerprint()).doesNotContain(boundScope);
+        reject(withProbe + redis.replace("database: 3", "database: -1"));
+        reject(base + service + backendPackage("interfacePackage", interfaceJar, history) + redis);
         writePrivate(configuration, base + service + backendPackage("warPackage", otherWar, history));
         assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets())
                 .extracting(target -> target.getScopeFingerprint()).doesNotContain(fingerprint);
