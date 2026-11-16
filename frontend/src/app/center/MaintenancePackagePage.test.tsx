@@ -5,17 +5,24 @@ import { MaintenancePackagePage } from "./MaintenancePackagePage";
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each([false, true])("submits the WAR cleanup choice only if selected (%s)", async clearRedis => {
+it.each([
+  { clearRedis: false, status: "SUCCEEDED" },
+  { clearRedis: true, status: "SUCCEEDED" },
+  { clearRedis: false, status: "UNKNOWN" },
+])("submits WAR cleanup only if selected and reports $status (cleanup $clearRedis)", async ({ clearRedis, status }) => {
   const submissions: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
     if (url.endsWith("war-publish-targets")) return reply({ targets: [{ targetId: "hr2", settingsRevision: 2 }] });
-    if (url.endsWith("war-publish-history")) return reply({ jobs: [] });
+    if (url.endsWith("war-publish-history")) return reply({ jobs: [{
+      taskId: "previous-war", targetId: "hr2", status: "UNKNOWN",
+      createdAt: "2026-11-16T02:08:00Z", sha256: "b".repeat(64),
+    }] });
     if (url.endsWith("war-publish-jobs")) {
       submissions.push(JSON.parse(String(init?.body)));
       return reply({ taskId: "war-1" });
     }
-    if (url.endsWith("/war-1")) return reply({ taskId: "war-1", status: "SUCCEEDED", outcome: "SUCCEEDED" });
+    if (url.endsWith("/war-1")) return reply({ taskId: "war-1", status, outcome: status });
     return reply({ unlocked: true, unlockToken: "proof" });
   }));
   class UploadRequest extends EventTarget {
@@ -39,7 +46,19 @@ it.each([false, true])("submits the WAR cleanup choice only if selected (%s)", a
   fireEvent.submit(upload.form!);
   expect(await screen.findByText(clearRedis ? "Redis 缓存：发布后清理" : "Redis 缓存：保留")).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "确认发布" }));
-  await screen.findByText("WAR 包已发布，服务已就绪", { exact: true });
+  const history = await screen.findByRole("region", { name: "发布记录" });
+  expect(history).toHaveTextContent("WAR 发布结果未确认");
+  expect(history).toHaveTextContent("catalina.out");
+  const statusLabel = status === "SUCCEEDED" ? "WAR 包已发布，服务已就绪" : "WAR 发布结果未确认";
+  const live = (await screen.findAllByText(statusLabel, { exact: true }))
+    .find(element => element.closest('[role="status"]'))!.closest('[role="status"]')!;
+  if (status === "UNKNOWN") {
+    expect(live).toHaveTextContent("catalina.out");
+    expect(live).toHaveTextContent("localhost.*.log");
+    expect(live).toHaveTextContent("核查完成后再决定是否重试");
+  } else {
+    expect(live).not.toHaveTextContent("catalina.out");
+  }
   expect(submissions).toEqual([expect.objectContaining({
     source: { sha256: "a".repeat(64), sizeBytes: 3, ...(clearRedis ? { clearRedis: true } : {}) },
   })]);

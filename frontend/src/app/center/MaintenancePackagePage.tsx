@@ -28,13 +28,18 @@ function jobLabel(status: JobStatus, kind: PublicationKind, upgrade?: UpgradeOpt
     if (kind === "frontend") return jobLabels[status];
     if (status === "SUCCEEDED") return `${packageLabels[kind]}已发布，服务已就绪`;
     if (status === "FAILED_SAFE") return `${packageLabels[kind]}未替换`;
-    if (status === "UNKNOWN") return "发布结果未知，请在执行节点核查服务和启动日志";
+    if (status === "UNKNOWN") return kind === "war" ? "WAR 发布结果未确认" : "发布结果未知，请在执行节点核查服务和启动日志";
     return jobLabels[status];
   }
   if (status === "SUCCEEDED") return upgrade.dryRun ? "试跑完成" : "数据库升级完成";
   if (status === "FAILED_SAFE") return "任务未执行数据库修改";
   if (status === "UNKNOWN") return "升级结果未知，请在执行节点核查日志";
   return jobLabels[status];
+}
+
+function WarPublicationReviewHint() {
+  return <p>请在执行节点核对目标服务状态，查看 Tomcat 的 <code>catalina.out</code> 和 <code>localhost.*.log</code>，
+    核查完成后再决定是否重试。</p>;
 }
 
 type PackagePageProps = { nodeId: string; csrfToken: string; databaseUpgrade?: boolean; canClearRedis?: boolean };
@@ -304,6 +309,7 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
       {jobId && <div role="status">
         <p>任务编号 <code>{jobId}</code></p>
         <p>{statusLabel}</p>
+        {kind === "war" && jobStatus === "UNKNOWN" && <WarPublicationReviewHint />}
       </div>}
       {pollError && <div className="center-error" role="alert">任务状态暂时无法读取
         <button className="center-button" type="button" onClick={() => setPollError(false)}>重新查询状态</button>
@@ -355,6 +361,7 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
         </time></p>
         {row.upgrade && <p>{row.upgrade.dryRun ? "仅试跑" : "正式升级"} · {row.upgrade.begin} 至 {row.upgrade.end}</p>}
         {row.clearRedis && <p>已请求清理 Redis 缓存</p>}
+        {kind === "war" && row.status === "UNKNOWN" && !row.reviewed && <WarPublicationReviewHint />}
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
       </li>)}</ul>}
   </section>;
