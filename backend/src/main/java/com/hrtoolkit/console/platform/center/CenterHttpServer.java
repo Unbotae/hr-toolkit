@@ -12,6 +12,7 @@ import io.netty.handler.codec.http.*;
 import io.netty.util.concurrent.*;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.AttributeKey;
+import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.RejectedExecutionException;
@@ -21,6 +22,7 @@ import com.hrtoolkit.console.platform.security.RuntimeEdition;
 /** Plain HTTP loopback listener for a trusted reverse proxy. Machine TLS lives elsewhere. */
 public final class CenterHttpServer implements AutoCloseable {
     public static final int MAX_JSON_BYTES = 1024 * 1024;
+    private static final int UPLOAD_WRITE_BATCH_BYTES = 128 * 1024;
     private static final AttributeKey<AtomicBoolean> FINAL_RESPONSE = AttributeKey.valueOf(CenterHttpServer.class, "final-response");
     private final CenterRoutes routes;
     private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
@@ -126,6 +128,7 @@ public final class CenterHttpServer implements AutoCloseable {
                                 private int pending;
                                 private volatile boolean closed;
                                 private CenterRoutes.StreamUpload upload;
+                                private ByteArrayOutputStream buffered;
                                 private ScheduledFuture<?> idle;
                                 private ScheduledFuture<?> deadline;
 
@@ -162,9 +165,16 @@ public final class CenterHttpServer implements AutoCloseable {
                                         content.content().getBytes(content.content().readerIndex(), bytes);
                                         boolean last = content instanceof LastHttpContent;
                                         armIdle(ctx);
+                                        // A single read can yield many decoder chunks. Authorize each bounded write,
+                                        // rather than sending a database lookup for every fragment of the HTTP body.
+                                        if (buffered == null) buffered = new ByteArrayOutputStream();
+                                        buffered.write(bytes, 0, bytes.length);
+                                        if (!last && buffered.size() < UPLOAD_WRITE_BATCH_BYTES) return;
+                                        byte[] batch = buffered.toByteArray();
+                                        buffered.reset();
                                         dispatch(ctx, () -> {
                                             if (closed || upload == null) return;
-                                            upload.write(bytes);
+                                            if (batch.length > 0) upload.write(batch);
                                             if (last) {
                                                 FullHttpResponse response = upload.finish();
                                                 closeUpload();
@@ -226,6 +236,7 @@ public final class CenterHttpServer implements AutoCloseable {
 
                                 @Override public void channelInactive(ChannelHandlerContext ctx) {
                                     closed = true;
+                                    buffered = null;
                                     if (idle != null) idle.cancel(false);
                                     if (deadline != null) deadline.cancel(false);
                                     if (streaming) {

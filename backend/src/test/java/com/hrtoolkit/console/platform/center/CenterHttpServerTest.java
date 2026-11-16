@@ -78,6 +78,75 @@ class CenterHttpServerTest {
         if (db != null) db.close();
     }
 
+    @Test void streamsBinaryUploadsInBoundedBatchesWithoutChangingBytes() throws Exception {
+        server.close();
+        byte[] body = new byte[300 * 1024 + 17];
+        Random random = new Random(713);
+        for (int i = 0; i < body.length; i++) body[i] = (byte) ('a' + random.nextInt(26));
+        ByteArrayOutputStream delivered = new ByteArrayOutputStream();
+        List<Integer> writes = new CopyOnWriteArrayList<>();
+        java.util.concurrent.CountDownLatch interrupted = new java.util.concurrent.CountDownLatch(1);
+        CenterRoutes.BrowserExtension extension = new CenterRoutes.BrowserExtension() {
+            @Override public String allowedMethod(String path) { return streamsRequest(path) ? "POST" : null; }
+            @Override public boolean streamsRequest(String path) { return "/api/test-upload".equals(path); }
+            @Override public io.netty.handler.codec.http.FullHttpResponse handle(String path,
+                    io.netty.handler.codec.http.FullHttpRequest request, CenterSessionService.Session session,
+                    JsonNode json, PersonalUnlockService unlocks) {
+                throw new AssertionError("binary upload was aggregated as JSON");
+            }
+            @Override public CenterRoutes.StreamUpload openUpload(String path,
+                    io.netty.handler.codec.http.HttpRequest request, CenterSessionService.Session session,
+                    PersonalUnlockService unlocks, java.util.function.BooleanSupplier connected) {
+                return new CenterRoutes.StreamUpload() {
+                    private boolean finished;
+                    @Override public void write(byte[] bytes) {
+                        assertThat(connected.getAsBoolean()).isTrue();
+                        delivered.write(bytes, 0, bytes.length);
+                        writes.add(bytes.length);
+                    }
+                    @Override public io.netty.handler.codec.http.FullHttpResponse finish() {
+                        finished = true;
+                        return new io.netty.handler.codec.http.DefaultFullHttpResponse(
+                                io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
+                                io.netty.handler.codec.http.HttpResponseStatus.CREATED);
+                    }
+                    @Override public void close() {
+                        if (!finished) interrupted.countDown();
+                    }
+                };
+            }
+        };
+        server = new CenterHttpServer(accounts, sessions, new CenterStaticAssets(resourceLoader, "center-http-web"),
+                () -> new ArrayList<>(nodes), "", null, null, null,
+                com.hrtoolkit.console.platform.security.RuntimeEdition.MAINTENANCE, extension);
+        server.start(new InetSocketAddress("127.0.0.1", 0));
+        origin = "http://127.0.0.1:" + server.port();
+        readyAdmin();
+        Reply operator = login("administrator", CHANGED);
+        try (Socket socket = new Socket("127.0.0.1", server.port())) {
+            socket.setSoTimeout(10000);
+            String request = "POST /api/test-upload HTTP/1.1\r\nHost: 127.0.0.1:" + server.port()
+                    + "\r\nCookie: " + operator.cookie.split(";", 2)[0]
+                    + "\r\nX-CSRF-Token: " + operator.json().path("csrfToken").asText()
+                    + "\r\nContent-Length: " + body.length
+                    + "\r\nContent-Type: application/octet-stream\r\nExpect: 100-continue\r\n\r\n";
+            OutputStream output = socket.getOutputStream();
+            output.write(request.getBytes(StandardCharsets.US_ASCII));
+            output.flush();
+            BufferedReader response = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            assertThat(response.readLine()).startsWith("HTTP/1.1 100");
+            output.write(body, 0, 1024);
+            output.flush();
+        }
+        assertThat(interrupted.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(writes).isEmpty();
+        Reply reply = call("POST", "/api/test-upload", new String(body, StandardCharsets.US_ASCII), operator,
+                headers("Content-Type", "application/octet-stream"), true);
+        assertThat(reply.status).isEqualTo(201);
+        assertThat(delivered.toByteArray()).containsExactly(body);
+        assertThat(writes).hasSize(3).allMatch(size -> size > 0 && size <= 136 * 1024);
+    }
+
     @Test void featureEditsWaitForNextLoginAndPreserveExistingWindowUnlock() throws Exception {
         readyAdmin();
         AccountView operator = readyOperator("alice", "db.debug");
