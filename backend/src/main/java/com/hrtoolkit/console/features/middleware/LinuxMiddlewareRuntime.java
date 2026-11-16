@@ -4,16 +4,12 @@ import com.hrtoolkit.console.features.components.RuntimeComponentProbe;
 import com.hrtoolkit.console.features.components.TomcatObservation;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.maintenance.BackendApplicationProbe;
+import com.hrtoolkit.console.platform.maintenance.RedisLogicalDatabase;
 
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.io.RandomAccessFile;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,7 +18,6 @@ import java.nio.file.DirectoryStream;
 import java.util.concurrent.TimeUnit;
 
 public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
-    private static final int CONNECT_TIMEOUT_MILLIS = 3000;
     private static final long TOMCAT_TIMEOUT_MILLIS = 120000L;
     // HR cold starts can spend several minutes deploying the WAR and opening the first datasource.
     private static final long APPLICATION_TIMEOUT_MILLIS = 900000L;
@@ -46,7 +41,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     @Override
     public RedisStatus redisStatus(ToolkitConfig.Redis config) {
         try {
-            connectRedis(config, false);
+            database(config).ping();
             return new RedisStatus("RUNNING", null);
         } catch (Exception exception) {
             return new RedisStatus("UNREACHABLE", message(exception));
@@ -91,17 +86,10 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     }
 
     @Override
-    public void flushRedis(ToolkitConfig.Redis config) throws Exception { connectRedis(config, true); }
+    public void flushRedis(ToolkitConfig.Redis config) throws Exception { database(config).flush(); }
 
-    private void connectRedis(ToolkitConfig.Redis config, boolean flush) throws Exception {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(config.getHost(), config.getPort()), CONNECT_TIMEOUT_MILLIS);
-            socket.setSoTimeout(CONNECT_TIMEOUT_MILLIS);
-            Resp client = new Resp(socket.getInputStream(), socket.getOutputStream());
-            if (!blank(config.getPassword())) client.expect("OK", "AUTH", config.getPassword());
-            client.expect("OK", "SELECT", String.valueOf(config.getDatabase()));
-            if (flush) client.expect("OK", "FLUSHDB"); else client.expect("PONG", "PING");
-        }
+    private static RedisLogicalDatabase database(ToolkitConfig.Redis config) {
+        return new RedisLogicalDatabase(config.getHost(), config.getPort(), config.getDatabase(), config.getPassword());
     }
 
     private static void runScript(Path script, Path home, ToolkitConfig config, OperationListener listener) throws Exception {
@@ -301,41 +289,4 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         return current.getMessage() == null ? current.getClass().getSimpleName() : current.getMessage();
     }
 
-    private static final class Resp {
-        private final InputStream input;
-        private final OutputStream output;
-        private Resp(InputStream input, OutputStream output) {
-            this.input = new BufferedInputStream(input); this.output = new BufferedOutputStream(output);
-        }
-        private void expect(String expected, String... parts) throws IOException {
-            String actual = command(parts);
-            if (!expected.equalsIgnoreCase(actual)) throw new IOException("Redis 返回 " + actual);
-        }
-        private String command(String[] parts) throws IOException {
-            output.write(("*" + parts.length + "\r\n").getBytes(StandardCharsets.US_ASCII));
-            for (String part : parts) {
-                byte[] bytes = part.getBytes(StandardCharsets.UTF_8);
-                output.write(("$" + bytes.length + "\r\n").getBytes(StandardCharsets.US_ASCII));
-                output.write(bytes); output.write('\r'); output.write('\n');
-            }
-            output.flush();
-            int type = input.read();
-            String line = line();
-            if (type == '-') throw new IOException(line);
-            if (type != '+' && type != ':') throw new IOException("Redis 响应格式不受支持");
-            return line;
-        }
-        private String line() throws IOException {
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            int previous = -1;
-            while (true) {
-                int current = input.read();
-                if (current < 0) throw new IOException("Redis 响应不完整");
-                if (previous == '\r' && current == '\n') break;
-                if (previous >= 0) output.write(previous);
-                previous = current;
-            }
-            return new String(output.toByteArray(), StandardCharsets.UTF_8);
-        }
-    }
 }
