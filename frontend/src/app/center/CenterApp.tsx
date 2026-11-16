@@ -70,7 +70,9 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const canDownloadBackup = canReadBackupHistory && !!account?.features.includes("db.backup.download");
   const canDeleteBackup = canReadBackupHistory && !!account?.features.includes("db.backup.delete");
   const middleware = maintenance && !!MaintenanceMiddlewarePage && !!account?.features.includes("tomcat.control");
-  const packages = maintenance && !!MaintenancePackagePage && !!account?.features.includes("package.frontend");
+  const packageKinds = (["frontend", "war", "interface"] as const)
+    .filter(kind => account?.features.includes(`package.${kind}`));
+  const packages = maintenance && !!MaintenancePackagePage && packageKinds.length > 0;
   const databaseUpgrade = maintenance && !!MaintenancePackagePage && !!account?.features.includes("db.update");
   const backup = maintenance && (canScheduleBackup || canReadBackupHistory);
   const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }]
@@ -142,7 +144,8 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
         {packages && MaintenancePackagePage && <Route path="/packages" element={
           <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
             hasFeatures features={account.features} maintenanceView={{ title: "程序包升级", render: nodeId => <Suspense fallback={<p role="status">正在加载程序包</p>}>
-              <MaintenancePackagePage key={JSON.stringify([nodeId, bootstrap.csrfToken])} nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} />
+              <MaintenancePackagePage key={JSON.stringify([nodeId, bootstrap.csrfToken])}
+                nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} packageKinds={packageKinds} />
             </Suspense> }} />
         } />}
         {LinuxReferencePage && bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<Suspense fallback={null}><LinuxReferencePage /></Suspense>} />}

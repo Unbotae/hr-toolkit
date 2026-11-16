@@ -72,6 +72,20 @@ describe("CenterApp", () => {
     expect(await screen.findByRole("combobox", { name: "服务器" })).toHaveValue("second");
   });
 
+  it("opens package publication for an operator with only the WAR permission", async () => {
+    vi.spyOn(window, "fetch").mockImplementation(url => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/war-publish-targets")) return response({ targets: [{ targetId: "hr2", settingsRevision: 2 }] });
+      if (path.endsWith("/war-publish-history")) return response({ jobs: [] });
+      return response([{ id: "n", name: "Test", lifecycle: "PAIRED", online: true }]);
+    });
+    const account: Account = { ...administrator, id: "publisher", role: "OPERATOR", nodeIds: ["n"], features: ["package.war"] };
+    mount(bootstrap(account));
+    expect(await screen.findByRole("link", { name: "程序包升级" })).toHaveAttribute("href", "/packages");
+    expect(await screen.findByRole("heading", { name: "上传 WAR 包" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "前端包" })).not.toBeInTheDocument();
+  });
+
   it("fails closed for mismatching bootstrap and account roles", async () => {
     const fetchMock = vi.spyOn(window, "fetch");
     mount({ ...bootstrap(), role: "OPERATOR" });

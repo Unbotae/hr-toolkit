@@ -5,6 +5,28 @@ import { MaintenancePackagePage } from "./MaintenancePackagePage";
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("switches between authorized backend package types and uses their own targets and history", async () => {
+  const fetcher = vi.fn(async (url: string) => {
+    const id = url.includes("interface-publish") ? "interface-hr2" : "war-hr2";
+    const value = url.endsWith("-history") ? { jobs: [] } : { targets: [{ targetId: id, settingsRevision: 2 }] };
+    return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="package-csrf" packageKinds={["war", "interface"]} />);
+  expect(await screen.findByRole("option", { name: "war-hr2" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "前端包" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "WAR 包" })).toHaveAttribute("aria-pressed", "true");
+  await userEvent.setup().click(screen.getByRole("button", { name: "接口包" }));
+  expect(await screen.findByRole("option", { name: "interface-hr2" })).toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: "war-hr2" })).not.toBeInTheDocument();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
+    expect.stringMatching(/\/war-publish-targets$/),
+    expect.stringMatching(/\/war-publish-history$/),
+    expect.stringMatching(/\/interface-publish-targets$/),
+    expect.stringMatching(/\/interface-publish-history$/),
+  ]));
+});
+
 it("binds the database upgrade dates and default dry run to the uploaded source", async () => {
   const submissions: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {

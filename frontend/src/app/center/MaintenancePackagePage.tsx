@@ -4,6 +4,8 @@ import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession } 
 import "./maintenance-relations.css";
 
 type Target = { targetId: string; settingsRevision: number };
+const packageLabels = { frontend: "前端包", war: "WAR 包", interface: "接口包" } as const;
+export type PublicationKind = keyof typeof packageLabels;
 type UpgradeOptions = { begin: string; end: string; dryRun: boolean };
 type Receipt = Target & { name: string; digest: string; sizeBytes: number; requestKey: string; upgrade?: UpgradeOptions };
 const jobLabels = {
@@ -20,22 +22,47 @@ type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; creat
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
-function jobLabel(status: JobStatus, upgrade?: UpgradeOptions) {
-  if (!upgrade) return jobLabels[status];
+function jobLabel(status: JobStatus, kind: PublicationKind, upgrade?: UpgradeOptions) {
+  if (!upgrade) {
+    if (kind === "frontend") return jobLabels[status];
+    if (status === "SUCCEEDED") return `${packageLabels[kind]}已发布，服务已就绪`;
+    if (status === "FAILED_SAFE") return `${packageLabels[kind]}未替换`;
+    if (status === "UNKNOWN") return "发布结果未知，请在执行节点核查服务和启动日志";
+    return jobLabels[status];
+  }
   if (status === "SUCCEEDED") return upgrade.dryRun ? "试跑完成" : "数据库升级完成";
   if (status === "FAILED_SAFE") return "任务未执行数据库修改";
   if (status === "UNKNOWN") return "升级结果未知，请在执行节点核查日志";
   return jobLabels[status];
 }
 
-export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = false }:
-  { nodeId: string; csrfToken: string; databaseUpgrade?: boolean }) {
+type PackagePageProps = { nodeId: string; csrfToken: string; databaseUpgrade?: boolean };
+
+export function MaintenancePackagePage({ packageKinds = ["frontend"], ...props }:
+  PackagePageProps & { packageKinds?: readonly PublicationKind[] }) {
+  const [selection, setSelection] = useState<PublicationKind>();
+  const kind = selection && packageKinds.includes(selection) ? selection : packageKinds[0];
+  if (props.databaseUpgrade) return <PackagePublication {...props} kind="frontend" />;
+  if (!kind) return null;
+  return <>
+    {packageKinds.length > 1 && <div className="maintenance-relations-controls" role="group" aria-label="包类型">
+      {packageKinds.map(candidate => <button type="button" key={candidate} aria-pressed={kind === candidate}
+        className={kind === candidate ? "center-button center-button--primary" : "center-button"}
+        onClick={() => setSelection(candidate)}>{packageLabels[candidate]}</button>)}
+    </div>}
+    <PackagePublication key={kind} {...props} kind={kind} />
+  </>;
+}
+
+function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }:
+  PackagePageProps & { kind: PublicationKind }) {
   const nodePath = `api/maintenance/nodes/${encodeURIComponent(nodeId)}`;
-  const base = `${nodePath}/${databaseUpgrade ? "database-upgrade" : "frontend"}-source`;
-  const targetsPath = databaseUpgrade ? `${nodePath}/database-upgrade-targets` : `${base}-targets`;
-  const jobs = `${nodePath}/${databaseUpgrade ? "database-upgrade" : "frontend-publish"}-jobs`;
-  const packageLabel = databaseUpgrade ? "升级包" : "前端包";
-  const targetLabel = databaseUpgrade ? "数据库升级目标" : "前端目标";
+  const base = `${nodePath}/${databaseUpgrade ? "database-upgrade" : kind}-source`;
+  const operationPath = `${nodePath}/${databaseUpgrade ? "database-upgrade" : `${kind}-publish`}`;
+  const targetsPath = !databaseUpgrade && kind === "frontend" ? `${base}-targets` : `${operationPath}-targets`;
+  const jobs = `${operationPath}-jobs`;
+  const packageLabel = databaseUpgrade ? "升级包" : packageLabels[kind];
+  const targetLabel = databaseUpgrade ? "数据库升级目标" : kind === "frontend" ? "前端目标" : `${packageLabel}发布目标`;
   const [begin, setBegin] = useState("");
   const [end, setEnd] = useState("");
   const [dryRun, setDryRun] = useState(true);
@@ -63,7 +90,7 @@ export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = fa
   const jobActive = !!jobId && (!jobStatus || jobStatus === "QUEUED" || jobStatus === "DISPATCHED");
   const formLocked = !!phase || jobActive || (!!receipt && !!submitError);
   const action = receipt?.upgrade ? receipt.upgrade.dryRun ? "开始试跑" : "确认升级" : "确认发布";
-  const statusLabel = jobStatus ? jobLabel(jobStatus, receipt?.upgrade) : "正在查询任务状态";
+  const statusLabel = jobStatus ? jobLabel(jobStatus, kind, receipt?.upgrade) : "正在查询任务状态";
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
@@ -192,8 +219,8 @@ export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = fa
     if (input.current) input.current.value = "";
   }
 
-  return <section className="maintenance-relations" aria-label={databaseUpgrade ? "数据库升级" : "前端包发布"}>
-    <h2>上传{packageLabel}</h2>
+  return <section className="maintenance-relations" aria-label={databaseUpgrade ? "数据库升级" : `${packageLabel}发布`}>
+    <h2>{kind === "war" ? "上传 WAR 包" : `上传${packageLabel}`}</h2>
     {targetError ? <div className="center-error" role="alert">{targetLabel}读取失败
       <button type="button" className="center-button" onClick={() => {
         setTargetError(false);
@@ -210,7 +237,8 @@ export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = fa
             {targets.map(candidate => <option key={candidate.targetId}>{candidate.targetId}</option>)}
           </select>
         </label>
-        <label>{packageLabel}<input ref={input} type="file" required disabled={formLocked} onChange={event => {
+        <label>{packageLabel}<input ref={input} type="file" accept={kind === "war" ? ".war" : kind === "interface" ? ".jar" : undefined}
+          required disabled={formLocked} onChange={event => {
           setFile(event.target.files?.[0]); setReceipt(undefined); setError("");
         }} /></label>
       </div>
@@ -268,13 +296,13 @@ export function MaintenancePackagePage({ nodeId, csrfToken, databaseUpgrade = fa
         <button className="center-button" type="button" onClick={() => setPollError(false)}>重新查询状态</button>
       </div>}
     </div>}
-    <PublicationHistory path={`${nodePath}/${databaseUpgrade ? "database-upgrade" : "frontend-publish"}-history`}
-      jobId={jobId} jobStatus={jobStatus} databaseUpgrade={databaseUpgrade} />
+    <PublicationHistory path={`${operationPath}-history`}
+      jobId={jobId} jobStatus={jobStatus} databaseUpgrade={databaseUpgrade} kind={kind} />
   </section>;
 }
 
-function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade }:
-  { path: string; jobId: string; jobStatus?: JobStatus; databaseUpgrade: boolean }) {
+function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
+  { path: string; jobId: string; jobStatus?: JobStatus; databaseUpgrade: boolean; kind: PublicationKind }) {
   const [rows, setRows] = useState<HistoryEntry[]>();
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -292,7 +320,7 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade }:
             || typeof row.upgrade.dryRun !== "boolean"))
           || (row.reviewed !== undefined && (row.reviewed !== true || row.status !== "UNKNOWN"))
           || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
-        throw new Error("Invalid frontend publication history");
+        throw new Error("Invalid publication history");
       }
       if (!controller.signal.aborted) { setRows(reply.jobs); setFailed(false); }
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
@@ -308,7 +336,7 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade }:
       : !rows ? <p role="status">正在读取{historyLabel}</p>
       : !rows.length ? <p>暂无{historyLabel}</p>
       : <ul>{rows.map(row => <li key={row.taskId} style={{ overflowWrap: "anywhere" }}>
-        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用" : jobLabel(row.status, row.upgrade)} · <time dateTime={row.createdAt}>
+        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用" : jobLabel(row.status, kind, row.upgrade)} · <time dateTime={row.createdAt}>
           {new Date(row.createdAt).toLocaleString("zh-CN", { hour12: false })}
         </time></p>
         {row.upgrade && <p>{row.upgrade.dryRun ? "仅试跑" : "正式升级"} · {row.upgrade.begin} 至 {row.upgrade.end}</p>}
