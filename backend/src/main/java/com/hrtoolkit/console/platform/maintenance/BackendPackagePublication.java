@@ -115,12 +115,18 @@ public final class BackendPackagePublication {
                 if (stop == SystemdMiddlewareControl.Outcome.NOT_STARTED) return Outcome.FAILED_SAFE;
                 if (stop != SystemdMiddlewareControl.Outcome.COMPLETED) return Outcome.UNKNOWN;
 
-                if (warExpansion != null) {
-                    requireWarExpansionDirectory();
-                    FrontendPackageStaging.removeTree(warExpansion);
+                try {
+                    if (warExpansion != null) {
+                        requireWarExpansionDirectory();
+                        FrontendPackageStaging.removeTree(warExpansion);
+                    }
+                    replacement.publish();
+                    forceDirectory(target.getParent());
+                } catch (IOException | RuntimeException replacementFailure) {
+                    // Stop was confirmed. Attempt to bring the unit back with the files now on disk.
+                    service.execute(Action.START, () -> true);
+                    return Outcome.UNKNOWN;
                 }
-                replacement.publish();
-                forceDirectory(target.getParent());
                 // Once a stop has completed, losing the admission lease must not strand the service.
                 return service.execute(Action.START, () -> true) == SystemdMiddlewareControl.Outcome.COMPLETED
                         && applicationReady.getAsBoolean() ? Outcome.SUCCEEDED : Outcome.UNKNOWN;

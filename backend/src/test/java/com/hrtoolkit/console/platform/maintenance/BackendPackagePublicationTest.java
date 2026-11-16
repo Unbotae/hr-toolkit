@@ -157,6 +157,29 @@ class BackendPackagePublicationTest {
     }
 
     @Test
+    void attemptsToStartTheServiceAfterAConfirmedStopEvenIfReplacementFails() throws IOException {
+        target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        Path expanded = Files.createDirectory(directory.resolve("longshine"));
+        BackendPackagePublication publication = publication((command, timeout) -> {
+            String action = command.get(2);
+            calls.add(action);
+            if ("stop".equals(action)) {
+                Files.delete(expanded);
+                Files.write(expanded, new byte[]{3});
+            }
+            return 0;
+        });
+        assertThat(publication.publish(source, task, () -> true, () -> calls.add("journal"), () -> {
+            calls.add("probe");
+            return true;
+        })).isEqualTo(MaintenanceResult.Outcome.UNKNOWN);
+        assertThat(calls).containsExactly("journal", "stop", "start");
+        assertThat(Files.readAllBytes(target)).containsExactly(1);
+        assertThat(Files.readAllBytes(history.resolve(task.toString()).resolve("previous"))).containsExactly(1);
+        assertThat(Files.readAllBytes(expanded)).containsExactly(3);
+    }
+
+    @Test
     void failedStartupProbeRetainsBothCurrentPackageAndBaseline() throws IOException {
         BackendPackagePublication publication = publication((command, timeout) -> 0);
 
