@@ -84,6 +84,7 @@ describe("CenterApp", () => {
     expect(await screen.findByRole("link", { name: "程序包升级" })).toHaveAttribute("href", "/packages");
     expect(await screen.findByRole("heading", { name: "上传 WAR 包" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "前端包" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "发布后清理 Redis 缓存" })).not.toBeInTheDocument();
   });
 
   it("fails closed for mismatching bootstrap and account roles", async () => {

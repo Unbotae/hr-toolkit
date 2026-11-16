@@ -7,7 +7,8 @@ type Target = { targetId: string; settingsRevision: number };
 const packageLabels = { frontend: "前端包", war: "WAR 包", interface: "接口包" } as const;
 export type PublicationKind = keyof typeof packageLabels;
 type UpgradeOptions = { begin: string; end: string; dryRun: boolean };
-type Receipt = Target & { name: string; digest: string; sizeBytes: number; requestKey: string; upgrade?: UpgradeOptions };
+type Receipt = Target & { name: string; digest: string; sizeBytes: number; requestKey: string;
+  upgrade?: UpgradeOptions; clearRedis: boolean };
 const jobLabels = {
   QUEUED: "等待节点领取",
   DISPATCHED: "节点正在处理",
@@ -18,7 +19,7 @@ const jobLabels = {
 } as const;
 type JobStatus = keyof typeof jobLabels;
 type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string;
-  reviewed?: true; upgrade?: UpgradeOptions };
+  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
@@ -36,7 +37,7 @@ function jobLabel(status: JobStatus, kind: PublicationKind, upgrade?: UpgradeOpt
   return jobLabels[status];
 }
 
-type PackagePageProps = { nodeId: string; csrfToken: string; databaseUpgrade?: boolean };
+type PackagePageProps = { nodeId: string; csrfToken: string; databaseUpgrade?: boolean; canClearRedis?: boolean };
 
 export function MaintenancePackagePage({ packageKinds = ["frontend"], ...props }:
   PackagePageProps & { packageKinds?: readonly PublicationKind[] }) {
@@ -54,7 +55,7 @@ export function MaintenancePackagePage({ packageKinds = ["frontend"], ...props }
   </>;
 }
 
-function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }:
+function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canClearRedis = false, kind }:
   PackagePageProps & { kind: PublicationKind }) {
   const nodePath = `api/maintenance/nodes/${encodeURIComponent(nodeId)}`;
   const base = `${nodePath}/${databaseUpgrade ? "database-upgrade" : kind}-source`;
@@ -66,6 +67,8 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }
   const [begin, setBegin] = useState("");
   const [end, setEnd] = useState("");
   const [dryRun, setDryRun] = useState(true);
+  const [clearRedis, setClearRedis] = useState(false);
+  const redisOption = kind === "war" && !databaseUpgrade && canClearRedis;
   const validRange = !databaseUpgrade || (/^\d{4}-\d{2}-\d{2}$/.test(begin)
     && /^\d{4}-\d{2}-\d{2}$/.test(end) && begin <= end);
   const [targets, setTargets] = useState<Target[]>();
@@ -152,7 +155,7 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }
         method: "POST", signal: controller.signal,
         headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": access.proof },
         body: JSON.stringify({ targetId, settingsRevision, requestKey, windowId: access.windowId,
-          source: { sha256: digest, sizeBytes, ...upgrade } }),
+          source: { sha256: digest, sizeBytes, ...upgrade, ...(receipt.clearRedis ? { clearRedis: true } : {}) } }),
       });
       if (controller.signal.aborted) return;
       if (typeof result?.taskId !== "string" || !identifier.test(result.taskId)) throw new Error("Invalid publication task");
@@ -203,7 +206,8 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }
       const digest = await sendFile(base, target, file, csrfToken, access.windowId, proof, controller.signal, setProgress);
       if (!controller.signal.aborted) {
         access.proof = proof;
-        setReceipt({ ...target, name: file.name, digest, sizeBytes: file.size, requestKey: maintenanceRequestId(), upgrade });
+        setReceipt({ ...target, name: file.name, digest, sizeBytes: file.size, requestKey: maintenanceRequestId(),
+          upgrade, clearRedis: redisOption && clearRedis });
       }
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "上传失败，请重新选择文件");
@@ -216,6 +220,7 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }
     pending.current = null;
     setPhase(undefined);
     setFile(undefined);
+    setClearRedis(false);
     if (input.current) input.current.value = "";
   }
 
@@ -232,7 +237,7 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }
       <div className="maintenance-relations-controls">
         <label className="center-node-select">{targetLabel}
           <select value={target.targetId} disabled={formLocked} onChange={event => {
-            setSelected(event.target.value); setReceipt(undefined);
+            setSelected(event.target.value); setReceipt(undefined); setClearRedis(false);
           }}>
             {targets.map(candidate => <option key={candidate.targetId}>{candidate.targetId}</option>)}
           </select>
@@ -249,6 +254,13 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }
           onChange={event => { setEnd(event.target.value); setReceipt(undefined); }} /></label>
         <label className="maintenance-upgrade-trial"><input type="checkbox" checked={dryRun} disabled={formLocked}
           onChange={event => { setDryRun(event.target.checked); setReceipt(undefined); }} />仅试跑</label>
+      </div>}
+      {redisOption && !receipt && <div className="maintenance-relations-controls maintenance-relations-challenge maintenance-upgrade-options">
+        <label className="maintenance-upgrade-trial">
+          <input type="checkbox" checked={clearRedis} disabled={formLocked}
+            onChange={event => { setClearRedis(event.target.checked); setReceipt(undefined); }} />
+          发布后清理 Redis 缓存
+        </label>
       </div>}
       <div className="maintenance-relations-controls maintenance-relations-challenge">
         <label>二级密码<input name="secondary" type="password" autoComplete="off" required disabled={formLocked} /></label>
@@ -267,6 +279,7 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, kind }
     {receipt && <div className="maintenance-relations-task">
       <p>{receipt.name} 已上传到主控。</p>
       <p>{databaseUpgrade ? "升级目标" : "发布目标"} {receipt.targetId}</p>
+      {redisOption && <p>Redis 缓存：{receipt.clearRedis ? "发布后清理" : "保留"}</p>}
       {receipt.upgrade && <p>{receipt.upgrade.dryRun ? "仅试跑" : "正式升级"} · {receipt.upgrade.begin} 至 {receipt.upgrade.end}</p>}
       <p style={{ overflowWrap: "anywhere" }}>SHA-256 <code>{receipt.digest}</code></p>
       {!jobId && (mustReloadTargets ? <button className="center-button" type="button" onClick={() => {
@@ -319,13 +332,14 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
           || (databaseUpgrade && (typeof row.upgrade?.begin !== "string" || typeof row.upgrade.end !== "string"
             || typeof row.upgrade.dryRun !== "boolean"))
           || (row.reviewed !== undefined && (row.reviewed !== true || row.status !== "UNKNOWN"))
+          || (row.clearRedis !== undefined && (kind !== "war" || row.clearRedis !== true))
           || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
         throw new Error("Invalid publication history");
       }
       if (!controller.signal.aborted) { setRows(reply.jobs); setFailed(false); }
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [path, jobId, jobStatus, refresh, databaseUpgrade]);
+  }, [path, jobId, jobStatus, refresh, databaseUpgrade, kind]);
 
   return <section className="maintenance-relations-task" aria-label={historyLabel}>
     <div className="maintenance-relations-controls">
@@ -340,6 +354,7 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
           {new Date(row.createdAt).toLocaleString("zh-CN", { hour12: false })}
         </time></p>
         {row.upgrade && <p>{row.upgrade.dryRun ? "仅试跑" : "正式升级"} · {row.upgrade.begin} 至 {row.upgrade.end}</p>}
+        {row.clearRedis && <p>已请求清理 Redis 缓存</p>}
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
       </li>)}</ul>}
   </section>;

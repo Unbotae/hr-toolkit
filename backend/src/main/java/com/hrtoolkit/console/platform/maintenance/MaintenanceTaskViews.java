@@ -162,6 +162,9 @@ public final class MaintenanceTaskViews {
                     if (operation == Operation.DATABASE_UPGRADE) {
                         row.set("upgrade", source.retain("begin", "end", "dryRun"));
                     }
+                    if (operation == Operation.WAR_PUBLISH && source.path("clearRedis").asBoolean()) {
+                        row.put("clearRedis", true);
+                    }
                 }
             }
         } catch (JsonProcessingException | IllegalArgumentException invalid) {

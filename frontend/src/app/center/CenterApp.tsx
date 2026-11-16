@@ -145,7 +145,8 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
           <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
             hasFeatures features={account.features} maintenanceView={{ title: "程序包升级", render: nodeId => <Suspense fallback={<p role="status">正在加载程序包</p>}>
               <MaintenancePackagePage key={JSON.stringify([nodeId, bootstrap.csrfToken])}
-                nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} packageKinds={packageKinds} />
+                nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} packageKinds={packageKinds}
+                canClearRedis={account.features.includes("redis.flushdb")} />
             </Suspense> }} />
         } />}
         {LinuxReferencePage && bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<Suspense fallback={null}><LinuxReferencePage /></Suspense>} />}

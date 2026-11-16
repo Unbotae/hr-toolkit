@@ -124,6 +124,8 @@ class MaintenanceTaskStoreTest {
                     assertThat(f.store.admit(session, request, () -> true, security, () -> true, generation)
                             .isNewlyQueued()).isTrue();
                     assertRecords(db, 1);
+                    assertThat(new MaintenanceTaskViews(db).sourceHistory(f.nodeId, account, Operation.WAR_PUBLISH)
+                            .path("jobs").path(0).path("clearRedis").booleanValue()).isTrue();
                 }
             }
         }

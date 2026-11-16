@@ -5,6 +5,46 @@ import { MaintenancePackagePage } from "./MaintenancePackagePage";
 
 afterEach(() => vi.unstubAllGlobals());
 
+it.each([false, true])("submits the WAR cleanup choice only if selected (%s)", async clearRedis => {
+  const submissions: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+    if (url.endsWith("war-publish-targets")) return reply({ targets: [{ targetId: "hr2", settingsRevision: 2 }] });
+    if (url.endsWith("war-publish-history")) return reply({ jobs: [] });
+    if (url.endsWith("war-publish-jobs")) {
+      submissions.push(JSON.parse(String(init?.body)));
+      return reply({ taskId: "war-1" });
+    }
+    if (url.endsWith("/war-1")) return reply({ taskId: "war-1", status: "SUCCEEDED", outcome: "SUCCEEDED" });
+    return reply({ unlocked: true, unlockToken: "proof" });
+  }));
+  class UploadRequest extends EventTarget {
+    upload = new EventTarget();
+    status = 201;
+    response = { sha256: "a".repeat(64) };
+    open() {}
+    setRequestHeader() {}
+    send() { this.dispatchEvent(new Event("load")); }
+  }
+  vi.stubGlobal("XMLHttpRequest", UploadRequest);
+  const user = userEvent.setup();
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="war-csrf" packageKinds={["war"]} canClearRedis />);
+  const choice = await screen.findByRole("checkbox", { name: "发布后清理 Redis 缓存" });
+  expect(choice).not.toBeChecked();
+  if (clearRedis) await user.click(choice);
+  await user.upload(screen.getByLabelText("WAR 包", { exact: true }), new File(["war"], "longshine.war"));
+  fireEvent.change(screen.getByLabelText("二级密码"), { target: { value: "fixture" } });
+  const upload = screen.getByRole("button", { name: "解锁并上传" }) as HTMLButtonElement;
+  expect(upload).toBeEnabled();
+  fireEvent.submit(upload.form!);
+  expect(await screen.findByText(clearRedis ? "Redis 缓存：发布后清理" : "Redis 缓存：保留")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "确认发布" }));
+  await screen.findByText("WAR 包已发布，服务已就绪", { exact: true });
+  expect(submissions).toEqual([expect.objectContaining({
+    source: { sha256: "a".repeat(64), sizeBytes: 3, ...(clearRedis ? { clearRedis: true } : {}) },
+  })]);
+});
+
 it("switches between authorized backend package types and uses their own targets and history", async () => {
   const fetcher = vi.fn(async (url: string) => {
     const id = url.includes("interface-publish") ? "interface-hr2" : "war-hr2";
