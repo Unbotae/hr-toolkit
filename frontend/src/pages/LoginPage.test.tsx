@@ -14,9 +14,14 @@ beforeEach(() => { fetchMock.mockReset(); vi.stubGlobal("fetch", fetchMock); });
 afterEach(() => vi.unstubAllGlobals());
 
 async function openRecovery() {
-  change("用户名", "运维账号");
+  await openRecoveryFor("运维账号");
+}
+
+async function openRecoveryFor(username: string) {
+  change("用户名", username);
   click("忘记密码");
-  expect(screen.getByLabelText("用户名")).toHaveValue("运维账号");
+  await screen.findByRole("heading", { name: "找回工作台密码" });
+  expect(screen.getByLabelText("用户名")).toHaveValue(username);
 }
 async function verifyAnswer() {
   fetchMock.mockResolvedValueOnce(response({ question: "服务端返回的问题" }));
@@ -129,8 +134,7 @@ test("returning and switching accounts discards token and all sensitive inputs",
   change("新密码", "discard-me");
   click("返回登录");
   expect(screen.getByLabelText("密码")).toHaveValue("");
-  change("用户名", "另一个账号"); click("忘记密码");
-  expect(screen.getByLabelText("用户名")).toHaveValue("另一个账号");
+  await openRecoveryFor("另一个账号");
   expect(screen.queryByLabelText("新密码")).not.toBeInTheDocument();
   expect(screen.queryByText("服务端返回的问题")).not.toBeInTheDocument();
   fetchMock.mockResolvedValueOnce(response({ question: "另一个问题" }));
@@ -167,7 +171,8 @@ test.each(["question", "verify"]) ("return during pending %s discards the late r
   const count = fetchMock.mock.calls.length;
   submit();
   expect(fetchMock).toHaveBeenCalledTimes(count);
-  click("返回登录"); click("忘记密码");
+  click("返回登录");
+  await openRecovery();
   finish(response(stage === "question" ? { question: "迟到的问题" } : { resetToken: "late-token" }));
   await waitFor(() => expect(screen.getByLabelText("用户名")).toBeEnabled());
   expect(screen.queryByLabelText("新密码")).not.toBeInTheDocument();

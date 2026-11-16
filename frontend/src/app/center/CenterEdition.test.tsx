@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,26 +19,29 @@ describe("center edition interface", () => {
     String(url).endsWith("/api/admin/accounts") ? [admin] : [{ id: "node-a", name: "Server A", lifecycle: "PAIRED", online: true }]), { status: 200 })); });
   afterEach(() => vi.restoreAllMocks());
   const operator: Account = { ...admin, id: "operator", username: "operator", role: "OPERATOR", nodeIds: ["node-a"], features: ACCOUNT_FEATURES.map(x => x.id) };
+  const maintenanceRoutes = [
+    ["数据库升级", "/database/upgrade"], ["程序包升级", "/packages"], ["数据库备份", "/database/backup"],
+    ["中间件控制", "/operations/middleware"], ["SQL 调试", "/database/debug"], ["数据库关系", "/database/relations"],
+  ] as const;
+  const removedFeatures = ["数据库终端", "命令行终端", "文件传输"];
   it("regular only displays status and logs even if a stale grant or advertised feature claims maintenance", async () => {
     mount("REGULAR", operator);
     await screen.findByRole("combobox", { name: "服务器" });
     expect(screen.getByRole("link", { name: "服务器状态" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "日志中心" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Linux 语句速查" })).not.toBeInTheDocument();
-    for (const label of ["数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系", "数据库终端", "命令行终端", "文件传输"])
-      expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+    const menu = within(screen.getByRole("navigation", { name: "主导航" }));
+    for (const label of [...maintenanceRoutes.map(([name]) => name), ...removedFeatures])
+      expect(menu.queryByText(label, { exact: true })).not.toBeInTheDocument();
   });
   it("maintenance retains the six intended modules and never renders removed generic functions", async () => {
     mount("MAINTENANCE", operator);
     await screen.findByRole("combobox", { name: "服务器" });
-    for (const label of ["数据库升级", "SQL 调试"])
-      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "程序包升级" })).toHaveAttribute("href", "/packages");
-    expect(screen.getByRole("link", { name: "中间件控制" })).toHaveAttribute("href", "/operations/middleware");
-    expect(screen.getByRole("link", { name: "数据库备份" })).toHaveAttribute("href", "/database/backup");
-    expect(screen.getByRole("link", { name: "数据库关系" })).toHaveAttribute("href", "/database/relations");
-    for (const label of ["数据库终端", "命令行终端", "文件传输"])
-      expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+    const menu = within(screen.getByRole("navigation", { name: "主导航" }));
+    for (const [name, path] of maintenanceRoutes)
+      expect(menu.getByRole("link", { name })).toHaveAttribute("href", path);
+    for (const label of removedFeatures)
+      expect(menu.queryByText(label, { exact: true })).not.toBeInTheDocument();
   });
   it("maintenance requires a backup entry grant even when other backup grants exist", async () => {
     mount("MAINTENANCE", { ...operator, features: ["db.backup.table", "db.backup.delete"] });
@@ -78,7 +81,8 @@ describe("center edition interface", () => {
   it("unknown edition does not fall back to maintenance permissions", async () => {
     mount("UNKNOWN", operator);
     await screen.findByRole("combobox", { name: "服务器" });
-    expect(screen.queryByRole("button", { name: "数据库升级" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "命令行终端" })).not.toBeInTheDocument();
+    const menu = within(screen.getByRole("navigation", { name: "主导航" }));
+    for (const label of [...maintenanceRoutes.map(([name]) => name), ...removedFeatures])
+      expect(menu.queryByText(label, { exact: true })).not.toBeInTheDocument();
   });
 });
