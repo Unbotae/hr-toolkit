@@ -40,12 +40,18 @@ public final class SystemdMiddlewareControl {
     private final String unit;
     private final Duration timeout;
     private final CommandRunner runner;
+    private final BooleanSupplier publicationIdentity;
 
     public SystemdMiddlewareControl(Path systemctl, String unit, Duration timeout) {
         this(systemctl, unit, timeout, SystemdMiddlewareControl::runClient);
     }
 
     SystemdMiddlewareControl(Path systemctl, String unit, Duration timeout, CommandRunner runner) {
+        this(systemctl, unit, timeout, runner, null);
+    }
+
+    SystemdMiddlewareControl(Path systemctl, String unit, Duration timeout, CommandRunner runner,
+                             BooleanSupplier publicationIdentity) {
         if (systemctl == null || !systemctl.isAbsolute() || !systemctl.equals(systemctl.normalize())
                 || systemctl.getFileName() == null || !"systemctl".equals(systemctl.getFileName().toString())) {
             throw new IllegalArgumentException("Expected an absolute local systemctl path");
@@ -60,6 +66,7 @@ public final class SystemdMiddlewareControl {
         this.unit = unit;
         this.timeout = timeout;
         this.runner = Objects.requireNonNull(runner, "runner");
+        this.publicationIdentity = publicationIdentity == null ? this::verifyPublicationIdentity : publicationIdentity;
     }
 
     public Outcome execute(Action action, BooleanSupplier eligibleToStart) {
@@ -87,24 +94,62 @@ public final class SystemdMiddlewareControl {
         }
     }
 
+    boolean canRunPublishedCodeWithoutRoot() {
+        return publicationIdentity.getAsBoolean();
+    }
+
+    private boolean verifyPublicationIdentity() {
+        try {
+            String user = queryProperty("User", 256).trim();
+            if (user.isEmpty() || "root".equals(user)) return false;
+            int pid = currentMainPid();
+            if (pid == 0) return false;
+            Path process = Paths.get("/proc", Integer.toString(pid));
+            long uid = Integer.toUnsignedLong((Integer) Files.getAttribute(process, "unix:uid"));
+            if (uid == 0 || !(user.equals(Long.toString(uid)) || user.equals(Files.getOwner(process).getName()))) {
+                return false;
+            }
+            for (String line : Files.readAllLines(process.resolve("status"), StandardCharsets.US_ASCII)) {
+                if (line.startsWith("Uid:")) {
+                    return hasOnlyExpectedUid(line, uid) && currentMainPid() == pid;
+                }
+            }
+        } catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
+            return false;
+        }
+        return false;
+    }
+
+    static boolean hasOnlyExpectedUid(String line, long uid) {
+        if (uid <= 0 || !line.startsWith("Uid:")) return false;
+        String expected = Long.toString(uid);
+        String[] fields = line.substring(4).trim().split("\\s+");
+        return fields.length == 4 && Arrays.stream(fields).allMatch(expected::equals);
+    }
+
     private int currentMainPid() throws IOException {
-        if (Thread.currentThread().isInterrupted()) return 0;
+        return parseMainPid(queryProperty("MainPID", 32));
+    }
+
+    private String queryProperty(String property, int sizeLimit) throws IOException {
+        if (Thread.currentThread().isInterrupted()) return "";
         java.io.File nullDevice = Paths.get("/dev/null").toFile();
         ProcessBuilder query = new ProcessBuilder(systemctl.toString(), "--no-ask-password", "show",
-                "--property=MainPID", "--value", "--", unit).directory(Paths.get("/").toFile())
+                "--property=" + property, "--value", "--", unit).directory(Paths.get("/").toFile())
                 .redirectInput(nullDevice).redirectError(nullDevice);
         query.environment().clear();
         Process client = query.start();
         try (InputStream output = client.getInputStream()) {
-            if (!client.waitFor(2, TimeUnit.SECONDS) || client.exitValue() != 0) return 0;
-            byte[] pid = new byte[32];
+            if (!client.waitFor(2, TimeUnit.SECONDS) || client.exitValue() != 0) return "";
+            byte[] propertyValue = new byte[sizeLimit];
             int length = 0;
             int count;
-            while (length < pid.length && (count = output.read(pid, length, pid.length - length)) > 0) length += count;
-            return length == pid.length ? 0 : parseMainPid(new String(pid, 0, length, StandardCharsets.US_ASCII));
+            while (length < propertyValue.length
+                    && (count = output.read(propertyValue, length, propertyValue.length - length)) > 0) length += count;
+            return length == propertyValue.length ? "" : new String(propertyValue, 0, length, StandardCharsets.UTF_8);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            return 0;
+            return "";
         } finally {
             if (client.isAlive()) client.destroyForcibly();
         }

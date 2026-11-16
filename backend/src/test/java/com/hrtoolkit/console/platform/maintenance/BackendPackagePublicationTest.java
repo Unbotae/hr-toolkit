@@ -65,6 +65,22 @@ class BackendPackagePublicationTest {
     }
 
     @Test
+    void cannotPublishWhenTheUnitIdentityCannotBeVerified() throws IOException {
+        BackendPackagePublication publication = new BackendPackagePublication(target, history,
+                new SystemdMiddlewareControl(directory.resolve("systemctl"), "hr-package-test.service",
+                        Duration.ofSeconds(1), (command, timeout) -> {
+                            calls.add(command.get(2));
+                            return 0;
+                        }));
+
+        assertThat(publication.publish(source, task, () -> true, () -> calls.add("intent"), () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+        assertThat(calls).isEmpty();
+        assertThat(history.resolve(task.toString())).doesNotExist();
+        assertThat(Files.readAllBytes(target)).containsExactly(1);
+    }
+
+    @Test
     void recordsIntentAndRetainsBaselineBeforeStopThenFinishesAfterLeaseExpiry() throws IOException {
         AtomicBoolean lease = new AtomicBoolean(true);
         BackendPackagePublication publication = publication((command, timeout) -> {
@@ -244,6 +260,6 @@ class BackendPackagePublicationTest {
 
     private SystemdMiddlewareControl service(SystemdMiddlewareControl.CommandRunner runner) {
         return new SystemdMiddlewareControl(
-                directory.resolve("systemctl"), "hr-package-test.service", Duration.ofSeconds(1), runner);
+                directory.resolve("systemctl"), "hr-package-test.service", Duration.ofSeconds(1), runner, () -> true);
     }
 }

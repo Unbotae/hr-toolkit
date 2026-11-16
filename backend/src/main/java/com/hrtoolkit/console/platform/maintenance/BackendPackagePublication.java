@@ -119,12 +119,14 @@ public final class BackendPackagePublication {
         try {
             if (!eligible.getAsBoolean() || target.equals(source)
                     || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) return Outcome.FAILED_SAFE;
+            if (!service.canRunPublishedCodeWithoutRoot() || !eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
             requireRegisteredPaths(target, historyDirectory);
             requireWarExpansionDirectory();
             try (PackageFileReplacement replacement = PackageFileReplacement.prepare(source, target)) {
                 if (!eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
                 retainBaseline(task);
                 if (Thread.currentThread().isInterrupted() || !eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
+                if (!service.canRunPublishedCodeWithoutRoot() || !eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
                 recordStopIntent.persist();
 
                 stopMayHaveRun = true;

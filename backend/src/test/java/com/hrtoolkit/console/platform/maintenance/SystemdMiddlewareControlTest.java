@@ -11,6 +11,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SystemdMiddlewareControlTest {
+    @Test void requiresAllProcessUidsToMatchAnUnprivilegedUid() {
+        assertThat(SystemdMiddlewareControl.hasOnlyExpectedUid("Uid:\t1001\t1001\t1001\t1001", 1001)).isTrue();
+        assertThat(SystemdMiddlewareControl.hasOnlyExpectedUid("Uid:\t0\t0\t0\t0", 0)).isFalse();
+        assertThat(SystemdMiddlewareControl.hasOnlyExpectedUid("Uid:\t1001\t1001\t0\t1001", 1001)).isFalse();
+        assertThat(SystemdMiddlewareControl.hasOnlyExpectedUid("Uid:\t1001\t1001", 1001)).isFalse();
+    }
+
     @Test void parsesOnlyOnePositiveMainPid() {
         assertThat(SystemdMiddlewareControl.parseMainPid("123\n")).isEqualTo(123);
         for (String value : Arrays.asList("", "0\n", "-1", "1 2", "1\n2", "MainPID=4", "2147483648")) {
