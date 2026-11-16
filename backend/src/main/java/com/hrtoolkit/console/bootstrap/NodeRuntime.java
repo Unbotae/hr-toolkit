@@ -111,7 +111,10 @@ public final class NodeRuntime implements AutoCloseable {
         request.setSSLSocketFactory(TlsIdentity.pinnedClient(pin).getSocketFactory());
         // The exact pinned certificate is the machine identity; DNS names are not used as trust anchors.
         request.setHostnameVerifier((host, session) -> true);
-        request.setConnectTimeout(2000); request.setReadTimeout(2000); request.setInstanceFollowRedirects(false);
+        request.setConnectTimeout(NodeConnector.IO_TIMEOUT_MILLIS);
+        // First enrollment may pay for a cold TLS handshake and a durable registration write.
+        request.setReadTimeout(5000);
+        request.setInstanceFollowRedirects(false);
         request.setRequestMethod("POST"); request.setRequestProperty("Content-Type", "application/json"); request.setDoOutput(true);
         byte[] bytes = JSON.writeValueAsBytes(JSON.createObjectNode().put("nodeId", node).put("code", code));
         request.setFixedLengthStreamingMode(bytes.length);

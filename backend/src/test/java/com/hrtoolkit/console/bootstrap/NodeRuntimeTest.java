@@ -5,9 +5,12 @@ import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import com.hrtoolkit.console.platform.transport.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -16,6 +19,42 @@ import static org.assertj.core.api.Assertions.*;
 
 class NodeRuntimeTest {
     @TempDir Path root;
+
+    @Test void acceptsSlowFirstEnrollmentOverPinnedTls() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(root.resolve("slow-center"));
+        HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(identity.serverContext()));
+        String token = String.join("", java.util.Collections.nCopies(43, "a"));
+        server.createContext("/v1/pair", exchange -> {
+            try {
+                // Exercise the real client with a response beyond the background probe budget.
+                Thread.sleep(2700);
+                byte[] body = ("{\"nodeId\":\"slow-node\",\"credential\":\"" + token + "\"}")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            ObjectMapper yaml = new ObjectMapper(new YAMLFactory());
+            Path file = root.resolve("slow-node.yml");
+            yaml.writeValue(file.toFile(), new ObjectMapper().createObjectNode()
+                    .put("centerUrl", "https://127.0.0.1:" + server.getAddress().getPort())
+                    .put("centerFingerprint", identity.fingerprint()).put("nodeId", "slow-node")
+                    .put("pairingCode", token));
+            try (NodeRuntime node = NodeRuntime.start(file)) {
+                assertThat(yaml.readTree(file.toFile()).path("credential").asText()).isEqualTo(token);
+                assertThat(yaml.readTree(file.toFile()).has("pairingCode")).isFalse();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
 
     @Test void nodeEnrollsOverPinnedTlsAndRestartsWithoutReusingInvitation() throws Exception {
         ObjectMapper yaml = new ObjectMapper(new YAMLFactory());
