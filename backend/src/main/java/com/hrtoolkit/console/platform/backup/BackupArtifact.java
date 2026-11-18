@@ -33,7 +33,6 @@ import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
 final class BackupArtifact {
-    static final String FILENAME = "backup.dmp";
     private static final String PROCESS_LOG = "process.log";
     private static final String MARKER = ".artifact-delete.json";
     private static final String QUARANTINE_PREFIX = ".artifact-quarantine-";
@@ -53,7 +52,7 @@ final class BackupArtifact {
         BackupFiles.FileIdentity log = BackupFiles.privateFileIfPresent(attempt.resolve(PROCESS_LOG), owner);
         String publication = sha256("hr-toolkit-backup-publication-v1\0" + plan.mailboxIdentity() + "\0"
                 + attempt.getFileName() + "\0" + entry.statusVersion + "\0" + (log == null ? "" : log.version));
-        BackupFiles.FileIdentity dump = BackupFiles.privateFileIfPresent(attempt.resolve(FILENAME), owner);
+        BackupFiles.FileIdentity dump = BackupFiles.privateFileIfPresent(attempt.resolve(plan.artifactName()), owner);
         Marker marker = readMarker(attempt.resolve(MARKER), owner, publication);
         if (marker == null) {
             requirePublished(entry, dump);
@@ -65,7 +64,7 @@ final class BackupArtifact {
         String ready = null;
         if (!Files.notExists(quarantine, LinkOption.NOFOLLOW_LINKS)) {
             BackupFiles.requireDirectory(quarantine, owner);
-            staged = BackupFiles.privateFileIfPresent(quarantine.resolve(FILENAME), owner);
+            staged = BackupFiles.privateFileIfPresent(quarantine.resolve(plan.artifactName()), owner);
             ready = readReady(quarantine.resolve(READY), owner, marker.token);
         }
         if (dump != null) {
@@ -113,11 +112,11 @@ final class BackupArtifact {
             if (current.state != State.AVAILABLE || !reference.token.equals(current.token)) {
                 throw new IOException("Backup artifact is unavailable");
             }
-            Path name = lock.name(FILENAME);
+            Path name = lock.name(plan.artifactName());
             requireEntry(lock.directory, name, current.dump);
-            LinuxBackupFile input = LinuxBackupFile.open(lock.directory, owner, current.dump);
+            LinuxBackupFile input = LinuxBackupFile.open(lock.directory, name, owner, current.dump);
             try {
-                Download download = new Download(lock, input, current.dump, owner, eligible);
+                Download download = new Download(lock, name, input, current.dump, owner, eligible);
                 download.verify();
                 return download;
             } catch (IOException | RuntimeException | Error failure) {
@@ -136,6 +135,7 @@ final class BackupArtifact {
 
     static final class Download implements AutoCloseable {
         private final AttemptLock lock;
+        private final Path name;
         private final LinuxBackupFile input;
         private final BackupFiles.FileIdentity identity;
         private final UserPrincipal owner;
@@ -143,9 +143,10 @@ final class BackupArtifact {
         private boolean started;
         private boolean closed;
 
-        private Download(AttemptLock lock, LinuxBackupFile input, BackupFiles.FileIdentity identity,
+        private Download(AttemptLock lock, Path name, LinuxBackupFile input, BackupFiles.FileIdentity identity,
                          UserPrincipal owner, BooleanSupplier eligible) {
             this.lock = lock;
+            this.name = name;
             this.input = input;
             this.identity = identity;
             this.owner = owner;
@@ -179,7 +180,6 @@ final class BackupArtifact {
         private void verify() throws IOException {
             requireDownloadEligibility(eligible);
             lock.verifyDirectory();
-            Path name = lock.name(FILENAME);
             input.verify(owner, identity);
             if (!identity.version.equals(BackupFiles.privateFileIdentity(lock.attempt.resolve(name), owner).version)) {
                 throw new IOException("Backup artifact changed during download");
@@ -243,7 +243,7 @@ final class BackupArtifact {
     private static void removeQuarantined(IndependentBackupPlan plan, Reference reference, UserPrincipal owner,
                                           AttemptLock lock, Staging stage, Snapshot current, BooleanSupplier eligible)
             throws IOException {
-        Path dumpName = lock.name(FILENAME);
+        Path dumpName = lock.name(plan.artifactName());
         if (current.dump != null) {
             lock.verifyDirectory();
             stage.verifyDirectory();

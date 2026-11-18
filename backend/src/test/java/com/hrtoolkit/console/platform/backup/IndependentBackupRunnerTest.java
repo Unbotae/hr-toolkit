@@ -89,6 +89,23 @@ class IndependentBackupRunnerTest {
         assertThat(attempt.resolve("backup.sql")).isRegularFile();
         assertThat(attempt.resolve("mysqldump.cnf")).doesNotExist();
         assertThat(attempt.resolve("status.json")).content().contains("\"databaseType\":\"MYSQL\"", "\"reason\":\"MYSQLDUMP_EXIT_ZERO\"");
+        com.fasterxml.jackson.databind.JsonNode record = BackupCatalogue.list(plan).get(0);
+        assertThat(record.path("databaseType").asText()).isEqualTo("MYSQL");
+        assertThat(record.path("artifactState").asText()).isEqualTo("AVAILABLE");
+        BackupArtifact.Reference reference = BackupArtifact.Reference.parse(IndependentBackupPlan.JSON.createObjectNode()
+                .put("attemptId", record.path("attemptId").asText()).put("artifactToken", record.path("artifactToken").asText()));
+        Path decoy = attempt.resolve("backup.dmp");
+        BackupFiles.createPrivateFile(decoy, new byte[]{7});
+        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        try (BackupArtifact.Download download = BackupArtifact.openDownload(plan, reference, () -> true)) {
+            assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.ARTIFACT_BUSY);
+            download.transferTo(received);
+        }
+        assertThat(received.toByteArray()).isEqualTo(Files.readAllBytes(attempt.resolve("backup.sql")));
+        assertThat(BackupArtifact.delete(plan, reference, () -> true)).isEqualTo(BackupArtifact.Deletion.REMOVED);
+        assertThat(attempt.resolve("backup.sql")).doesNotExist();
+        assertThat(decoy).isRegularFile();
+        assertThat(BackupCatalogue.list(plan).get(0).path("artifactState").asText()).isEqualTo("REMOVED");
     }
 
     private com.fasterxml.jackson.databind.node.ObjectNode mysqlPlanJson() throws Exception {

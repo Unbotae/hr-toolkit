@@ -123,7 +123,7 @@ final class BackupCatalogue {
             if (entry != null && bucket == Bucket.UNVERIFIED) {
                 if (entry.artifactIdentity == null) {
                     // Older publications remain visible without granting a reference to an unbound file.
-                    BackupFiles.FileIdentity legacy = BackupFiles.privateFileIdentity(attempt.resolve(BackupArtifact.FILENAME), owner);
+                    BackupFiles.FileIdentity legacy = BackupFiles.privateFileIdentity(attempt.resolve(plan.artifactName()), owner);
                     if (legacy.size != entry.summary.path("sizeBytes").longValue()) return null;
                 } else {
                     BackupArtifact.inspect(plan, owner, attempt, entry).addTo(entry.summary);
@@ -144,6 +144,7 @@ final class BackupCatalogue {
         if (!identity.version.equals(BackupFiles.privateFileIdentity(file, owner).version)
                 || status == null || !status.isObject() || !integerEquals(status, "version", 1)
                 || !integerEquals(status, "port", plan.port)
+                || !status.path("databaseType").asText("DM").equals(plan.engine.name())
                 || !plan.taskId.equals(IndependentBackupPlan.text(status, "taskId"))
                 || !plan.schema.equals(IndependentBackupPlan.text(status, "schema"))
                 || !attemptId.equals(IndependentBackupPlan.text(status, "attemptId"))
@@ -156,22 +157,30 @@ final class BackupCatalogue {
         ObjectNode summary = IndependentBackupPlan.JSON.createObjectNode().put("attemptId", attemptId)
                 .put("state", bucket.state.name()).put("startedAt", started.toString())
                 .put("finishedAt", finished.toString()).put("reason", reason);
+        if (plan.mysql()) summary.put("databaseType", plan.engine.name());
         BackupFiles.PublishedIdentity artifactIdentity = null;
         if (bucket == Bucket.UNVERIFIED) {
-            if (!"DEXP_EXIT_ZERO".equals(reason) || !integerEquals(status, "nativeExitCode", 0)
-                    || !BackupArtifact.FILENAME.equals(IndependentBackupPlan.text(status, "artifact"))) return null;
+            if (!plan.nativeReason("EXIT_ZERO").equals(reason) || !integerEquals(status, "nativeExitCode", 0)
+                    || !plan.artifactName().equals(IndependentBackupPlan.text(status, "artifact"))) return null;
             JsonNode size = status.path("sizeBytes");
             if (!size.isIntegralNumber() || !size.canConvertToLong() || size.longValue() <= 0) return null;
             summary.put("sizeBytes", size.longValue());
             if (status.has("artifactIdentity")) {
                 artifactIdentity = BackupFiles.PublishedIdentity.parse(status.get("artifactIdentity"), size.longValue());
+            } else if (plan.mysql()) {
+                return null;
             }
-        } else if (!FAILURE_REASONS.contains(reason) || status.has("artifact") || status.has("sizeBytes")) {
+        } else if (!knownFailure(plan, reason) || status.has("artifact") || status.has("sizeBytes")) {
             return null;
         }
         return new Entry(finished, summary, identity.version, artifactIdentity);
     }
 
+    private static boolean knownFailure(IndependentBackupPlan plan, String reason) {
+        boolean mysqlReason = reason.startsWith("MYSQLDUMP_");
+        if (mysqlReason != plan.mysql() && (mysqlReason || reason.startsWith("DEXP_"))) return false;
+        return FAILURE_REASONS.contains(mysqlReason ? "DEXP_" + reason.substring("MYSQLDUMP_".length()) : reason);
+    }
     private static boolean integerEquals(JsonNode status, String field, int expected) {
         JsonNode value = status.path(field);
         return value.isIntegralNumber() && value.canConvertToInt() && value.intValue() == expected;

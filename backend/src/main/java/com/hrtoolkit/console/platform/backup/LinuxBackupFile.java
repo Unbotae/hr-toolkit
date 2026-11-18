@@ -25,7 +25,7 @@ final class LinuxBackupFile implements AutoCloseable {
         this.descriptorPath = Paths.get("/proc/self/fd", Integer.toString(fd));
     }
 
-    static LinuxBackupFile open(SecureDirectoryStream<Path> directory, UserPrincipal owner,
+    static LinuxBackupFile open(SecureDirectoryStream<Path> directory, Path name, UserPrincipal owner,
                                 BackupFiles.FileIdentity expected) throws IOException {
         int fd;
         try {
@@ -44,7 +44,7 @@ final class LinuxBackupFile implements AutoCloseable {
             field.setAccessible(true);
             int parent = field.getInt(directory);
             if (parent < 0) throw new IOException("Backup directory descriptor is closed");
-            fd = Calls.OPEN.invokeInt(new Object[]{parent, BackupArtifact.FILENAME, NONBLOCK | CLOEXEC | noFollow});
+            fd = Calls.OPEN.invokeInt(new Object[]{parent, name.toString(), NONBLOCK | CLOEXEC | noFollow});
         } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
             throw new IOException("Safe backup download is unavailable", unavailable);
         }

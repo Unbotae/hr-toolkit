@@ -50,22 +50,22 @@ class BackupCatalogueTest {
         java.nio.file.attribute.UserPrincipal owner = Files.getOwner(attempt);
         BackupFiles.FileIdentity expected = BackupFiles.privateFileIdentity(dump, owner);
         try (BackupArtifact.AttemptLock lock = BackupArtifact.tryLock(attempt, owner)) {
-            try (LinuxBackupFile file = LinuxBackupFile.open(lock.directory, owner, expected)) {
+            try (LinuxBackupFile file = LinuxBackupFile.open(lock.directory, lock.name(plan.artifactName()), owner, expected)) {
                 byte[] result = new byte[3];
                 assertThat(file.read(0, result, result.length)).isEqualTo(3);
                 assertThat(result).containsExactly((byte) 1, (byte) 2, (byte) 3);
             }
             Files.move(dump, attempt.resolve("original.dmp"));
             BackupFiles.createPrivateFile(dump, new byte[]{4, 5, 6});
-            assertThatThrownBy(() -> LinuxBackupFile.open(lock.directory, owner, expected)).isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> LinuxBackupFile.open(lock.directory, lock.name(plan.artifactName()), owner, expected)).isInstanceOf(IOException.class);
             Files.delete(dump);
             Files.createSymbolicLink(dump, attempt.resolve("original.dmp"));
-            assertThatThrownBy(() -> LinuxBackupFile.open(lock.directory, owner, expected)).isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> LinuxBackupFile.open(lock.directory, lock.name(plan.artifactName()), owner, expected)).isInstanceOf(IOException.class);
             Files.delete(dump);
             Process fifo = new ProcessBuilder("mkfifo", "-m", "600", dump.toString()).start();
             assertThat(fifo.waitFor()).isZero();
             assertTimeoutPreemptively(java.time.Duration.ofSeconds(3), () ->
-                    assertThatThrownBy(() -> LinuxBackupFile.open(lock.directory, owner, expected)).isInstanceOf(IOException.class));
+                    assertThatThrownBy(() -> LinuxBackupFile.open(lock.directory, lock.name(plan.artifactName()), owner, expected)).isInstanceOf(IOException.class));
         }
     }
 
