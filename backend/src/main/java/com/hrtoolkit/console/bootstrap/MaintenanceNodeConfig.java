@@ -262,6 +262,23 @@ public final class MaintenanceNodeConfig {
     public Map<String, NodeBackupMailbox> getBackupMailboxes() { return backupMailboxes; }
 
     public Map<String, SystemdMiddlewareControl> getMiddlewareControls() { return middlewareControls; }
+    void removeAbandonedBackendStages(NodeMaintenanceJournal journal, PackageHistoryScopes history)
+            throws SQLException, IOException {
+        IOException failure = null;
+        for (ExecutionTarget target : scope.getTargets()) {
+            Operation operation = target.getOperation();
+            if (!operation.isBackendPublication()) continue;
+            try {
+                backendPackages(operation).get(target.getResourceId()).removeAbandonedStages(journal, target,
+                        scope.getRevision(), revision -> history.atRevision(target, revision));
+            } catch (IOException unavailable) {
+                if (failure == null) failure = unavailable;
+                else failure.addSuppressed(unavailable);
+            }
+        }
+        if (failure != null) throw failure;
+    }
+
     Map<String, BackendPackagePublication> backendPackages(Operation operation) {
         return backendPackages.getOrDefault(operation, Collections.emptyMap());
     }

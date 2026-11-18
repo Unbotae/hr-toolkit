@@ -120,6 +120,11 @@ public final class MaintenanceApplication {
                 options.getWorkDir().resolve("maintenance-journal"), config.getScope().getNodeId())) {
             journal.settleAbandonedRuns();
             try {
+                config.removeAbandonedBackendStages(journal, history);
+            } catch (java.io.IOException unavailable) {
+                Logging.LOG.warn("Unable to remove abandoned backend package staging");
+            }
+            try {
                 PreviousPackageSnapshot.removeAbandoned(options.getWorkDir().toRealPath());
             } catch (java.io.IOException unavailable) {
                 Logging.LOG.warn("Unable to remove abandoned package download snapshots");

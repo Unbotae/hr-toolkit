@@ -58,11 +58,49 @@ class BackendPackagePublicationTest {
             assertThat(journal.begin(dispatch.withContinuousLease(1), () -> true)).isTrue();
             MaintenanceResult result = publication.execute(dispatch.withContinuousLease(1), source, journal,
                     () -> true, () -> true);
+            assertThat(directory.resolve(".hr-package-" + task + ".tmp")).doesNotExist();
             assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
             assertThat(result.getOperation()).isEqualTo(operation);
             assertThat(calls).containsExactly("stop", "start");
             assertThat(journal.finish(dispatch, result)).isTrue();
             assertThat(journal.pendingResults(1)).containsExactly(result);
+        }
+    }
+
+    @Test
+    void recoversOnlyTaskOwnedStagingAfterNodeRestart() throws Exception {
+        String node = "local-node";
+        String fingerprint = String.join("", java.util.Collections.nCopies(64, "a"));
+        MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.INTERFACE_PUBLISH;
+        MaintenanceTargets.ExecutionTarget scope = new MaintenanceTargets.ExecutionTarget(
+                "interface", operation, "service", fingerprint);
+        MaintenanceDispatch dispatch = new MaintenanceDispatch(task.toString(), UUID.randomUUID().toString(),
+                node, 1, "interface", "service", operation, UUID.randomUUID().toString(), 1, fingerprint,
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                        .put("sha256", fingerprint).put("sizeBytes", 1));
+        Path staged = directory.resolve(".hr-package-" + task + ".tmp");
+        Path unknown = Files.write(directory.resolve(".hr-package-" + UUID.randomUUID() + ".tmp"), new byte[]{3});
+        Path legacy = Files.write(directory.resolve(".hr-package-1234.tmp"), new byte[]{4});
+        BackendPackagePublication publication = publication((command, timeout) -> 0);
+        Path journalPath = directory.resolve("journal");
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, node)) {
+            assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+            assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+            assertThat(journal.begin(dispatch.withContinuousLease(1), () -> true)).isTrue();
+            Files.write(staged, new byte[]{2});
+            publication.removeAbandonedStages(journal, scope, 1, revision -> fingerprint);
+            assertThat(staged).exists();
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, node)) {
+            journal.settleAbandonedRuns();
+            publication.removeAbandonedStages(journal, scope, 2, revision -> fingerprint.replace('a', 'b'));
+            assertThat(staged).exists();
+            publication.removeAbandonedStages(journal, scope, 2, revision -> fingerprint);
+            assertThat(staged).doesNotExist();
+            assertThat(unknown).exists();
+            assertThat(legacy).exists();
+            assertThat(Files.readAllBytes(target)).containsExactly(1);
+            assertThat(calls).isEmpty();
         }
     }
 

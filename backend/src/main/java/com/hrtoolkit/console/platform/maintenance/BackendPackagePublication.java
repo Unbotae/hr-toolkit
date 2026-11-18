@@ -8,6 +8,7 @@ import com.hrtoolkit.console.platform.maintenance.SystemdMiddlewareControl.Actio
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -22,6 +23,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongFunction;
 
 /** Replaces one locally registered backend package under its existing systemd unit. */
 public final class BackendPackagePublication {
@@ -180,7 +182,7 @@ public final class BackendPackagePublication {
             if (!service.canRunPublishedCodeWithoutRoot() || !eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
             requireRegisteredPaths(target, historyDirectory);
             requireWarExpansionDirectory();
-            try (PackageFileReplacement replacement = PackageFileReplacement.prepare(source, target)) {
+            try (PackageFileReplacement replacement = PackageFileReplacement.prepare(source, target, task)) {
                 if (!eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
                 retainBaseline(task);
                 if (Thread.currentThread().isInterrupted() || !eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
@@ -235,6 +237,30 @@ public final class BackendPackagePublication {
         if (!attributes.isDirectory() || !warExpansion.equals(warExpansion.toRealPath())) {
             throw new IOException("WAR expansion is not the registered application's directory");
         }
+    }
+
+    /** Called before starting the node runner, under its exclusive work-directory lock. */
+    public void removeAbandonedStages(NodeMaintenanceJournal journal, MaintenanceTargets.ExecutionTarget binding,
+                                      long revision, LongFunction<String> expectedScope) throws IOException, SQLException {
+        requireRegisteredPaths(target, historyDirectory);
+        Path directory = target.getParent();
+        String prefix = PackageFileReplacement.STAGE_PREFIX;
+        String suffix = PackageFileReplacement.STAGE_SUFFIX;
+        boolean removed = false;
+        try (DirectoryStream<Path> stages = Files.newDirectoryStream(directory, prefix + "*" + suffix)) {
+            for (Path path : stages) {
+                String name = path.getFileName().toString();
+                String id = name.substring(prefix.length(), name.length() - suffix.length());
+                if (id.length() != 36 || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue;
+                UUID task;
+                try { task = UUID.fromString(id); }
+                catch (IllegalArgumentException unexpected) { continue; }
+                if (task.toString().equals(id) && journal.hasAbandonedBackendStage(binding, revision, expectedScope, task)) {
+                    removed |= Files.deleteIfExists(path);
+                }
+            }
+        }
+        if (removed) forceDirectory(directory);
     }
 
     private void retainBaseline(UUID task) throws IOException {

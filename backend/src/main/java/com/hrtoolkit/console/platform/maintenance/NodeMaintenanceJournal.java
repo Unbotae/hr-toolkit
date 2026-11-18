@@ -416,6 +416,35 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         return results;
     }
 
+    boolean hasAbandonedBackendStage(MaintenanceTargets.ExecutionTarget binding, long latestRevision,
+                                     LongFunction<String> expectedScope, UUID task) throws SQLException {
+        Operation publication = binding.getOperation();
+        if (!publication.isBackendPublication()) return false;
+        String sql = "SELECT a.executor_revision,a.scope_fingerprint FROM maintenance_node_acceptance a "
+                + "JOIN maintenance_node_offer o ON o.task_id=a.task_id AND o.authorized_at IS NOT NULL "
+                + "JOIN maintenance_node_run r ON r.task_id=a.task_id AND r.started_at IS NOT NULL "
+                + "LEFT JOIN maintenance_node_backend_result p ON p.task_id=a.task_id "
+                + "LEFT JOIN maintenance_node_previous_rollback_result b ON b.task_id=a.task_id "
+                + "WHERE a.task_id=? AND a.executor_node_id=? AND a.executor_target_id=? AND a.resource_id=? "
+                + "AND a.operation_id IN (?,?) AND a.executor_revision<=? AND r.owner_id<>? "
+                + "AND COALESCE(p.outcome,b.outcome) IN ('UNKNOWN','FAILED_SAFE')";
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1, task.toString());
+            s.setString(2, nodeId);
+            s.setString(3, binding.getTargetId());
+            s.setString(4, binding.getResourceId());
+            s.setString(5, publication.name());
+            s.setString(6, publication.rollbackForPublication().name());
+            s.setLong(7, latestRevision);
+            s.setString(8, ownerId);
+            try (ResultSet row = s.executeQuery()) {
+                if (!row.next()) return false;
+                String fingerprint = row.getString(2);
+                return fingerprint != null && fingerprint.equals(expectedScope.apply(row.getLong(1)));
+            }
+        }
+    }
+
     /** Persists the terminal result and makes it eligible for delivery in the same transaction. */
     public boolean finish(MaintenanceDispatch dispatch, MaintenanceResult result) throws SQLException {
         checkDispatchNode(dispatch);

@@ -12,9 +12,13 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
+import java.util.UUID;
 
 /** Stages a complete package beside its destination before making it visible. */
 public final class PackageFileReplacement implements AutoCloseable {
+    static final String STAGE_PREFIX = ".hr-package-";
+    static final String STAGE_SUFFIX = ".tmp";
+
     private final Path staged;
     private final Path target;
 
@@ -24,13 +28,19 @@ public final class PackageFileReplacement implements AutoCloseable {
     }
 
     public static PackageFileReplacement prepare(Path source, Path target) throws IOException {
+        return prepare(source, target, null);
+    }
+
+    static PackageFileReplacement prepare(Path source, Path target, UUID task) throws IOException {
         BasicFileAttributes attributes = Files.exists(target, LinkOption.NOFOLLOW_LINKS)
                 ? Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS) : null;
         if (attributes != null && !attributes.isRegularFile()) {
             throw new IOException("Package destination is not a regular file");
         }
 
-        Path staged = Files.createTempFile(target.toAbsolutePath().getParent(), ".hr-package-", ".tmp");
+        Path directory = target.toAbsolutePath().getParent();
+        Path staged = task == null ? Files.createTempFile(directory, STAGE_PREFIX, STAGE_SUFFIX)
+                : createTaskStage(directory, task);
         boolean prepared = false;
         try {
             try (FileChannel file = FileChannel.open(staged, StandardOpenOption.WRITE);
@@ -66,6 +76,15 @@ public final class PackageFileReplacement implements AutoCloseable {
                 Files.deleteIfExists(staged);
             }
         }
+    }
+
+    private static Path createTaskStage(Path directory, UUID task) throws IOException {
+        Path file = directory.resolve(STAGE_PREFIX + task + STAGE_SUFFIX);
+        if (Files.getFileAttributeView(directory, PosixFileAttributeView.class) != null) {
+            return Files.createFile(file, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        }
+        return Files.createFile(file);
     }
 
     public void publish() throws IOException {
