@@ -337,6 +337,11 @@ class MaintenanceResultStoreTest {
                     .path("jobs").path(0).path("previousPackage");
             assertThat(previous.path("retained").booleanValue()).isTrue();
             assertThat(previous.path("sizeBytes").longValue()).isEqualTo(42);
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+            assertThat(views.currentPreviousPackageTarget(fixture.entry, fixture.account, Operation.WAR_PUBLISH, task))
+                    .hasValueSatisfying(target -> assertThat(target.getNodeId()).isEqualTo(fixture.executor));
+            assertThat(views.currentPreviousPackageTarget(fixture.entry, fixture.admin, Operation.WAR_PUBLISH, task)).isEmpty();
+            assertThat(views.currentPreviousPackageTarget(fixture.entry, fixture.account, Operation.INTERFACE_PUBLISH, task)).isEmpty();
         }
     }
 

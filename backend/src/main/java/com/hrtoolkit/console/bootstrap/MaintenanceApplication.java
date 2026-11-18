@@ -68,10 +68,19 @@ public final class MaintenanceApplication {
         long duration = seconds(own, WINDOW, 14400, 14400);
         long idle = isNode ? duration : seconds(own, IDLE, Math.min(900, duration), 14400);
         long grace = seconds(own, DRAIN, 20, 60);
-        MaintenanceNodeConfig nodeConfig = isNode ? MaintenanceNodeConfig.load(application.resolve(Paths.get(targetPath))) : null;
+        try (MaintenanceNodeConfig.PackageHistoryScopes history = new MaintenanceNodeConfig.PackageHistoryScopes()) {
+            MaintenanceNodeConfig nodeConfig = isNode
+                    ? MaintenanceNodeConfig.load(application.resolve(Paths.get(targetPath)), history) : null;
+            run(options, browser, nodeConfig, history, duration, idle, grace);
+        }
+    }
+
+    private static void run(RuntimeOptions options, InetSocketAddress browser, MaintenanceNodeConfig nodeConfig,
+                            MaintenanceNodeConfig.PackageHistoryScopes history, long duration, long idle, long grace)
+            throws Exception {
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(options.getWorkDir(), options.getRole())) {
             MaintenanceWindow window = new MaintenanceWindow(duration, idle, grace, System::nanoTime);
-            if (isNode) runNode(options, nodeConfig, window);
+            if (nodeConfig != null) runNode(options, nodeConfig, history, window);
             else runCenter(options, browser, window);
         }
     }
@@ -104,16 +113,18 @@ public final class MaintenanceApplication {
         Logging.LOG.info("Maintenance center window closed");
     }
 
-    private static void runNode(RuntimeOptions options, MaintenanceNodeConfig config, MaintenanceWindow window) throws Exception {
+    private static void runNode(RuntimeOptions options, MaintenanceNodeConfig config,
+                                MaintenanceNodeConfig.PackageHistoryScopes history, MaintenanceWindow window) throws Exception {
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(
                 options.getWorkDir().resolve("maintenance-journal"), config.getScope().getNodeId())) {
             journal.settleAbandonedRuns();
-            runNodeSession(options, config, window, journal);
+            runNodeSession(options, config, history, window, journal);
         }
         Logging.LOG.info("Maintenance node window closed");
     }
 
     private static void runNodeSession(RuntimeOptions options, MaintenanceNodeConfig config,
+                                       MaintenanceNodeConfig.PackageHistoryScopes history,
                                        MaintenanceWindow window, NodeMaintenanceJournal journal) throws Exception {
         java.nio.file.Path upgradeJobs = null;
         if (!config.getUpgradeTargets().isEmpty()) {
@@ -134,7 +145,7 @@ public final class MaintenanceApplication {
                      config.getMiddlewareControls(), config.getFrontendTargets(),
                      MaintenancePackageStore.openPrivate(options.getWorkDir().resolve("source-packages")),
                      config.getUpgradeTargets(), upgradeJobs, config.backendPackageTargets());
-             NodeSqlObservationWorker observations = new NodeSqlObservationWorker(node.connector(), config, window)) {
+             NodeSqlObservationWorker observations = new NodeSqlObservationWorker(node.connector(), config, window, journal, history)) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
                     journal, config.getScope(), window::isOpen, true, !config.getFrontendTargets().isEmpty(),
                     !config.getUpgradeTargets().isEmpty(), runner.readyBackendTargets());

@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 
 /** Short-lived center ownership and dispatch for read-only SQL observation. */
@@ -39,6 +40,39 @@ public final class CenterSqlObservations {
         if (!windowOpen.getAsBoolean()) return false;
         return views.currentObservationTarget(entry, target, revision)
                 .flatMap(binding -> machine.observationLease(binding.getNodeId())).isPresent();
+    }
+
+    public CompletableFuture<JsonNode> requestPreviousPackage(String account, String entry,
+            MaintenanceTaskRequest.Operation operation, String taskId, BooleanSupplier authorized, Executor completion)
+            throws SQLException {
+        if (!authorized.getAsBoolean()) throw new SecurityException();
+        ObservationTarget target = views.currentPreviousPackageTarget(entry, account, operation, taskId)
+                .orElseThrow(IllegalStateException::new);
+        ObservationLease lease = machine.observationLease(target.getNodeId()).orElseThrow(IllegalStateException::new);
+        BooleanSupplier current = () -> authorized.getAsBoolean() && lease.current.getAsBoolean();
+        return endpoint.requestPreviousPackage(target.getNodeId(), lease.epoch, lease.id, target.getTargetId(),
+                        target.getRevision(), target.getResourceId(), target.getScopeFingerprint(), taskId, operation, current)
+                .thenApplyAsync(reply -> {
+                    if (!current.getAsBoolean()) throw new SecurityException();
+                    try {
+                        ObservationTarget now = views.currentPreviousPackageTarget(entry, account, operation, taskId)
+                                .orElseThrow(IllegalStateException::new);
+                        if (now.getRevision() != target.getRevision()
+                                || !now.getScopeFingerprint().equals(target.getScopeFingerprint())) {
+                            throw new IllegalStateException("Previous package target changed");
+                        }
+                        JsonNode size = reply.path("sizeBytes");
+                        boolean expectedSize = operation.isBackendPublication() && reply.path("available").asBoolean();
+                        if (reply.size() != (expectedSize ? 3 : 2) || !taskId.equals(reply.path("taskId").textValue())
+                                || !reply.path("available").isBoolean() || (expectedSize && (!size.isIntegralNumber()
+                                    || !size.canConvertToLong() || size.longValue() < 0 || size.longValue() > 9007199254740991L))) {
+                            throw new IllegalArgumentException("Invalid previous package response");
+                        }
+                        return reply;
+                    } catch (SQLException unavailable) {
+                        throw new IllegalStateException("Previous package scope unavailable", unavailable);
+                    }
+                }, completion);
     }
 
     public synchronized Pending request(String login, String account, String window, String entry, String target,

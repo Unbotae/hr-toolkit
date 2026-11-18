@@ -57,6 +57,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             "/api/maintenance/nodes/(" + ID + ")/frontend-source-targets");
     private static final Pattern SOURCE_HISTORY = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|war-publish|interface-publish|database-upgrade)-history");
+    private static final Pattern PREVIOUS_PACKAGE = Pattern.compile(
+            "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|war-publish|interface-publish)-previous");
     private static final Pattern OBSERVATION_ACTION = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation");
     private final CenterSqlObservations observations;
@@ -109,11 +111,16 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     }
 
     @Override public boolean handlesAsync(String path) {
-        return observations != null && OBSERVATION_ACTION.matcher(path).matches();
+        return observations != null && (OBSERVATION_ACTION.matcher(path).matches()
+                || PREVIOUS_PACKAGE.matcher(path).matches());
     }
 
     @Override public CompletableFuture<FullHttpResponse> handleAsync(String path, FullHttpRequest request,
             CenterSessionService.Session session, JsonNode body, PersonalUnlockService unlocks, Executor completion) {
+        Matcher previous = PREVIOUS_PACKAGE.matcher(path);
+        if (previous.matches()) {
+            return previousPackage(previous.group(1), operation(previous.group(2)), request, session, body, completion);
+        }
         Operation feature = Operation.SQL_OBSERVATION;
         Matcher match = OBSERVATION_ACTION.matcher(path);
         if (!match.matches() || request.uri().contains("?")) {
@@ -162,6 +169,31 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             return CompletableFuture.completedFuture(denied(feature));
         } catch (SQLException | IllegalStateException unavailable) {
             return CompletableFuture.completedFuture(error(409, "OBSERVATION_UNAVAILABLE", "SQL 调试目标或节点暂不可用"));
+        }
+    }
+
+    private CompletableFuture<FullHttpResponse> previousPackage(String entry, Operation operation, FullHttpRequest request,
+            CenterSessionService.Session session, JsonNode body, Executor completion) {
+        if (!authorized(session, entry, operation)) return CompletableFuture.completedFuture(denied(operation));
+        try {
+            if (request.uri().contains("?")) throw new IllegalArgumentException();
+            fields(body, "taskId");
+            String task = text(body, "taskId", "发布任务");
+            BooleanSupplier current = () -> windowOpen.getAsBoolean() && authorized(session, entry, operation);
+            return observations.requestPreviousPackage(session.getAccountId(), entry, operation, task, current, completion)
+                    .handle((result, failure) -> {
+                        if (!current.getAsBoolean()) return denied(operation);
+                        if (failure != null) return error(503, "PACKAGE_UNAVAILABLE", "暂时无法核对节点旧包");
+                        return json(200, result);
+                    });
+        } catch (CenterRoutes.ApiFailure invalid) {
+            return CompletableFuture.completedFuture(error(invalid.status, invalid.code, invalid.getMessage()));
+        } catch (IllegalArgumentException invalid) {
+            return CompletableFuture.completedFuture(error(400, "INVALID_PACKAGE_TASK", "发布任务无效"));
+        } catch (SecurityException denied) {
+            return CompletableFuture.completedFuture(denied(operation));
+        } catch (SQLException | IllegalStateException unavailable) {
+            return CompletableFuture.completedFuture(error(409, "PACKAGE_UNAVAILABLE", "发布记录或执行节点暂不可用"));
         }
     }
 
@@ -273,6 +305,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
 
     @Override public String allowedMethod(String path) {
         if (OBSERVATION_TARGETS.matcher(path).matches()) return "GET";
+        if (observations != null && PREVIOUS_PACKAGE.matcher(path).matches()) return "POST";
         if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || SOURCE_HISTORY.matcher(path).matches()
                 || PACKAGE_VERSIONS.matcher(path).matches())) return "GET";
         Matcher match = ROUTE.matcher(path);

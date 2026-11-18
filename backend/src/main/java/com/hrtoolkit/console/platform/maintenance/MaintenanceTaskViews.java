@@ -110,6 +110,30 @@ public final class MaintenanceTaskViews {
         }
     }
 
+    Optional<ObservationTarget> currentPreviousPackageTarget(String entry, String account, Operation operation, String taskId)
+            throws SQLException {
+        MaintenanceDispatch.canonicalUuid(taskId, "publication task");
+        if (!operation.isPackagePublication()) throw new IllegalArgumentException("Expected publication operation");
+        String sql = "SELECT b.executor_node_id,b.executor_revision,b.executor_target_id,b.resource_id,e.scope_fingerprint"
+                + CURRENT_TARGETS_FROM + " AND EXISTS (SELECT 1 FROM maintenance_tasks m "
+                + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
+                + "JOIN maintenance_task_bindings h ON h.task_id=m.task_id "
+                + "WHERE m.task_id=? AND m.account_id=? AND m.node_id=b.node_id AND m.target_id=b.target_id "
+                + "AND t.task_state='SUCCEEDED' AND m.operation_id=b.operation_id "
+                + "AND h.executor_node_id=b.executor_node_id AND h.executor_target_id=b.executor_target_id "
+                + "AND h.resource_id=b.resource_id)";
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1, entry);
+            s.setString(2, operation.name());
+            s.setBoolean(3, false);
+            s.setString(4, taskId);
+            s.setString(5, account);
+            try (ResultSet rows = s.executeQuery()) {
+                return rows.next() ? Optional.of(new ObservationTarget(rows)) : Optional.empty();
+            }
+        }
+    }
+
     public static final class ObservationTarget {
         private final String nodeId;
         private final long revision;

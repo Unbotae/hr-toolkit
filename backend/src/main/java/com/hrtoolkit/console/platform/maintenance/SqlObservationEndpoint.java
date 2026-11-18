@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
@@ -51,14 +52,38 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
         if (dispatch.getOperation() != MaintenanceTaskRequest.Operation.SQL_OBSERVATION) {
             throw new IllegalArgumentException("Invalid observation operation");
         }
+        ObjectNode envelope = JsonNodeFactory.instance.objectNode()
+                .put("requestId", dispatch.getDispatchId()).put("sessionId", dispatch.getTaskId())
+                .put("targetId", dispatch.getExecutorTargetId()).put("revision", dispatch.getExecutorRevision())
+                .put("resourceId", dispatch.getResourceId()).put("scopeFingerprint", dispatch.getScopeFingerprint())
+                .put("action", action.name()).set("arguments", validated);
+        return request(dispatch.getExecutorNodeId(), dispatch.getCenterEpoch(), lease, envelope, authorized);
+    }
+
+    CompletableFuture<JsonNode> requestPreviousPackage(String node, String epoch, String lease,
+            String target, long revision, String resource, String scope, String task,
+            MaintenanceTaskRequest.Operation operation, BooleanSupplier authorized) {
+        MaintenanceDispatch.canonicalUuid(task, "publication task");
+        if (!operation.isPackagePublication() || revision < 1 || !MaintenanceTargets.isScopeFingerprint(scope)) {
+            throw new IllegalArgumentException("Invalid previous package scope");
+        }
+        ObjectNode envelope = JsonNodeFactory.instance.objectNode().put("requestId", UUID.randomUUID().toString())
+                .put("action", "PACKAGE_PREVIOUS").put("operation", operation.name()).put("taskId", task)
+                .put("targetId", MaintenanceTaskRequest.identifier(target)).put("revision", revision)
+                .put("resourceId", MaintenanceTaskRequest.identifier(resource)).put("scopeFingerprint", scope);
+        return request(node, epoch, lease, envelope, authorized);
+    }
+
+    private CompletableFuture<JsonNode> request(String node, String epoch, String lease, ObjectNode envelope,
+                                                 BooleanSupplier authorized) {
         MaintenanceDispatch.canonicalUuid(lease, "node lease");
         expire();
         synchronized (this) {
             if (closed || !windowOpen.getAsBoolean() || pending.size() >= MAX_PENDING) {
                 throw new IllegalStateException("Observation exchange is unavailable");
             }
-            Request request = new Request(dispatch, lease, action, validated, clock.getAsLong(), authorized);
-            if (pending.putIfAbsent(dispatch.getDispatchId(), request) != null) {
+            Request request = new Request(node, epoch, lease, envelope, clock.getAsLong(), authorized);
+            if (pending.putIfAbsent(envelope.path("requestId").textValue(), request) != null) {
                 throw new IllegalArgumentException("Duplicate observation request");
             }
             return request.result;
@@ -100,7 +125,7 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
         if (usable(eligible)) for (Request request : pending.values()) {
             if (!request.delivered && request.matches(node, epoch, lease) && request.authorized.getAsBoolean()) {
                 request.delivered = true;
-                return request.envelope();
+                return request.envelope.deepCopy();
             }
         }
         return NullNode.getInstance();
@@ -136,35 +161,26 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
     }
 
     private static final class Request {
-        final MaintenanceDispatch dispatch;
+        final String node;
+        final String epoch;
         final String lease;
-        final SqlObservationAction action;
-        final ObjectNode arguments;
+        final ObjectNode envelope;
         final long created;
         final BooleanSupplier authorized;
         final CompletableFuture<JsonNode> result = new CompletableFuture<>();
         boolean delivered;
 
-        Request(MaintenanceDispatch dispatch, String lease, SqlObservationAction action, ObjectNode arguments, long created, BooleanSupplier authorized) {
-            this.dispatch = dispatch;
+        Request(String node, String epoch, String lease, ObjectNode envelope, long created, BooleanSupplier authorized) {
+            this.node = node;
+            this.epoch = epoch;
             this.lease = lease;
-            this.action = action;
-            this.arguments = arguments;
+            this.envelope = envelope;
             this.created = created;
             this.authorized = authorized;
         }
 
         boolean matches(String node, String epoch, String currentLease) {
-            return dispatch.getExecutorNodeId().equals(node) && dispatch.getCenterEpoch().equals(epoch)
-                    && lease.equals(currentLease);
-        }
-
-        ObjectNode envelope() {
-            return JsonNodeFactory.instance.objectNode()
-                    .put("requestId", dispatch.getDispatchId()).put("sessionId", dispatch.getTaskId())
-                    .put("targetId", dispatch.getExecutorTargetId()).put("revision", dispatch.getExecutorRevision())
-                    .put("resourceId", dispatch.getResourceId()).put("scopeFingerprint", dispatch.getScopeFingerprint())
-                    .put("action", action.name()).set("arguments", arguments.deepCopy());
+            return this.node.equals(node) && this.epoch.equals(epoch) && lease.equals(currentLease);
         }
     }
 }

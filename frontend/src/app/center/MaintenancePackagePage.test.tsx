@@ -5,8 +5,16 @@ import { MaintenancePackagePage } from "./MaintenancePackagePage";
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("shows previous WAR evidence as a publication-time record", async () => {
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+it("shows publication-time evidence and independently checks the current previous package", async () => {
+  const checks: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("-previous")) {
+      const { taskId } = JSON.parse(String(init?.body));
+      checks.push(taskId);
+      return new Response(JSON.stringify({ taskId, available: false }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     const evidence = [{ retained: true, sizeBytes: 42 }, { retained: false }, undefined];
     const jobs = evidence.map((previousPackage, i) => ({
       taskId: `war-${i}`, targetId: "hr2", status: "SUCCEEDED", previousPackage,
@@ -19,6 +27,10 @@ it("shows previous WAR evidence as a publication-time record", async () => {
   render(<MaintenancePackagePage nodeId="node-a" csrfToken="history-csrf" packageKinds={["war"]} />);
   expect(await screen.findByText("发布时已保留旧包 · 42 字节")).toBeVisible();
   expect(screen.getByText("发布完成时未找到旧包")).toBeVisible();
+  await userEvent.click(screen.getAllByRole("button", { name: "核对节点旧包" })[0]);
+  expect(await screen.findByText("节点旧包当前不可用")).toBeVisible();
+  expect(checks).toEqual(["war-0"]);
+  expect(screen.getByText("发布时已保留旧包 · 42 字节")).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 

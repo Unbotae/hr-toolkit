@@ -374,13 +374,13 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
         <button className="center-button" type="button" onClick={() => setPollError(false)}>重新查询状态</button>
       </div>}
     </div>}
-    <PublicationHistory path={`${operationPath}-history`}
+    <PublicationHistory path={`${operationPath}-history`} csrfToken={csrfToken}
       jobId={jobId} jobStatus={jobStatus} databaseUpgrade={databaseUpgrade} kind={kind} />
   </section>;
 }
 
-function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
-  { path: string; jobId: string; jobStatus?: JobStatus; databaseUpgrade: boolean; kind: PublicationKind }) {
+function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade, kind }:
+  { path: string; csrfToken: string; jobId: string; jobStatus?: JobStatus; databaseUpgrade: boolean; kind: PublicationKind }) {
   const [rows, setRows] = useState<HistoryEntry[]>();
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -426,9 +426,52 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
           {row.previousPackage.sizeBytes === undefined ? "" : ` · ${row.previousPackage.sizeBytes.toLocaleString("zh-CN")} 字节`}
         </p>}
         {kind === "war" && row.status === "UNKNOWN" && !row.reviewed && <WarPublicationReviewHint />}
+        {!databaseUpgrade && row.status === "SUCCEEDED" && <PreviousPackageCheck
+          path={path.replace(/-history$/, "-previous")} taskId={row.taskId} csrfToken={csrfToken} kind={kind} />}
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
       </li>)}</ul>}
   </section>;
+}
+
+function PreviousPackageCheck({ path, taskId, csrfToken, kind }:
+  { path: string; taskId: string; csrfToken: string; kind: PublicationKind }) {
+  const running = useRef<AbortController>();
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState("");
+  useEffect(() => () => running.current?.abort(), []);
+
+  async function check() {
+    if (running.current) return;
+    const controller = new AbortController();
+    running.current = controller;
+    setLoading(true);
+    setMessage("");
+    try {
+      const reply = await request<{ taskId: string; available: boolean; sizeBytes?: number }>(path, {
+        method: "POST", signal: controller.signal, headers: { "X-CSRF-Token": csrfToken },
+        body: JSON.stringify({ taskId }),
+      });
+      if (controller.signal.aborted) return;
+      const { taskId: returnedTask, available, ...details } = reply;
+      if (returnedTask !== taskId || typeof available !== "boolean" || Object.keys(details).some(key => key !== "sizeBytes")
+          || !validPreviousPackage({ retained: available, ...details }, kind)) {
+        throw new Error("Invalid previous package response");
+      }
+      const size = details.sizeBytes;
+      setMessage(available ? `节点旧包当前可用${size === undefined ? "" : ` · ${size.toLocaleString("zh-CN")} 字节`}`
+        : "节点旧包当前不可用");
+    } catch {
+      if (!controller.signal.aborted) setMessage("暂时无法核对节点旧包，请重试");
+    } finally {
+      running.current = undefined;
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }
+
+  return <div>
+    <button type="button" className="center-button" disabled={loading} onClick={() => void check()}>核对节点旧包</button>
+    {(loading || message) && <p role="status">{loading ? "正在核对节点旧包" : message}</p>}
+  </div>;
 }
 
 function validPreviousPackage(evidence: PreviousPackage, kind: PublicationKind) {

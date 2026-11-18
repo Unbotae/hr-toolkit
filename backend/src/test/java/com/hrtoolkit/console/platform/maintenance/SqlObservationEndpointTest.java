@@ -9,6 +9,29 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
 
 class SqlObservationEndpointTest {
+    @Test void exchangesPreviousPackageEvidenceWithoutExposingPathsOrUsingAnObservationSession() {
+        String epoch = UUID.randomUUID().toString();
+        String lease = UUID.randomUUID().toString();
+        String task = UUID.randomUUID().toString();
+        try (SqlObservationEndpoint endpoint = new SqlObservationEndpoint(() -> true, System::nanoTime)) {
+            String fingerprint = String.join("", java.util.Collections.nCopies(64, "a"));
+            java.util.concurrent.CompletableFuture<JsonNode> pending = endpoint.requestPreviousPackage(
+                    "node-a", epoch, lease, "web", 3, "resource", fingerprint, task,
+                    MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH, () -> true);
+            JsonNode empty = JsonNodeFactory.instance.objectNode();
+            assertThat(endpoint.poll("node-b", epoch, lease, empty, () -> true).isNull()).isTrue();
+            JsonNode work = endpoint.poll("node-a", epoch, lease, empty, () -> true);
+            assertThat(work.path("action").asText()).isEqualTo("PACKAGE_PREVIOUS");
+            assertThat(work.path("taskId").asText()).isEqualTo(task);
+            assertThat(work.has("sessionId")).isFalse();
+            JsonNode reply = JsonNodeFactory.instance.objectNode().put("requestId", work.path("requestId").asText())
+                    .set("result", JsonNodeFactory.instance.objectNode().put("taskId", task).put("available", false));
+            assertThat(endpoint.poll("node-a", epoch, UUID.randomUUID().toString(), reply, () -> true).asBoolean()).isFalse();
+            assertThat(endpoint.poll("node-a", epoch, lease, reply, () -> true).asBoolean()).isTrue();
+            assertThat(pending.join()).isEqualTo(reply.path("result"));
+        }
+    }
+
     @Test void bindsResultToTheNodeAndLeaseThatTookTheRequest() {
         AtomicLong clock = new AtomicLong();
         String epoch = UUID.randomUUID().toString();
