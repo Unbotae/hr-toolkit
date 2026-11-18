@@ -22,18 +22,19 @@ import javax.sql.DataSource;
 public final class JdbcRelationOverview {
     // The bundled DM driver reports EC_RN_STMT_TIMEOUT with a blank SQLState.
     private static final int DM_STATEMENT_TIMEOUT = -7049;
+    private static final int DM_METADATA_PERMISSION_DENIED = -5504;
     static final int SOURCE_PAGE_CHARS = 7000;
     static final int MAX_SOURCE_ROW_CHARS = 262144;
     private static final int SOURCE_PAGE_ROWS = 128;
     private static final String READ_OBJECT_SOURCE =
-            "SELECT S.LINE,S.OWNER,S.NAME,S.TEXT FROM ALL_SOURCE S WHERE S.OWNER=? AND S.NAME=? AND S.LINE>=?"
+            "SELECT COALESCE(S.LINE,0),S.OWNER,S.NAME,S.TEXT FROM ALL_SOURCE S WHERE S.OWNER=? AND S.NAME=? AND COALESCE(S.LINE,0)>=?"
             + " AND EXISTS (SELECT 1 FROM ALL_OBJECTS O WHERE O.OWNER=S.OWNER AND O.OBJECT_NAME=S.NAME AND O.OBJECT_TYPE=?)"
             + " AND S.TYPE IN (?,?)"
             + " AND (S.TYPE NOT IN ('PROC','TRIG') OR NOT EXISTS (SELECT 1 FROM ALL_SOURCE C"
             + " WHERE C.OWNER=S.OWNER AND C.NAME=S.NAME AND C.TYPE=?))"
             + " AND (S.TYPE<>'PROC' OR (SELECT COUNT(DISTINCT O.OBJECT_TYPE) FROM ALL_OBJECTS O"
             + " WHERE O.OWNER=S.OWNER AND O.OBJECT_NAME=S.NAME AND O.OBJECT_TYPE IN ('FUNCTION','PROCEDURE'))=1)"
-            + " ORDER BY S.LINE";
+            + " ORDER BY COALESCE(S.LINE,0)";
 
     @FunctionalInterface
     private interface MetadataRead<T> {
@@ -169,7 +170,29 @@ public final class JdbcRelationOverview {
         verifyCatalog(connection, eligible);
         DatabaseMetaData metadata = connection.getMetaData();
         requireEligible(eligible);
-        verifySchema(metadata, schemaPattern(metadata), eligible);
+        try {
+            verifySchema(metadata, schemaPattern(metadata), eligible);
+        } catch (SQLException denied) {
+            // An ordinary Dameng account can read its dictionary but cannot enumerate JDBC schemas.
+            if (denied.getErrorCode() != DM_METADATA_PERMISSION_DENIED || !"28000".equals(denied.getSQLState())) throw denied;
+            verifyDamengDictionaryScope(connection, eligible);
+        }
+    }
+
+    private void verifyDamengDictionaryScope(Connection connection, BooleanSupplier eligible) throws SQLException {
+        requireEligible(eligible);
+        try (PreparedStatement statement = connection.prepareStatement("SELECT USERNAME FROM ALL_USERS WHERE USERNAME=?")) {
+            statement.setString(1, schema);
+            statement.setQueryTimeout(5);
+            statement.setMaxRows(2);
+            requireEligible(eligible);
+            try (ResultSet rows = statement.executeQuery()) {
+                while (next(rows, eligible)) {
+                    if (schema.equals(rows.getString(1))) return;
+                }
+            }
+        }
+        throw new SQLException("Configured Dameng schema is not visible");
     }
 
     private Map<String, Object> readSourcePage(Connection connection, String name, String type,

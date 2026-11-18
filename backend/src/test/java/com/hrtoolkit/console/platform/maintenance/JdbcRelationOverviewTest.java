@@ -209,7 +209,7 @@ class JdbcRelationOverviewTest {
                         case "getMetaData": return metadata;
                         case "close": closed.set(true); return null;
                         case "prepareStatement":
-                            assertThat(args[0].toString()).contains("FROM ALL_SOURCE S", "FROM ALL_OBJECTS", "S.LINE>=?");
+                            assertThat(args[0].toString()).contains("FROM ALL_SOURCE S", "FROM ALL_OBJECTS", "COALESCE(S.LINE,0)>=?");
                             return fixture(PreparedStatement.class, (statement, action, values) -> {
                                 switch (action.getName()) {
                                     case "setString":
@@ -262,19 +262,21 @@ class JdbcRelationOverviewTest {
         org.h2.jdbcx.JdbcDataSource database = new org.h2.jdbcx.JdbcDataSource();
         database.setURL("jdbc:h2:mem:" + java.util.UUID.randomUUID());
         try (Connection setup = database.getConnection(); java.sql.Statement sql = setup.createStatement()) {
+            sql.execute("CREATE TABLE ALL_USERS (USERNAME VARCHAR)");
+            sql.execute("INSERT INTO ALL_USERS VALUES ('HR'), ('OTHER')");
             sql.execute("CREATE TABLE ALL_OBJECTS (OWNER VARCHAR, OBJECT_NAME VARCHAR, OBJECT_TYPE VARCHAR)");
             sql.execute("CREATE TABLE ALL_SOURCE (OWNER VARCHAR, NAME VARCHAR, TYPE VARCHAR, LINE INT, TEXT VARCHAR)");
             sql.execute("INSERT INTO ALL_OBJECTS VALUES ('HR','F','FUNCTION'), ('HR','P','PROCEDURE'), "
                     + "('HR','T','TRIGGER'), ('HR','CLASH','FUNCTION'), ('HR','CLASH','PROCEDURE'), ('OTHER','F','FUNCTION')");
             sql.execute("INSERT INTO ALL_SOURCE VALUES ('HR','F','FUNCTION',1,'actual function'), "
                     + "('HR','F','PROC',1,'native duplicate'), ('HR','P','PROC',1,'native procedure'), "
-                    + "('HR','P','PROC',2,'second line'), ('HR','T','TRIG',0,'native trigger'), "
+                    + "('HR','P','PROC',2,'second line'), ('HR','T','TRIG',NULL,'native trigger'), "
                     + "('HR','CLASH','PROC',1,'ambiguous'), ('OTHER','F','FUNCTION',1,'different owner')");
             DatabaseMetaData metadata = fixture(DatabaseMetaData.class, (proxy, method, args) -> {
                 if ("getSearchStringEscape".equals(method.getName())) return "!";
                 if ("getSchemas".equals(method.getName())) {
                     assertThat(args).containsExactly(null, "HR");
-                    return rows(1, (row, column) -> "TABLE_SCHEM".equals(column) ? "HR" : null);
+                    throw new SQLException("Fixture JDBC metadata permission", "28000", -5504);
                 }
                 throw new AssertionError(method.getName());
             });
