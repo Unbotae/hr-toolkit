@@ -61,7 +61,7 @@ public final class MaintenanceTaskStore {
                         c -> admit(c, login, request, digest, register, windowOpen, unlockCurrent, generation)));
     }
 
-    private static Admission admit(Connection c, SessionAuthorization login, MaintenanceTaskRequest request,
+    static Admission admit(Connection c, SessionAuthorization login, MaintenanceTaskRequest request,
                                    byte[] digest, Consumer<String> register, BooleanSupplier windowOpen,
                                    BooleanSupplier unlockCurrent, String generation) throws SQLException {
         requireOpen(windowOpen, unlockCurrent);
@@ -183,7 +183,7 @@ public final class MaintenanceTaskStore {
         }
     }
 
-    private static void requireOpen(BooleanSupplier windowOpen, BooleanSupplier unlockCurrent) {
+    static void requireOpen(BooleanSupplier windowOpen, BooleanSupplier unlockCurrent) {
         if (!windowOpen.getAsBoolean()) throw new IllegalStateException("MAINTENANCE_WINDOW_CLOSED");
         if (!unlockCurrent.getAsBoolean()) throw new IllegalStateException("UNLOCK_DENIED");
     }
@@ -234,6 +234,10 @@ public final class MaintenanceTaskStore {
             }
         }
         return binding;
+    }
+
+    static String currentResource(Connection c, MaintenanceTaskRequest request) throws SQLException {
+        return currentTarget(c, request).resourceId;
     }
 
     private static TargetBinding findBinding(Connection c, MaintenanceTaskRequest request) throws SQLException {
@@ -313,7 +317,7 @@ public final class MaintenanceTaskStore {
         private final String taskId;
         private final boolean newlyQueued;
 
-        private Admission(String taskId, boolean newlyQueued) {
+        Admission(String taskId, boolean newlyQueued) {
             this.taskId = taskId;
             this.newlyQueued = newlyQueued;
         }

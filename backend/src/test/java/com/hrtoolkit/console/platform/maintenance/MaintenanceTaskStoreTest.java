@@ -94,6 +94,109 @@ class MaintenanceTaskStoreTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = MaintenanceResult.Outcome.class, names = {"FAILED_SAFE", "UNKNOWN"})
+    void batchPublishesOneStepAtATimeAndStopsAfterFailure(MaintenanceResult.Outcome failure) throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            Operation kind = Operation.WAR_PUBLISH;
+            MaintenancePackageStore packages = MaintenancePackageStore.openPrivate(directory.resolve("batch-sources"));
+            String hash = packages.receive(new java.io.ByteArrayInputStream(new byte[] {1, 2, 3}), 3, () -> true);
+            String newest = packages.receive(new java.io.ByteArrayInputStream(new byte[] {4, 5, 6}), 3, () -> true);
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+            views.recordPackageVersion(kind, hash, 3, "rollout.war");
+            views.recordPackageVersion(kind, newest, 3, "other.war");
+            Invitation invitation = f.registration.createInvitation("second batch executor", Duration.ofMinutes(5));
+            String executorB = invitation.getNodeId();
+            f.registration.pair(executorB, invitation.getCode());
+            long execB = f.targets.publishExecution(executorB, 0,
+                    Collections.singletonList(new ExecutionTarget("b", kind, "wal-b", hash)));
+            long exec = f.targets.publishExecution(f.nodeId, 1, Arrays.asList(
+                    new ExecutionTarget("a", kind, "wal-a", hash),
+                    new ExecutionTarget("c", kind, "wal-c", hash)));
+            long revision = f.targets.publishEntry(f.nodeId, 1, Arrays.asList(
+                    new EntryTarget("a", kind, f.nodeId, exec, "a"),
+                    new EntryTarget("alias", kind, f.nodeId, exec, "a"),
+                    new EntryTarget("b", kind, executorB, execB, "b"),
+                    new EntryTarget("c", kind, f.nodeId, exec, "c")));
+            String account = publisher(f, "batch-owner");
+            AccountService.SessionAuthorization login = f.accounts.authenticateForSession("batch-owner", LOGIN);
+            long security = f.accounts.get(account).getSecurityRevision();
+            String window = java.util.UUID.randomUUID().toString();
+            String id = java.util.UUID.randomUUID().toString();
+            MaintenanceBatchStore batch = new MaintenanceBatchStore(f.accounts, f.repository, packages);
+            MaintenanceBatchStore.Target first = new MaintenanceBatchStore.Target(f.nodeId, revision, "a");
+            MaintenanceBatchStore.Target second = new MaintenanceBatchStore.Target(f.nodeId, revision, "b");
+            MaintenanceBatchStore.Target third = new MaintenanceBatchStore.Target(f.nodeId, revision, "c");
+            assertThatThrownBy(() -> batch.create(login, id, kind, hash, 3, Arrays.asList(first,
+                    new MaintenanceBatchStore.Target(f.nodeId, revision, "alias")), () -> true, security, () -> true))
+                    .hasMessage("DUPLICATE_BATCH_RESOURCE");
+            assertThatThrownBy(() -> batch.create(login, id, kind, hash, 3, Arrays.asList(first,
+                    new MaintenanceBatchStore.Target(executorB, 1, "b")), () -> true, security, () -> true))
+                    .isInstanceOf(SecurityException.class);
+            batch.create(login, id, kind, hash, 3, Arrays.asList(first, second, third), () -> true, security, () -> true);
+            batch.create(login, id, kind, hash, 3, Arrays.asList(first, second, third), () -> true, security, () -> true);
+            assertThat(views.prunePackageSources(packages, 1).path("removed").asInt()).isZero();
+            assertThatThrownBy(() -> batch.create(login, id, kind, hash, 3, Arrays.asList(second, first, third),
+                    () -> true, security, () -> true)).hasMessage("BATCH_REQUEST_CONFLICT");
+            assertThatThrownBy(() -> batch.submit(login, id, 0, f.nodeId, kind, window, () -> false, security, () -> true))
+                    .hasMessage("MAINTENANCE_WINDOW_CLOSED");
+            assertThatThrownBy(() -> batch.submit(login, id, 1, f.nodeId, kind, window, () -> true, security, () -> true))
+                    .hasMessage("BATCH_WAITING");
+            assertThatThrownBy(() -> batch.submit(login, id, 0, f.nodeId, kind, window, () -> true, security, () -> false))
+                    .hasMessage("UNLOCK_DENIED");
+
+            MaintenanceOfferEndpoint offer = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db, window),
+                    () -> true, null, packages);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(new MaintenanceResultStore(f.accounts, f.repository));
+            String epoch = java.util.UUID.randomUUID().toString();
+            String lease = java.util.UUID.randomUUID().toString();
+            for (int i = 0; i < 2; i++) {
+                final int step = i;
+                java.util.concurrent.ExecutorService requests = java.util.concurrent.Executors.newFixedThreadPool(2);
+                String task;
+                try {
+                    java.util.concurrent.Callable<MaintenanceTaskStore.Admission> submit = () ->
+                            batch.submit(login, id, step, f.nodeId, kind, window, () -> true, security, () -> true);
+                    java.util.concurrent.Future<MaintenanceTaskStore.Admission> aRequest = requests.submit(submit);
+                    java.util.concurrent.Future<MaintenanceTaskStore.Admission> bRequest = requests.submit(submit);
+                    MaintenanceTaskStore.Admission firstAdmission = aRequest.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    MaintenanceTaskStore.Admission secondAdmission = bRequest.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    assertThat(firstAdmission.isNewlyQueued()).isNotEqualTo(secondAdmission.isNewlyQueued());
+                    task = firstAdmission.getTaskId();
+                    assertThat(secondAdmission.getTaskId()).isEqualTo(task);
+                } finally {
+                    requests.shutdownNow();
+                }
+                assertThatThrownBy(() -> batch.submit(login, id, step + 1, f.nodeId, kind, window, () -> true, security, () -> true))
+                        .hasMessage("BATCH_WAITING");
+                com.fasterxml.jackson.databind.node.ObjectNode poll = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                        .objectNode().put("receiverId", java.util.UUID.randomUUID().toString()).put("backendPackageReady", true);
+                String executor = step == 0 ? f.nodeId : executorB;
+                com.fasterxml.jackson.databind.JsonNode selected = offer.poll(executor, epoch, lease, poll, () -> true);
+                String dispatch = selected.path("dispatchId").asText();
+                assertThat(selected.path("taskId").asText()).isEqualTo(task);
+                poll.put("taskId", task).put("dispatchId", dispatch);
+                assertThat(offer.poll(executor, epoch, lease, poll, () -> true).asBoolean()).isTrue();
+                MaintenanceResult result = MaintenanceResult.publication(task, dispatch, kind,
+                        step == 0 ? MaintenanceResult.Outcome.SUCCEEDED : failure, null, null);
+                assertThat(endpoint.submit(executor, MaintenanceResultEndpoint.payload(result), () -> true)).isTrue();
+            }
+            assertThatThrownBy(() -> batch.submit(login, id, 2, f.nodeId, kind, window, () -> true, security, () -> true))
+                    .hasMessage("BATCH_PAUSED");
+            assertThat(views.prunePackageSources(packages, 1).path("removed").asInt()).isZero();
+            assertThat(packages.contains(hash, 3)).isTrue();
+            try (java.sql.Connection c = db.openConnection(); java.sql.PreparedStatement q = c.prepareStatement(
+                    "SELECT COUNT(*) FROM maintenance_batch_steps WHERE batch_id=? AND task_id IS NOT NULL")) {
+                q.setString(1, id);
+                try (java.sql.ResultSet rs = q.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getInt(1)).isEqualTo(2);
+                }
+            }
+        }
+    }
+
     @Test void retainedPackageDeletionRequiresOwnedSuccessfulPublicationAndSharesItsLock() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);

@@ -362,6 +362,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTargets.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskRequest.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskStore.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/MaintenanceBatchStore.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenanceTaskViews.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/NodeMaintenanceJournal.java</include>
                 <include>com/hrtoolkit/console/platform/store/MaintenanceDatabase.java</include>

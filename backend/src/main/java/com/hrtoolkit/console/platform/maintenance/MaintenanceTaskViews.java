@@ -261,6 +261,14 @@ public final class MaintenanceTaskViews {
         } catch (JsonProcessingException | IllegalArgumentException invalid) {
             throw new SQLException("Invalid stored maintenance source identity", invalid);
         }
+        // An unfinished batch needs the same blob even between two single-target publications.
+        try (PreparedStatement s = c.prepareStatement(
+                "SELECT source_sha256 FROM maintenance_package_batches b WHERE NOT b.closed AND EXISTS "
+                + "(SELECT 1 FROM maintenance_batch_steps s LEFT JOIN tasks t ON t.id=s.task_id "
+                + "WHERE s.batch_id=b.id AND (t.task_state IS NULL OR t.task_state<>'SUCCEEDED'))");
+             ResultSet rows = s.executeQuery()) {
+            while (rows.next()) keep.add(rows.getString(1));
+        }
     }
 
     public ObjectNode sourceHistory(String entryNodeId, String accountId, Operation operation) throws SQLException {

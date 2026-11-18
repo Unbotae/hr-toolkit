@@ -365,6 +365,21 @@ public final class MaintenanceDatabase {
                         + "verified_outcome VARCHAR(16) NOT NULL CHECK(verified_outcome IN ('SUCCEEDED','FAILED_SAFE')), "
                         + "reviewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
         ), c -> { }));
+        migrations.add(new SchemaMigration(34, "ordered package publication batches", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_package_batches ("
+                        + "id VARCHAR(36) PRIMARY KEY, account_id VARCHAR(128) NOT NULL REFERENCES accounts(id), "
+                        + "operation_id VARCHAR(64) NOT NULL CHECK(operation_id IN "
+                        + "('FRONTEND_PUBLISH','WAR_PUBLISH','INTERFACE_PUBLISH')), "
+                        + "source_sha256 VARCHAR(64) NOT NULL, size_bytes BIGINT NOT NULL CHECK(size_bytes>0), "
+                        + "plan_json CLOB NOT NULL, closed BOOLEAN DEFAULT FALSE NOT NULL, "
+                        + "created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS maintenance_batch_steps ("
+                        + "batch_id VARCHAR(36) NOT NULL REFERENCES maintenance_package_batches(id), "
+                        + "step_index INTEGER NOT NULL CHECK(step_index>=0), entry_node_id VARCHAR(128) NOT NULL REFERENCES nodes(id), "
+                        + "target_id VARCHAR(128) NOT NULL, settings_revision BIGINT NOT NULL CHECK(settings_revision>0), "
+                        + "resource_id VARCHAR(128) NOT NULL, task_id VARCHAR(128) UNIQUE REFERENCES maintenance_tasks(task_id), "
+                        + "PRIMARY KEY (batch_id,step_index), UNIQUE (batch_id,resource_id))"
+        ), c -> { }));
         return migrations;
     }
 

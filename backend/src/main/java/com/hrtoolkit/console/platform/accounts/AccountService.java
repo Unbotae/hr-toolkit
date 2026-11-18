@@ -292,12 +292,22 @@ public final class AccountService {
     public <T> T withTaskAdmission(SessionAuthorization authorization, String nodeId, String feature,
                                    String additionalFeature, Long expectedSecurityRevision,
                                    BiFunction<AccountRepository.Session, Consumer<String>, T> work) {
+        return withTaskAdmissionForNodes(authorization, Collections.singleton(nodeId), feature, additionalFeature,
+                expectedSecurityRevision, work);
+    }
+
+    /** Checks all entry-node grants in the same account transaction used to persist the plan. */
+    public <T> T withTaskAdmissionForNodes(SessionAuthorization authorization, Collection<String> nodeIds, String feature,
+                                           String additionalFeature, Long expectedSecurityRevision,
+                                           BiFunction<AccountRepository.Session, Consumer<String>, T> work) {
         Objects.requireNonNull(work, "work");
+        List<String> entries = new ArrayList<>(nodeIds);
+        if (entries.isEmpty()) throw new IllegalArgumentException("At least one entry node is required");
         return repository.transact(tx -> {
             if (!issuedHere(authorization)) throw new SecurityException("Business action denied");
             Account account = tx.findById(authorization.accountId);
-            if (!permitted(account, authorization, nodeId, feature)
-                    || (additionalFeature != null && !permitted(account, authorization, nodeId, additionalFeature))
+            if (entries.stream().anyMatch(nodeId -> !permitted(account, authorization, nodeId, feature)
+                    || (additionalFeature != null && !permitted(account, authorization, nodeId, additionalFeature)))
                     || (expectedSecurityRevision != null && account.securityRevision != expectedSecurityRevision)) {
                 throw new SecurityException("Business action denied");
             }
