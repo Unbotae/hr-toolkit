@@ -149,7 +149,8 @@ class MaintenanceTaskStoreTest {
 
             MaintenanceOfferEndpoint offer = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db, window),
                     () -> true, null, packages);
-            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(new MaintenanceResultStore(f.accounts, f.repository));
+            MaintenanceResultStore results = new MaintenanceResultStore(f.accounts, f.repository);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(results);
             String epoch = java.util.UUID.randomUUID().toString();
             String lease = java.util.UUID.randomUUID().toString();
             for (int i = 0; i < 2; i++) {
@@ -182,6 +183,17 @@ class MaintenanceTaskStoreTest {
                 MaintenanceResult result = MaintenanceResult.publication(task, dispatch, kind,
                         step == 0 ? MaintenanceResult.Outcome.SUCCEEDED : failure, null, null);
                 assertThat(endpoint.submit(executor, MaintenanceResultEndpoint.payload(result), () -> true)).isTrue();
+                if (step == 1 && failure == MaintenanceResult.Outcome.UNKNOWN) {
+                    assertThat(views.packageBatch(id, account, kind).path("steps").get(step).has("reviewed")).isFalse();
+                    com.fasterxml.jackson.databind.node.ObjectNode review = poll.objectNode().put("taskId", task)
+                            .put("dispatchId", dispatch).put("executorNodeId", executor).put("operation", kind.name())
+                            .put("inspectionReference", "lab/sa6-original-file-checked");
+                    assertThat(results.reconcileBackendPublication(review)).isTrue();
+                    com.fasterxml.jackson.databind.JsonNode reviewed = views.packageBatch(id, account, kind);
+                    assertThat(reviewed.path("status").asText()).isEqualTo("PAUSED");
+                    assertThat(reviewed.path("steps").get(step).path("status").asText()).isEqualTo("UNKNOWN");
+                    assertThat(reviewed.path("steps").get(step).path("reviewed").asBoolean()).isTrue();
+                }
             }
             assertThatThrownBy(() -> batch.submit(login, id, 2, f.nodeId, kind, window, () -> true, security, () -> true))
                     .hasMessage("BATCH_PAUSED");

@@ -276,7 +276,9 @@ public final class MaintenanceTaskViews {
         String sql = "SELECT b.source_sha256,b.size_bytes,b.closed,s.step_index,s.entry_node_id,s.target_id,"
                 + "s.settings_revision,s.task_id,t.task_state,"
                 + "EXISTS(SELECT 1 FROM maintenance_resource_locks r WHERE r.task_id=t.id),"
-                + "EXISTS(SELECT 1 FROM account_active_tasks a WHERE a.task_id=t.id) "
+                + "EXISTS(SELECT 1 FROM account_active_tasks a WHERE a.task_id=t.id),"
+                + "(EXISTS(SELECT 1 FROM maintenance_frontend_reconciliations f WHERE f.task_id=t.id) OR "
+                + "EXISTS(SELECT 1 FROM maintenance_backend_reconciliations p WHERE p.task_id=t.id)) "
                 + "FROM maintenance_package_batches b JOIN maintenance_batch_steps s ON s.batch_id=b.id "
                 + "LEFT JOIN tasks t ON t.id=s.task_id WHERE b.id=? AND b.account_id=? AND b.operation_id=? "
                 + "ORDER BY s.step_index";
@@ -298,6 +300,9 @@ public final class MaintenanceTaskViews {
                             .put("status", status == null ? "WAITING" : status);
                     String task = row.getString(8);
                     if (task != null) step.put("taskId", task);
+                    if ("UNKNOWN".equals(status) && row.getBoolean(12) && !row.getBoolean(10) && !row.getBoolean(11)) {
+                        step.put("reviewed", true);
+                    }
                     if (!"SUCCEEDED".equals(state)) continue;
                     if (status == null) state = "READY";
                     else if ("QUEUED".equals(status) || "DISPATCHED".equals(status)) state = "RUNNING";

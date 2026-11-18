@@ -16,7 +16,7 @@ const batchStates = { READY: "可提交下一台", RUNNING: "正在执行或等�
 type Target = { entryNodeId: string; targetId: string; settingsRevision: number };
 type Version = { sha256: string; sizeBytes: number; name: string };
 type Batch = { batchId: string; source: Pick<Version, "sha256" | "sizeBytes">; status: keyof typeof batchStates;
-  steps: (Target & { position: number; status: keyof typeof states; taskId?: string })[] };
+  steps: (Target & { position: number; status: keyof typeof states; taskId?: string; reviewed?: true })[] };
 const operationPath = (entry: string, operation: string) => "api/maintenance/nodes/" + encodeURIComponent(entry) + "/" + operation;
 const targetKey = (target: Target) => JSON.stringify([target.entryNodeId, target.targetId]);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -199,10 +199,12 @@ function BatchProgress({ kind, batchId, nodes, csrfToken }: {
       <ol aria-label="执行进度" className="maintenance-batch-steps">{batch.steps.map(step =>
         <li key={step.position}>
           <strong>{targetLabel(nodes, step)}</strong>
-          <span>{states[step.status]}</span>
+          <span>{step.status === "UNKNOWN" && step.reviewed ? "结果未知，已核查并解除占用" : states[step.status]}</span>
           {step.taskId && <details><summary>任务编号</summary><code>{step.taskId}</code></details>}
         </li>)}</ol>
-      {batch.status === "PAUSED" && <p>核对该台的发布结果后再安排后续任务。</p>}
+      {batch.status === "PAUSED" && <p>{batch.steps.some(step => step.reviewed)
+        ? "请按核查结果关闭原批次，再为仍需发布的目标创建新批次。"
+        : "核对该台的发布结果后再安排后续任务。"}</p>}
       {next && !error && !confirmClose && <BatchAction key={next.position} csrfToken={csrfToken} label="确认发布下一台"
         run={async (headers, windowId, signal) => {
           await request(path + "/steps/" + next.position, { method: "POST", headers, signal,

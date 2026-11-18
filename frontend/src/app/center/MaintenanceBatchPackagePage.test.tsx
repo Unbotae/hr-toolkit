@@ -86,3 +86,33 @@ it("reuses the same plan after a lost response and stops submitting after the ne
   expect(submissions).toBe(2);
   expect(closures).toBe(1);
 });
+
+it("shows reviewed unknown results without advancing the batch", async () => {
+  const batchId = "00000000-0000-4000-8000-000000000033";
+  let reviewed = false;
+  const fetcher = vi.fn(async (input: string) => {
+    const path = String(input);
+    if (path.endsWith("/api/nodes")) return new Response("[]");
+    if (!path.endsWith(batchId)) throw new Error(path);
+    return new Response(JSON.stringify({ batchId, status: "PAUSED",
+      steps: [
+        { position: 0, entryNodeId: "a", targetId: "app", status: "UNKNOWN", taskId: "task-1",
+          ...(reviewed ? { reviewed: true } : {}) },
+        { position: 1, entryNodeId: "b", targetId: "app", status: "WAITING" },
+      ],
+    }));
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const api = createCenterApi("review-fixture-csrf");
+  render(<MemoryRouter initialEntries={["/operations/batch-packages?kind=war&batch=" + batchId]}
+    future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+    <MaintenanceBatchPackagePage api={api} csrfToken="review-fixture-csrf" kinds={["war"]} />
+  </MemoryRouter>);
+  await screen.findByText("结果待核查");
+  reviewed = true;
+  fireEvent.click(screen.getByRole("button", { name: "刷新批次状态" }));
+  await screen.findByText("结果未知，已核查并解除占用");
+  expect(screen.getByText("批次已暂停")).toBeInTheDocument();
+  expect(screen.getByText("尚未提交")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "确认发布下一台" })).toBeNull();
+});
