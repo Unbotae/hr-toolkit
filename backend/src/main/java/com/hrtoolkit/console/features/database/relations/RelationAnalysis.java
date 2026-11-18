@@ -38,7 +38,7 @@ public final class RelationAnalysis {
             warnings.add("关系图体验版仅支持达梦数据库。"); return result;
         }
         if (schema.isEmpty()) { warnings.add("当前绑定模式不可用，请检查数据库连接配置。"); return result; }
-        List<String> parts = term.length() > 512 ? Collections.<String>emptyList() : new SqlIdentifiers(term).queryParts(term);
+        List<String> parts = queryParts(term);
         if (parts.isEmpty()) { warnings.add("请输入完整的对象名、字段名、表名.字段名或模式名.表名.字段名，不接受 SQL。"); return result; }
         if (parts.size() == 3 && !parts.get(0).equals(schema)) { warnings.add("仅允许查询当前绑定模式。"); return result; }
         RelationMetadata data = metadata.get();
@@ -62,6 +62,15 @@ public final class RelationAnalysis {
         if("update".equals(analysis)) ChangeImpactGraph.expand(data,all,seed,schema,depth,nodes,edges,warnings,result);
         else RelationGraph.expand(data, all, seed, schema, mode, depth, candidates, nodes, edges, warnings, result);
         return result;
+    }
+
+    public static boolean isObjectQuery(String term) {
+        return term != null && term.length() <= 512 && !term.chars().anyMatch(Character::isISOControl)
+                && !queryParts(term).isEmpty();
+    }
+
+    private static List<String> queryParts(String term) {
+        return term.length() > 512 ? Collections.emptyList() : new SqlIdentifiers(term).queryParts(term);
     }
 
     static String direction(String direction) {

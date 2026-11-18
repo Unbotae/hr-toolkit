@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.hrtoolkit.console.features.database.relations.RelationAnalysis;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
@@ -23,6 +24,7 @@ public final class MaintenanceTaskRequest {
 
     public enum Operation {
         RELATIONS_OVERVIEW("db.relations"),
+        RELATIONS_ANALYSIS("db.relations"),
         SQL_OBSERVATION("db.debug"),
         BACKUP_PLAN_READ("db.backup.schedule"),
         BACKUP_PLAN_UPDATE("db.backup.schedule"),
@@ -52,11 +54,11 @@ public final class MaintenanceTaskRequest {
             return this == FRONTEND_PUBLISH || this == DATABASE_UPGRADE || isBackendPublication();
         }
         boolean requiresScopeFingerprint() {
-            return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION;
+            return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || this == RELATIONS_ANALYSIS;
         }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
         public boolean hasParameters() {
-            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage();
+            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage() || this == RELATIONS_ANALYSIS;
         }
     }
 
@@ -88,6 +90,7 @@ public final class MaintenanceTaskRequest {
     boolean clearsRedis() { return operation == Operation.WAR_PUBLISH && update.path("clearRedis").asBoolean(); }
 
     static ObjectNode canonicalUpdate(Operation operation, JsonNode value) {
+        if (operation == Operation.RELATIONS_ANALYSIS) return canonicalRelationQuery(value);
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
         if (operation == Operation.BACKUP_ARTIFACT_DELETE) return BackupTaskPayload.artifact(value);
         if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) return BackupTaskPayload.download(value);
@@ -113,6 +116,25 @@ public final class MaintenanceTaskRequest {
         }
         if (value != null) throw new IllegalArgumentException("Operation does not accept maintenance parameters");
         return null;
+    }
+
+    private static ObjectNode canonicalRelationQuery(JsonNode value) {
+        if (value == null || !value.isObject() || value.size() != 5 || !value.path("candidates").isBoolean()) {
+            throw new IllegalArgumentException("Invalid relation analysis parameters");
+        }
+        String query = value.path("query").textValue();
+        String analysis = value.path("analysis").textValue();
+        String direction = value.path("direction").textValue();
+        JsonNode depth = value.path("depth");
+        if (!RelationAnalysis.isObjectQuery(query) || !depth.isIntegralNumber() || !depth.canConvertToInt()
+                || !("update".equals(analysis) || "references".equals(analysis))
+                || !("both".equals(direction) || "upstream".equals(direction) || "downstream".equals(direction))
+                || depth.intValue() < 1 || depth.intValue() > ("update".equals(analysis) ? 6 : 3)) {
+            throw new IllegalArgumentException("Invalid relation analysis parameters");
+        }
+        return JsonNodeFactory.instance.objectNode().put("query", query).put("direction", direction)
+                .put("depth", depth.intValue()).put("candidates", value.path("candidates").booleanValue())
+                .put("analysis", analysis);
     }
 
     private static ObjectNode canonicalSource(JsonNode value) {

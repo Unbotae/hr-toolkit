@@ -65,13 +65,17 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
             throw new IllegalArgumentException("Invalid backend publication capability");
         }
         boolean backendPackageEnabled = packages != null && advertisesBackendPackage;
+        boolean relationAnalysisEnabled = payload.has("relationAnalysisReady");
+        if (relationAnalysisEnabled && !BooleanNode.TRUE.equals(payload.get("relationAnalysisReady"))) {
+            throw new IllegalArgumentException("Invalid relation analysis capability");
+        }
         int baseFields = 1 + (advertisesFrontend ? 1 : 0) + (advertisesDatabaseUpgrade ? 1 : 0)
-                + (advertisesBackendPackage ? 1 : 0);
+                + (advertisesBackendPackage ? 1 : 0) + (relationAnalysisEnabled ? 1 : 0);
         if (payload.size() == baseFields) {
             if (!eligible.getAsBoolean()) return NullNode.getInstance();
             return store.offer(nodeId, centerEpoch, leaseId, receiver, eligible,
                             task -> downloads == null || downloads.isWaiting(task), frontendEnabled, databaseUpgradeEnabled,
-                            backendPackageEnabled)
+                            backendPackageEnabled, relationAnalysisEnabled)
                     .<JsonNode>map(MaintenanceClaimStore.Claim::dispatchEnvelope)
                     .orElseGet(NullNode::getInstance);
         }
@@ -85,6 +89,8 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
                     if (claim.getOperation() == MaintenanceTaskRequest.Operation.DATABASE_UPGRADE
                             && !databaseUpgradeEnabled) return false;
                     if (claim.getOperation().isBackendPublication() && !backendPackageEnabled) return false;
+                    if (claim.getOperation() == MaintenanceTaskRequest.Operation.RELATIONS_ANALYSIS
+                            && !relationAnalysisEnabled) return false;
                     stream[0] = downloads != null
                             && claim.getOperation() == MaintenanceTaskRequest.Operation.BACKUP_ARTIFACT_DOWNLOAD;
                     return !stream[0] || downloads.bind(claim.streamDispatch());

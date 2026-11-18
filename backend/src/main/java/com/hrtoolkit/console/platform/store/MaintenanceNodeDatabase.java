@@ -165,6 +165,12 @@ public final class MaintenanceNodeDatabase {
                         + "acknowledged_at TIMESTAMP WITH TIME ZONE)",
                 "CREATE INDEX IF NOT EXISTS maintenance_node_backend_pending_idx "
                         + "ON maintenance_node_backend_result (acknowledged_at,task_id)"
+        ), c -> { }), new SchemaMigration(12, "scoped node relation analysis parameters", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_relation_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH',"
+                        + "'INTERFACE_PUBLISH','RELATIONS_ANALYSIS')) = (update_json IS NOT NULL))",
+                "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_backend_parameters"
         ), c -> { }));
     }
 }

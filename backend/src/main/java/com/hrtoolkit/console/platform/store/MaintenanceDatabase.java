@@ -252,6 +252,16 @@ public final class MaintenanceDatabase {
                         + "inspection_reference VARCHAR(128) NOT NULL, "
                         + "reviewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
         ), c -> { }));
+        migrations.add(new SchemaMigration(23, "scoped relation analysis parameters", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_relation_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH',"
+                        + "'INTERFACE_PUBLISH','RELATIONS_ANALYSIS') AND update_json IS NOT NULL "
+                        + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) OR (operation_id NOT IN "
+                        + "('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH',"
+                        + "'DATABASE_UPGRADE','WAR_PUBLISH','INTERFACE_PUBLISH','RELATIONS_ANALYSIS') AND update_json IS NULL))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_backend_parameters"
+        ), c -> { }));
         return migrations;
     }
 }
