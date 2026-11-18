@@ -130,7 +130,8 @@ class MaintenanceTaskStoreTest {
             String dispatch = action.path("dispatchId").asText();
             poll.put("taskId", original).put("dispatchId", dispatch);
             assertThat(offer.poll(f.nodeId, epoch, lease, poll, () -> true).booleanValue()).isTrue();
-            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(new MaintenanceResultStore(f.accounts, f.repository));
+            MaintenanceResultStore results = new MaintenanceResultStore(f.accounts, f.repository);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(results);
             MaintenanceResult result = MaintenanceResult.publication(original, dispatch, Operation.WAR_PUBLISH,
                     MaintenanceResult.Outcome.SUCCEEDED, json.objectNode().put("retained", true).put("sizeBytes", 3), null);
             assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(result), () -> true)).isTrue();
@@ -183,6 +184,22 @@ class MaintenanceTaskStoreTest {
                     assertThat(rows.getString(2)).contains(original);
                 }
             }
+            com.fasterxml.jackson.databind.node.ObjectNode review = json.objectNode()
+                    .put("taskId", admitted.getTaskId()).put("dispatchId", deleteDispatch).put("executorNodeId", f.nodeId)
+                    .put("operation", "WAR_PREVIOUS_DELETE").put("inspectionReference", "fixture/old-war-verified")
+                    .put("publicationTaskId", java.util.UUID.randomUUID().toString()).put("verifiedOutcome", "FAILED_SAFE");
+            assertThat(results.reconcilePreviousPackageDeletion(review)).isFalse();
+            review.put("publicationTaskId", original);
+            assertThat(results.reconcilePreviousPackageDeletion(review)).isTrue();
+            assertThat(results.reconcilePreviousPackageDeletion(review)).isTrue();
+            assertThat(results.reconcilePreviousPackageDeletion(review.deepCopy().put("verifiedOutcome", "SUCCEEDED"))).isFalse();
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+            assertThat(views.findJob(f.nodeId, account, admitted.getTaskId(), Operation.WAR_PREVIOUS_DELETE)
+                    .path("outcome").asText()).isEqualTo("UNKNOWN");
+            assertThat(views.sourceHistory(f.nodeId, account, Operation.WAR_PUBLISH).path("jobs").path(0)
+                    .path("previousDeletion").path("status").asText()).isEqualTo("FAILED_SAFE");
+            assertThat(f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision, "publish-next",
+                    Operation.WAR_PUBLISH, publish.getUpdate()), () -> true, security, () -> true, window).isNewlyQueued()).isTrue();
         }
     }
 

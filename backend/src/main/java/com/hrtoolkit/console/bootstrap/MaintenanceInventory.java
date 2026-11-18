@@ -60,7 +60,8 @@ final class MaintenanceInventory {
         boolean backendReview = "reconcile-backend-package-hold".equals(action);
         boolean upgradeVerify = "verify-database-upgrade-hold".equals(action);
         boolean upgradeReview = "reconcile-database-upgrade-hold".equals(action);
-        boolean inspectedHold = review || frontendReview || backendReview || upgradeReview;
+        boolean deletionReview = "reconcile-previous-package-delete-hold".equals(action);
+        boolean inspectedHold = review || frontendReview || backendReview || upgradeReview || deletionReview;
         boolean packageHistory = "list-previous-packages".equals(action);
         boolean verifyPackage = "verify-previous-package".equals(action);
         if (!packageHistory && options.containsKey(TASK) != (verify || recover || inspectedHold || upgradeVerify || verifyPackage)) {
@@ -87,7 +88,8 @@ final class MaintenanceInventory {
             else if (inspectedHold) {
                 System.out.println(reconcileInspectedHold(work, config, taskId, upgradeReview ? Operation.DATABASE_UPGRADE
                         : frontendReview ? Operation.FRONTEND_PUBLISH
-                        : backendReview ? Operation.WAR_PUBLISH : Operation.MIDDLEWARE_START));
+                        : backendReview ? Operation.WAR_PUBLISH
+                        : deletionReview ? Operation.FRONTEND_PREVIOUS_DELETE : Operation.MIDDLEWARE_START));
             }
             else System.out.println(verify ? verifyBackupHold(work, config, taskId) : reconcileBackupHold(work, config, taskId));
         } else {
@@ -271,6 +273,7 @@ final class MaintenanceInventory {
                 boolean recorded = operation == Operation.DATABASE_UPGRADE ? results.reconcileDatabaseUpgrade(review)
                         : operation == Operation.FRONTEND_PUBLISH ? results.reconcileFrontend(review)
                         : operation.isBackendPublication() ? results.reconcileBackendPublication(review)
+                        : operation.isPreviousPackageDeletion() ? results.reconcilePreviousPackageDeletion(review)
                         : results.reconcileMiddleware(review);
                 if (!recorded) {
                     throw new IOException("Review does not match an unknown task");

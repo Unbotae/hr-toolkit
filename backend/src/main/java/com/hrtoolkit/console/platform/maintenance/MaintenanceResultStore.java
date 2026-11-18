@@ -113,18 +113,36 @@ public final class MaintenanceResultStore {
         return false;
     }
 
+    public boolean reconcilePreviousPackageDeletion(JsonNode review) {
+        if (review == null || !review.path("operation").isTextual()) return false;
+        try {
+            Operation operation = Operation.valueOf(review.path("operation").textValue());
+            return operation.isPreviousPackageDeletion() && reconcileInspection(review, operation);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
     private boolean reconcileInspection(JsonNode review, Operation kind) {
         boolean upgrade = kind == Operation.DATABASE_UPGRADE;
         boolean frontend = kind == Operation.FRONTEND_PUBLISH;
         boolean backend = kind.isBackendPublication();
-        if (review == null || !review.isObject() || review.size() != (upgrade ? 10 : 5)
+        boolean deletion = kind.isPreviousPackageDeletion();
+        if (review == null || !review.isObject() || review.size() != (upgrade ? 10 : deletion ? 7 : 5)
                 || !review.path("inspectionReference").isTextual()) return false;
         String reference = review.path("inspectionReference").textValue();
         if (!reference.matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")) return false;
         final MaintenanceResult result;
         final String executor;
+        final String publicationTaskId;
+        final String verifiedOutcome;
         try {
             executor = MaintenanceTaskRequest.identifier(review.path("executorNodeId").textValue());
+            publicationTaskId = deletion
+                    ? MaintenanceDispatch.canonicalUuid(review.path("publicationTaskId").textValue(), "publication task")
+                    : null;
+            verifiedOutcome = deletion ? review.path("verifiedOutcome").textValue() : null;
+            if (deletion && !("FAILED_SAFE".equals(verifiedOutcome) || "SUCCEEDED".equals(verifiedOutcome))) return false;
             String operation = review.path("operation").textValue();
             if (operation == null) return false;
             Operation typed = Operation.valueOf(operation);
@@ -134,32 +152,41 @@ public final class MaintenanceResultStore {
             result = upgrade ? MaintenanceResult.databaseUpgrade(task, dispatch, Outcome.UNKNOWN, null)
                     : frontend ? MaintenanceResult.frontend(task, dispatch, Outcome.UNKNOWN, null)
                     : backend ? MaintenanceResult.backendPublication(task, dispatch, typed, Outcome.UNKNOWN, null)
+                    : deletion ? MaintenanceResult.previousPackageDeletion(task, dispatch, typed, Outcome.UNKNOWN, null)
                     : MaintenanceResult.middleware(task, dispatch, typed, Outcome.UNKNOWN, null);
         } catch (IllegalArgumentException invalid) {
             return false;
         }
         String table = upgrade ? "maintenance_database_upgrade_reconciliations"
                 : frontend ? "maintenance_frontend_reconciliations"
-                : backend ? "maintenance_backend_reconciliations" : "maintenance_middleware_reconciliations";
+                : backend ? "maintenance_backend_reconciliations"
+                : deletion ? "maintenance_previous_delete_reconciliations" : "maintenance_middleware_reconciliations";
         String event = upgrade ? "DATABASE_UPGRADE_RECONCILED"
-                : frontend ? "FRONTEND_RECONCILED" : backend ? "BACKEND_PUBLICATION_RECONCILED" : "MIDDLEWARE_RECONCILED";
+                : frontend ? "FRONTEND_RECONCILED" : backend ? "BACKEND_PUBLICATION_RECONCILED"
+                : deletion ? "PREVIOUS_PACKAGE_DELETE_RECONCILED" : "MIDDLEWARE_RECONCILED";
         return accounts.withTaskCompletion((session, complete) -> repository.withConnection(session, c -> {
             Dispatch original = dispatch(c, executor, result);
             if (original == null || !"UNKNOWN".equals(original.outcome) || !"UNKNOWN".equals(original.taskState)
-                    || original.queued || (upgrade && !matchesRecoveryScope(c, review, result))) return false;
+                    || original.queued || (upgrade && !matchesRecoveryScope(c, review, result))
+                    || (deletion && !publicationTaskId.equals(admittedPublicationTaskId(original.updateJson, kind)))) return false;
             try (PreparedStatement s = c.prepareStatement(
-                    "SELECT inspection_reference FROM " + table + " WHERE task_id=?")) {
+                    "SELECT inspection_reference" + (deletion ? ",verified_outcome" : "")
+                    + " FROM " + table + " WHERE task_id=?")) {
                 s.setString(1, result.getTaskId());
                 try (ResultSet row = s.executeQuery()) {
                     // A later task can hold the same resource, but this task must no longer own it.
-                    if (row.next()) return reference.equals(row.getString(1)) && !original.resourceHeld && !original.accountHeld;
+                    if (row.next()) return reference.equals(row.getString(1)) && !original.resourceHeld
+                            && !original.accountHeld && (!deletion || verifiedOutcome.equals(row.getString(2)));
                 }
             }
             if (!original.resourceHeld || !original.accountHeld) return false;
             try (PreparedStatement s = c.prepareStatement(
-                    "INSERT INTO " + table + " (task_id,inspection_reference) VALUES (?,?)")) {
+                    "INSERT INTO " + table + (deletion
+                            ? " (task_id,inspection_reference,verified_outcome) VALUES (?,?,?)"
+                            : " (task_id,inspection_reference) VALUES (?,?)"))) {
                 s.setString(1, result.getTaskId());
                 s.setString(2, reference);
+                if (deletion) s.setString(3, verifiedOutcome);
                 s.executeUpdate();
             }
             release(c, result.getTaskId(), original);
@@ -168,9 +195,19 @@ public final class MaintenanceResultStore {
                     .put("dispatchId", result.getDispatchId()).put("executorNodeId", executor)
                     .put("operation", result.getOperation().name()).put("inspectionReference", reference)
                     .put("source", "OFFLINE_OPERATOR");
+            if (deletion) details.put("publicationTaskId", publicationTaskId).put("verifiedOutcome", verifiedOutcome);
             appendEvents(c, original, result.getTaskId(), event, "MAINTENANCE_" + event, details);
             return true;
         }));
+    }
+
+    private static String admittedPublicationTaskId(String json, Operation operation) throws SQLException {
+        try {
+            return json == null ? null : MaintenanceTaskRequest.canonicalUpdate(operation,
+                    JSON.readTree(json)).path("publicationTaskId").textValue();
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
+            throw new SQLException("Invalid stored retained package deletion request", invalid);
+        }
     }
 
     /** Only the stopped center's local maintenance command imports operator-transferred evidence. */

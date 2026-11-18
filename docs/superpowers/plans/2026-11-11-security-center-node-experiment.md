@@ -213,6 +213,36 @@ java -jar hr-toolkit-maintenance.jar \
 
 后端包结果未知时，先在执行节点核对所登记的服务、正式包、任务备份和启动日志。确认处置完成后，沿用上面的五字段核查文件和主控停机流程，命令中的 `--inventory-action` 改为 `reconcile-backend-package-hold`，核查文件中的 `operation` 使用对应的 `WAR_PUBLISH` 或 `INTERFACE_PUBLISH`。命令仅解除该任务的资源和账号占用，原回执保持 `UNKNOWN`。
 
+#### 历史包删除待核查
+
+保留主控的删除任务编号、派发编号、执行节点与原发布任务编号。先在执行节点确认原删除进程已经结束，再核对该发布任务对应的旧包和当前运行包。确认旧包及同级清理目录均已移除时填 `SUCCEEDED`。能证明旧包完整保留且未进入部分清理时填 `FAILED_SAFE`。发现部分清理、证据不足或进程仍在执行时保持待核查。
+
+将 JSON 放在已停止主控的私有 `reconciliation` 目录中。核查引用应能关联该次现场检查记录。示例如下。
+
+```json
+{
+  "taskId": "<删除任务 UUID>",
+  "dispatchId": "<删除派发 UUID>",
+  "executorNodeId": "<执行节点 ID>",
+  "operation": "WAR_PREVIOUS_DELETE",
+  "publicationTaskId": "<原发布任务 UUID>",
+  "inspectionReference": "ops/inspection-001",
+  "verifiedOutcome": "FAILED_SAFE"
+}
+```
+
+前端和接口包分别使用 `FRONTEND_PREVIOUS_DELETE` 与 `INTERFACE_PREVIOUS_DELETE`。由主控运行身份执行。
+
+```sh
+java -jar hr-toolkit-maintenance.jar \
+  --inventory-action=reconcile-previous-package-delete-hold \
+  --work-dir="<主控工作目录>" \
+  --config="<主控工作目录>/reconciliation/checked.json" \
+  --task-id="<删除任务 UUID>"
+```
+
+复核写入独立审计并解除这笔删除任务的资源及账号占用。原执行回执保留 `UNKNOWN`，发布历史显示核实结果。主控重启后，如核实旧包完整保留，可按需从历史页面重新确认并提交一笔新任务。
+
 机器派发支持两种后端包操作。主控仅向声明 `backendPackageReady`、目标修订匹配且租约有效的执行节点提供候选任务。节点确认接收后才授权派发，来源包只能通过该派发和原连续租约读取。节点执行器已复用来源包验证，并在停服前写入这次授权对应的意图，执行后由节点日志保存类型化回执。本地包目标可登记 `startupPort` 和 `startupTimeoutSeconds`，两项同时提供并纳入范围摘要。启动检查要求该端口由登记单元当前的 `MainPID` 持有，节点运行身份须可读取目标进程的 `/proc` 文件描述符。WAR 使用同一个 appBase 中对应上下文的展开目录，确认 systemd 停服后清理，备份根须放在展开目录之外。WAR 替换后额外直连 Tomcat 执行后端探针，并在探针通过后复核监听归属。节点仅在至少一个本地后端目标完整配置启动探针时声明就绪。领取时按操作类型、资源号和目标范围逐项匹配，没有对应本地执行器的任务按范围不符拒绝。维护主控已提供两类包的上传、提交、任务查询和历史接口，沿用对应功能授权、二级解锁、目标修订和维护窗口校验。程序包页面按账号授权显示前端包、WAR 包和接口包，分别使用对应目标、上传入口和历史。本地浏览器覆盖三种窗口尺寸和模拟发布。真实跨机升级、WAR 可选 Redis 处理和历史包管理仍待验收或接入。
 
 可在节点私有清单的 `warPackage` 条目下登记 `redis`，包含 `port`、`database` 和 `password`。连接固定到该节点的 `127.0.0.1`，无密码的逻辑库可将 `password` 填为空字符串。仅提交明确包含 `source.clearRedis: true` 且账号同时具备 `package.war` 和 `redis.flushdb` 权限的任务，才会在替换后、启服前清理已登记的逻辑库。缺少绑定时会在停服前安全拒绝。清理失败时仍尝试启动原单元并保留结果未知。WAR 页面仅向同时有清理权限的发布者显示默认关闭的选项，提交确认及发布记录显示本次清理请求。真实 Redis 实例和现场升级仍待验收。
