@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.maintenance;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -17,12 +18,17 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 /** One private copy of a retained package. The caller owns its lifetime and must close it. */
 public final class PreviousPackageSnapshot implements AutoCloseable {
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
+    private static final String TEMP_PREFIX = ".previous-package-";
+    private static final String TEMP_SUFFIX = ".part";
+    private static final Pattern TEMP_NAME = Pattern.compile(
+            Pattern.quote(TEMP_PREFIX) + "[0-9]+" + Pattern.quote(TEMP_SUFFIX));
     private static final int BUFFER_BYTES = 64 * 1024;
     private final Path file;
     private final BasicFileAttributes identity;
@@ -37,14 +43,12 @@ public final class PreviousPackageSnapshot implements AutoCloseable {
     public static PreviousPackageSnapshot prepare(Path source, boolean frontend, Path staging, BooleanSupplier eligible)
             throws IOException {
         requireEligible(eligible);
-        if (!staging.equals(staging.toRealPath()) || !Files.isDirectory(staging, NOFOLLOW)) {
-            throw new IOException("Expected a private package staging directory");
-        }
+        requireStagingDirectory(staging);
         BasicFileAttributes original = canonicalAttributes(source);
         if (frontend ? !original.isDirectory() : !original.isRegularFile()) {
             throw new IOException("Unexpected retained package type");
         }
-        Path pending = Files.createTempFile(staging, ".previous-package-", ".part");
+        Path pending = Files.createTempFile(staging, TEMP_PREFIX, TEMP_SUFFIX);
         MessageDigest hash = sha256Digest();
         try {
             try (DigestOutputStream output = new DigestOutputStream(Files.newOutputStream(pending, NOFOLLOW), hash)) {
@@ -63,6 +67,23 @@ public final class PreviousPackageSnapshot implements AutoCloseable {
             try { Files.deleteIfExists(pending); }
             catch (IOException cleanup) { unavailable.addSuppressed(cleanup); }
             throw unavailable;
+        }
+    }
+
+    /** Used at node startup while holding the exclusive maintenance work-directory lock. */
+    public static void removeAbandoned(Path staging) throws IOException {
+        requireStagingDirectory(staging);
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(staging,
+                entry -> TEMP_NAME.matcher(entry.getFileName().toString()).matches())) {
+            for (Path part : files) {
+                if (Files.isRegularFile(part, NOFOLLOW)) Files.deleteIfExists(part);
+            }
+        }
+    }
+
+    private static void requireStagingDirectory(Path staging) throws IOException {
+        if (!staging.equals(staging.toRealPath()) || !Files.isDirectory(staging, NOFOLLOW)) {
+            throw new IOException("Expected a private package staging directory");
         }
     }
 

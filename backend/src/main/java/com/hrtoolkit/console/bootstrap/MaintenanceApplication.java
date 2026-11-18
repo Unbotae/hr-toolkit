@@ -4,6 +4,7 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceCenterRuntime;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
+import com.hrtoolkit.console.platform.maintenance.PreviousPackageSnapshot;
 import com.hrtoolkit.console.platform.security.RuntimeEdition;
 import com.hrtoolkit.console.platform.transport.NodeMaintenancePoller;
 import com.hrtoolkit.console.platform.transport.NodeMaintenanceResultReporter;
@@ -118,6 +119,11 @@ public final class MaintenanceApplication {
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(
                 options.getWorkDir().resolve("maintenance-journal"), config.getScope().getNodeId())) {
             journal.settleAbandonedRuns();
+            try {
+                PreviousPackageSnapshot.removeAbandoned(options.getWorkDir().toRealPath());
+            } catch (java.io.IOException unavailable) {
+                Logging.LOG.warn("Unable to remove abandoned package download snapshots");
+            }
             runNodeSession(options, config, history, window, journal);
         }
         Logging.LOG.info("Maintenance node window closed");

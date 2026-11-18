@@ -56,6 +56,23 @@ class PreviousPackageSnapshotTest {
         assertThat(staging).isEmptyDirectory();
     }
 
+    @Test void startupRemovesOnlyRegularFilesWithGeneratedSnapshotNames() throws Exception {
+        Path staging = Files.createDirectory(root.resolve("staging"));
+        Path previous = Files.write(root.resolve("previous"), new byte[]{2, 3, 5});
+        Path part = Files.createTempFile(staging, ".previous-package-", ".part");
+        Path unrelated = Files.write(staging.resolve(".previous-package-retained.part"), new byte[]{7});
+        Path reservedDirectory = Files.createDirectory(staging.resolve(".previous-package-42.part"));
+        Path child = Files.write(reservedDirectory.resolve("keep"), new byte[]{8});
+
+        PreviousPackageSnapshot.removeAbandoned(staging);
+        PreviousPackageSnapshot.removeAbandoned(staging);
+
+        assertThat(part).doesNotExist();
+        assertThat(Files.readAllBytes(previous)).containsExactly(2, 3, 5);
+        assertThat(Files.readAllBytes(unrelated)).containsExactly(7);
+        assertThat(Files.readAllBytes(child)).containsExactly(8);
+    }
+
     @Test void removesTheTemporaryFileWhenEligibilityEndsAndKeepsTheOriginal() throws Exception {
         Path old = Files.write(root.resolve("previous"), new byte[256 * 1024]);
         Path staging = Files.createDirectory(root.resolve("staging"));
