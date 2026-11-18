@@ -64,6 +64,15 @@ class MaintenanceInventoryTest {
         Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
         assertThat(output(command).path("targets").get(0).path("versions")).extracting(row -> row.path("taskId").asText())
                 .contains(task).hasSize(2);
+        String[] exact = {command[0], command[1], command[2], "--task-id=" + task};
+        JsonNode historical = output(exact).path("targets").get(0).path("versions");
+        assertThat(historical).hasSize(1);
+        assertThat(historical.path(0).path("taskId").asText()).isEqualTo(task);
+        assertThat(historical.path(0).path("available").booleanValue()).isFalse();
+        assertThat(output(command[0], command[1], command[2], "--task-id=" + UUID.randomUUID())
+                .path("targets").get(0).path("versions").isEmpty()).isTrue();
+        assertThatThrownBy(() -> output(command[0], command[1], command[2], "--task-id=../previous"))
+                .isInstanceOf(IllegalArgumentException.class);
         String key = inventory.path("scopeKey").asText();
         inventory.put("scopeKey", String.join("", Collections.nCopies(64, "b")));
         Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
@@ -72,6 +81,7 @@ class MaintenanceInventoryTest {
         entry.put("directory", other.toString().replace('\\', '/'));
         Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
         assertThat(output(command).path("targets").get(0).path("versions").isEmpty()).isTrue();
+        assertThat(output(exact).path("targets").get(0).path("versions").isEmpty()).isTrue();
     }
 
     private static String recordPackageSuccess(Path work, String fingerprint, long revision) throws Exception {

@@ -345,6 +345,17 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     /** Returns successful replacements whose saved scope matches the current binding at their original revision. */
     public List<UUID> previousPackageTasks(Operation operation, String target, String resource, long latestRevision,
                                            LongFunction<String> expectedScope, int limit) throws SQLException {
+        return previousPackageTasks(operation, target, resource, latestRevision, expectedScope, limit, null);
+    }
+
+    public boolean hasPreviousPackageTask(Operation operation, String target, String resource, long latestRevision,
+                                          LongFunction<String> expectedScope, UUID taskId) throws SQLException {
+        return !previousPackageTasks(operation, target, resource, latestRevision, expectedScope, 1,
+                Objects.requireNonNull(taskId, "taskId")).isEmpty();
+    }
+
+    private List<UUID> previousPackageTasks(Operation operation, String target, String resource, long latestRevision,
+                                            LongFunction<String> expectedScope, int limit, UUID taskId) throws SQLException {
         final String outcomes;
         if (operation == Operation.FRONTEND_PUBLISH) outcomes = "maintenance_node_frontend_result";
         else if (operation.isBackendPublication()) outcomes = "maintenance_node_backend_result";
@@ -358,6 +369,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 + "JOIN " + outcomes + " p ON p.task_id=a.task_id AND p.outcome='SUCCEEDED' "
                 + "WHERE a.executor_node_id=? AND a.operation_id=? AND a.executor_target_id=? "
                 + "AND a.resource_id=? AND a.executor_revision<=? "
+                + (taskId == null ? "" : "AND a.task_id=? ")
                 + "ORDER BY r.started_at DESC,a.task_id";
         List<UUID> results = new ArrayList<>();
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
@@ -366,6 +378,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             s.setString(3, MaintenanceTaskRequest.identifier(target));
             s.setString(4, MaintenanceTaskRequest.identifier(resource));
             s.setLong(5, latestRevision);
+            if (taskId != null) s.setString(6, taskId.toString());
             java.util.Map<Long, String> fingerprints = new java.util.HashMap<>();
             try (ResultSet rows = s.executeQuery()) {
                 while (results.size() < limit && rows.next()) {

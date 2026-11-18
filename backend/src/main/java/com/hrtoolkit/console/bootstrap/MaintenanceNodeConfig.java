@@ -8,7 +8,9 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
@@ -51,7 +53,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.sql.SQLException;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.attribute.BasicFileAttributes;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.h2.jdbcx.JdbcDataSource;
@@ -116,6 +123,40 @@ public final class MaintenanceNodeConfig {
         this.frontendTargets = Collections.unmodifiableMap(frontendTargets);
         this.upgradeTargets = Collections.unmodifiableMap(upgradeTargets);
         this.sqlObservationTargets = Collections.unmodifiableMap(sqlObservationTargets);
+    }
+
+    /** Resolves the result for one known history task without exposing its local path. */
+    Optional<ObjectNode> previousPackageEvidence(NodeMaintenanceJournal journal, PackageHistoryScopes history,
+                                                          ExecutionTarget target, UUID task)
+            throws SQLException, IOException {
+        Operation operation = target.getOperation();
+        if (!operation.isPackagePublication()
+                || !journal.hasPreviousPackageTask(operation, target.getTargetId(), target.getResourceId(),
+                        scope.getRevision(), revision -> history.atRevision(target, revision), task)) {
+            return Optional.empty();
+        }
+        return Optional.of(previousPackageEvidence(target, task));
+    }
+
+    ObjectNode previousPackageEvidence(ExecutionTarget target, UUID task) throws IOException {
+        Operation operation = target.getOperation();
+        String resource = target.getResourceId();
+        boolean frontend = operation == Operation.FRONTEND_PUBLISH;
+        Optional<Path> previous = frontend ? frontendTargets.get(resource).previousPackage(task)
+                : backendPackages(operation).get(resource).previousPackage(task);
+        ObjectNode version = JsonNodeFactory.instance.objectNode()
+                .put("taskId", task.toString()).put("available", previous.isPresent());
+        if (!frontend && previous.isPresent()) {
+            try {
+                BasicFileAttributes attributes = Files.readAttributes(previous.get(),
+                        BasicFileAttributes.class, NOFOLLOW);
+                if (attributes.isRegularFile()) version.put("sizeBytes", attributes.size());
+                else version.put("available", false);
+            } catch (NoSuchFileException removed) {
+                version.put("available", false);
+            }
+        }
+        return version;
     }
 
     public MaintenanceNodeScope getScope() { return scope; }
