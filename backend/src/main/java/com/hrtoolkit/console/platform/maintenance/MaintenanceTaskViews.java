@@ -33,8 +33,8 @@ public final class MaintenanceTaskViews {
     private static final String CURRENT_TARGETS = "SELECT b.target_id,b.settings_revision" + CURRENT_TARGETS_FROM;
     private static final String OWN_JOB =
             "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome,p.outcome,d.outcome,os.outcome,pd.outcome,px.outcome),r.table_count,"
-            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason,d.reason,os.reason,pd.reason,px.reason),COALESCE(b.data_json,d.data_json,os.data_json),v.verified_outcome,"
-            + "COALESCE(mr.task_id,fr.task_id,ur.task_id,pr.task_id),px.previous_package "
+            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason,d.reason,os.reason,pd.reason,px.reason),COALESCE(b.data_json,d.data_json,os.data_json),COALESCE(v.verified_outcome,xr.verified_outcome),"
+            + "COALESCE(mr.task_id,fr.task_id,ur.task_id,pr.task_id,xr.task_id),px.previous_package "
             + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
@@ -51,6 +51,7 @@ public final class MaintenanceTaskViews {
             + "LEFT JOIN maintenance_frontend_reconciliations fr ON fr.task_id=f.task_id "
             + "LEFT JOIN maintenance_database_upgrade_reconciliations ur ON ur.task_id=u.task_id "
             + "LEFT JOIN maintenance_backend_reconciliations pr ON pr.task_id=p.task_id "
+            + "LEFT JOIN maintenance_previous_rollback_reconciliations xr ON xr.task_id=px.task_id "
             + "LEFT JOIN maintenance_backup_reconciliations v ON v.task_id=b.task_id "
             + "WHERE m.task_id=? AND m.node_id=? AND m.account_id=? AND m.operation_id=? AND t.feature_id=?";
 
@@ -205,7 +206,7 @@ public final class MaintenanceTaskViews {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode jobs = response.putArray("jobs");
         String sql = "SELECT m.task_id,m.target_id,m.update_json,t.task_state,t.created_at "
-                + ",COALESCE(r.task_id,u.task_id,p.task_id),COALESCE(fp.previous_package,bp.previous_package,rb.previous_package),"
+                + ",COALESCE(r.task_id,u.task_id,p.task_id,xr.task_id),COALESCE(fp.previous_package,bp.previous_package,rb.previous_package),"
                 + "(SELECT j.task_id || ':' || COALESCE(jr.verified_outcome,jt.task_state) "
                 + "FROM maintenance_tasks j JOIN tasks jt ON jt.id=j.task_id "
                 + "LEFT JOIN maintenance_previous_delete_reconciliations jr ON jr.task_id=j.task_id "
@@ -213,7 +214,7 @@ public final class MaintenanceTaskViews {
                 + "AND j.operation_id=REPLACE(REPLACE(m.operation_id,'_PREVIOUS_ROLLBACK','_PUBLISH'),'_PUBLISH','_PREVIOUS_DELETE') AND j.task_id<>m.task_id "
                 + "AND CAST(j.update_json AS VARCHAR) = '{\"publicationTaskId\":\"' || m.task_id || '\"}' "
                 + "ORDER BY CASE COALESCE(jr.verified_outcome,jt.task_state) WHEN 'SUCCEEDED' THEN 0 WHEN 'UNKNOWN' THEN 1 ELSE 2 END,"
-                + "jt.created_at DESC,j.task_id DESC FETCH FIRST 1 ROW ONLY),m.operation_id "
+                + "jt.created_at DESC,j.task_id DESC FETCH FIRST 1 ROW ONLY),m.operation_id,xr.verified_outcome "
                 + "FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
                 + "AND t.account_id=m.account_id LEFT JOIN maintenance_frontend_reconciliations r ON r.task_id=m.task_id "
                 + "LEFT JOIN maintenance_database_upgrade_reconciliations u ON u.task_id=m.task_id "
@@ -221,6 +222,7 @@ public final class MaintenanceTaskViews {
                 + "LEFT JOIN maintenance_frontend_results fp ON fp.task_id=m.task_id AND fp.operation_id=m.operation_id "
                 + "LEFT JOIN maintenance_backend_results bp ON bp.task_id=m.task_id AND bp.operation_id=m.operation_id "
                 + "LEFT JOIN maintenance_previous_rollback_results rb ON rb.task_id=m.task_id AND rb.operation_id=m.operation_id "
+                + "LEFT JOIN maintenance_previous_rollback_reconciliations xr ON xr.task_id=rb.task_id "
                 + "WHERE m.node_id=? AND m.account_id=? "
                 + "AND m.operation_id IN (?,?) AND t.feature_id=? "
                 + "ORDER BY t.created_at DESC,m.task_id DESC FETCH FIRST 30 ROWS ONLY";
@@ -243,6 +245,7 @@ public final class MaintenanceTaskViews {
                         row.put("sha256", source.path("sha256").textValue());
                     }
                     if (r.getString(6) != null) row.put("reviewed", true);
+                    if (r.getString(10) != null) row.put("verifiedOutcome", r.getString(10));
                     String previous = r.getString(7);
                     if (previous != null) row.set("previousPackage",
                             MaintenanceResult.previousPackageData(operation, JSON.readTree(previous)));

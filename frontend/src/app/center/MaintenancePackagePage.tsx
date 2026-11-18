@@ -22,9 +22,9 @@ const jobLabels = {
 } as const;
 type JobStatus = keyof typeof jobLabels;
 type PreviousPackage = { retained: boolean; sizeBytes?: number };
-type HistoryJob = { taskId: string; status: JobStatus };
-type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256?: string; publicationTaskId?: string;
-  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true; previousPackage?: PreviousPackage; previousDeletion?: HistoryJob };
+type HistoryJob = { taskId: string; status: JobStatus; reviewed?: true; verifiedOutcome?: "SUCCEEDED" | "FAILED_SAFE" };
+type HistoryEntry = HistoryJob & { targetId: string; createdAt: string; sha256?: string; publicationTaskId?: string;
+  upgrade?: UpgradeOptions; clearRedis?: true; previousPackage?: PreviousPackage; previousDeletion?: HistoryJob };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
@@ -404,6 +404,8 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
           || (databaseUpgrade && (typeof row.upgrade?.begin !== "string" || typeof row.upgrade.end !== "string"
             || typeof row.upgrade.dryRun !== "boolean"))
           || (row.reviewed !== undefined && (row.reviewed !== true || row.status !== "UNKNOWN"))
+          || (row.verifiedOutcome !== undefined && (!row.publicationTaskId || !row.reviewed
+            || (row.verifiedOutcome !== "SUCCEEDED" && row.verifiedOutcome !== "FAILED_SAFE")))
           || (row.clearRedis !== undefined && (kind !== "war" || row.clearRedis !== true))
           || (row.previousPackage !== undefined && (databaseUpgrade || row.status !== "SUCCEEDED"
             || !validPreviousPackage(row.previousPackage, kind)))
@@ -426,8 +428,8 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
       : !rows ? <p role="status">正在读取{historyLabel}</p>
       : !rows.length ? <p>暂无{historyLabel}</p>
       : <ul>{rows.map(row => <li key={row.taskId} style={{ overflowWrap: "anywhere" }}>
-        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用"
-          : row.publicationTaskId ? rollbackLabels[row.status] : jobLabel(row.status, kind, row.upgrade)} · <time dateTime={row.createdAt}>
+        <p><strong>{row.targetId}</strong> · {row.publicationTaskId ? rollbackLabel(row)
+          : row.reviewed ? "结果未知，已核查并解除占用" : jobLabel(row.status, kind, row.upgrade)} · <time dateTime={row.createdAt}>
           {new Date(row.createdAt).toLocaleString("zh-CN", { hour12: false })}
         </time></p>
         {row.upgrade && <p>{row.upgrade.dryRun ? "仅试跑" : "正式升级"} · {row.upgrade.begin} 至 {row.upgrade.end}</p>}
@@ -474,6 +476,12 @@ const rollbackLabels: Record<JobStatus, string> = {
   EXPIRED_BEFORE_DISPATCH: "回滚任务已过期，未下发到节点",
 };
 
+function rollbackLabel(job: HistoryJob) {
+  if (job.verifiedOutcome === "SUCCEEDED") return "核查确认已回滚，已解除占用";
+  if (job.verifiedOutcome === "FAILED_SAFE") return "核查确认当前包未替换，已解除占用";
+  return rollbackLabels[job.status];
+}
+
 type HistoryAction = "delete" | "rollback";
 
 function historyActionPath(path: string, action: HistoryAction) {
@@ -506,10 +514,10 @@ function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize, deletio
   const dialogTitle = useId();
   const cancelAction = useRef<HTMLButtonElement>(null);
   const deleteJob = jobs.delete ?? deletion;
-  const rollbackJob = jobs.rollback ?? rollback;
+  const rollbackJob = rollback?.reviewed && rollback.taskId === jobs.rollback?.taskId ? rollback : jobs.rollback ?? rollback;
   const activeAction = isRunning(deleteJob?.status) ? "delete" : isRunning(rollbackJob?.status) ? "rollback" : undefined;
   const activeId = (activeAction === "delete" ? deleteJob : rollbackJob)?.taskId;
-  const locked = !!activeAction || deleteJob?.status === "UNKNOWN" || rollbackJob?.status === "UNKNOWN";
+  const locked = !!activeAction || deleteJob?.status === "UNKNOWN" || (rollbackJob?.status === "UNKNOWN" && !rollbackJob.reviewed);
   const unavailable = available === false || deleteJob?.status === "SUCCEEDED";
   const actionLabel = confirm === "rollback" ? "回滚" : "删除";
 
@@ -670,7 +678,7 @@ function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize, deletio
         title={mutationHint} onClick={() => openAction("delete")}>删除历史包</button>
     </div>
     {deleteJob && <p role="status">{deletionLabels[deleteJob.status]} <code>{deleteJob.taskId}</code></p>}
-    {rollbackJob && rollbackJob.status !== "SUCCEEDED" && <p role="status">{rollbackLabels[rollbackJob.status]} <code>{rollbackJob.taskId}</code></p>}
+    {rollbackJob && rollbackJob.status !== "SUCCEEDED" && !rollbackJob.reviewed && <p role="status">{rollbackLabel(rollbackJob)} <code>{rollbackJob.taskId}</code></p>}
     {pollIssue && <p role="alert">{pollIssue === "delete" ? "删除" : "回滚"}状态暂时无法读取。 <button type="button" className="center-button"
       onClick={() => setPollIssue(undefined)}>继续查询</button></p>}
     <AccessDialog open={!!confirm} labelledBy={dialogTitle} initialFocus={cancelAction}

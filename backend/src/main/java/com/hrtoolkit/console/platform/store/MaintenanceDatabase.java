@@ -358,6 +358,13 @@ public final class MaintenanceDatabase {
                         + "previous_package VARCHAR(128), "
                         + "FOREIGN KEY (task_id,operation_id) REFERENCES maintenance_tasks(task_id,operation_id))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(33, "audited retained package rollback reconciliation", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_previous_rollback_reconciliations ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_previous_rollback_results(task_id), "
+                        + "inspection_reference VARCHAR(128) NOT NULL, "
+                        + "verified_outcome VARCHAR(16) NOT NULL CHECK(verified_outcome IN ('SUCCEEDED','FAILED_SAFE')), "
+                        + "reviewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
+        ), c -> { }));
         return migrations;
     }
 

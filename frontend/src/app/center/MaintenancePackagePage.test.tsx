@@ -122,6 +122,30 @@ it("shows an unresolved deletion from history without submitting it again", asyn
   expect(fetcher.mock.calls.some(([path]) => path.includes("-previous-delete-jobs"))).toBe(false);
 });
 
+it("releases the row controls after an offline rollback review", async () => {
+  let reviewed = false;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    const jobs = [{
+      taskId: "interrupted", targetId: "war-a", status: "UNKNOWN", publicationTaskId: "old-war",
+      createdAt: "2026-11-19T02:01:00Z",
+      ...(reviewed ? { reviewed: true, verifiedOutcome: "FAILED_SAFE" } : {}),
+    }, {
+      taskId: "old-war", targetId: "war-a", status: "SUCCEEDED",
+      createdAt: "2026-11-19T02:00:00Z", sha256: "a".repeat(64),
+    }];
+    return new Response(JSON.stringify(url.endsWith("-history") ? { jobs }
+      : url.endsWith("-targets") ? { targets: [{ targetId: "war-a", settingsRevision: 2 }] } : { versions: [] }),
+    { headers: { "Content-Type": "application/json" } });
+  }));
+  const user = userEvent.setup();
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="review-csrf" packageKinds={["war"]} />);
+  expect(await screen.findByRole("button", { name: "回滚历史包" })).toBeDisabled();
+  reviewed = true;
+  await user.click(screen.getByRole("button", { name: "刷新记录" }));
+  expect(await screen.findByText(/核查确认当前包未替换/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "回滚历史包" })).toBeEnabled();
+});
+
 it("rolls back an old package and lists the displaced version as a new history record", async () => {
   const original = "a2345678-abcd-1234-9876-abcdef123456";
   const rollback = "b2345678-abcd-1234-9876-abcdef123456";

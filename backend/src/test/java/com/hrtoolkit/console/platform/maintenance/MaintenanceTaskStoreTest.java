@@ -255,6 +255,37 @@ class MaintenanceTaskStoreTest {
                     Operation.WAR_PREVIOUS_ROLLBACK, json.objectNode().put("publicationTaskId", restored.getTaskId())),
                     () -> true, security, () -> true, window).isNewlyQueued()).isTrue();
             assertThat(new MaintenanceQueueRetirement(f.accounts, f.repository).retireCurrent(window)).isEqualTo(1);
+            String interrupted = f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision,
+                    "interrupted-rollback", Operation.WAR_PREVIOUS_ROLLBACK, rollback.getUpdate()),
+                    () -> true, security, () -> true, window).getTaskId();
+            com.fasterxml.jackson.databind.node.ObjectNode interruptedReceiver = json.objectNode()
+                    .put("receiverId", java.util.UUID.randomUUID().toString()).put("previousPackageRollbackReady", true);
+            com.fasterxml.jackson.databind.JsonNode interruptedOffer = offer.poll(f.nodeId, epoch, lease, interruptedReceiver, () -> true);
+            assertThat(interruptedOffer.path("taskId").asText()).isEqualTo(interrupted);
+            String interruptedDispatch = interruptedOffer.path("dispatchId").asText();
+            interruptedReceiver.put("taskId", interrupted).put("dispatchId", interruptedDispatch);
+            assertThat(offer.poll(f.nodeId, epoch, lease, interruptedReceiver, () -> true).booleanValue()).isTrue();
+            MaintenanceResult unknownRollback = MaintenanceResult.previousPackageRollback(interrupted, interruptedDispatch,
+                    Operation.WAR_PREVIOUS_ROLLBACK, MaintenanceResult.Outcome.UNKNOWN, null, null);
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(unknownRollback), () -> true)).isTrue();
+            assertThatThrownBy(() -> f.store.admit(owner, anotherDelete, () -> true, security, () -> true, window))
+                    .isInstanceOf(IllegalStateException.class);
+            com.fasterxml.jackson.databind.node.ObjectNode rollbackReview = json.objectNode()
+                    .put("taskId", interrupted).put("dispatchId", interruptedDispatch).put("executorNodeId", f.nodeId)
+                    .put("operation", "WAR_PREVIOUS_ROLLBACK").put("publicationTaskId", restored.getTaskId())
+                    .put("inspectionReference", "inspection/rollback-1").put("verifiedOutcome", "FAILED_SAFE");
+            assertThat(results.reconcilePreviousPackageRollback(rollbackReview)).isFalse();
+            rollbackReview.put("publicationTaskId", original);
+            assertThat(results.reconcilePreviousPackageRollback(rollbackReview)).isTrue();
+            assertThat(results.reconcilePreviousPackageRollback(rollbackReview)).isTrue();
+            assertThat(results.reconcilePreviousPackageRollback(rollbackReview.deepCopy().put("verifiedOutcome", "SUCCEEDED"))).isFalse();
+            com.fasterxml.jackson.databind.JsonNode inspected = views.findJob(f.nodeId, account, interrupted,
+                    Operation.WAR_PREVIOUS_ROLLBACK);
+            assertThat(inspected.path("outcome").asText()).isEqualTo("UNKNOWN");
+            assertThat(inspected.path("reviewed").asBoolean()).isTrue();
+            assertThat(inspected.path("verifiedOutcome").asText()).isEqualTo("FAILED_SAFE");
+            assertThat(views.sourceHistory(f.nodeId, account, Operation.WAR_PUBLISH).path("jobs").path(0)
+                    .path("verifiedOutcome").asText()).isEqualTo("FAILED_SAFE");
             String finalDeletion = f.store.admit(owner, anotherDelete, () -> true, security, () -> true, window).getTaskId();
             com.fasterxml.jackson.databind.node.ObjectNode newReceiver = json.objectNode()
                     .put("receiverId", java.util.UUID.randomUUID().toString()).put("previousPackageDeleteReady", true);
