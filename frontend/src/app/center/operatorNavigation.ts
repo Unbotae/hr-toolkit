@@ -12,6 +12,7 @@ const information: Module[] = [
 const operations: Module[] = import.meta.env.MODE === "regular" ? [] : [
   { id: "database-upgrade", label: "数据库升级", icon: FileUp, features: ["db.update"] },
   { id: "packages", label: "程序包升级", icon: Package, features: ["package.frontend", "package.war", "package.interface", "package.inject"] },
+  { id: "batch-packages", label: "服务器批量操作", icon: Package, features: ["package.frontend", "package.war", "package.interface"] },
   ...(backupPath ? [{ id: "backup", label: "数据库备份", icon: Database, features: ["db.backup.mode", "db.backup.schedule"] } satisfies Module] : []),
   { id: "middleware", label: "中间件控制", icon: Shield, features: ["tomcat.control", "redis.flushdb", "redis.restart"] },
   ...((import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? [] : [{ id: "database-terminal", label: "数据库终端", icon: Database, features: ["db.terminal"] } satisfies Module]),
@@ -23,8 +24,8 @@ const operations: Module[] = import.meta.env.MODE === "regular" ? [] : [
   ] satisfies Module[]),
 ];
 
-export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean, packages?: boolean, debug?: boolean, databaseUpgrade?: boolean): CenterNavigationGroup[] {
-  const items = (modules: Module[]) => modules.filter(module => (module.id !== "backup" || backup) && module.features.some(feature => features.includes(feature)))
+export function operatorNavigation(features: readonly AccountFeature[], relations?: boolean, backup?: boolean, middleware?: boolean, packages?: boolean, debug?: boolean, databaseUpgrade?: boolean, batchPackages?: boolean): CenterNavigationGroup[] {
+  const items = (modules: Module[]) => modules.filter(module => (module.id !== "backup" || backup) && (module.id !== "batch-packages" || batchPackages) && module.features.some(feature => features.includes(feature)))
     .map(({ id, label, icon }) => id === "status"
       ? { id, label, icon, path: features.includes("metrics.read") ? "/server/status" : "/server/environment" }
       : id === "logs" ? { id, label, icon, path: "/logs" }
@@ -32,6 +33,7 @@ export function operatorNavigation(features: readonly AccountFeature[], relation
       : id === "relations" && relations ? { id, label, icon, path: "/database/relations" }
       : id === "middleware" && middleware ? { id, label, icon, path: "/operations/middleware" }
       : id === "packages" && packages ? { id, label, icon, path: "/packages" }
+      : id === "batch-packages" ? { id, label, icon, path: "/operations/batch-packages" }
       : id === "database-upgrade" && databaseUpgrade ? { id, label, icon, path: "/database/upgrade" }
       : id === "backup" && backupPath ? { id, label, icon, path: backupPath }
       : { id, label, icon, disabledReason: "节点执行通道尚未接入" });

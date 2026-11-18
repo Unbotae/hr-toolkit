@@ -215,3 +215,20 @@
 .maintenance-relations-state--pending svg { color: var(--color-primary); }
 .maintenance-relations-state--success svg { color: var(--color-success); }
 .maintenance-relations-state--warning svg { color: var(--color-warning); }
+
+.maintenance-batch-form {
+  flex-basis: 100%;
+  max-width: 850px;
+}
+.maintenance-batch-steps {
+  display: grid;
+  gap: 6px;
+  padding-inline-start: 1.8rem;
+}
+.maintenance-batch-steps li {
+  padding: 6px;
+  overflow-wrap: anywhere;
+}
+.maintenance-batch-steps li > * {
+  margin-inline-end: 8px;
+}

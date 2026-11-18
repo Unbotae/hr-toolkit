@@ -28,6 +28,9 @@ const MaintenanceMiddlewarePage = (import.meta.env.MODE === "maintenance" || imp
 const MaintenancePackagePage = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test") ? lazy(() =>
   import("./MaintenancePackagePage").then(module => ({ default: module.MaintenancePackagePage }))) : null;
 
+const MaintenanceBatchPackagePage = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test") ? lazy(() =>
+  import("./MaintenanceBatchPackagePage").then(module => ({ default: module.MaintenanceBatchPackagePage }))) : null;
+
 const adminItems: CenterNavigationItem[] = [
   { id: "nodes", label: "服务器", icon: Server, path: "/admin/nodes" },
   { id: "accounts", label: "账号", icon: Users, path: "/admin/accounts" },
@@ -76,7 +79,7 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const databaseUpgrade = maintenance && !!MaintenancePackagePage && !!account?.features.includes("db.update");
   const backup = maintenance && (canScheduleBackup || canReadBackupHistory);
   const groups = !valid || onboarding ? [] : administrator ? [{ id: "admin", label: "管理后台", items: adminItems }]
-    : operatorNavigation(account.features, relations, backup, middleware, packages, debug, databaseUpgrade);
+    : operatorNavigation(account.features, relations, backup, middleware, packages, debug, databaseUpgrade, packages && !!MaintenanceBatchPackagePage);
   const previousNode = account ? nodeSelections.get(account.id) : undefined;
   const selectedNode = previousNode ?? "";
   const defaultPath = account?.features.includes("metrics.read") ? "/server/status" : account?.features.includes("host.read") ? "/server/environment"
@@ -148,6 +151,12 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
                 nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""} packageKinds={packageKinds}
                 canClearRedis={account.features.includes("redis.flushdb")} />
             </Suspense> }} />
+        } />}
+        {packages && MaintenanceBatchPackagePage && <Route path="/operations/batch-packages" element={
+          <Suspense fallback={<p role="status">正在加载服务器批量操作</p>}>
+            <MaintenanceBatchPackagePage key={JSON.stringify([account.id, bootstrap.csrfToken])}
+              api={api} csrfToken={bootstrap.csrfToken ?? ""} kinds={packageKinds} />
+          </Suspense>
         } />}
         {LinuxReferencePage && bootstrap.runtimeEdition === "MAINTENANCE" && <Route path="/reference/linux" element={<Suspense fallback={null}><LinuxReferencePage /></Suspense>} />}
         <Route path="*" element={<Navigate to={defaultPath} replace />} />

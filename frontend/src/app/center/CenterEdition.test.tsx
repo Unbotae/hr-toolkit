@@ -20,7 +20,7 @@ describe("center edition interface", () => {
   afterEach(() => vi.restoreAllMocks());
   const operator: Account = { ...admin, id: "operator", username: "operator", role: "OPERATOR", nodeIds: ["node-a"], features: ACCOUNT_FEATURES.map(x => x.id) };
   const maintenanceRoutes = [
-    ["数据库升级", "/database/upgrade"], ["程序包升级", "/packages"], ["数据库备份", "/database/backup"],
+    ["数据库升级", "/database/upgrade"], ["程序包升级", "/packages"], ["服务器批量操作", "/operations/batch-packages"], ["数据库备份", "/database/backup"],
     ["中间件控制", "/operations/middleware"], ["SQL 调试", "/database/debug"], ["数据库关系", "/database/relations"],
   ] as const;
   const removedFeatures = ["数据库终端", "命令行终端", "文件传输"];
@@ -34,7 +34,7 @@ describe("center edition interface", () => {
     for (const label of [...maintenanceRoutes.map(([name]) => name), ...removedFeatures])
       expect(menu.queryByText(label, { exact: true })).not.toBeInTheDocument();
   });
-  it("maintenance retains the six intended modules and never renders removed generic functions", async () => {
+  it("maintenance shows its intended modules and never renders removed generic functions", async () => {
     mount("MAINTENANCE", operator);
     await screen.findByRole("combobox", { name: "服务器" });
     const menu = within(screen.getByRole("navigation", { name: "主导航" }));
