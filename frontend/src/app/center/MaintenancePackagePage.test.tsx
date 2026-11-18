@@ -59,6 +59,66 @@ it("reports a missing old package and leaves its download disabled", async () =>
 });
 
 
+it("deletes only the selected retained package and keeps deletion visible after refresh", async () => {
+  let submitted = false;
+  const calls: string[] = [];
+  const taskId = "a2345678-abcd-1234-9876-abcdef123456";
+  const deleteId = "b2345678-abcd-1234-9876-abcdef123456";
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+    if (url.endsWith("/security/unlock")) return reply({ unlocked: true, unlockToken: "delete-proof" });
+    if (url.endsWith("-previous-delete-jobs")) {
+      const input = JSON.parse(String(init?.body));
+      expect(input).toMatchObject({ targetId: "war-a", settingsRevision: 2, previous: { publicationTaskId: taskId } });
+      expect(init?.headers).toMatchObject({ "X-CSRF-Token": "delete-csrf", "X-Unlock-Token": "delete-proof" });
+      calls.push(input.requestKey);
+      submitted = true;
+      return reply({ taskId: deleteId });
+    }
+    if (url.endsWith("/" + deleteId)) return reply({ taskId: deleteId, status: "SUCCEEDED", outcome: "SUCCEEDED" });
+    if (url.endsWith("-targets")) return reply({ targets: [{ targetId: "war-a", settingsRevision: 2 }] });
+    if (url.endsWith("-history")) return reply({ jobs: [{
+      taskId, targetId: "war-a", status: "SUCCEEDED", createdAt: "2026-11-19T02:00:00Z",
+      sha256: "a".repeat(64), previousPackage: { retained: true, sizeBytes: 42 },
+      ...(submitted ? { previousDeletion: { taskId: deleteId, status: "SUCCEEDED" } } : {}),
+    }] });
+    return reply({ versions: [] });
+  }));
+  const user = userEvent.setup();
+  const page = <MaintenancePackagePage nodeId="node-a" csrfToken="delete-csrf" packageKinds={["war"]} />;
+  const initial = render(page);
+  await user.click(await screen.findByRole("button", { name: "删除历史包" }));
+  await user.click(screen.getByRole("button", { name: "取消" }));
+  expect(calls).toHaveLength(0);
+  await user.click(screen.getByRole("button", { name: "删除历史包" }));
+  await user.type(screen.getByLabelText("删除二级密码"), "fixture");
+  await user.click(screen.getByRole("button", { name: "确认删除" }));
+  expect(await screen.findByText("历史包已删除")).toBeVisible();
+  expect(calls).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "下载历史包" })).toBeDisabled();
+  initial.unmount();
+  render(page);
+  expect(await screen.findByText("历史包已删除")).toBeVisible();
+  expect(screen.getByRole("button", { name: "删除历史包" })).toBeDisabled();
+});
+
+it("shows an unresolved deletion from history without submitting it again", async () => {
+  const fetcher = vi.fn(async (url: string) => {
+    const jobs = [{ taskId: "old-war", targetId: "app-a", status: "SUCCEEDED",
+      createdAt: "2026-11-19T02:00:00Z", sha256: "a".repeat(64),
+      previousDeletion: { taskId: "unresolved-delete", status: "UNKNOWN" } }];
+    return new Response(JSON.stringify(url.endsWith("-history") ? { jobs }
+      : url.endsWith("-targets") ? { targets: [{ targetId: "app-a", settingsRevision: 2 }] } : { versions: [] }),
+    { headers: { "Content-Type": "application/json" } });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="unresolved" packageKinds={["war"]} />);
+  expect(await screen.findByText("删除结果待核查，请勿重试")).toBeVisible();
+  expect(screen.getByRole("button", { name: "删除历史包" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "下载历史包" })).toBeDisabled();
+  expect(fetcher.mock.calls.some(([path]) => path.includes("-previous-delete-jobs"))).toBe(false);
+});
+
 it.each([
   { clearRedis: false, status: "SUCCEEDED" },
   { clearRedis: true, status: "SUCCEEDED" },

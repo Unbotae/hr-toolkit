@@ -203,7 +203,14 @@ public final class MaintenanceTaskViews {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode jobs = response.putArray("jobs");
         String sql = "SELECT m.task_id,m.target_id,m.update_json,t.task_state,t.created_at "
-                + ",COALESCE(r.task_id,u.task_id,p.task_id),COALESCE(fp.previous_package,bp.previous_package) FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
+                + ",COALESCE(r.task_id,u.task_id,p.task_id),COALESCE(fp.previous_package,bp.previous_package),"
+                + "(SELECT j.task_id || ':' || jt.task_state FROM maintenance_tasks j JOIN tasks jt ON jt.id=j.task_id "
+                + "WHERE j.node_id=m.node_id AND j.account_id=m.account_id AND j.target_id=m.target_id "
+                + "AND j.operation_id=REPLACE(m.operation_id,'_PUBLISH','_PREVIOUS_DELETE') AND j.task_id<>m.task_id "
+                + "AND CAST(j.update_json AS VARCHAR) = '{\"publicationTaskId\":\"' || m.task_id || '\"}' "
+                + "ORDER BY CASE jt.task_state WHEN 'SUCCEEDED' THEN 0 WHEN 'UNKNOWN' THEN 1 ELSE 2 END,"
+                + "jt.created_at DESC,j.task_id DESC FETCH FIRST 1 ROW ONLY) "
+                + "FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
                 + "AND t.account_id=m.account_id LEFT JOIN maintenance_frontend_reconciliations r ON r.task_id=m.task_id "
                 + "LEFT JOIN maintenance_database_upgrade_reconciliations u ON u.task_id=m.task_id "
                 + "LEFT JOIN maintenance_backend_reconciliations p ON p.task_id=m.task_id "
@@ -228,6 +235,12 @@ public final class MaintenanceTaskViews {
                     String previous = r.getString(7);
                     if (previous != null) row.set("previousPackage",
                             MaintenanceResult.previousPackageData(operation, JSON.readTree(previous)));
+                    String deletion = r.getString(8);
+                    if (operation.isPackagePublication() && deletion != null) {
+                        int separator = deletion.indexOf(':');
+                        row.putObject("previousDeletion").put("taskId", deletion.substring(0, separator))
+                                .put("status", deletion.substring(separator + 1));
+                    }
                     if (operation == Operation.DATABASE_UPGRADE) {
                         row.set("upgrade", source.retain("begin", "end", "dryRun"));
                     }

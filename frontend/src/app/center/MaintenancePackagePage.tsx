@@ -1,7 +1,8 @@
 import { bufferedDownloadLimit, chooseBackupDestination, saveMaintenanceAttachment } from "../../api/maintenanceAttachment";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { request } from "../../api/client";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession } from "../../api/maintenanceRelations";
+import { AccessDialog } from "../../components/AccessDialog";
 import "./maintenance-relations.css";
 
 type Target = { targetId: string; settingsRevision: number };
@@ -21,8 +22,9 @@ const jobLabels = {
 } as const;
 type JobStatus = keyof typeof jobLabels;
 type PreviousPackage = { retained: boolean; sizeBytes?: number };
+type DeletionJob = { taskId: string; status: JobStatus };
 type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string;
-  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true; previousPackage?: PreviousPackage };
+  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true; previousPackage?: PreviousPackage; previousDeletion?: DeletionJob };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
@@ -376,12 +378,12 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
       </div>}
     </div>}
     <PublicationHistory path={`${operationPath}-history`} csrfToken={csrfToken}
-      jobId={jobId} jobStatus={jobStatus} databaseUpgrade={databaseUpgrade} kind={kind} />
+      jobId={jobId} jobStatus={jobStatus} databaseUpgrade={databaseUpgrade} kind={kind} targets={targets} />
   </section>;
 }
 
-function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade, kind }:
-  { path: string; csrfToken: string; jobId: string; jobStatus?: JobStatus; databaseUpgrade: boolean; kind: PublicationKind }) {
+function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade, kind, targets }:
+  { path: string; csrfToken: string; jobId: string; jobStatus?: JobStatus; databaseUpgrade: boolean; kind: PublicationKind; targets?: Target[] }) {
   const [rows, setRows] = useState<HistoryEntry[]>();
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -401,6 +403,8 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
           || (row.clearRedis !== undefined && (kind !== "war" || row.clearRedis !== true))
           || (row.previousPackage !== undefined && (databaseUpgrade || row.status !== "SUCCEEDED"
             || !validPreviousPackage(row.previousPackage, kind)))
+          || (row.previousDeletion !== undefined && (databaseUpgrade || row.status !== "SUCCEEDED"
+            || !validDeletionJob(row.previousDeletion)))
           || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
         throw new Error("Invalid publication history");
       }
@@ -429,14 +433,30 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
         {kind === "war" && row.status === "UNKNOWN" && !row.reviewed && <WarPublicationReviewHint />}
         {!databaseUpgrade && row.status === "SUCCEEDED" && <PreviousPackageCheck
           path={path.replace(/-history$/, "-previous")} taskId={row.taskId} csrfToken={csrfToken} kind={kind}
-          hintSize={row.previousPackage?.sizeBytes} />}
+          hintSize={row.previousPackage?.sizeBytes} deletion={row.previousDeletion}
+          deletionTarget={targets?.find(target => target.targetId === row.targetId)} />}
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
       </li>)}</ul>}
   </section>;
 }
 
-function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize }:
-  { path: string; taskId: string; csrfToken: string; kind: PublicationKind; hintSize?: number }) {
+function validDeletionJob(job: DeletionJob) {
+  return typeof job?.taskId === "string" && identifier.test(job.taskId)
+    && Object.prototype.hasOwnProperty.call(jobLabels, job.status);
+}
+
+const deletionLabels: Record<JobStatus, string> = {
+  QUEUED: "等待节点领取删除任务",
+  DISPATCHED: "节点正在删除历史包",
+  SUCCEEDED: "历史包已删除",
+  FAILED_SAFE: "节点未删除历史包",
+  UNKNOWN: "删除结果待核查，请勿重试",
+  EXPIRED_BEFORE_DISPATCH: "删除任务已过期，未下发到节点",
+};
+
+function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize, deletion, deletionTarget }:
+  { path: string; taskId: string; csrfToken: string; kind: PublicationKind; hintSize?: number;
+    deletion?: DeletionJob; deletionTarget?: Target }) {
   const running = useRef<AbortController>();
   const [working, setWorking] = useState<"check" | "download">();
   const [available, setAvailable] = useState<boolean>();
@@ -445,6 +465,94 @@ function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize }:
   const [percent, setPercent] = useState<number>();
   const [large, setLarge] = useState(false);
   useEffect(() => () => running.current?.abort(), []);
+
+  const [deleteJob, setDeleteJob] = useState<DeletionJob>();
+  const [pollIssue, setPollIssue] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [password, setPassword] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const deleteKey = useRef<{ target: Target; key: string }>();
+  const dialogTitle = useId();
+  const cancelDelete = useRef<HTMLButtonElement>(null);
+  const deletePath = path.replace(/-publish-previous$/, "-previous-delete-jobs");
+  const job = deleteJob ?? deletion;
+  const deletionActive = job?.status === "QUEUED" || job?.status === "DISPATCHED";
+  const deletionLocked = deletionActive || job?.status === "UNKNOWN";
+  const removed = job?.status === "SUCCEEDED";
+  const unavailable = available === false || removed;
+
+  useEffect(() => {
+    if (!job || !deletionActive || pollIssue) return;
+    const controller = new AbortController();
+    const id = job.taskId;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const reply = await request<DeletionJob & { outcome: JobStatus | null }>(
+          `${deletePath}/${encodeURIComponent(id)}`, { signal: controller.signal });
+        const ongoing = reply.status === "QUEUED" || reply.status === "DISPATCHED";
+        const outcome = ongoing || reply.status === "EXPIRED_BEFORE_DISPATCH" ? null : reply.status;
+        if (!validDeletionJob(reply) || reply.taskId !== id || reply.outcome !== outcome) {
+          throw new Error("Invalid package deletion status");
+        }
+        if (controller.signal.aborted) return;
+        setDeleteJob({ taskId: id, status: reply.status });
+        if (ongoing) timer = window.setTimeout(() => void poll(), 1500);
+      } catch {
+        if (!controller.signal.aborted) setPollIssue(true);
+      }
+    };
+    void poll();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [deletePath, deletionActive, job?.taskId, pollIssue]);
+
+  function openDeletion() {
+    setPassword("");
+    setDeleteError("");
+    setConfirm(true);
+  }
+
+  async function submitDeletion(event: FormEvent) {
+    event.preventDefault();
+    if (running.current || !deletionTarget) return;
+    const controller = new AbortController();
+    running.current = controller;
+    setSubmitting(true);
+    setDeleteError("");
+    const access = maintenanceWindowSession(csrfToken);
+    try {
+      if (password) access.proof = await maintenanceWindowApi.unlock(access.windowId, password, csrfToken, controller.signal);
+      if (!access.proof) throw new Error("请输入二级密码");
+      if (!deleteKey.current) deleteKey.current = { target: deletionTarget, key: maintenanceRequestId() };
+      const { target, key } = deleteKey.current;
+      const reply = await request<{ taskId: string }>(deletePath, {
+        method: "POST", signal: controller.signal,
+        headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": access.proof },
+        body: JSON.stringify({ ...target, windowId: access.windowId, requestKey: key,
+          previous: { publicationTaskId: taskId } }),
+      });
+      if (typeof reply?.taskId !== "string" || !identifier.test(reply.taskId)) throw new Error("任务回执格式无效");
+      if (controller.signal.aborted) return;
+      deleteKey.current = undefined;
+      setMessage("");
+      setDeleteJob({ taskId: reply.taskId, status: "QUEUED" });
+      setPollIssue(false);
+      setConfirm(false);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error && typeof error === "object" && "code" in error && error.code === "UNLOCK_DENIED") access.proof = null;
+      if (error && typeof error === "object" && "status" in error && typeof error.status === "number"
+          && error.status >= 400 && error.status < 500) deleteKey.current = undefined;
+      setDeleteError(error instanceof Error ? error.message : "提交未确认，请重试同一删除请求");
+    } finally {
+      running.current = undefined;
+      if (!controller.signal.aborted) {
+        setSubmitting(false);
+        setPassword("");
+      }
+    }
+  }
 
   async function act(action: "check" | "download") {
     if (running.current) return;
@@ -515,10 +623,41 @@ function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize }:
     }
   }
 
+  const blocked = !!working || submitting || confirm;
+  const unavailableHint = unavailable ? "原包已不存在" : undefined;
   return <div>
-    <button type="button" className="center-button" disabled={!!working} onClick={() => void act("check")}>核对节点旧包</button>
-    <button type="button" className="center-button" disabled={!!working || available === false}
-      title={available === false ? "原包已不存在" : undefined} onClick={() => void act("download")}>下载历史包</button>
+    <div className="maintenance-relations-controls">
+      <button type="button" className="center-button" disabled={blocked} onClick={() => void act("check")}>核对节点旧包</button>
+      <button type="button" className="center-button" disabled={blocked || unavailable || deletionLocked}
+        title={unavailableHint} onClick={() => void act("download")}>下载历史包</button>
+      <button type="button" className="center-button" disabled={blocked || unavailable || deletionLocked || !deletionTarget}
+        title={unavailableHint ?? (!deletionTarget ? "当前发布目标不可用" : undefined)}
+        onClick={openDeletion}>删除历史包</button>
+    </div>
+    {job && <p role="status">{deletionLabels[job.status]} <code>{job.taskId}</code></p>}
+    {pollIssue && <p role="alert">删除状态暂时无法读取。 <button type="button" className="center-button"
+      onClick={() => setPollIssue(false)}>继续查询</button></p>}
+    <AccessDialog open={confirm} labelledBy={dialogTitle} initialFocus={cancelDelete}
+      className="center-revoke-dialog" onClose={() => { if (!submitting) setConfirm(false); }}>
+      <h2 id={dialogTitle}>删除历史包</h2>
+      <p>{deletionTarget?.targetId} · {packageLabels[kind]}</p>
+      <p>删除后无法下载或回滚，发布记录会保留。</p>
+      <form onSubmit={event => void submitDeletion(event)}>
+        {!maintenanceWindowSession(csrfToken).proof && <label>删除二级密码
+          <input type="password" autoComplete="off" value={password} disabled={submitting}
+            onChange={event => setPassword(event.target.value)} />
+        </label>}
+        {deleteError && <p role="alert" className="center-error">{deleteError}</p>}
+        <div className="center-form-actions">
+          <button ref={cancelDelete} type="button" className="center-button" disabled={submitting}
+            onClick={() => setConfirm(false)}>取消</button>
+          <button type="submit" className="center-button center-button--danger"
+            disabled={submitting || (!password && !maintenanceWindowSession(csrfToken).proof)}>
+            {submitting ? "正在提交" : "确认删除"}
+          </button>
+        </div>
+      </form>
+    </AccessDialog>
     {(working || message) && <p role="status">{working === "check" ? "正在核对节点旧包"
       : working === "download" ? percent === undefined ? "正在准备历史包" : `正在下载历史包 · ${percent}%`
         : message}</p>}
