@@ -29,6 +29,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import static com.hrtoolkit.console.bootstrap.MaintenanceNodeConfig.readYaml;
 import static com.hrtoolkit.console.bootstrap.MaintenanceNodeConfig.requireFields;
 import static com.hrtoolkit.console.bootstrap.MaintenanceNodeConfig.requiredText;
@@ -69,6 +71,9 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
+        } else if ("list-previous-packages".equals(action)) {
+            Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
+            System.out.println(previousPackages(work, config));
         } else if (verify || recover || inspectedHold || upgradeVerify) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = requiredOption(options, TASK);
@@ -83,6 +88,38 @@ final class MaintenanceInventory {
             throw new IllegalArgumentException("Unsupported maintenance inventory action");
         }
         return true;
+    }
+
+    private static ObjectNode previousPackages(Path work, Path config) throws Exception {
+        Path journalPath = work.resolve("maintenance-journal");
+        String missing = "Package history requires an existing maintenance node work directory";
+        requireExistingState(work, journalPath, missing);
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE)) {
+            requireExistingState(work, journalPath, missing);
+            MaintenanceNodeConfig node = MaintenanceNodeConfig.load(config);
+            MaintenanceNodeScope scope = node.getScope();
+            ObjectNode result = receipt(scope.getNodeId(), scope.getRevision());
+            ArrayNode targets = result.putArray("targets");
+            try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, scope.getNodeId())) {
+                for (ExecutionTarget target : scope.getTargets()) {
+                    Operation operation = target.getOperation();
+                    boolean frontend = operation == Operation.FRONTEND_PUBLISH;
+                    if (!frontend && !operation.isBackendPublication()) continue;
+                    String resource = target.getResourceId();
+                    ArrayNode versions = targets.addObject().put("targetId", target.getTargetId())
+                            .put("operation", operation.name()).putArray("versions");
+                    for (UUID task : journal.previousPackageTasks(operation, target.getTargetId(), resource,
+                            target.getScopeFingerprint(), 30)) {
+                        Optional<Path> previous = frontend ? node.getFrontendTargets().get(resource).previousPackage(task)
+                                : node.backendPackages(operation).get(resource).previousPackage(task);
+                        ObjectNode version = versions.addObject().put("taskId", task.toString())
+                                .put("available", previous.isPresent());
+                        if (!frontend && previous.isPresent()) version.put("sizeBytes", Files.size(previous.get()));
+                    }
+                }
+            }
+            return result;
+        }
     }
 
     private static ObjectNode verifyUpgradeHold(Path work, Path inventory, String taskId) throws Exception {

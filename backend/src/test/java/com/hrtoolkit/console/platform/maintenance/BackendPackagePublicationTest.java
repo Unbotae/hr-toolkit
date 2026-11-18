@@ -3,6 +3,8 @@ package com.hrtoolkit.console.platform.maintenance;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -62,6 +64,65 @@ class BackendPackagePublicationTest {
             assertThat(journal.finish(dispatch, result)).isTrue();
             assertThat(journal.pendingResults(1)).containsExactly(result);
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = MaintenanceTaskRequest.Operation.class, names = {"WAR_PUBLISH", "INTERFACE_PUBLISH"})
+    void opensOnlyRetainedPackagesFromSuccessfulPublicationsInTheSameScope(MaintenanceTaskRequest.Operation operation)
+            throws Exception {
+        String fingerprint = String.join("", java.util.Collections.nCopies(64, "a"));
+        if (operation == MaintenanceTaskRequest.Operation.WAR_PUBLISH) {
+            target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        }
+        MaintenanceTaskRequest.Operation other = operation == MaintenanceTaskRequest.Operation.WAR_PUBLISH
+                ? MaintenanceTaskRequest.Operation.INTERFACE_PUBLISH : MaintenanceTaskRequest.Operation.WAR_PUBLISH;
+        BackendPackagePublication publication = publication((command, timeout) -> 0);
+        Path journalPath = directory.resolve("journal");
+        UUID first;
+        UUID second;
+        UUID unknown;
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, "local-node")) {
+            first = publishAndFinish(publication, journal, operation, fingerprint, true);
+            Files.write(source, new byte[]{3, 4});
+            second = publishAndFinish(publication, journal, operation, fingerprint, true);
+            Files.write(source, new byte[]{5});
+            unknown = publishAndFinish(publication, journal, operation, fingerprint, false);
+        }
+        try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, "local-node")) {
+            assertThat(journal.previousPackageTasks(operation, "interface", "service", fingerprint, 10))
+                    .containsExactly(second, first);
+            assertThat(journal.previousPackageTasks(operation, "interface", "service", fingerprint, 1))
+                    .containsExactly(second);
+            assertThat(journal.previousPackageTasks(operation, "different", "service", fingerprint, 10)).isEmpty();
+            assertThat(journal.previousPackageTasks(operation, "interface", "other", fingerprint, 10)).isEmpty();
+            assertThat(journal.previousPackageTasks(operation, "interface", "service", fingerprint.replace('a', 'b'), 10))
+                    .isEmpty();
+            assertThat(journal.previousPackageTasks(other,
+                    "interface", "service", fingerprint, 10)).isEmpty();
+            assertThat(Files.readAllBytes(publication.previousPackage(first).get())).containsExactly(1);
+            assertThat(Files.readAllBytes(publication.previousPackage(second).get())).containsExactly(2);
+            assertThat(history.resolve(unknown.toString()).resolve("previous")).isRegularFile();
+            Files.delete(publication.previousPackage(second).get());
+            assertThat(publication.previousPackage(second)).isEmpty();
+        }
+    }
+
+    private UUID publishAndFinish(BackendPackagePublication publication, NodeMaintenanceJournal journal,
+                                  MaintenanceTaskRequest.Operation operation, String fingerprint, boolean ready)
+            throws Exception {
+        UUID id = UUID.randomUUID();
+        MaintenanceDispatch dispatch = new MaintenanceDispatch(id.toString(), UUID.randomUUID().toString(),
+                "local-node", 1, "interface", "service", operation, UUID.randomUUID().toString(), 1, fingerprint,
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                        .put("sha256", fingerprint).put("sizeBytes", Files.size(source)));
+        assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+        assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+        MaintenanceDispatch running = dispatch.withContinuousLease(1);
+        assertThat(journal.begin(running, () -> true)).isTrue();
+        MaintenanceResult outcome = publication.execute(running, source, journal, () -> true, () -> ready);
+        assertThat(outcome.getOutcome()).isEqualTo(ready ? MaintenanceResult.Outcome.SUCCEEDED : MaintenanceResult.Outcome.UNKNOWN);
+        assertThat(journal.finish(running, outcome)).isTrue();
+        return id;
     }
 
     @Test

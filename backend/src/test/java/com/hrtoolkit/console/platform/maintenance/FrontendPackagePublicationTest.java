@@ -35,9 +35,15 @@ class FrontendPackagePublicationTest {
         assertThat(history.resolve("old.js")).exists();
         assertThat(FrontendPackagePublication.inspect(target, task))
                 .isEqualTo(FrontendPackagePublication.SwitchState.APPLIED);
+        FrontendPackagePublication publication = new FrontendPackagePublication(target, "0755", "0644", 4096);
+        assertThat(publication.previousPackage(task)).contains(history);
         Path later = Files.createDirectory(parent.resolve("later"));
         Files.move(target, parent.resolve("earlier"));
         Files.move(later, target);
+        assertThat(publication.previousPackage(task)).contains(history);
+        Files.move(history, parent.resolve("retained-original"));
+        Files.createDirectory(history);
+        assertThat(publication.previousPackage(task)).isEmpty();
         assertThat(FrontendPackagePublication.inspect(target, task))
                 .isEqualTo(FrontendPackagePublication.SwitchState.UNKNOWN);
     }

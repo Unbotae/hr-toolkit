@@ -14,6 +14,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
@@ -123,21 +124,24 @@ public final class FrontendPackagePublication {
         }
     }
 
+    /** Locate the retained original tree independently of any subsequent publication to the live path. */
+    public Optional<Path> previousPackage(UUID task) throws IOException {
+        Path history = target.getParent().resolve(".hr-toolkit-version-" + task);
+        Path previous = history.resolve("previous");
+        String[] intent = readIntent(target, history);
+        if (intent == null || !Files.isDirectory(previous, NOFOLLOW) || !intent[1].equals(identity(previous))) {
+            return Optional.empty();
+        }
+        return Optional.of(previous);
+    }
+
     /** Classifies the current directory pair without changing either tree. */
     static SwitchState inspect(Path target, UUID task) {
         try {
             requireTarget(target);
             Path history = target.getParent().resolve(".hr-toolkit-version-" + task);
-            Path intent = history.resolve("intent");
-            if (!Files.isDirectory(history, NOFOLLOW) || !Files.isRegularFile(intent, NOFOLLOW)) return SwitchState.UNKNOWN;
-            ByteBuffer buffer = ByteBuffer.allocate(513);
-            try (FileChannel channel = FileChannel.open(intent, StandardOpenOption.READ, NOFOLLOW)) {
-                while (buffer.hasRemaining() && channel.read(buffer) > 0) { /* bounded read */ }
-            }
-            if (!buffer.hasRemaining()) return SwitchState.UNKNOWN;
-            String[] lines = new String(buffer.array(), 0, buffer.position(), StandardCharsets.UTF_8).split("\n", -1);
-            if (lines.length != 4 || !lines[0].equals(target.getFileName().toString()) || !lines[3].isEmpty()
-                    || lines[1].equals(lines[2])) return SwitchState.UNKNOWN;
+            String[] lines = readIntent(target, history);
+            if (lines == null) return SwitchState.UNKNOWN;
             String live = identity(target);
             String previous = identity(history.resolve("previous"));
             if (live.equals(lines[2]) && previous.equals(lines[1])) return SwitchState.APPLIED;
@@ -146,6 +150,21 @@ public final class FrontendPackagePublication {
             return SwitchState.UNKNOWN;
         }
         return SwitchState.UNKNOWN;
+    }
+
+    private static String[] readIntent(Path target, Path history) throws IOException {
+        Path intent = history.resolve("intent");
+        if (!Files.isDirectory(history, NOFOLLOW) || !history.equals(history.toRealPath())
+                || !Files.isRegularFile(intent, NOFOLLOW)) return null;
+        ByteBuffer buffer = ByteBuffer.allocate(513);
+        try (FileChannel channel = FileChannel.open(intent, StandardOpenOption.READ, NOFOLLOW)) {
+            while (buffer.hasRemaining() && channel.read(buffer) > 0) { /* bounded read */ }
+        }
+        if (!buffer.hasRemaining()) return null;
+        String[] lines = new String(buffer.array(), 0, buffer.position(), StandardCharsets.UTF_8).split("\n", -1);
+        if (lines.length != 4 || !lines[0].equals(target.getFileName().toString()) || !lines[3].isEmpty()
+                || lines[1].equals(lines[2])) return null;
+        return lines;
     }
 
     private static void requireTarget(Path target) throws IOException {

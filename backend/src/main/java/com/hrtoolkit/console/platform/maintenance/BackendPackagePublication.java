@@ -16,6 +16,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -66,6 +67,15 @@ public final class BackendPackagePublication {
     }
 
     public boolean hasStartupProbe() { return startupPort != 0; }
+
+    /** Locate the original file for a task whose successful replacement was established by the journal. */
+    public Optional<Path> previousPackage(UUID task) throws IOException {
+        Path history = historyDirectory.resolve(task.toString());
+        Path previous = history.resolve("previous");
+        if (!Files.isDirectory(history, LinkOption.NOFOLLOW_LINKS) || !history.equals(history.toRealPath())
+                || !Files.isRegularFile(previous, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
+        return Optional.of(previous);
+    }
 
     public MaintenanceResult execute(MaintenanceDispatch dispatch, Path source, NodeMaintenanceJournal journal,
                                      BooleanSupplier eligible) {
