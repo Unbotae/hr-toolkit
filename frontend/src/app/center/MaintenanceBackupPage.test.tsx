@@ -49,17 +49,18 @@ async function unlockFor(action: string, confirmation: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("maintenance backup workspace", () => {
-  it("offers downloads only with the grant and reports a truncated file without saving it", async () => {
+  it.each([undefined, "MYSQL"] as const)("reports a truncated download for %s without saving it", async databaseType => {
+    const row = databaseType ? { ...artifact, databaseType, reason: "MYSQLDUMP_EXIT_ZERO" } : artifact;
     const fetch = fixture(route => {
       if (route === entry + jobs.history) return json({ taskId: "history-download" }, 202);
-      if (route === entry + jobs.history + "/history-download") return success("history-download", { limit: 30, attempts: [artifact] });
+      if (route === entry + jobs.history + "/history-download") return success("history-download", { limit: 30, attempts: [row] });
       if (route === entry + "/backup-artifact-download-jobs") {
         return new Response(new Uint8Array(3), { headers: {
           "Content-Type": "application/octet-stream", "Content-Length": "1024",
         } });
       }
     });
-    render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-download" canSchedule={false} canReadHistory canDownload />);
+    render(<MaintenanceBackupPage nodeId="a" csrfToken={"backup-download-" + (databaseType ?? "DM")} canSchedule={false} canReadHistory canDownload />);
     const user = await unlockFor("读取备份历史", "解锁并读取");
     const download = await screen.findByRole("button", { name: `下载备份文件 ${artifact.attemptId}` });
     await user.click(download);
@@ -67,11 +68,39 @@ describe("maintenance backup workspace", () => {
     expect(screen.queryByText("已交给浏览器保存")).toBeNull();
     const submitted = fetch.mock.calls.find(([url]) => path(url) === entry + "/backup-artifact-download-jobs");
     expect(JSON.parse(String(submitted?.[1]?.body)).artifact).toEqual({
-      attemptId: artifact.attemptId, artifactToken, sizeBytes: 1024,
+      attemptId: artifact.attemptId, artifactToken, sizeBytes: 1024, ...(databaseType ? { databaseType } : {}),
     });
     expect(download).toBeEnabled();
   });
 
+  it("saves a completed MySQL artifact with the SQL extension", async () => {
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = vi.fn(() => "blob:sql-backup");
+      static revokeObjectURL = vi.fn();
+    });
+    let savedName: string | undefined;
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      savedName = this.download;
+    });
+    try {
+      const row = { ...artifact, databaseType: "MYSQL", reason: "MYSQLDUMP_EXIT_ZERO" };
+      fixture(route => {
+        if (route === entry + jobs.history) return json({ taskId: "history-sql" }, 202);
+        if (route === entry + jobs.history + "/history-sql") return success("history-sql", { limit: 30, attempts: [row] });
+        if (route === entry + "/backup-artifact-download-jobs") {
+          return new Response(new Uint8Array(row.sizeBytes), { headers: {
+            "Content-Type": "application/octet-stream", "Content-Length": String(row.sizeBytes),
+          } });
+        }
+      });
+      render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-sql-save" canSchedule={false} canReadHistory canDownload />);
+      const user = await unlockFor("读取备份历史", "解锁并读取");
+      await user.click(await screen.findByRole("button", { name: "下载备份文件 " + artifact.attemptId }));
+      await waitFor(() => expect(savedName).toBe("backup-" + artifact.attemptId + ".sql"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it("confirms the exact artifact, unlocks the current window, and retains the original size after removal", async () => {
     const fetch = fixture(route => {
       if (route === entry + jobs.history) return json({ taskId: "history-1" }, 202);

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Check, Clock, LockKeyhole, RefreshCw, X } from "lucide-react";
 import {
-  chooseBackupDestination, downloadBackup, maintenanceBackupApi, type BackupDownload, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
+  backupFilename, chooseBackupDestination, downloadBackup, maintenanceBackupApi, type BackupDownload, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
   type BackupOperation, type BackupPlan, type BackupSubmission, type BackupTarget, type BackupUpdate,
 } from "../../api/maintenanceBackup";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession, type MaintenanceWindowSession } from "../../api/maintenanceRelations";
@@ -334,16 +334,16 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
   async function startDownload(attempt: DeletableAttempt) {
     if (controlsDisabled || action.current || !downloadTarget || !history
         || historyResult?.settingsRevision !== downloadTarget.settingsRevision) return;
-    const { attemptId, artifactToken, sizeBytes } = attempt;
+    const { attemptId, artifactToken, sizeBytes, databaseType } = attempt;
     const input: BackupDownload = { ...downloadTarget, operation: "artifact-download",
-      requestKey: maintenanceRequestId(), windowId: access.windowId, artifact: { attemptId, artifactToken, sizeBytes } };
+      requestKey: maintenanceRequestId(), windowId: access.windowId, artifact: { attemptId, artifactToken, sizeBytes, ...(databaseType ? { databaseType } : {}) } };
     setActionIssue("");
     setDownloadStatus("");
     const selection = new AbortController();
     action.current = selection;
     setPending("download");
     try {
-      const destination = await chooseBackupDestination(sizeBytes, `backup-${attemptId}.dmp`);
+      const destination = await chooseBackupDestination(sizeBytes, backupFilename(attemptId, databaseType));
       if (selection.signal.aborted) return;
       action.current = null;
       setPending(null);
@@ -615,7 +615,7 @@ function HistoryTable({ history, showDelete, deleteBlocked, onDelete, showDownlo
           {attempt.state === "FAILED" ? "备份失败" : attempt.artifactState === "REMOVED" ? "文件已移除"
             : attempt.artifactState === "DELETE_PENDING" ? "移除待完成" : "文件待验证"}
         </span></td>
-        <td>{attemptReasons[attempt.reason]}</td>
+        <td>{attemptReasons[attempt.reason.replace(/^MYSQLDUMP_/, "DEXP_") as keyof typeof attemptReasons]}</td>
         <td><time dateTime={attempt.startedAt}>{timestamp.format(new Date(attempt.startedAt))}</time></td>
         <td><time dateTime={attempt.finishedAt}>{timestamp.format(new Date(attempt.finishedAt))}</time></td>
         <td>{attempt.sizeBytes === undefined ? "—" : formatSize(attempt.sizeBytes)}</td>

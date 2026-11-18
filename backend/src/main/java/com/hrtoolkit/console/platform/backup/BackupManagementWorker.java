@@ -91,9 +91,11 @@ final class BackupManagementWorker {
                 return current;
             }
         };
-        try (LocalBackupStream socket = mailbox.connectDownload(digest, deadline, eligible);
-             BackupArtifact.Download artifact = BackupArtifact.openDownload(plan, request.artifact, currentRequest)) {
-            artifact.transferFramedTo(socket.output(), digest);
+        try (LocalBackupStream socket = mailbox.connectDownload(digest, deadline, eligible)) {
+            if (request.artifact.mysql != plan.mysql()) return;
+            try (BackupArtifact.Download artifact = BackupArtifact.openDownload(plan, request.artifact, currentRequest)) {
+                artifact.transferFramedTo(socket.output(), digest);
+            }
         } catch (IOException unavailable) {
             // A closed stream without the success frame is the refusal or interrupted-transfer result.
         }

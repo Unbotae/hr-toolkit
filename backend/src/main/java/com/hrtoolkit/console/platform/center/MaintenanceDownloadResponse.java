@@ -25,12 +25,12 @@ final class MaintenanceDownloadResponse extends DefaultFullHttpResponse implemen
     private final BooleanSupplier authorized;
     private final Runnable retire;
 
-    MaintenanceDownloadResponse(BackupDownloadBroker broker, String taskId, String attemptId, long size,
+    MaintenanceDownloadResponse(BackupDownloadBroker broker, String taskId, String attemptId, long size, boolean mysql,
                                 BooleanSupplier active, BooleanSupplier authorized, Runnable retire) {
         super(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
         this.broker = broker;
         this.taskId = taskId;
-        this.fileName = "backup-" + attemptId + ".dmp";
+        this.fileName = "backup-" + attemptId + (mysql ? ".sql" : ".dmp");
         this.previous = null;
         this.size = size;
         this.active = active;

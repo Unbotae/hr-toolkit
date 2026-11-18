@@ -587,7 +587,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             if (!admission.isNewlyQueued()) return error(409, "DOWNLOAD_ALREADY_REQUESTED", "请重新发起下载");
             String taskId = admission.getTaskId();
             return new MaintenanceDownloadResponse(downloads, taskId, parameters.path("attemptId").textValue(),
-                    parameters.path("sizeBytes").longValue(),
+                    parameters.path("sizeBytes").longValue(), "MYSQL".equals(parameters.path("databaseType").textValue()),
                     () -> windowOpen.getAsBoolean() && unlocks.isCurrent(grant),
                     () -> authorized(session, entryNode, operation)
                             && accounts.get(session.getAccountId()).getSecurityRevision() == grant.getSecurityRevision(),

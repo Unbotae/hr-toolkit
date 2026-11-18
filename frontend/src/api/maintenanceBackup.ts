@@ -6,7 +6,8 @@ import type { RelationsJobStatus } from "./maintenanceRelations";
 export type BackupTarget = { targetId: string; settingsRevision: number };
 export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string };
 export type BackupUpdate = Omit<BackupPlan, "revision"> & { expectedRevision: number };
-type BackupArtifact = { attemptId: string; artifactToken: string };
+type BackupType = { databaseType?: "MYSQL" };
+type BackupArtifact = BackupType & { attemptId: string; artifactToken: string };
 export type BackupIntent = { operation: "plan-read" | "history" }
   | { operation: "plan-update"; update: BackupUpdate }
   | { operation: "artifact-delete"; artifact: BackupArtifact };
@@ -19,13 +20,16 @@ const failureReasons = [
   "SCHEDULE_CLAIM_UNCONFIRMED", "DEXP_SETUP_FAILED", "DEXP_START_FAILED", "DEXP_TIMEOUT", "DEXP_INTERRUPTED",
   "DEXP_STDIN_CLOSE_FAILED", "DEXP_EXIT_NONZERO", "ARTIFACT_MISSING_OR_EMPTY",
 ] as const;
-type AttemptIdentity = { attemptId: string; startedAt: string; finishedAt: string };
+type LegacyFailure = typeof failureReasons[number];
+type MySqlFailure<T> = T extends `DEXP_${infer Suffix}` ? `MYSQLDUMP_${Suffix}` : T;
+
+type AttemptIdentity = BackupType & { attemptId: string; startedAt: string; finishedAt: string };
 type ArtifactDetails = { artifactState: "AVAILABLE" | "DELETE_PENDING"; artifactToken: string }
   | { artifactState: "REMOVED"; artifactToken?: never }
   | { artifactState?: never; artifactToken?: never };
-export type BackupArtifactAttempt = AttemptIdentity & { state: "ARTIFACT_UNVERIFIED"; reason: "DEXP_EXIT_ZERO"; sizeBytes: number } & ArtifactDetails;
+export type BackupArtifactAttempt = AttemptIdentity & { state: "ARTIFACT_UNVERIFIED"; reason: "DEXP_EXIT_ZERO" | "MYSQLDUMP_EXIT_ZERO"; sizeBytes: number } & ArtifactDetails;
 export type BackupAttempt = BackupArtifactAttempt | (AttemptIdentity & {
-  state: "FAILED"; reason: typeof failureReasons[number]; sizeBytes?: never; artifactState?: never; artifactToken?: never;
+  state: "FAILED"; reason: LegacyFailure | MySqlFailure<LegacyFailure>; sizeBytes?: never; artifactState?: never; artifactToken?: never;
 });
 export type BackupHistory = { attempts: BackupAttempt[]; limit: 30 };
 type BackupResult = { plan: BackupPlan } | BackupHistory | { attemptId: string; removed: true };
@@ -60,20 +64,24 @@ function readPlan(plan: BackupPlan | undefined): BackupPlan {
 function readAttempt(attempt: BackupAttempt): BackupAttempt {
   if (!validId(attempt?.attemptId) || typeof attempt.startedAt !== "string" || typeof attempt.finishedAt !== "string"
       || !instant.test(attempt.startedAt) || !instant.test(attempt.finishedAt)) throw invalid();
-  const { attemptId, state, reason, startedAt, finishedAt, sizeBytes, artifactState, artifactToken } = attempt;
+  const { attemptId, state, reason, startedAt, finishedAt, sizeBytes, artifactState, artifactToken, databaseType } = attempt;
+  if (databaseType !== undefined && databaseType !== "MYSQL") throw invalid();
+  const type: BackupType = databaseType ? { databaseType } : {};
   const start = Date.parse(startedAt);
   const finish = Date.parse(finishedAt);
   if (!Number.isFinite(start) || !Number.isFinite(finish) || finish < start) throw invalid();
-  if (state === "ARTIFACT_UNVERIFIED" && reason === "DEXP_EXIT_ZERO" && Number.isSafeInteger(sizeBytes) && sizeBytes > 0) {
-    const entry = { attemptId, state, reason, startedAt, finishedAt, sizeBytes };
+  if (state === "ARTIFACT_UNVERIFIED" && (databaseType ? reason === "MYSQLDUMP_EXIT_ZERO" : reason === "DEXP_EXIT_ZERO") && Number.isSafeInteger(sizeBytes) && sizeBytes > 0) {
+    const entry = { attemptId, state, reason, startedAt, finishedAt, sizeBytes, ...type };
     if ((artifactState === "AVAILABLE" || artifactState === "DELETE_PENDING")
         && typeof artifactToken === "string" && fingerprint.test(artifactToken)) return { ...entry, artifactState, artifactToken };
     if (artifactState === "REMOVED" && artifactToken === undefined) return { ...entry, artifactState };
     if (artifactState === undefined && artifactToken === undefined) return entry;
   }
-  if (state === "FAILED" && failureReasons.includes(reason) && sizeBytes === undefined
+  const legacyReason = reason.replace(/^MYSQLDUMP_/, "DEXP_") as LegacyFailure;
+  const matchesType = !legacyReason.startsWith("DEXP_") || reason.startsWith(databaseType ? "MYSQLDUMP_" : "DEXP_");
+  if (state === "FAILED" && matchesType && failureReasons.includes(legacyReason) && sizeBytes === undefined
       && artifactState === undefined && artifactToken === undefined) {
-    return { attemptId, state, reason, startedAt, finishedAt };
+    return { attemptId, state, reason, startedAt, finishedAt, ...type };
   }
   throw invalid();
 }
@@ -85,6 +93,9 @@ function readHistory(history: BackupHistory): BackupHistory {
   return { attempts, limit: history.limit };
 }
 
+export function backupFilename(attemptId: string, databaseType?: "MYSQL") {
+  return "backup-" + attemptId + (databaseType === "MYSQL" ? ".sql" : ".dmp");
+}
 export async function downloadBackup(nodeId: string, input: BackupDownload, csrfToken: string, proof: string,
   signal: AbortSignal, progress: (bytes: number) => void, destination?: Awaited<ReturnType<typeof chooseBackupDestination>>) {
   const { operation, ...body } = input;
@@ -99,7 +110,7 @@ export async function downloadBackup(nodeId: string, input: BackupDownload, csrf
     throw Object.assign(new Error(reply?.error?.message || "下载失败，请重试"), { code: reply?.error?.code });
   }
   const size = input.artifact.sizeBytes;
-  await saveMaintenanceAttachment(response, size, `backup-${input.artifact.attemptId}.dmp`, signal, progress, destination);
+  await saveMaintenanceAttachment(response, size, backupFilename(input.artifact.attemptId, input.artifact.databaseType), signal, progress, destination);
 }
 
 export const maintenanceBackupApi = {

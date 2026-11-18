@@ -34,20 +34,21 @@ public final class BackupTaskPayload {
     }
 
     public static ObjectNode artifact(JsonNode value) {
-        exact(value, "attemptId", "artifactToken");
-        return JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value));
+        exactBackup(value, "attemptId", "artifactToken");
+        return copyType(value, JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value)));
     }
 
     static ObjectNode download(JsonNode value) {
-        exact(value, "attemptId", "artifactToken", "sizeBytes");
-        return JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value))
-                .put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER));
+        exactBackup(value, "attemptId", "artifactToken", "sizeBytes");
+        return copyType(value, JSON.objectNode().put("attemptId", attemptId(value)).put("artifactToken", artifactToken(value))
+                .put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER)));
     }
 
     static boolean matchesDownload(JsonNode parameters, JsonNode result) {
         ObjectNode admitted = download(parameters);
         return admitted.path("attemptId").equals(result.path("attemptId"))
-                && admitted.path("sizeBytes").longValue() == result.path("sizeBytes").longValue();
+                && admitted.path("sizeBytes").longValue() == result.path("sizeBytes").longValue()
+                && admitted.path("databaseType").equals(result.path("databaseType"));
     }
 
     public static ObjectNode mailboxRequest(Operation operation, String taskId, Instant expiresAt, ObjectNode parameters) {
@@ -89,9 +90,9 @@ public final class BackupTaskPayload {
                 }
                 return normalized.put("limit", HISTORY_LIMIT);
             case BACKUP_ARTIFACT_DOWNLOAD:
-                exact(value, "attemptId", "sizeBytes");
-                return normalized.put("attemptId", attemptId(value))
-                        .put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER));
+                exactBackup(value, "attemptId", "sizeBytes");
+                return copyType(value, normalized.put("attemptId", attemptId(value))
+                        .put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER)));
             case BACKUP_ARTIFACT_DELETE:
                 exact(value, "attemptId", "removed");
                 if (!value.path("removed").isBoolean() || !value.path("removed").booleanValue()) throw invalid();
@@ -127,12 +128,15 @@ public final class BackupTaskPayload {
             artifactState = value.has("artifactState") ? text(value, "artifactState") : null;
             checkHistoryArtifact(value, artifactState);
         } else if ("FAILED".equals(state)) {
-            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt");
+            exactBackup(value, "attemptId", "state", "reason", "startedAt", "finishedAt");
         } else {
             throw invalid();
         }
         String reason = text(value, "reason");
-        if (artifact ? !"DEXP_EXIT_ZERO".equals(reason) : !FAILURE_REASONS.contains(reason)) throw invalid();
+        boolean mysql = value.has("databaseType");
+        if (artifact ? !(mysql ? "MYSQLDUMP_EXIT_ZERO" : "DEXP_EXIT_ZERO").equals(reason) : !knownFailure(mysql, reason)) {
+            throw invalid();
+        }
         String attemptId = attemptId(value);
         Instant started = instant(text(value, "startedAt"));
         Instant finished = instant(text(value, "finishedAt"));
@@ -142,16 +146,16 @@ public final class BackupTaskPayload {
         if (artifact) row.put("sizeBytes", number(value, "sizeBytes", 1, MAX_BROWSER_INTEGER));
         if (artifactState != null) row.put("artifactState", artifactState);
         if (value.has("artifactToken")) row.put("artifactToken", artifactToken(value));
-        return row;
+        return copyType(value, row);
     }
 
     private static void checkHistoryArtifact(JsonNode value, String artifactState) {
         if (artifactState == null) {
-            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes");
+            exactBackup(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes");
         } else if ("REMOVED".equals(artifactState)) {
-            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes", "artifactState");
+            exactBackup(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes", "artifactState");
         } else if ("AVAILABLE".equals(artifactState) || "DELETE_PENDING".equals(artifactState)) {
-            exact(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes", "artifactState", "artifactToken");
+            exactBackup(value, "attemptId", "state", "reason", "startedAt", "finishedAt", "sizeBytes", "artifactState", "artifactToken");
         } else {
             throw invalid();
         }
@@ -177,6 +181,26 @@ public final class BackupTaskPayload {
         }
     }
 
+    private static boolean knownFailure(boolean mysql, String reason) {
+        if (reason.startsWith("MYSQLDUMP_")) {
+            return mysql && FAILURE_REASONS.contains("DEXP_" + reason.substring("MYSQLDUMP_".length()));
+        }
+        return !(mysql && reason.startsWith("DEXP_")) && FAILURE_REASONS.contains(reason);
+    }
+
+    private static ObjectNode copyType(JsonNode value, ObjectNode result) {
+        if (value.has("databaseType")) result.put("databaseType", "MYSQL");
+        return result;
+    }
+
+    private static void exactBackup(JsonNode value, String... fields) {
+        if (value != null && value.has("databaseType")) {
+            if (!"MYSQL".equals(text(value, "databaseType"))) throw invalid();
+            fields = Arrays.copyOf(fields, fields.length + 1);
+            fields[fields.length - 1] = "databaseType";
+        }
+        exact(value, fields);
+    }
     private static void exact(JsonNode value, String... fields) {
         if (value == null || !value.isObject() || value.size() != fields.length) throw invalid();
         for (String field : fields) if (!value.has(field)) throw invalid();

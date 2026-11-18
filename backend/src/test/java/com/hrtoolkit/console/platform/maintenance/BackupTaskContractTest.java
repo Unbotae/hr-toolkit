@@ -109,6 +109,27 @@ class BackupTaskContractTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void mysqlHistoryAndDownloadKeepTypeAndRejectContradictoryResults() {
+        ObjectNode row = object().put("attemptId", TASK).put("state", "ARTIFACT_UNVERIFIED")
+                .put("databaseType", "MYSQL").put("reason", "MYSQLDUMP_EXIT_ZERO")
+                .put("startedAt", "2026-11-11T05:00:00Z").put("finishedAt", "2026-11-11T05:00:10Z").put("sizeBytes", 256L)
+                .put("artifactState", "AVAILABLE").put("artifactToken", String.join("", Collections.nCopies(64, "a")));
+        ObjectNode history = object().put("limit", 30);
+        history.putArray("attempts").add(row);
+        assertThat(BackupTaskPayload.success(Operation.BACKUP_HISTORY, history)).isEqualTo(history);
+        row.put("reason", "DEXP_EXIT_ZERO");
+        assertThatThrownBy(() -> BackupTaskPayload.success(Operation.BACKUP_HISTORY, history))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        ObjectNode request = object().put("attemptId", TASK).put("sizeBytes", 256L)
+                .put("databaseType", "MYSQL").put("artifactToken", String.join("", Collections.nCopies(64, "a")));
+        ObjectNode result = request.deepCopy();
+        result.remove("artifactToken");
+        assertThat(BackupTaskPayload.success(Operation.BACKUP_ARTIFACT_DOWNLOAD, result)).isEqualTo(result);
+        assertThat(BackupTaskPayload.matchesDownload(request, result)).isTrue();
+        result.remove("databaseType");
+        assertThat(BackupTaskPayload.matchesDownload(request, result)).isFalse();
+    }
     @Test void deletionHasAnIndependentGrantAndBindsTheExactObject() {
         String feature = "db.backup.delete";
         assertThat(RuntimeEdition.REGULAR.allows(feature)).isFalse();

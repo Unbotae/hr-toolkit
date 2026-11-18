@@ -197,6 +197,7 @@ final class BackupArtifact {
     }
 
     static Deletion delete(IndependentBackupPlan plan, Reference reference, BooleanSupplier eligible) throws IOException {
+        if (reference.mysql && !plan.mysql()) return Deletion.ARTIFACT_UNAVAILABLE;
         UserPrincipal owner;
         Path attempt;
         AttemptLock lock;
@@ -531,19 +532,26 @@ final class BackupArtifact {
         final String attemptId;
         final String token;
 
-        private Reference(String attemptId, String token) {
+        final boolean mysql;
+
+        private Reference(String attemptId, String token, boolean mysql) {
+            this.mysql = mysql;
             this.attemptId = attemptId;
             this.token = token;
         }
 
         static Reference parse(JsonNode raw) {
-            JsonNode data = IndependentBackupPlan.validateObject(raw, Arrays.asList("attemptId", "artifactToken"));
+            JsonNode data = IndependentBackupPlan.validateObject(raw, Arrays.asList("attemptId", "artifactToken", "databaseType"));
             String attemptId = IndependentBackupPlan.text(data, "attemptId");
             String token = IndependentBackupPlan.text(data, "artifactToken");
             if (!BackupCatalogue.isAttemptId(attemptId) || !TOKEN.matcher(token).matches()) {
                 throw new IllegalArgumentException("Invalid backup artifact reference");
             }
-            return new Reference(attemptId, token);
+            boolean mysql = data.has("databaseType");
+            if (mysql && !"MYSQL".equals(IndependentBackupPlan.text(data, "databaseType"))) {
+                throw new IllegalArgumentException("Invalid backup artifact type");
+            }
+            return new Reference(attemptId, token, mysql);
         }
     }
 
