@@ -145,6 +145,27 @@ public final class BackendPackagePublication {
         } while (System.nanoTime() - started < startupNanos);
         return false;
     }
+    /** Restore a retained package using the same service control and startup check as publication. */
+    public Outcome rollback(UUID previousTask, UUID task, Operation publication, BooleanSupplier eligible,
+                            Runnable enteringStop) {
+        if (!publication.isBackendPublication() || !hasStartupProbe()) return Outcome.FAILED_SAFE;
+        return rollback(previousTask, task, eligible, enteringStop::run, () -> awaitStartup(publication));
+    }
+
+    Outcome rollback(UUID previousTask, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,
+                     BooleanSupplier applicationReady) {
+        if (previousTask.equals(task) || !eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
+        Optional<Path> selected;
+        try {
+            selected = previousPackage(previousTask);
+        } catch (IOException unavailable) {
+            return Outcome.FAILED_SAFE;
+        }
+        return selected.isPresent()
+                ? publish(selected.get(), task, eligible, recordStopIntent, applicationReady)
+                : Outcome.FAILED_SAFE;
+    }
+
     Outcome publish(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,
                     BooleanSupplier applicationReady) {
         return publish(source, task, eligible, recordStopIntent, applicationReady, false);

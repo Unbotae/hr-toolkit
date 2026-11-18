@@ -54,6 +54,16 @@ public final class FrontendPackagePublication {
         return publish(archive, target, task, expandedLimit, directoryMode, fileMode, eligible, enteringExchange);
     }
 
+    /** Restore a copy of one retained tree and keep both historical versions. */
+    public Path rollback(UUID previousTask, UUID task, BooleanSupplier eligible, Runnable enteringExchange) throws IOException {
+        if (previousTask.equals(task)) throw new IOException("Rollback requires a new task");
+        FrontendPackageStaging.requireEligible(eligible);
+        Path selected = previousPackage(previousTask).orElseThrow(() -> new IOException("Retained frontend package is unavailable"));
+        requireUnmountedTree(selected);
+        return exchangePrepared(target, task, eligible, enteringExchange, parent ->
+                FrontendPackageStaging.copyRetained(selected, parent, expandedLimit, directoryMode, fileMode, eligible));
+    }
+
     private static Set<PosixFilePermission> mode(String octal) {
         StringBuilder permissions = new StringBuilder(9);
         for (int i = 1; i < octal.length(); i++) {
@@ -73,6 +83,17 @@ public final class FrontendPackagePublication {
     private static Path publish(Path archive, Path target, UUID task, long limit, Set<PosixFilePermission> directoryMode,
                                 Set<PosixFilePermission> fileMode, BooleanSupplier eligible, Runnable enteringExchange)
             throws IOException {
+        return exchangePrepared(target, task, eligible, enteringExchange, parent ->
+                FrontendPackageStaging.prepare(archive, parent, limit, directoryMode, fileMode, eligible));
+    }
+
+    @FunctionalInterface
+    private interface TreeStager {
+        Path prepare(Path parent) throws IOException;
+    }
+
+    private static Path exchangePrepared(Path target, UUID task, BooleanSupplier eligible, Runnable enteringExchange,
+                                         TreeStager staging) throws IOException {
         if (!Platform.isLinux()) throw new IOException("Atomic front-end publication requires Linux");
         FrontendPackageStaging.requireEligible(eligible);
         requireTarget(target);
@@ -84,7 +105,7 @@ public final class FrontendPackagePublication {
         Path wrapper = null;
         boolean exchanged = false;
         try {
-            prepared = FrontendPackageStaging.prepare(archive, parent, limit, directoryMode, fileMode, eligible);
+            prepared = staging.prepare(parent);
             wrapper = prepared.getParent();
             if ("webapp".equals(prepared.getFileName().toString())) wrapper = wrapper.getParent();
             forceTree(prepared, eligible);
@@ -228,7 +249,7 @@ public final class FrontendPackagePublication {
             @Override public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
                     throws IOException {
                 FrontendPackageStaging.requireEligible(eligible);
-                forcePath(file);
+                if (!attrs.isSymbolicLink()) forcePath(file);
                 return java.nio.file.FileVisitResult.CONTINUE;
             }
 

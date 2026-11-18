@@ -132,6 +132,34 @@ class BackendPackagePublicationTest {
         return id;
     }
 
+    @ParameterizedTest
+    @EnumSource(value = MaintenanceTaskRequest.Operation.class, names = {"WAR_PUBLISH", "INTERFACE_PUBLISH"})
+    void rollbackUsesRetainedBytesAndPreservesTheCurrentRelease(MaintenanceTaskRequest.Operation operation) throws Exception {
+        if (operation == MaintenanceTaskRequest.Operation.WAR_PUBLISH) {
+            target = Files.write(directory.resolve("longshine.war"), new byte[]{1});
+        }
+        BackendPackagePublication publication = publication((command, timeout) -> {
+            calls.add(command.get(2));
+            return 0;
+        });
+        assertThat(publication.publish(source, task, () -> true, () -> { }, () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+        calls.clear();
+        UUID rollback = UUID.randomUUID();
+        assertThat(publication.rollback(UUID.randomUUID(), rollback, () -> true, () -> calls.add("intent"), () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+        assertThat(calls).isEmpty();
+        assertThat(publication.rollback(task, rollback, () -> false, () -> calls.add("intent"), () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+        assertThat(calls).isEmpty();
+        assertThat(publication.rollback(task, rollback, () -> true, () -> calls.add("intent"), () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+        assertThat(calls).containsExactly("intent", "stop", "start");
+        assertThat(Files.readAllBytes(target)).containsExactly(1);
+        assertThat(Files.readAllBytes(publication.previousPackage(task).get())).containsExactly(1);
+        assertThat(Files.readAllBytes(publication.previousPackage(rollback).get())).containsExactly(2);
+    }
+
     @Test
     void cannotPublishWhenTheUnitIdentityCannotBeVerified() throws IOException {
         BackendPackagePublication publication = new BackendPackagePublication(target, history,

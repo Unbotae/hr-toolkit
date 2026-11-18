@@ -6,6 +6,8 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
@@ -57,6 +59,71 @@ final class FrontendPackageStaging {
             } catch (IOException cleanup) {
                 failure.addSuppressed(cleanup);
             }
+            throw failure;
+        }
+    }
+
+    /** A rollback stages a copy without consuming the historical tree. */
+    static Path copyRetained(Path source, Path parent, long expandedLimit, Set<PosixFilePermission> directoryMode,
+                             Set<PosixFilePermission> fileMode, BooleanSupplier eligible) throws IOException {
+        requireEligible(eligible);
+        Path wrapper = Files.createTempDirectory(parent, ".hr-toolkit-stage-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path payload = wrapper.resolve("payload");
+        try {
+            Files.walkFileTree(source, new SimpleFileVisitor<Path>() {
+                private final byte[] buffer = new byte[64 * 1024];
+                private long remaining = expandedLimit;
+                private int entries;
+
+                private Path destination(Path path) throws IOException {
+                    requireEligible(eligible);
+                    Path relative = source.relativize(path);
+                    if (++entries > MAX_ENTRIES || relative.getNameCount() > MAX_DEPTH) {
+                        throw new IOException("Retained frontend tree exceeds staging limits");
+                    }
+                    return payload.resolve(relative);
+                }
+
+                @Override public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attrs) throws IOException {
+                    Files.createDirectory(destination(path));
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) throws IOException {
+                    Path output = destination(path);
+                    if (attrs.isSymbolicLink()) {
+                        Files.copy(path, output, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.COPY_ATTRIBUTES);
+                    } else {
+                        if (!attrs.isRegularFile() || attrs.size() > remaining) {
+                            throw new IOException("Retained frontend file exceeds staging limits or has an unsupported type");
+                        }
+                        copyFile(path, output, attrs.size());
+                        remaining -= attrs.size();
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                private void copyFile(Path path, Path output, long expected) throws IOException {
+                    try (InputStream in = Files.newInputStream(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+                         OutputStream out = Files.newOutputStream(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                        long left = expected;
+                        while (left > 0) {
+                            requireEligible(eligible);
+                            int size = in.read(buffer, 0, (int) Math.min(buffer.length, left));
+                            if (size <= 0) throw new IOException("Retained frontend file changed during staging");
+                            out.write(buffer, 0, size);
+                            left -= size;
+                        }
+                        if (in.read() != -1) throw new IOException("Retained frontend file changed during staging");
+                    }
+                }
+            });
+            applyModes(payload, directoryMode, fileMode, eligible);
+            return payload;
+        } catch (IOException | RuntimeException failure) {
+            try { removeTree(wrapper); }
+            catch (IOException cleanup) { failure.addSuppressed(cleanup); }
             throw failure;
         }
     }
@@ -134,7 +201,7 @@ final class FrontendPackageStaging {
         Files.walkFileTree(payload, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
                 requireEligible(eligible);
-                Files.setPosixFilePermissions(file, files);
+                if (!attributes.isSymbolicLink()) Files.setPosixFilePermissions(file, files);
                 return FileVisitResult.CONTINUE;
             }
 

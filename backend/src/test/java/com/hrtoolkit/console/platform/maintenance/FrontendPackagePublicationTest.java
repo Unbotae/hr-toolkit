@@ -86,6 +86,29 @@ class FrontendPackagePublicationTest {
         assertThat(Files.readAllBytes(live.resolve("new.js"))).containsExactly(2);
     }
 
+    @Test void rollsBackTheRetainedTreeWithoutConsumingIt() throws Exception {
+        Path parent = parent();
+        Path target = Files.createDirectory(parent.resolve("webapp"));
+        Files.write(target.resolve("old.js"), new byte[]{1});
+        Files.createDirectory(target.resolve("empty"));
+        Files.createSymbolicLink(target.resolve("asset.js"), java.nio.file.Paths.get("old.js"));
+        UUID original = UUID.randomUUID();
+        UUID rollback = UUID.randomUUID();
+        Path previous = publish(archive(parent), target, original, () -> true);
+        FrontendPackagePublication publication = new FrontendPackagePublication(target, "0755", "0644", 4096);
+        assertThatThrownBy(() -> publication.rollback(original, rollback, () -> false, () -> { }))
+                .isInstanceOf(IOException.class);
+        Path displaced = publication.rollback(original, rollback, () -> true, () -> { });
+        assertThat(Files.readAllBytes(target.resolve("old.js"))).containsExactly(1);
+        assertThat(Files.readSymbolicLink(target.resolve("asset.js")).toString()).isEqualTo("old.js");
+        assertThat(target.resolve("empty")).isDirectory();
+        assertThat(Files.readAllBytes(previous.resolve("old.js"))).containsExactly(1);
+        assertThat(Files.readAllBytes(displaced.resolve("new.js"))).containsExactly(2);
+        assertThat(publication.previousPackage(rollback)).contains(displaced);
+        assertThat(FrontendPackagePublication.inspect(target, rollback))
+                .isEqualTo(FrontendPackagePublication.SwitchState.APPLIED);
+    }
+
     @Test void cancellationBeforeTheSwitchLeavesTheLiveDirectoryAndAllowsASeparateAttempt() throws Exception {
         Path parent = parent();
         Path target = Files.createDirectory(parent.resolve("webapp"));
