@@ -1,10 +1,18 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /** Bounded terminal evidence for a typed maintenance operation. */
 public final class MaintenanceResult {
@@ -40,6 +48,12 @@ public final class MaintenanceResult {
     public static MaintenanceResult relationAnalysis(String taskId, String dispatchId, Outcome outcome,
                                                      JsonNode data, Reason reason) {
         return relationDetail(taskId, dispatchId, Operation.RELATIONS_ANALYSIS, outcome, data, reason);
+    }
+
+    /** Applies the wire budget to a graph generated locally, before its terminal result is persisted. */
+    public static MaintenanceResult relationAnalysisForTransfer(String taskId, String dispatchId, ObjectNode graph) {
+        ObjectNode result = bytes(graph) <= MAX_RELATION_BYTES ? graph : fitRelationGraph(graph);
+        return relationAnalysis(taskId, dispatchId, Outcome.SUCCEEDED, result, null);
     }
 
     public static MaintenanceResult relationDetail(String taskId, String dispatchId, Operation operation, Outcome outcome,
@@ -149,8 +163,78 @@ public final class MaintenanceResult {
         return boundedRelationData(data);
     }
 
+    private static ObjectNode fitRelationGraph(ObjectNode graph) {
+        ObjectNode result = graph.objectNode();
+        result.setAll(graph);
+        result.put("truncated", true);
+        ArrayNode nodes = result.putArray("nodes");
+        ArrayNode edges = result.putArray("edges");
+        ArrayNode warnings = result.putArray("warnings");
+        warnings.add("关系结果达到传输上限，仅显示部分对象和关系。可缩小深度，或选择具体对象重新分析。");
+        int remaining = MAX_RELATION_BYTES - bytes(result);
+        Map<String, JsonNode> byId = new LinkedHashMap<>();
+        graph.path("nodes").forEach(node -> byId.put(node.path("id").asText(), node));
+        String root = graph.path("rootId").textValue();
+        Set<String> included = new HashSet<>();
+        if (root != null) {
+            JsonNode rootNode = byId.get(root);
+            if (rootNode == null || itemBytes(rootNode) > remaining) {
+                throw new IllegalArgumentException("Relation graph root exceeds the machine message budget or is missing");
+            }
+            nodes.add(rootNode);
+            included.add(root);
+            remaining -= itemBytes(rootNode);
+        }
+
+        // Keep the transfer warning and bounded collection context while leaving room for graph rows.
+        int warningRoom = Math.min(4096, remaining / 4);
+        for (JsonNode warning : graph.path("warnings")) {
+            int cost = itemBytes(warning);
+            if (cost > warningRoom) continue;
+            warnings.add(warning);
+            warningRoom -= cost;
+            remaining -= cost;
+        }
+
+        List<JsonNode> byDistance = new ArrayList<>();
+        graph.path("edges").forEach(byDistance::add);
+        byDistance.sort(Comparator.comparingInt(edge -> edge.path("distance").asInt(Integer.MAX_VALUE)));
+        for (JsonNode edge : byDistance) {
+            String source = edge.path("source").asText(), target = edge.path("target").asText();
+            JsonNode sourceNode = byId.get(source), targetNode = byId.get(target);
+            if (sourceNode == null || targetNode == null
+                    || (root != null && !included.contains(source) && !included.contains(target))) continue;
+            int cost = itemBytes(edge);
+            if (!included.contains(source)) cost += itemBytes(sourceNode);
+            if (!source.equals(target) && !included.contains(target)) cost += itemBytes(targetNode);
+            if (cost > remaining) continue;
+            if (included.add(source)) nodes.add(sourceNode);
+            if (included.add(target)) nodes.add(targetNode);
+            edges.add(edge);
+            remaining -= cost;
+        }
+        if (root == null || byDistance.isEmpty()) {
+            for (Map.Entry<String, JsonNode> entry : byId.entrySet()) {
+                if (included.contains(entry.getKey())) continue;
+                int cost = itemBytes(entry.getValue());
+                if (cost > remaining) continue;
+                nodes.add(entry.getValue());
+                remaining -= cost;
+            }
+        }
+        return result;
+    }
+
+    private static int itemBytes(JsonNode value) {
+        return bytes(value) + 1; // Reserve a comma even for the first array entry.
+    }
+
+    private static int bytes(JsonNode value) {
+        return value.toString().getBytes(StandardCharsets.UTF_8).length;
+    }
+
     private static ObjectNode boundedRelationData(JsonNode data) {
-        if (data.toString().getBytes(StandardCharsets.UTF_8).length > MAX_RELATION_BYTES) {
+        if (bytes(data) > MAX_RELATION_BYTES) {
             throw new IllegalArgumentException("Relation analysis result exceeds the machine message budget");
         }
         return ((ObjectNode) data).deepCopy();

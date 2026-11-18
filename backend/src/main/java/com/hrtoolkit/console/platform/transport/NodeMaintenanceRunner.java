@@ -405,8 +405,12 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                             this::eligibleDuringRead);
                     if (!eligibleDuringRead()) return result(dispatch, Outcome.UNKNOWN, null);
                     try {
+                        ObjectNode payload = JSON.valueToTree(data);
+                        if (operation == Operation.RELATIONS_ANALYSIS) {
+                            return MaintenanceResult.relationAnalysisForTransfer(dispatch.getTaskId(), dispatch.getDispatchId(), payload);
+                        }
                         return MaintenanceResult.relationDetail(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
-                                Outcome.SUCCEEDED, JSON.valueToTree(data), null);
+                                Outcome.SUCCEEDED, payload, null);
                     } catch (IllegalArgumentException invalidResult) {
                         // The read and connection cleanup already completed. No result was sent.
                         return result(dispatch, Outcome.FAILED_SAFE, null);

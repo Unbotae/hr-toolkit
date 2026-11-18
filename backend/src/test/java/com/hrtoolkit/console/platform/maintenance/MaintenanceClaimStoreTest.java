@@ -36,6 +36,44 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenanceClaimStoreTest {
     @TempDir Path directory;
 
+    @Test void largeRelationGraphKeepsTheRootAndCompleteNearbyEdgesWithinTheWireBudget() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode graph = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                .objectNode().put("schema", "HR").put("query", "EMP").put("databaseType", "DM")
+                .put("analysis", "references").put("truncated", false).put("cached", false)
+                .put("rootId", "root").putNull("snapshotAt");
+        graph.putObject("coverage").put("objects", 301);
+        com.fasterxml.jackson.databind.node.ArrayNode nodes = graph.putArray("nodes");
+        nodes.addObject().put("id", "root").put("name", "EMP").put("type", "TABLE");
+        com.fasterxml.jackson.databind.node.ArrayNode edges = graph.putArray("edges");
+        String evidence = String.join("", Collections.nCopies(90, "证"));
+        for (int i = 0; i < 300; i++) {
+            nodes.addObject().put("id", "child-" + i).put("name", "P_" + i).put("type", "PROCEDURE");
+            edges.addObject().put("source", "root").put("target", "child-" + i).put("kind", "DEPENDENCY")
+                    .put("distance", i == 299 ? 1 : 2).put("evidence", evidence);
+        }
+        graph.putArray("warnings").add("原有采集提示");
+        String taskId = UUID.randomUUID().toString();
+        String dispatchId = UUID.randomUUID().toString();
+
+        MaintenanceResult bounded = MaintenanceResult.relationAnalysisForTransfer(taskId, dispatchId, graph);
+        JsonNode transferred = bounded.getData();
+        assertThat(transferred.path("truncated").asBoolean()).isTrue();
+        assertThat(transferred.path("warnings").toString()).contains("传输上限", "原有采集提示");
+        assertThat(transferred.path("rootId").asText()).isEqualTo("root");
+        assertThat(transferred.path("edges").get(0).path("target").asText()).isEqualTo("child-299");
+        assertThat(transferred.path("edges").size()).isBetween(1, 299);
+        java.util.Set<String> visible = new java.util.HashSet<>();
+        transferred.path("nodes").forEach(node -> visible.add(node.path("id").asText()));
+        assertThat(visible).contains("root");
+        transferred.path("edges").forEach(edge -> assertThat(visible)
+                .contains(edge.path("source").asText(), edge.path("target").asText()));
+        assertThat(transferred.path("coverage")).isEqualTo(graph.path("coverage"));
+        assertThat(edges.size()).isEqualTo(300);
+        assertThat(graph.path("truncated").asBoolean()).isFalse();
+        assertThat(transferred.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length).isLessThanOrEqualTo(48 * 1024);
+        assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(bounded))).isEqualTo(bounded);
+    }
+
     @Test void sourcePageDispatchRequiresItsOwnCapabilityAndMatchingDurableReceipt() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
