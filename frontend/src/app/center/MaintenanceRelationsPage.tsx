@@ -1,15 +1,16 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Check, Clock, LoaderCircle, RefreshCw } from "lucide-react";
 import {
-  maintenanceRelationsApi, maintenanceRequestId, maintenanceWindowSession, type MaintenanceWindowSession,
+  isSourceObject, maintenanceRelationsApi, maintenanceRequestId, maintenanceWindowSession, type MaintenanceWindowSession,
   type RelationsJob, type RelationsJobStatus, type RelationsSubmission, type RelationsTarget,
-  type RelationsMode, type RelationsQuery, type RelationsResult,
+  type RelationObject, type RelationsMode, type RelationsQuery, type RelationsResult,
 } from "../../api/maintenanceRelations";
 
 type Props = { nodeId: string; csrfToken: string };
 type EntryWork =
   | { kind: "draft"; request: RelationsSubmission }
-  | { kind: "job"; targetId: string; taskId: string; result: RelationsJob | null };
+  | ({ kind: "job"; taskId: string; result: RelationsJob | null } & RelationsTarget);
+type SourceContext = { object: RelationObject; target: RelationsTarget; schema: string };
 type RelationsSession = { access: MaintenanceWindowSession; entries: Map<string, EntryWork> };
 type Issue = { message: string; blocksRequests?: boolean };
 
@@ -57,10 +58,15 @@ const objectTypes: Record<string, string> = {
   TABLE: "表", COLUMN: "字段", VIEW: "视图", PROCEDURE: "存储过程", FUNCTION: "函数", TRIGGER: "触发器",
 };
 
-function AnalysisResult({ result }: { result: RelationsResult }) {
+function AnalysisResult({ result, target, nodeId, csrfToken }: Props & { result: RelationsResult; target: RelationsTarget }) {
+  const [object, setObject] = useState<RelationObject | null>(null);
+  const sourcePanelId = useId();
+  const sourceHeading = useRef<HTMLHeadingElement>(null);
+  const sourceTrigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => { if (object) sourceHeading.current?.focus(); }, [object]);
   const byId = new Map(result.nodes.map(node => [node.id, node]));
   const root = result.rootId ? byId.get(result.rootId)?.name : undefined;
-  return <section className="maintenance-relations-task maintenance-relations-result">
+  return <><section className="maintenance-relations-task maintenance-relations-result">
     <h2>{result.analysis === "update" ? "字段影响结果" : "对象引用结果"}</h2>
     <p><strong>{root ?? result.query}</strong><span className="maintenance-relations-schema">{result.schema}</span></p>
     {!result.nodes.length && <p className="center-empty">本次读取未找到匹配对象</p>}
@@ -69,6 +75,12 @@ function AnalysisResult({ result }: { result: RelationsResult }) {
     {result.nodes.length > 0 && <ul className="maintenance-relations-objects" aria-label="相关对象">
       {result.nodes.map(node => <li key={node.id}>
         <span>{objectTypes[node.type] ?? node.type}</span><code>{node.name}</code>
+        {isSourceObject(node) && <button type="button" className="center-button maintenance-relations-source-link"
+          aria-label={`查看源码 ${node.name}`} aria-controls={object ? sourcePanelId : undefined}
+          aria-expanded={object?.name === node.name && object.type === node.type} onClick={event => {
+            sourceTrigger.current = event.currentTarget;
+            setObject({ name: node.name, type: node.type });
+          }}>查看源码</button>}
       </li>)}
     </ul>}
     {result.edges.length > 0 && <div className="maintenance-relations-evidence">
@@ -86,7 +98,19 @@ function AnalysisResult({ result }: { result: RelationsResult }) {
       <summary>采集说明（{result.warnings.length}）</summary>
       <ul>{result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
     </details>}
-  </section>;
+  </section>
+    {object && <section id={sourcePanelId} className="maintenance-relations-task maintenance-relations-source">
+      <div className="maintenance-relations-source-heading">
+        <h2 ref={sourceHeading} tabIndex={-1}>对象源码 <code>{object.name}</code></h2>
+        <button type="button" className="center-button" onClick={() => {
+          setObject(null);
+          sourceTrigger.current?.focus();
+        }}>关闭源码</button>
+      </div>
+      <RelationsWorkspace key={JSON.stringify([object.name, object.type])} nodeId={nodeId} csrfToken={csrfToken}
+        mode="source" source={{ object, target, schema: result.schema }} />
+    </section>}
+  </>;
 }
 
 function TaskStatus({ job, issue, retry }: {
@@ -133,13 +157,14 @@ function RelationsModes(props: Props) {
   </div>;
 }
 
-function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: RelationsMode }) {
+function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode: RelationsMode; source?: SourceContext }) {
   const [session] = useState(() => sessionFor(csrfToken));
   const { access } = session;
-  const entryKey = JSON.stringify([nodeId, mode]);
+  const entryKey = JSON.stringify([nodeId, mode, source?.target.targetId, source?.target.settingsRevision,
+    source?.schema, source?.object.type, source?.object.name]);
   const [work, setWork] = useState<EntryWork | null>(() => {
     const prior = session.entries.get(entryKey);
-    if (mode === "analysis" && prior?.kind === "job") return { ...prior, result: null };
+    if (mode !== "overview" && prior?.kind === "job") return { ...prior, result: null };
     return prior ?? null;
   });
   const [query, setQuery] = useState<RelationsQuery>({
@@ -163,10 +188,19 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
   const blocked = [targetIssue, actionIssue, statusIssue, lockIssue].find(issue => issue?.blocksRequests);
   const draft = work?.kind === "draft" ? work.request : null;
   const job = work?.kind === "job" ? work : null;
-  const target = targets?.find(item => item.targetId === selectedId) ?? targets?.[0];
+  const target = source
+    ? targets?.find(item => item.targetId === source.target.targetId && item.settingsRevision === source.target.settingsRevision)
+    : targets?.find(item => item.targetId === selectedId) ?? targets?.[0];
+  const page = target ? job?.result?.sourcePage : null;
+  const nextPage = page && page.nextLine !== null && page.nextOffset !== null
+    ? { line: page.nextLine, offset: page.nextOffset } : null;
   const live = !!job && isLive(job.result?.status);
-  const pollTaskId = live && !statusIssue && !blocked ? job.taskId : null;
+  const pollTaskId = live && !statusIssue && !blocked && (!source || target) ? job.taskId : null;
   const pollTarget = pollTaskId ? job?.targetId : undefined;
+  const pollRevision = pollTaskId ? job?.settingsRevision : undefined;
+  const sourceName = source?.object.name;
+  const sourceType = source?.object.type;
+  const sourceSchema = source?.schema;
 
   useEffect(() => () => action.current?.abort(), []);
 
@@ -191,15 +225,20 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
   }, [nodeId, access, targetVersion, mode]);
 
   useEffect(() => {
-    if (!pollTaskId || !pollTarget) return;
+    if (!pollTaskId || !pollTarget || pollRevision === undefined) return;
     const controller = new AbortController();
     let timer: number | undefined;
     const poll = async () => {
       try {
         const result = await maintenanceRelationsApi.job(nodeId, pollTaskId, controller.signal, mode);
         if (controller.signal.aborted) return;
-        const next: EntryWork = { kind: "job", targetId: pollTarget, taskId: pollTaskId, result };
-        session.entries.set(entryKey, mode === "analysis" ? { ...next, result: null } : next);
+        if (result.sourcePage && (result.sourcePage.name !== sourceName || result.sourcePage.type !== sourceType
+            || result.sourcePage.schema !== sourceSchema)) {
+          setStatusIssue({ message: "源码结果与所选对象或数据库模式不一致" });
+          return;
+        }
+        const next: EntryWork = { kind: "job", targetId: pollTarget, settingsRevision: pollRevision, taskId: pollTaskId, result };
+        session.entries.set(entryKey, mode === "overview" ? next : { ...next, result: null });
         setWork(next);
         if (isLive(result.status)) timer = window.setTimeout(() => void poll(), 1500);
       } catch (reason) {
@@ -215,7 +254,7 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [nodeId, pollTaskId, pollTarget, session, access, entryKey, mode]);
+  }, [nodeId, pollTaskId, pollTarget, pollRevision, session, access, entryKey, mode, sourceName, sourceType, sourceSchema]);
 
   function saveWork(next: EntryWork | null) {
     if (next) session.entries.set(entryKey, next);
@@ -231,7 +270,7 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
 
   async function perform(password?: string) {
     const selection = draft ?? target;
-    if (action.current || blocked || !selection) return;
+    if (action.current || blocked || !selection || (source && !target)) return;
     const controller = new AbortController();
     const { signal } = controller;
     action.current = controller;
@@ -250,12 +289,13 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
       setPending(phase);
       const input = draft ?? { ...selection, requestKey: maintenanceRequestId(), windowId: access.windowId,
         ...(mode === "analysis" ? { query: { ...query, query: query.query.trim() } } : {}),
+        ...(source ? { object: { ...source.object, ...(nextPage ?? { line: 0, offset: 0 }) } } : {}),
       };
       saveWork({ kind: "draft", request: input });
       const taskId = await maintenanceRelationsApi.submit(nodeId, input, csrfToken, access.proof, signal);
       if (signal.aborted) return;
       setStatusIssue(null);
-      saveWork({ kind: "job", targetId: input.targetId, taskId, result: null });
+      saveWork({ kind: "job", targetId: input.targetId, settingsRevision: input.settingsRevision, taskId, result: null });
     } catch (reason) {
       if (signal.aborted) return;
       const code = errorCode(reason);
@@ -341,6 +381,7 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
   const targetId = draft?.targetId ?? target?.targetId;
   const unknownForTarget = job?.result?.status === "UNKNOWN" && job.targetId === targetId;
   const actionText = pending === "submit" ? "提交中" : draft ? "确认提交结果"
+    : source ? (nextPage ? "读取下一段" : "读取源码")
     : mode === "analysis" ? "分析关系" : "读取表数量";
   const analysisQuery = draft?.query ?? query;
   const controlsLocked = !!draft || live || challenge || !!pending;
@@ -351,13 +392,15 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
     {targetIssue && <div className="center-error" role="alert">{targetIssue.message}
       <button type="button" className="center-button" onClick={refreshTargets}>重试读取目标</button>
     </div>}
-    {targets && !targets.length && !draft && <div className="maintenance-relations-empty">
-      <p className="center-empty" role="status">当前服务器暂无可用数据库目标</p>
+    {targets && !target && (!draft || source) && <div className="maintenance-relations-empty">
+      <p className="center-empty" role="status">{source
+        ? "原分析所用的数据库目标当前无法读取源码，请刷新目标后重新分析。"
+        : "当前服务器暂无可用数据库目标"}</p>
       <button type="button" className="icon-button" aria-label="刷新数据库目标" title="刷新数据库目标" onClick={refreshTargets}>
         <RefreshCw size={16} aria-hidden="true" />
       </button>
     </div>}
-    {(targetId || canLock) && <div className="maintenance-relations-controls">
+    {!source && (targetId || canLock) && <div className="maintenance-relations-controls">
       {targetId && <label className="center-node-select">数据库目标
         <select value={targetId} disabled={controlsLocked} onChange={event => {
           setSelectedId(event.target.value);
@@ -422,6 +465,21 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
         </button>}
       </div>
     </div>}
+    {source && target && <>
+      {page && <>
+        <p className="maintenance-relations-source-position">
+          {page.line === 0 ? "起始段" : `从字典第 ${page.line} 行读取`}
+          {page.offset > 0 && `，该行偏移 ${page.offset}`}
+        </p>
+        {page.text ? <pre className="maintenance-relations-source-text" tabIndex={0} aria-label="源码内容">
+          <code>{page.text}</code>
+        </pre> : <p className="center-empty">未读取到该位置的对象源码</p>}
+        {page.limited && <p role="status">字典单行超过读取上限，当前源码不完整。</p>}
+        {nextPage && <p className="maintenance-relations-source-position">下一段会重新读取当前定义，单独展示。</p>}
+      </>}
+      {!challenge && (!page || nextPage || draft) && <button ref={trigger} type="button" className="center-button center-button--primary"
+        disabled={!!pending || live || unknownForTarget} onClick={start}>{actionText}</button>}
+    </>}
     {challenge && <form className="maintenance-relations-challenge" onSubmit={unlock}>
       <div className="maintenance-relations-controls">
         <label>二级密码
@@ -439,8 +497,9 @@ function RelationsWorkspace({ nodeId, csrfToken, mode }: Props & { mode: Relatio
     {!challenge && actionIssue && <p className="center-error" role="alert">{actionIssue.message}</p>}
     {lockIssue && <p className="center-error" role="alert">{lockIssue.message}</p>}
     {!challenge && draft && !pending && !actionIssue && <p className="center-empty" role="status">上次提交结果未确认</p>}
-    {job && (!job.result?.data || statusIssue) &&
+    {job && (!source || target) && (!(job.result?.data || page) || statusIssue) &&
       <TaskStatus job={job} issue={statusIssue} retry={() => setStatusIssue(null)} />}
-    {job?.result?.data && !statusIssue && <AnalysisResult result={job.result.data} />}
+    {job?.result?.data && !statusIssue && <AnalysisResult key={job.taskId} result={job.result.data}
+      nodeId={nodeId} csrfToken={csrfToken} target={{ targetId: job.targetId, settingsRevision: job.settingsRevision }} />}
   </div>;
 }

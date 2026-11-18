@@ -39,13 +39,14 @@ public final class MaintenanceTargets {
         requireExpectedRevision(expectedRevision);
         List<ExecutionTarget> inventory = copyInventory(targets);
         Set<String> keys = new HashSet<>();
-        Map<String, String> backupResources = new HashMap<>();
+        Map<String, String> sharedResources = new HashMap<>();
         for (ExecutionTarget target : inventory) {
             requireUnique(keys, target.targetId, target.operation);
-            if (target.operation.isBackup()) {
-                String existing = backupResources.putIfAbsent(target.targetId, target.resourceId);
+            String group = sharedTargetGroup(target.operation);
+            if (group != null) {
+                String existing = sharedResources.putIfAbsent(group + ":" + target.targetId, target.resourceId);
                 if (existing != null && !existing.equals(target.resourceId)) {
-                    throw new IllegalArgumentException("Backup operations must share the same resource");
+                    throw new IllegalArgumentException(group + " operations must share the same resource");
                 }
             }
         }
@@ -73,23 +74,30 @@ public final class MaintenanceTargets {
         });
     }
 
+    private static String sharedTargetGroup(Operation operation) {
+        if (operation.isBackup()) return "Backup";
+        if (operation.isRelationDetail()) return "Relation";
+        return null;
+    }
+
     public long publishEntry(String entryNodeId, long expectedRevision, List<EntryTarget> targets)
             throws SQLException {
         identifier(entryNodeId);
         requireExpectedRevision(expectedRevision);
         List<EntryTarget> inventory = copyInventory(targets);
         Set<String> keys = new HashSet<>();
-        Map<String, EntryTarget> backupScopes = new HashMap<>();
+        Map<String, EntryTarget> sharedScopes = new HashMap<>();
         Set<String> nodes = new TreeSet<>();
         nodes.add(entryNodeId);
         for (EntryTarget target : inventory) {
             requireUnique(keys, target.targetId, target.operation);
-            if (target.operation.isBackup()) {
-                EntryTarget existing = backupScopes.putIfAbsent(target.targetId, target);
+            String group = sharedTargetGroup(target.operation);
+            if (group != null) {
+                EntryTarget existing = sharedScopes.putIfAbsent(group + ":" + target.targetId, target);
                 if (existing != null && (!existing.executorNodeId.equals(target.executorNodeId)
                         || existing.executorRevision != target.executorRevision
                         || !existing.executorTargetId.equals(target.executorTargetId))) {
-                    throw new IllegalArgumentException("Backup operations must share the same execution target");
+                    throw new IllegalArgumentException(group + " operations must share the same execution target");
                 }
             }
             nodes.add(target.executorNodeId);

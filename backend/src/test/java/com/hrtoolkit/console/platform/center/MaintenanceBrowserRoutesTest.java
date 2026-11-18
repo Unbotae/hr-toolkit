@@ -671,6 +671,25 @@ class MaintenanceBrowserRoutesTest {
         }
     }
 
+    @Test void sourceAndAnalysisUnderTheSameAliasMustUseTheSameDatabaseBinding() throws Exception {
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        assertThatThrownBy(() -> targets.publishExecution(executor, 1, Arrays.asList(
+                new ExecutionTarget("same", Operation.RELATIONS_ANALYSIS, "r1", fingerprint),
+                new ExecutionTarget("same", Operation.RELATIONS_SOURCE, "r2", fingerprint))))
+                .isInstanceOf(IllegalArgumentException.class);
+        targets.publishExecution(executor, 1, Arrays.asList(
+                new ExecutionTarget("same", Operation.RELATIONS_ANALYSIS, "r1", fingerprint),
+                new ExecutionTarget("same", Operation.RELATIONS_SOURCE, "r1", fingerprint),
+                new ExecutionTarget("other", Operation.RELATIONS_SOURCE, "r2", fingerprint)));
+        assertThatThrownBy(() -> targets.publishEntry(entry, 1, Arrays.asList(
+                new EntryTarget("relations", Operation.RELATIONS_ANALYSIS, executor, 2, "same"),
+                new EntryTarget("relations", Operation.RELATIONS_SOURCE, executor, 2, "other"))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(targets.publishEntry(entry, 1, Arrays.asList(
+                new EntryTarget("relations", Operation.RELATIONS_ANALYSIS, executor, 2, "same"),
+                new EntryTarget("relations", Operation.RELATIONS_SOURCE, executor, 2, "same")))).isEqualTo(2);
+    }
+
     @Test void rejectsBackupAliasesThatReadOnePlanAndWriteAnother() throws Exception {
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
         String otherFingerprint = String.join("", Collections.nCopies(64, "b"));

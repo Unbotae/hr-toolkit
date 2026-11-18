@@ -61,6 +61,59 @@ describe("maintenance database relations", () => {
   });
 
 
+  it("opens source on the original target and reads the next section separately", async () => {
+    let sourceSubmissions = 0;
+    const fetch = vi.spyOn(window, "fetch").mockImplementation(async url => {
+      switch (path(url)) {
+        case entry + "/relations-targets":
+        case entry + "/relations-analysis-targets":
+        case entry + "/relations-source-targets": return json({ targets: [target] });
+        case "/api/security/unlock": return json({ unlocked: true, unlockToken: "proof" });
+        case entry + "/relations-analysis-jobs": return json({ taskId: jobId }, 202);
+        case entry + "/relations-analysis-jobs/" + jobId:
+          return json({ taskId: jobId, status: "SUCCEEDED", outcome: "SUCCEEDED", data: {
+            schema: "HR_LOCAL", databaseType: "DM", query: "P_EMP", analysis: "references",
+            rootId: "procedure", truncated: false,
+            nodes: [{ id: "procedure", name: "P_EMP", type: "PROCEDURE" }], edges: [], warnings: [],
+          } });
+        case entry + "/relations-source-jobs": return json({ taskId: "source-" + ++sourceSubmissions }, 202);
+        case entry + "/relations-source-jobs/source-1":
+        case entry + "/relations-source-jobs/source-2": {
+          const first = path(url).endsWith("-1");
+          return json({ taskId: first ? "source-1" : "source-2", status: "SUCCEEDED", outcome: "SUCCEEDED", data: {
+            schema: "HR_LOCAL", name: "P_EMP", type: "PROCEDURE", line: first ? 0 : 8, offset: first ? 0 : 4,
+            text: first ? "CREATE PROCEDURE P_EMP" : "END;", nextLine: first ? 8 : null,
+            nextOffset: first ? 4 : null, limited: false,
+          } });
+        }
+        default: throw new Error("Unexpected path " + path(url));
+      }
+    });
+    render(<MaintenanceRelationsPage nodeId="a" csrfToken="object-source" />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "关系分析" }));
+    await user.type(await screen.findByLabelText("对象或字段"), "P_EMP");
+    await user.selectOptions(screen.getByLabelText("分析方式"), "references");
+    await user.click(screen.getByRole("button", { name: "分析关系" }));
+    await user.type(screen.getByLabelText("二级密码"), "personal-password");
+    await user.click(screen.getByRole("button", { name: "解锁并读取" }));
+    await user.click(await screen.findByRole("button", { name: "查看源码 P_EMP" }));
+    await user.click(await screen.findByRole("button", { name: "读取源码" }));
+    expect(await screen.findByText("CREATE PROCEDURE P_EMP")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "读取下一段" }));
+    expect(await screen.findByText("END;")).toBeInTheDocument();
+    expect(screen.queryByText("CREATE PROCEDURE P_EMP")).not.toBeInTheDocument();
+    const submitted = fetch.mock.calls.filter(([url]) => path(url) === entry + "/relations-source-jobs")
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(submitted).toMatchObject([
+      { ...target, object: { name: "P_EMP", type: "PROCEDURE", line: 0, offset: 0 } },
+      { ...target, object: { name: "P_EMP", type: "PROCEDURE", line: 8, offset: 4 } },
+    ]);
+    await user.click(screen.getByRole("button", { name: "关闭源码" }));
+    expect(screen.queryByText("END;")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "对象引用结果" })).toBeInTheDocument();
+  });
+
   it("shows a scope refusal as an operation that never started and can be retried", async () => {
     vi.spyOn(window, "fetch").mockImplementation(async url => {
       switch (path(url)) {

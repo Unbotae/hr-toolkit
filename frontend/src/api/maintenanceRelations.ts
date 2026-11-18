@@ -1,8 +1,17 @@
 import { request } from "./client";
 
 export type RelationsTarget = { targetId: string; settingsRevision: number };
-export type RelationsSubmission = RelationsTarget & { requestKey: string; windowId: string; query?: RelationsQuery };
-export type RelationsMode = "overview" | "analysis";
+export type RelationsSubmission = RelationsTarget & { requestKey: string; windowId: string; query?: RelationsQuery; object?: RelationSourceRequest };
+export type RelationsMode = "overview" | "analysis" | "source";
+export type RelationObject = { name: string; type: "PROCEDURE" | "TRIGGER" | "FUNCTION" };
+export type RelationSourceRequest = RelationObject & { line: number; offset: number };
+export type RelationSourcePage = RelationSourceRequest & {
+  schema: string;
+  text: string;
+  nextLine: number | null;
+  nextOffset: number | null;
+  limited: boolean;
+};
 export type RelationsQuery = {
   query: string;
   direction: "both" | "upstream" | "downstream";
@@ -29,6 +38,7 @@ export type RelationsJob = {
   outcome: "SUCCEEDED" | "FAILED_SAFE" | "UNKNOWN" | null;
   tableCount: number | null;
   data?: RelationsResult | null;
+  sourcePage?: RelationSourcePage | null;
   reason?: "SCOPE_MISMATCH";
 };
 
@@ -46,7 +56,7 @@ export function maintenanceWindowSession(csrfToken: string): MaintenanceWindowSe
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const base = (nodeId: string) => `api/maintenance/nodes/${encodeURIComponent(nodeId)}`;
-const route = (mode: RelationsMode) => mode === "analysis" ? "relations-analysis" : "relations";
+const route = (mode: RelationsMode) => mode === "overview" ? "relations" : `relations-${mode}`;
 const invalid = () => new Error("数据库关系响应格式无效");
 
 function isId(value: unknown): value is string {
@@ -84,6 +94,25 @@ function validGraph(data: RelationsResult | null | undefined): data is Relations
     && Array.isArray(data.warnings) && data.warnings.every(warning => typeof warning === "string");
 }
 
+export function isSourceObject(value: { name: string; type: string }): value is RelationObject {
+  return typeof value.name === "string" && value.name.trim().length > 0 && value.name.length <= 128
+    && (value.type === "PROCEDURE" || value.type === "TRIGGER" || value.type === "FUNCTION");
+}
+
+function validPosition(line: number, offset: number) {
+  return Number.isInteger(line) && line >= 0 && line <= 2147483647
+    && Number.isInteger(offset) && offset >= 0 && offset <= 262144;
+}
+
+function validSource(data: RelationSourcePage | null | undefined): data is RelationSourcePage {
+  if (!data || !isSourceObject(data) || typeof data.schema !== "string" || !data.schema || data.schema.length > 128
+      || typeof data.text !== "string" || data.text.length > 7000 || typeof data.limited !== "boolean"
+      || !validPosition(data.line, data.offset)) return false;
+  if (data.nextLine === null && data.nextOffset === null) return true;
+  return !data.limited && data.nextLine !== null && data.nextOffset !== null && validPosition(data.nextLine, data.nextOffset)
+    && (data.nextLine > data.line || (data.nextLine === data.line && data.nextOffset > data.offset));
+}
+
 export const maintenanceRelationsApi = {
   ...maintenanceWindowApi,
 
@@ -99,22 +128,25 @@ export const maintenanceRelationsApi = {
   },
 
   async submit(nodeId: string, input: RelationsSubmission, csrfToken: string, proof: string, signal: AbortSignal): Promise<string> {
-    const { targetId, settingsRevision, requestKey, windowId, query } = input;
-    const response = await request<{ taskId: string }>(`${base(nodeId)}/${route(query ? "analysis" : "overview")}-jobs`, {
+    const { targetId, settingsRevision, requestKey, windowId, query, object } = input;
+    const response = await request<{ taskId: string }>(`${base(nodeId)}/${route(object ? "source" : query ? "analysis" : "overview")}-jobs`, {
       method: "POST", headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": proof },
-      body: JSON.stringify({ targetId, settingsRevision, requestKey, windowId, query }), signal,
+      body: JSON.stringify({ targetId, settingsRevision, requestKey, windowId, query, object }), signal,
     });
     if (!isId(response?.taskId)) throw invalid();
     return response.taskId;
   },
 
   async job(nodeId: string, taskId: string, signal: AbortSignal, mode: RelationsMode = "overview"): Promise<RelationsJob> {
-    const response = await request<RelationsJob>(`${base(nodeId)}/${route(mode)}-jobs/${encodeURIComponent(taskId)}`, { signal });
+    const response = await request<Omit<RelationsJob, "data"> & { data?: RelationsResult | RelationSourcePage | null }>(
+      `${base(nodeId)}/${route(mode)}-jobs/${encodeURIComponent(taskId)}`, { signal });
     if (response?.taskId !== taskId) throw invalid();
     const { status, outcome, data, reason } = response;
-    const detailed = mode === "analysis";
+    const detailed = mode !== "overview";
     const tableCount = detailed ? null : response.tableCount;
-    if (detailed && (status === "SUCCEEDED" ? !validGraph(data) : data !== null)) throw invalid();
+    if (detailed && (status === "SUCCEEDED"
+      ? (mode === "source" ? !validSource(data as RelationSourcePage) : !validGraph(data as RelationsResult))
+      : data !== null)) throw invalid();
     if (reason !== undefined && (status !== "FAILED_SAFE" || reason !== "SCOPE_MISMATCH")) throw invalid();
     switch (status) {
       case "SUCCEEDED":
@@ -135,6 +167,9 @@ export const maintenanceRelationsApi = {
       default:
         throw invalid();
     }
-    return { taskId, status, outcome, tableCount, ...(detailed ? { data } : {}), ...(reason ? { reason } : {}) };
+    return { taskId, status, outcome, tableCount, ...(reason ? { reason } : {}),
+      ...(mode === "analysis" ? { data: data as RelationsResult | null } : {}),
+      ...(mode === "source" ? { sourcePage: data as RelationSourcePage | null } : {}),
+    };
   },
 };

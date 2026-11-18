@@ -61,6 +61,38 @@
 
 .maintenance-relations-result code { overflow-wrap: anywhere; }
 
+.maintenance-relations-source-link {
+  min-height: 28px;
+  padding: 2px 7px;
+  font-size: 12px;
+}
+
+.maintenance-relations-source-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  margin-block-end: 12px;
+}
+
+.maintenance-relations-source-heading code { overflow-wrap: anywhere; }
+
+.maintenance-relations-source-position { color: var(--color-text-secondary); }
+
+.maintenance-relations-source-text {
+  max-height: 320px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
 .maintenance-relations-evidence { overflow: auto; margin-block: 12px; }
 
 .maintenance-relations-evidence table { width: 100%; border-collapse: collapse; }
