@@ -184,6 +184,9 @@ public final class MaintenanceNodeDatabase {
                         + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH',"
                         + "'INTERFACE_PUBLISH','RELATIONS_ANALYSIS','RELATIONS_SOURCE')) = (update_json IS NOT NULL))",
                 "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_relation_parameters"
+        ), c -> { }), new SchemaMigration(15, "previous node publication evidence", Arrays.asList(
+                "ALTER TABLE maintenance_node_frontend_result ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)",
+                "ALTER TABLE maintenance_node_backend_result ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)"
         ), c -> { }));
     }
 }

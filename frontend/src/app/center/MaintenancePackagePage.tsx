@@ -19,8 +19,9 @@ const jobLabels = {
   EXPIRED_BEFORE_DISPATCH: "任务已过期，未下发到节点",
 } as const;
 type JobStatus = keyof typeof jobLabels;
+type PreviousPackage = { retained: boolean; sizeBytes?: number };
 type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string;
-  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true };
+  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true; previousPackage?: PreviousPackage };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
@@ -397,6 +398,8 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
             || typeof row.upgrade.dryRun !== "boolean"))
           || (row.reviewed !== undefined && (row.reviewed !== true || row.status !== "UNKNOWN"))
           || (row.clearRedis !== undefined && (kind !== "war" || row.clearRedis !== true))
+          || (row.previousPackage !== undefined && (databaseUpgrade || row.status !== "SUCCEEDED"
+            || !validPreviousPackage(row.previousPackage, kind)))
           || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
         throw new Error("Invalid publication history");
       }
@@ -419,10 +422,21 @@ function PublicationHistory({ path, jobId, jobStatus, databaseUpgrade, kind }:
         </time></p>
         {row.upgrade && <p>{row.upgrade.dryRun ? "仅试跑" : "正式升级"} · {row.upgrade.begin} 至 {row.upgrade.end}</p>}
         {row.clearRedis && <p>已请求清理 Redis 缓存</p>}
+        {row.previousPackage && <p>{row.previousPackage.retained ? "发布时已保留旧包" : "发布完成时未找到旧包"}
+          {row.previousPackage.sizeBytes === undefined ? "" : ` · ${row.previousPackage.sizeBytes.toLocaleString("zh-CN")} 字节`}
+        </p>}
         {kind === "war" && row.status === "UNKNOWN" && !row.reviewed && <WarPublicationReviewHint />}
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
       </li>)}</ul>}
   </section>;
+}
+
+function validPreviousPackage(evidence: PreviousPackage, kind: PublicationKind) {
+  if (!evidence || typeof evidence.retained !== "boolean") return false;
+  const needsSize = evidence.retained && kind !== "frontend";
+  return Object.keys(evidence).length === (needsSize ? 2 : 1)
+    && (needsSize ? Number.isSafeInteger(evidence.sizeBytes) && (evidence.sizeBytes ?? -1) >= 0
+      : evidence.sizeBytes === undefined);
 }
 
 function sendFile(base: string, target: Target, file: File, csrf: string, windowId: string, proof: string,

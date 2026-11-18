@@ -178,10 +178,12 @@ public final class MaintenanceTaskViews {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode jobs = response.putArray("jobs");
         String sql = "SELECT m.task_id,m.target_id,m.update_json,t.task_state,t.created_at "
-                + ",COALESCE(r.task_id,u.task_id,p.task_id) FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
+                + ",COALESCE(r.task_id,u.task_id,p.task_id),COALESCE(fp.previous_package,bp.previous_package) FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
                 + "AND t.account_id=m.account_id LEFT JOIN maintenance_frontend_reconciliations r ON r.task_id=m.task_id "
                 + "LEFT JOIN maintenance_database_upgrade_reconciliations u ON u.task_id=m.task_id "
                 + "LEFT JOIN maintenance_backend_reconciliations p ON p.task_id=m.task_id "
+                + "LEFT JOIN maintenance_frontend_results fp ON fp.task_id=m.task_id AND fp.operation_id=m.operation_id "
+                + "LEFT JOIN maintenance_backend_results bp ON bp.task_id=m.task_id AND bp.operation_id=m.operation_id "
                 + "WHERE m.node_id=? AND m.account_id=? "
                 + "AND m.operation_id=? AND t.feature_id=? "
                 + "ORDER BY t.created_at DESC,m.task_id DESC FETCH FIRST 30 ROWS ONLY";
@@ -198,6 +200,9 @@ public final class MaintenanceTaskViews {
                             .put("sha256", source.path("sha256").textValue()).put("status", r.getString(4))
                             .put("createdAt", r.getObject(5, java.time.OffsetDateTime.class).toInstant().toString());
                     if (r.getString(6) != null) row.put("reviewed", true);
+                    String previous = r.getString(7);
+                    if (previous != null) row.set("previousPackage",
+                            MaintenanceResult.previousPackageData(operation, JSON.readTree(previous)));
                     if (operation == Operation.DATABASE_UPGRADE) {
                         row.set("upgrade", source.retain("begin", "end", "dryRun"));
                     }

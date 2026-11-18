@@ -122,7 +122,8 @@ class NodeMaintenanceJournalTest {
         MaintenanceDispatch done = frontendOffer(TASK, DISPATCH);
         MaintenanceDispatch started = frontendOffer(uuid(), uuid());
         MaintenanceDispatch unstarted = frontendOffer(uuid(), uuid());
-        MaintenanceResult success = MaintenanceResult.frontend(TASK, DISPATCH, Outcome.SUCCEEDED, null);
+        MaintenanceResult success = MaintenanceResult.publication(TASK, DISPATCH, Operation.FRONTEND_PUBLISH,
+                Outcome.SUCCEEDED, JsonNodeFactory.instance.objectNode().put("retained", true), null);
         MaintenanceResult unknown = MaintenanceResult.frontend(started.getTaskId(), started.getDispatchId(), Outcome.UNKNOWN, null);
         MaintenanceResult safe = MaintenanceResult.frontend(unstarted.getTaskId(), unstarted.getDispatchId(), Outcome.FAILED_SAFE, null);
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(directory, NODE)) {
@@ -768,8 +769,9 @@ class NodeMaintenanceJournalTest {
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(13);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(13);
+            int additiveMigrations = database.schemaVersion() - 1;
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(additiveMigrations);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(additiveMigrations);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

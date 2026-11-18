@@ -2,6 +2,7 @@ package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import java.nio.charset.StandardCharsets;
@@ -86,6 +87,26 @@ public final class MaintenanceResult {
         return new MaintenanceResult(taskId, dispatchId, operation, outcome, null, null, reason);
     }
 
+    public static MaintenanceResult publication(String taskId, String dispatchId, Operation operation,
+                                               Outcome outcome, JsonNode previousPackage, Reason reason) {
+        if (!operation.isPackagePublication()) throw new IllegalArgumentException("Expected a package publication");
+        return new MaintenanceResult(taskId, dispatchId, operation, outcome, null, previousPackage, reason);
+    }
+
+    static ObjectNode previousPackageData(Operation operation, JsonNode data) {
+        JsonNode size = data.path("sizeBytes");
+        boolean retained = data.path("retained").asBoolean();
+        boolean needsSize = retained && operation.isBackendPublication();
+        if (!data.isObject() || !data.path("retained").isBoolean() || data.size() != (needsSize ? 2 : 1)
+                || (needsSize && (!size.isIntegralNumber() || !size.canConvertToLong()
+                        || size.longValue() < 0 || size.longValue() > 9007199254740991L))) {
+            throw new IllegalArgumentException("Invalid previous package evidence");
+        }
+        ObjectNode evidence = JsonNodeFactory.instance.objectNode().put("retained", retained);
+        if (needsSize) evidence.put("sizeBytes", size.longValue());
+        return evidence;
+    }
+
     private MaintenanceResult(String taskId, String dispatchId, Operation operation, Outcome outcome, Integer tableCount,
                               JsonNode data, Reason reason) {
         this.taskId = MaintenanceDispatch.canonicalUuid(taskId, "task ID");
@@ -94,7 +115,7 @@ public final class MaintenanceResult {
         boolean needsCount = outcome == Outcome.SUCCEEDED && operation == Operation.RELATIONS_OVERVIEW;
         boolean needsData = outcome == Outcome.SUCCEEDED && (operation.isBackup() || operation.isRelationDetail());
         if ((needsCount ? tableCount == null || tableCount < 0 || tableCount > MAX_TABLES : tableCount != null)
-                || (!needsData && data != null)) {
+                || (!needsData && data != null && !(outcome == Outcome.SUCCEEDED && operation.isPackagePublication()))) {
             throw new IllegalArgumentException("Invalid maintenance result payload");
         }
         boolean planReason = reason == Reason.REVISION_CONFLICT || reason == Reason.INVALID_ZONE;
@@ -107,8 +128,9 @@ public final class MaintenanceResult {
         this.tableCount = tableCount;
         this.reason = reason;
         this.operation = operation;
-        this.data = !needsData ? null : operation.isRelationDetail()
-                ? relationData(operation, data) : BackupTaskPayload.success(operation, data);
+        this.data = operation.isPackagePublication() && data != null ? previousPackageData(operation, data)
+                : !needsData ? null : operation.isRelationDetail()
+                    ? relationData(operation, data) : BackupTaskPayload.success(operation, data);
     }
 
     static boolean matchesRelationRequest(Operation operation, JsonNode request, JsonNode data) {

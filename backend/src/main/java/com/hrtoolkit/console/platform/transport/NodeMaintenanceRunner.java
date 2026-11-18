@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.transport;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
@@ -286,14 +287,18 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                                           BooleanSupplier eligible, LongSupplier remainingNanos) {
         boolean[] atExchange = {false};
         Outcome outcome;
+        ObjectNode previous = null;
         try {
             java.nio.file.Path archive = sourceReceiver.receive(dispatch, eligible, remainingNanos);
             publication.publish(archive, java.util.UUID.fromString(dispatch.getTaskId()), eligible, () -> atExchange[0] = true);
             outcome = Outcome.SUCCEEDED;
+            // The successful exchange fsynced the retained directory before it returned.
+            previous = JsonNodeFactory.instance.objectNode().put("retained", true);
         } catch (IOException | RuntimeException failed) {
             outcome = atExchange[0] ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
         }
-        return MaintenanceResult.frontend(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, null);
+        return MaintenanceResult.publication(dispatch.getTaskId(), dispatch.getDispatchId(),
+                dispatch.getOperation(), outcome, previous, null);
     }
 
     private static MaintenanceResult runMiddleware(MaintenanceDispatch dispatch, SystemdMiddlewareControl middleware,

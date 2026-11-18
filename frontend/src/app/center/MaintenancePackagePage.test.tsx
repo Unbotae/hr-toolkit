@@ -5,6 +5,23 @@ import { MaintenancePackagePage } from "./MaintenancePackagePage";
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("shows previous WAR evidence as a publication-time record", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    const evidence = [{ retained: true, sizeBytes: 42 }, { retained: false }, undefined];
+    const jobs = evidence.map((previousPackage, i) => ({
+      taskId: `war-${i}`, targetId: "hr2", status: "SUCCEEDED", previousPackage,
+      createdAt: "2026-11-19T02:00:00Z", sha256: "a".repeat(64),
+    }));
+    return new Response(JSON.stringify(url.endsWith("-history") ? { jobs }
+      : url.endsWith("-targets") ? { targets: [{ targetId: "hr2", settingsRevision: 2 }] } : { versions: [] }),
+    { headers: { "Content-Type": "application/json" } });
+  }));
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="history-csrf" packageKinds={["war"]} />);
+  expect(await screen.findByText("发布时已保留旧包 · 42 字节")).toBeVisible();
+  expect(screen.getByText("发布完成时未找到旧包")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it.each([
   { clearRedis: false, status: "SUCCEEDED" },
   { clearRedis: true, status: "SUCCEEDED" },

@@ -35,7 +35,12 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         if (payload.has("operation")) {
             Operation operation = Operation.valueOf(text(payload, "operation"));
             if (operation.isMiddleware() || operation.usesSourcePackage()) {
-                if (payload.size() != (hasReason ? 5 : 4)) throw new IllegalArgumentException("Invalid operation result");
+                boolean hasEvidence = operation.isPackagePublication() && payload.has("data");
+                if (payload.size() != 4 + (hasReason ? 1 : 0) + (hasEvidence ? 1 : 0)) {
+                    throw new IllegalArgumentException("Invalid operation result");
+                }
+                if (hasEvidence) return MaintenanceResult.publication(task, dispatch, operation, outcome,
+                        payload.get("data"), reason);
                 if (operation == Operation.DATABASE_UPGRADE) {
                     return MaintenanceResult.databaseUpgrade(task, dispatch, outcome, reason);
                 }
@@ -71,6 +76,7 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
             payload.set("data", result.getData());
         } else if (result.getOperation().isMiddleware() || result.getOperation().usesSourcePackage()) {
             payload.put("operation", result.getOperation().name());
+            if (result.getData() != null) payload.set("data", result.getData());
         } else if (result.getTableCount() == null) payload.putNull("tableCount");
         else payload.put("tableCount", result.getTableCount().intValue());
         if (result.getReason() != null) payload.put("reason", result.getReason().name());

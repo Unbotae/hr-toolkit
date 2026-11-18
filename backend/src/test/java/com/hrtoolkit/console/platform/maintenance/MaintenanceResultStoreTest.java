@@ -309,6 +309,37 @@ class MaintenanceResultStoreTest {
         }
     }
 
+    @Test void retainsTypedPreviousPackageEvidenceInThePublicationHistory() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db, Operation.FRONTEND_PUBLISH);
+            assertThat(fixture.results.accept(fixture.executor, MaintenanceResult.frontend(fixture.dispatch.getTaskId(),
+                    fixture.dispatch.getDispatchId(), Outcome.SUCCEEDED, null))).isTrue();
+            String task = UUID.randomUUID().toString();
+            String dispatch = UUID.randomUUID().toString();
+            seedBackendTask(db, fixture, task, dispatch, String.join("", Collections.nCopies(64, "a")), 4096);
+            MaintenanceResult result = MaintenanceResult.backendPublication(task, dispatch,
+                    Operation.WAR_PUBLISH, Outcome.SUCCEEDED, null);
+            com.fasterxml.jackson.databind.node.ObjectNode payload = MaintenanceResultEndpoint.payload(result);
+            payload.putObject("data").put("retained", true).put("sizeBytes", 42);
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(fixture.results);
+            assertThat(endpoint.submit(fixture.entry, payload, () -> true)).isFalse();
+            com.fasterxml.jackson.databind.node.ObjectNode invalid = payload.deepCopy();
+            invalid.putObject("data").put("retained", true).put("path", "/fixture/path");
+            assertThatThrownBy(() -> endpoint.submit(fixture.executor, invalid, () -> true))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(endpoint.submit(fixture.executor, payload, () -> true)).isTrue();
+            assertThat(endpoint.submit(fixture.executor, payload, () -> true)).isTrue();
+            com.fasterxml.jackson.databind.node.ObjectNode altered = payload.deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) altered.get("data")).put("sizeBytes", 43);
+            assertThat(endpoint.submit(fixture.executor, altered, () -> true)).isFalse();
+            JsonNode previous = new MaintenanceTaskViews(db)
+                    .sourceHistory(fixture.entry, fixture.account, Operation.WAR_PUBLISH)
+                    .path("jobs").path(0).path("previousPackage");
+            assertThat(previous.path("retained").booleanValue()).isTrue();
+            assertThat(previous.path("sizeBytes").longValue()).isEqualTo(42);
+        }
+    }
+
     @Test void frontendResultIsTypedReplayableAndKeepsAnUnknownResourceHeld() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db, Operation.FRONTEND_PUBLISH);

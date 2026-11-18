@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.SystemdMiddlewareControl.Action;
@@ -97,8 +99,23 @@ public final class BackendPackagePublication {
                         throw new IOException("Cannot record backend publication stop intent", unavailable);
                     }
                 }, applicationReady, cleanup);
-        return MaintenanceResult.backendPublication(dispatch.getTaskId(), dispatch.getDispatchId(),
-                dispatch.getOperation(), outcome, null);
+        ObjectNode previous = null;
+        if (outcome == Outcome.SUCCEEDED) {
+            try {
+                Optional<Path> retained = previousPackage(UUID.fromString(dispatch.getTaskId()));
+                previous = JsonNodeFactory.instance.objectNode()
+                        .put("retained", retained.isPresent());
+                if (retained.isPresent()) {
+                    BasicFileAttributes attributes = Files.readAttributes(retained.get(), BasicFileAttributes.class,
+                            LinkOption.NOFOLLOW_LINKS);
+                    previous = attributes.isRegularFile() ? previous.put("sizeBytes", attributes.size()) : null;
+                }
+            } catch (IOException unavailable) {
+                previous = null;
+            }
+        }
+        return MaintenanceResult.publication(dispatch.getTaskId(), dispatch.getDispatchId(),
+                dispatch.getOperation(), outcome, previous, null);
     }
 
     private boolean awaitStartup(Operation operation) {

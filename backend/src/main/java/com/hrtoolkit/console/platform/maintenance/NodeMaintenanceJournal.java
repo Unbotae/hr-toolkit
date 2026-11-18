@@ -44,13 +44,13 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             + "CAST(NULL AS VARCHAR(32)), CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_middleware_result' "
             + "FROM maintenance_node_middleware_result r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), "
-            + "CAST(NULL AS VARCHAR(32)), CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_frontend_result' "
+            + "CAST(NULL AS VARCHAR(32)), r.previous_package, r.acknowledged_at, 'maintenance_node_frontend_result' "
             + "FROM maintenance_node_frontend_result r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), "
             + "CAST(NULL AS VARCHAR(32)), CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_upgrade_result' "
             + "FROM maintenance_node_upgrade_result r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), "
-            + "CAST(NULL AS VARCHAR(32)), CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_backend_result' "
+            + "CAST(NULL AS VARCHAR(32)), r.previous_package, r.acknowledged_at, 'maintenance_node_backend_result' "
             + "FROM maintenance_node_backend_result r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), "
             + "CAST(NULL AS VARCHAR(32)), r.result_json, r.acknowledged_at, 'maintenance_node_relation_result' "
@@ -429,10 +429,16 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     }
 
     private static void insertSimpleResult(Connection c, MaintenanceResult result, String table) throws SQLException {
-        try (PreparedStatement s = c.prepareStatement(
-                "INSERT INTO " + table + " (task_id,outcome) VALUES (?,?)")) {
+        boolean publication = result.getOperation().isPackagePublication();
+        String columns = publication ? " (task_id,outcome,previous_package) VALUES (?,?,?)"
+                : " (task_id,outcome) VALUES (?,?)";
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO " + table + columns)) {
             s.setString(1, result.getTaskId());
             s.setString(2, result.getOutcome().name());
+            if (publication) {
+                ObjectNode previous = result.getData();
+                s.setString(3, previous == null ? null : previous.toString());
+            }
             s.executeUpdate();
         }
     }
@@ -543,7 +549,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 "SELECT a.*, r.started_at, r.backend_stop_intent_at, o.task_id AS offered_task_id, o.authorized_at, "
                         + "COALESCE(b.outcome, m.outcome, f.outcome, u.outcome, p.outcome, rr.outcome, r.outcome, "
                         + "CASE WHEN o.failed_at IS NOT NULL THEN 'FAILED_SAFE' END) AS outcome, "
-                        + "r.table_count, b.reason, COALESCE(b.result_json, rr.result_json) AS result_json "
+                        + "r.table_count, b.reason, COALESCE(b.result_json, rr.result_json, f.previous_package, p.previous_package) AS result_json "
                         + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
                         + "LEFT JOIN maintenance_node_backup_result b ON b.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_middleware_result m ON m.task_id = r.task_id "
@@ -583,12 +589,13 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                         data == null ? null : JSON.readTree(data), reason);
             }
             if (operation.isMiddleware()) return MaintenanceResult.middleware(taskId, dispatchId, operation, outcome, reason);
-            if (operation == Operation.FRONTEND_PUBLISH) return MaintenanceResult.frontend(taskId, dispatchId, outcome, reason);
+            if (operation.isPackagePublication()) {
+                String previous = r.getString("result_json");
+                return MaintenanceResult.publication(taskId, dispatchId, operation, outcome,
+                        previous == null ? null : JSON.readTree(previous), reason);
+            }
             if (operation == Operation.DATABASE_UPGRADE) {
                 return MaintenanceResult.databaseUpgrade(taskId, dispatchId, outcome, reason);
-            }
-            if (operation.isBackendPublication()) {
-                return MaintenanceResult.backendPublication(taskId, dispatchId, operation, outcome, reason);
             }
             return new MaintenanceResult(taskId, dispatchId, outcome, r.getObject("table_count", Integer.class), reason);
         } catch (IOException | IllegalArgumentException invalid) {

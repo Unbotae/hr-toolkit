@@ -44,7 +44,7 @@ public final class MaintenanceResultStore {
             + "EXISTS (SELECT 1 FROM maintenance_resource_locks l "
             + "WHERE l.task_id=m.task_id AND l.node_id=m.node_id AND l.resource_id=m.resource_id),"
             + "EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id AND a.account_id=m.account_id),"
-            + "EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id),m.update_json,COALESCE(br.data_json,rr.data_json,os.data_json) "
+            + "EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id),m.update_json,COALESCE(br.data_json,rr.data_json,os.data_json,fr.previous_package,pr.previous_package) "
             + "FROM maintenance_task_dispatches d " + RESULT_BINDING
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
             + "LEFT JOIN maintenance_backup_task_results br ON br.task_id=m.task_id AND br.operation_id=m.operation_id "
@@ -390,12 +390,15 @@ public final class MaintenanceResultStore {
             }
         } else if (result.getOperation().isMiddleware() || result.getOperation().usesSourcePackage()) {
             String table = executionResultTable(result.getOperation());
-            try (PreparedStatement s = c.prepareStatement("INSERT INTO " + table
-                    + "(task_id,operation_id,outcome,reason) VALUES (?,?,?,?)")) {
+            boolean publication = result.getOperation().isPackagePublication();
+            String columns = publication ? "(task_id,operation_id,outcome,reason,previous_package) VALUES (?,?,?,?,?)"
+                    : "(task_id,operation_id,outcome,reason) VALUES (?,?,?,?)";
+            try (PreparedStatement s = c.prepareStatement("INSERT INTO " + table + columns)) {
                 s.setString(1, result.getTaskId());
                 s.setString(2, result.getOperation().name());
                 s.setString(3, outcome);
                 s.setString(4, reason);
+                if (publication) s.setString(5, dataJson);
                 s.executeUpdate();
             }
         } else {

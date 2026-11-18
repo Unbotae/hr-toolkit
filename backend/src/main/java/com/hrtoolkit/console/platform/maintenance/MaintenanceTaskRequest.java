@@ -54,6 +54,8 @@ public final class MaintenanceTaskRequest {
         public boolean usesSourcePackage() {
             return this == FRONTEND_PUBLISH || this == DATABASE_UPGRADE || isBackendPublication();
         }
+        public boolean isPackagePublication() { return this == FRONTEND_PUBLISH || isBackendPublication(); }
+
         public boolean isRelationDetail() { return this == RELATIONS_ANALYSIS || this == RELATIONS_SOURCE; }
         boolean requiresScopeFingerprint() {
             return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || isRelationDetail();

@@ -309,6 +309,10 @@ public final class MaintenanceDatabase {
                 "CREATE INDEX IF NOT EXISTS maintenance_package_versions_recent "
                         + "ON maintenance_package_versions(operation_id, uploaded_at DESC NULLS LAST, recorded_at DESC, sha256)"
         ), MaintenanceDatabase::indexSubmittedPackages));
+        migrations.add(new SchemaMigration(27, "previous publication evidence", Arrays.asList(
+                "ALTER TABLE maintenance_frontend_results ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)",
+                "ALTER TABLE maintenance_backend_results ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)"
+        ), c -> { }));
         return migrations;
     }
 
