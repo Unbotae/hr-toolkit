@@ -14,6 +14,30 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenancePackageStoreTest {
     @TempDir Path directory;
 
+    @Test void retentionPreservesTheNewestPresentCopiesForEveryApplicationPackageType() throws Exception {
+        MaintenancePackageStore store = MaintenancePackageStore.openPrivate(directory.resolve("source-packages"));
+        try (com.hrtoolkit.console.platform.store.ToolkitDatabase db =
+                     com.hrtoolkit.console.platform.store.MaintenanceDatabase.open(directory.resolve("data"))) {
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+            String stale = store.receive(new ByteArrayInputStream(new byte[]{1}), 1, () -> true);
+            String shared = store.receive(new ByteArrayInputStream(new byte[]{2}), 1, () -> true);
+            String newestWar = store.receive(new ByteArrayInputStream(new byte[]{3}), 1, () -> true);
+            String uncatalogued = store.receive(new ByteArrayInputStream(new byte[]{4}), 1, () -> true);
+            MaintenanceTaskRequest.Operation war = MaintenanceTaskRequest.Operation.WAR_PUBLISH;
+            views.recordPackageVersion(war, stale, 1, "old.war");
+            views.recordPackageVersion(war, shared, 1, "shared.war");
+            views.recordPackageVersion(war, newestWar, 1, "current.war");
+            views.recordPackageVersion(MaintenanceTaskRequest.Operation.INTERFACE_PUBLISH, shared, 1, "shared.jar");
+            views.recordPackageVersion(war, String.join("", java.util.Collections.nCopies(64, "a")), 1, "missing.war");
+            assertThat(views.prunePackageSources(store, 1).path("removed").asInt()).isEqualTo(1);
+            assertThat(store.contains(stale, 1)).isFalse();
+            assertThat(store.contains(shared, 1)).isTrue();
+            assertThat(store.contains(newestWar, 1)).isTrue();
+            assertThat(store.contains(uncatalogued, 1)).isTrue();
+            assertThat(views.prunePackageSources(store, 1).path("removed").asInt()).isZero();
+        }
+    }
+
     @Test void dispatchedPackageBecomesAvailableOnlyAfterItsDigestAndLengthMatch() throws Exception {
         MaintenancePackageStore store = new MaintenancePackageStore(directory.toRealPath(), 8);
         String digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

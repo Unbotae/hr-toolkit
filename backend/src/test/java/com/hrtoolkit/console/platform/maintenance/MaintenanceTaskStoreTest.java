@@ -97,7 +97,8 @@ class MaintenanceTaskStoreTest {
     @Test void retainedPackageDeletionRequiresOwnedSuccessfulPublicationAndSharesItsLock() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
-            String digest = String.join("", Collections.nCopies(64, "a"));
+            MaintenancePackageStore packages = MaintenancePackageStore.openPrivate(directory.resolve("fixture-sources"));
+            String digest = packages.receive(new java.io.ByteArrayInputStream(new byte[]{1, 2, 3}), 3, () -> true);
             long executor = f.targets.publishExecution(f.nodeId, 1, Collections.singletonList(
                     new ExecutionTarget("war", Operation.WAR_PUBLISH, "service-a", digest)));
             long revision = f.targets.publishEntry(f.nodeId, 1, Collections.singletonList(
@@ -113,6 +114,12 @@ class MaintenanceTaskStoreTest {
             MaintenanceTaskRequest publish = new MaintenanceTaskRequest(f.nodeId, "app", revision, "publish",
                     Operation.WAR_PUBLISH, json.objectNode().put("sha256", digest).put("sizeBytes", 3));
             String original = f.store.admit(owner, publish, () -> true, security, () -> true, window).getTaskId();
+            MaintenanceTaskViews retention = new MaintenanceTaskViews(db);
+            String newer = packages.receive(new java.io.ByteArrayInputStream(new byte[]{4, 5, 6}), 3, () -> true);
+            retention.recordPackageVersion(Operation.WAR_PUBLISH, digest, 3, "queued.war");
+            retention.recordPackageVersion(Operation.WAR_PUBLISH, newer, 3, "newest.war");
+            assertThat(retention.prunePackageSources(packages, 1).path("removed").asInt()).isZero();
+            assertThat(packages.contains(digest, 3)).isTrue();
             MaintenanceTaskRequest delete = new MaintenanceTaskRequest(f.nodeId, "app", revision, "remove",
                     Operation.WAR_PREVIOUS_DELETE, json.objectNode().put("publicationTaskId", original));
             MaintenanceTaskRequest rollback = new MaintenanceTaskRequest(f.nodeId, "app", revision, "rollback",
@@ -127,7 +134,7 @@ class MaintenanceTaskStoreTest {
             String epoch = java.util.UUID.randomUUID().toString();
             String lease = java.util.UUID.randomUUID().toString();
             MaintenanceOfferEndpoint offer = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db, window), () -> true,
-                    null, MaintenancePackageStore.openPrivate(directory.resolve("fixture-sources")));
+                    null, packages);
             com.fasterxml.jackson.databind.node.ObjectNode poll = json.objectNode()
                     .put("receiverId", java.util.UUID.randomUUID().toString()).put("backendPackageReady", true);
             com.fasterxml.jackson.databind.JsonNode action = offer.poll(f.nodeId, epoch, lease, poll, () -> true);
@@ -137,9 +144,12 @@ class MaintenanceTaskStoreTest {
             assertThat(offer.poll(f.nodeId, epoch, lease, poll, () -> true).booleanValue()).isTrue();
             MaintenanceResultStore results = new MaintenanceResultStore(f.accounts, f.repository);
             MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(results);
+            assertThat(retention.prunePackageSources(packages, 1).path("removed").asInt()).isZero();
             MaintenanceResult result = MaintenanceResult.publication(original, dispatch, Operation.WAR_PUBLISH,
                     MaintenanceResult.Outcome.SUCCEEDED, json.objectNode().put("retained", true).put("sizeBytes", 3), null);
             assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(result), () -> true)).isTrue();
+            assertThat(retention.prunePackageSources(packages, 1).path("removed").asInt()).isEqualTo(1);
+            assertThat(packages.contains(digest, 3)).isFalse();
 
             assertThatThrownBy(() -> f.store.admit(stranger, delete, () -> true, otherSecurity, () -> true, window))
                     .hasMessage("TARGET_UNAVAILABLE");

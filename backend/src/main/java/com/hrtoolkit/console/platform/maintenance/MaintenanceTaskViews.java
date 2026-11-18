@@ -7,11 +7,17 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.Optional;
 
 /** Browser projections for one authorized entry and its requesting account. */
@@ -199,6 +205,62 @@ public final class MaintenanceTaskViews {
             }
         }
         return response;
+    }
+
+    /** Only used with the stopped center's exclusive work-directory lock held. */
+    public ObjectNode prunePackageSources(MaintenancePackageStore packages, int keepCopies)
+            throws SQLException, IOException {
+        if (keepCopies < 1) throw new IllegalArgumentException("At least one package copy must be retained");
+        Set<String> keep = new HashSet<>();
+        Map<String, Long> present = new LinkedHashMap<>();
+        Map<Operation, Integer> retainedByType = new EnumMap<>(Operation.class);
+        try (Connection c = database.openConnection();
+             PreparedStatement catalogue = c.prepareStatement(
+                     "SELECT operation_id,sha256,size_bytes FROM maintenance_package_versions "
+                     + "ORDER BY operation_id,uploaded_at DESC NULLS LAST,recorded_at DESC,sha256");
+             ResultSet rows = catalogue.executeQuery()) {
+            while (rows.next()) {
+                Operation kind = Operation.valueOf(rows.getString(1));
+                String digest = rows.getString(2);
+                long size = rows.getLong(3);
+                if (!packages.contains(digest, size)) continue;
+                present.putIfAbsent(digest, size);
+                int retained = retainedByType.getOrDefault(kind, 0);
+                if (retained < keepCopies) {
+                    keep.add(digest);
+                    retainedByType.put(kind, retained + 1);
+                }
+            }
+            collectProtectedPackageSources(c, keep);
+        }
+        ObjectNode receipt = JsonNodeFactory.instance.objectNode().put("keepCopies", keepCopies);
+        ArrayNode removedObjects = receipt.putArray("removedObjects");
+        long removedBytes = 0;
+        for (Map.Entry<String, Long> source : present.entrySet()) {
+            if (!keep.contains(source.getKey()) && packages.removeRegisteredObject(source.getKey(), source.getValue())) {
+                removedObjects.addObject().put("sha256", source.getKey()).put("sizeBytes", source.getValue());
+                removedBytes += source.getValue();
+            }
+        }
+        if (removedObjects.size() > 0) packages.syncObjects();
+        return receipt.put("removed", removedObjects.size()).put("removedBytes", removedBytes);
+    }
+
+    private static void collectProtectedPackageSources(Connection c, Set<String> keep) throws SQLException {
+        String sql = "SELECT m.operation_id,m.update_json FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id "
+                + "WHERE m.operation_id='DATABASE_UPGRADE' OR "
+                + "(m.operation_id IN ('FRONTEND_PUBLISH','WAR_PUBLISH','INTERFACE_PUBLISH') "
+                + "AND (t.task_state IN ('QUEUED','DISPATCHED') OR EXISTS "
+                + "(SELECT 1 FROM maintenance_resource_locks l WHERE l.task_id=m.task_id)))";
+        try (PreparedStatement s = c.prepareStatement(sql); ResultSet rows = s.executeQuery()) {
+            while (rows.next()) {
+                Operation operation = Operation.valueOf(rows.getString(1));
+                keep.add(MaintenanceTaskRequest.canonicalUpdate(operation, JSON.readTree(rows.getString(2)))
+                        .path("sha256").textValue());
+            }
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
+            throw new SQLException("Invalid stored maintenance source identity", invalid);
+        }
     }
 
     public ObjectNode sourceHistory(String entryNodeId, String accountId, Operation operation) throws SQLException {

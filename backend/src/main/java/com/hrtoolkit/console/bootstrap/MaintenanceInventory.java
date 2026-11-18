@@ -8,6 +8,8 @@ import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskViews;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceNodeScope;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.EntryTarget;
@@ -76,6 +78,9 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
+        } else if ("prune-package-sources".equals(action)) {
+            Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
+            System.out.println(prunePackageSources(work, config));
         } else if (packageHistory || verifyPackage) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = options.get(TASK);
@@ -98,6 +103,23 @@ final class MaintenanceInventory {
             throw new IllegalArgumentException("Unsupported maintenance inventory action");
         }
         return true;
+    }
+
+    private static ObjectNode prunePackageSources(Path work, Path policy) throws Exception {
+        requireExistingCenter(work);
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.CENTER)) {
+            requireExistingCenter(work);
+            JsonNode settings = readYaml(policy, 4096);
+            requireFields(settings, "keepCopies");
+            JsonNode keep = settings.path("keepCopies");
+            if (!keep.isIntegralNumber() || !keep.canConvertToInt() || keep.intValue() < 1) {
+                throw new IOException("Invalid package retention count");
+            }
+            try (ToolkitDatabase database = MaintenanceDatabase.open(work.resolve("data"))) {
+                MaintenancePackageStore store = MaintenancePackageStore.openPrivate(work.resolve("source-packages"));
+                return new MaintenanceTaskViews(database).prunePackageSources(store, keep.intValue());
+            }
+        }
     }
 
     private static ObjectNode previousPackages(Path work, Path config, UUID taskId, boolean verifyPackage) throws Exception {

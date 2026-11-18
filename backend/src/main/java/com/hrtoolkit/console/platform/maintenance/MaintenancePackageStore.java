@@ -194,11 +194,7 @@ public final class MaintenancePackageStore {
         } catch (FileAlreadyExistsException duplicate) {
             verifyExisting(digest, expectedBytes);
         }
-        if (Files.getFileAttributeView(root, PosixFileAttributeView.class, NOFOLLOW) != null) {
-            try (FileChannel directory = FileChannel.open(root, StandardOpenOption.READ, NOFOLLOW)) {
-                directory.force(true);
-            }
-        }
+        syncObjects();
     }
 
     private void verifyExisting(String digest, long remaining) throws IOException {
@@ -228,6 +224,18 @@ public final class MaintenancePackageStore {
         if (!Files.isRegularFile(file, NOFOLLOW)) return false;
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, NOFOLLOW)) {
             return channel.size() == expectedBytes;
+        }
+    }
+
+    boolean removeRegisteredObject(String digest, long expectedBytes) throws IOException {
+        return contains(digest, expectedBytes) && Files.deleteIfExists(objectPath(digest));
+    }
+
+    void syncObjects() throws IOException {
+        if (Files.getFileAttributeView(root, PosixFileAttributeView.class, NOFOLLOW) != null) {
+            try (FileChannel directory = FileChannel.open(root, StandardOpenOption.READ, NOFOLLOW)) {
+                directory.force(true);
+            }
         }
     }
 
