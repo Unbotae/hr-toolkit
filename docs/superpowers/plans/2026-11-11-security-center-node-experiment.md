@@ -297,6 +297,7 @@ HR2 写入验收前重新串联 81 端口、代理配置、Tomcat PID、外置�
 独立执行器本机计划以 databaseType=MYSQL 和 mysqldumpPath 选择原生导出，必要时用 mysqldumpOwnerUid 指定可信工具属主。沿用 schema 字段登记实际库名。达梦计划继续使用 dexpPath 和文件兼容参数。MySQL 导出只传一个数据库名，凭据写入私有临时选项文件，核对原生退出码和产物后登记 backup.sql 与状态 JSON。异常时保留既有待核查标记规则。当前使用 InnoDB 事务快照，非事务表的一致性未纳入此验证。备份端目录按本机计划识别 SQL 或 DMP。MySQL 记录必须有已登记的文件身份，下载和删除按对应固定文件名执行，并继续持有原文件占用。达梦旧记录缺少文件身份时仍可查看历史。机器历史、下载请求和终态回执携带 MySQL 类型标识。独立端在传输前与本机计划核对，主控核对回执类型与已准入请求一致。MySQL 保存名为 .sql，旧达梦请求的默认保存名为 .dmp。后续用原生 MySQL、实际主控、节点和浏览器验收历史、下载及删除。再验证真实 MySQL 脚本升级和备份从正常入口共用同一把锁。 [MySQL mysqldump 手册](https://dev.mysql.com/doc/refman/8.0/en/mysqldump.html) · [MySQL 选项文件手册](https://dev.mysql.com/doc/refman/8.0/en/option-files.html)
 
 ## S5 数据库升级接入
+MySQL 升级节点从已经审核的 UpdTab 离线运行器归档读取固定版本的 MySQL JDBC。节点仍只接受本机回环目标，由本机凭据绑定已登记库和账号。运行器使用固定 mysql 模式，连接库名保留原大小写，按与独立备份相同的 MySQL 端口和库名取得锁。停机核查也使用同一引擎的锁路径。现有达梦仍用原固定驱动和模式账号。本机安装时将所用引擎的 JDBC 和其余固定依赖放到 root 所有、组及其他用户不可写的专用目录。
 
 正式升级显示结果未知时，现场先核对执行节点的 `database-upgrade-jobs/<taskId>/updtab.log`、退出码和实际数据库状态，记录核验编号。节点停机后，由节点运行账号在其工作目录的私有 `reconciliation/<taskId>.json` 写入 `taskId`、`inspectionReference`，用原节点清单执行 `--inventory-action=verify-database-upgrade-hold --config=<节点清单> --work-dir=<节点工作目录> --task-id=<任务编号>`。命令需要同一派发的持久 UNKNOWN、原作用域、退出记录和匹配的本地占用标记，持数据库共享锁归档标记后输出回执。缺少退出证据时继续保留占用。
 

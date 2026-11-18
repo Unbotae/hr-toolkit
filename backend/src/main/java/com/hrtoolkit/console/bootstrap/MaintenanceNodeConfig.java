@@ -458,10 +458,10 @@ public final class MaintenanceNodeConfig {
                     if (upgrade) {
                         requireFields(target, "targetId", "resourceId", "driver", "host", "port", "schema",
                                 "credentialFile", "databaseUpgrade");
-                        if (!"DM".equals(driver) || upgradeRuntime == null
+                        if ((!"DM".equals(driver) && !"MYSQL".equals(driver)) || upgradeRuntime == null
                                 || !target.get("databaseUpgrade").isBoolean() || !target.get("databaseUpgrade").booleanValue()
                                 || databaseLock == null || !"127.0.0.1".equals(target.path("host").textValue())) {
-                            throw new IOException("Database upgrade requires a local Dameng target and pinned runtime");
+                            throw new IOException("Database upgrade requires a local database target and pinned runtime");
                         }
                     } else {
                         requireFields(target, "targetId", "resourceId", "driver", "host", "port", "schema", "credentialFile");
@@ -515,13 +515,21 @@ public final class MaintenanceNodeConfig {
                     executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
                 }
                 if (upgrade) {
-                    if (!schema.equals(username)) throw new IOException("Database upgrade requires its Dameng schema account");
+                    LocalDatabaseLock.Engine engine = LocalDatabaseLock.Engine.valueOf(driver);
+                    if (engine == LocalDatabaseLock.Engine.DM && !schema.equals(username)) {
+                        throw new IOException("Database upgrade requires its Dameng schema account");
+                    }
                     int port = target.get("port").intValue();
-                    upgrades.put(resourceId, new UpdTabNodeRuntime.Target(upgradeRuntime, databaseLock, port, schema,
-                            requiredText(credential.get("password"), 1024)));
-                    String upgradeFingerprint = scopeFingerprint(scopeKey, Arrays.asList(
+                    upgrades.put(resourceId, new UpdTabNodeRuntime.Target(upgradeRuntime, databaseLock, engine, port, schema,
+                            username, requiredText(credential.get("password"), 1024)));
+                    List<String> upgradeScope = new ArrayList<>(Arrays.asList(
                             nodeId, revision.asText(), targetId, resourceId, Operation.DATABASE_UPGRADE.name(),
                             endpoint, schema, lockDirectory.toString(), upgradeRuntime.toString()));
+                    if (engine == LocalDatabaseLock.Engine.MYSQL) {
+                        upgradeScope.add(driver);
+                        upgradeScope.add(username);
+                    }
+                    String upgradeFingerprint = scopeFingerprint(scopeKey, upgradeScope);
                     executionTargets.add(new ExecutionTarget(targetId, Operation.DATABASE_UPGRADE,
                             resourceId, upgradeFingerprint));
                 }

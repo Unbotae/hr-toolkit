@@ -30,7 +30,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
-/** Launches the pinned UpdTab runner for a locally bound Dameng database. */
+/** Launches the pinned UpdTab runner for a locally bound database. */
 public final class UpdTabNodeRuntime {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT);
@@ -46,22 +46,30 @@ public final class UpdTabNodeRuntime {
             {"lib/sqlite-jdbc-3.45.3.0.jar", "cd55db695548e9b1ba38070109f809052e9ed377256f6218b9e4cd4ee603ab55"}
     };
 
+    private static final String[] MYSQL_DRIVER = {"lib/mysql-connector-j-8.0.33.jar",
+            "e2a3b2fc726a1ac64e998585db86b30fa8bf3f706195b78bb77c5f99bf877bd9"};
+
     private final Path runtime;
+    private final LocalDatabaseLock.Engine engine;
+    private final String[][] runtimeFiles;
 
     public static final class Target {
         private final UpdTabNodeRuntime runner;
         private final LocalDatabaseLock lock;
         private final int port;
         private final String schema;
+        private final String username;
         private final String password;
 
-        public Target(Path runtime, LocalDatabaseLock lock, int port, String schema, String password) throws IOException {
-            this.runner = new UpdTabNodeRuntime(runtime);
+        public Target(Path runtime, LocalDatabaseLock lock, LocalDatabaseLock.Engine engine, int port,
+                      String schema, String username, String password) throws IOException {
+            this.runner = new UpdTabNodeRuntime(runtime, engine);
             this.lock = java.util.Objects.requireNonNull(lock);
             this.port = port;
             this.schema = schema;
+            this.username = username;
             this.password = password;
-            lock.verifyUpgradeTarget(port, schema);
+            lock.verifyUpgradeTarget(engine, port, schema);
             runner.verifyRuntime();
         }
 
@@ -80,7 +88,7 @@ public final class UpdTabNodeRuntime {
                 long size = request.path("sizeBytes").longValue();
                 boolean dryRun = request.path("dryRun").booleanValue();
                 int exit = withStagedRelease(source, job, size, eligible, release ->
-                        runner.execute(lock, task, port, schema, schema, password, job, release,
+                        runner.execute(lock, task, port, schema, username, password, job, release,
                         size, request.path("sha256").textValue(),
                         LocalDateTime.parse(request.path("begin").textValue(), DATE),
                         LocalDateTime.parse(request.path("end").textValue(), DATE),
@@ -107,7 +115,7 @@ public final class UpdTabNodeRuntime {
             }
             String exit = new String(Files.readAllBytes(exitFile), StandardCharsets.US_ASCII);
             if (!exit.matches("(0|[1-9][0-9]{0,2})\\n")) throw new IOException("Invalid database upgrade exit evidence");
-            try (LocalDatabaseLock.Lease lease = lock.tryAcquire(port, schema)
+            try (LocalDatabaseLock.Lease lease = lock.tryAcquire(runner.engine, port, schema)
                     .orElseThrow(() -> new IOException("Database operation already in progress"))) {
                 lease.archiveUpgradeMarker(task, reference);
             }
@@ -155,14 +163,21 @@ public final class UpdTabNodeRuntime {
     }
 
     UpdTabNodeRuntime(Path runtime) {
+        this(runtime, LocalDatabaseLock.Engine.DM);
+    }
+
+    UpdTabNodeRuntime(Path runtime, LocalDatabaseLock.Engine engine) {
         if (!runtime.isAbsolute() || !runtime.equals(runtime.normalize())) {
             throw new IllegalArgumentException("Expected an absolute normalized UpdTab runtime path");
         }
         this.runtime = runtime;
+        this.engine = java.util.Objects.requireNonNull(engine);
+        this.runtimeFiles = RUNTIME.clone();
+        if (isMysql()) runtimeFiles[1] = MYSQL_DRIVER;
     }
 
     void verifyRuntime() throws IOException {
-        for (String[] entry : RUNTIME) {
+        for (String[] entry : runtimeFiles) {
             Path file = runtime.resolve(entry[0]);
             for (Path directory = file.getParent(); directory != null; directory = directory.getParent()) {
                 requireRootOwned(directory, true);
@@ -180,24 +195,19 @@ public final class UpdTabNodeRuntime {
             throws IOException {
         LocalDatabaseLock.requireUpgradeEligibility(eligible);
         verifyRuntime();
-        if (!schema.equals(username) || !directory.isAbsolute() || !directory.equals(directory.normalize())
+        if ((!isMysql() && !schema.equals(username)) || !directory.isAbsolute() || !directory.equals(directory.normalize())
                 || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
                 || !Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS)
                 .equals(PosixFilePermissions.fromString("rwx------"))
                 || !directory.equals(release.getParent()) || !Files.isRegularFile(release, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Expected a private job directory, staged release and matching Dameng account");
+            throw new IOException("Expected a private job directory, staged release and matching database account");
         }
         verifyRelease(release, releaseSize, releaseDigest, eligible);
         ProcessBuilder command = command(directory, release, begin, end, dryRun);
         Path config = directory.resolve(CONFIG);
-        Map<String, String> datasource = new LinkedHashMap<>();
-        datasource.put("url", "jdbc:dm://127.0.0.1:" + port);
-        datasource.put("username", username);
-        datasource.put("password", password);
-        datasource.put("driver-class-name", "dm.jdbc.driver.DmDriver");
         byte[] credentials = JSON.writeValueAsBytes(Collections.singletonMap("spring",
-                Collections.singletonMap("datasource", datasource)));
-        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(port, schema)
+                Collections.singletonMap("datasource", datasource(port, schema, username, password))));
+        try (LocalDatabaseLock.Lease lease = lock.tryAcquire(engine, port, schema)
                 .orElseThrow(() -> new IOException("Database operation already in progress"))) {
             if (lease.hasPending()) throw new IOException("Database operation needs recovery");
             FileChannel configFile = createPrivate(config);
@@ -228,6 +238,20 @@ public final class UpdTabNodeRuntime {
         }
     }
 
+    Map<String, String> datasource(int port, String schema, String username, String password) {
+        LocalDatabaseLock.targetName(engine, port, schema);
+        Map<String, String> datasource = new LinkedHashMap<>();
+        datasource.put("url", isMysql() ? "jdbc:mysql://127.0.0.1:" + port + "/" + schema + "?allowLoadLocalInfile=false"
+                : "jdbc:dm://127.0.0.1:" + port);
+        datasource.put("username", username);
+        datasource.put("password", password);
+        datasource.put("driver-class-name", isMysql() ? "com.mysql.cj.jdbc.Driver" : "dm.jdbc.driver.DmDriver");
+        return datasource;
+    }
+
+    private boolean isMysql() {
+        return engine == LocalDatabaseLock.Engine.MYSQL;
+    }
     static void verifyRelease(Path release, long size, String digest, BooleanSupplier eligible) throws IOException {
         if (size <= 0 || !Files.isRegularFile(release, LinkOption.NOFOLLOW_LINKS)
                 || Files.size(release) != size || !sha256(release, size, eligible).equals(digest)) {
@@ -239,12 +263,12 @@ public final class UpdTabNodeRuntime {
         if (begin == null || end == null || end.isBefore(begin) || begin.getNano() != 0 || end.getNano() != 0) {
             throw new IllegalArgumentException("Expected an ordered UpdTab date range with second precision");
         }
-        String classpath = Arrays.stream(RUNTIME).map(entry -> runtime.resolve(entry[0]).toString())
+        String classpath = Arrays.stream(runtimeFiles).map(entry -> runtime.resolve(entry[0]).toString())
                 .collect(Collectors.joining(java.io.File.pathSeparator));
         List<String> args = new ArrayList<>(Arrays.asList(
                 Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Dfile.encoding=UTF-8", "-cp", classpath, "com.longshine.updtab.UpdTabRunner",
-                "--db", release.toString(), "--config", directory.resolve(CONFIG).toString(), "--type", "dm",
+                "--db", release.toString(), "--config", directory.resolve(CONFIG).toString(), "--type", isMysql() ? "mysql" : "dm",
                 "--begin", DATE.format(begin), "--end", DATE.format(end)));
         if (dryRun) args.add("--dry-run");
         else args.addAll(Arrays.asList("--ignore-existing-object-errors", "--continue-on-error"));

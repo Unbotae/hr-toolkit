@@ -67,6 +67,23 @@ class UpdTabNodeRuntimeTest {
     }
 
     @Test
+    void mysqlUsesThePinnedMysqlDriverAndItsActualDatabaseName() throws IOException {
+        Path runtime = work.resolve("runtime");
+        UpdTabNodeRuntime mysql = new UpdTabNodeRuntime(runtime, LocalDatabaseLock.Engine.MYSQL);
+        ProcessBuilder command = mysql.command(work, work.resolve("release.pkg"),
+                LocalDateTime.of(2026, 11, 1, 0, 0), LocalDateTime.of(2026, 11, 14, 23, 59), true);
+        assertThat(command.command()).containsSubsequence("--type", "mysql", "--begin", "2026-11-01 00:00:00");
+        assertThat(command.command().get(3)).contains("mysql-connector-j-8.0.33.jar")
+                .doesNotContain("*", "kingbase", "Dm8JdbcDriver");
+        assertThat(mysql.datasource(3306, "Hr_Work", "upgrade_operator", "fixture-password"))
+                .containsEntry("url", "jdbc:mysql://127.0.0.1:3306/Hr_Work?allowLoadLocalInfile=false")
+                .containsEntry("driver-class-name", "com.mysql.cj.jdbc.Driver")
+                .containsEntry("username", "upgrade_operator");
+        assertThatThrownBy(() -> mysql.datasource(3306, "Hr_Work?allowLoadLocalInfile=true", "operator", "fixture-password"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(command.command()).doesNotContain("fixture-password", "upgrade_operator");
+    }
+    @Test
     void rejectsMissingRuntimeBeforeStartingAnUpgrade() {
         assertThatThrownBy(() -> new UpdTabNodeRuntime(work.resolve("missing")).verifyRuntime())
                 .isInstanceOf(IOException.class);
