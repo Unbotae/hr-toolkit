@@ -221,6 +221,29 @@ class MaintenanceTaskStoreTest {
             assertThatThrownBy(() -> f.store.admit(owner, anotherDelete, () -> true, security, () -> true, window))
                     .hasMessage("TARGET_BUSY");
 
+            com.fasterxml.jackson.databind.node.ObjectNode rollbackReceiver = json.objectNode()
+                    .put("receiverId", java.util.UUID.randomUUID().toString()).put("previousPackageDeleteReady", true);
+            assertThat(offer.poll(f.nodeId, epoch, lease, rollbackReceiver, () -> true).isNull()).isTrue();
+            rollbackReceiver.put("previousPackageRollbackReady", true);
+            com.fasterxml.jackson.databind.JsonNode rollbackOffer = offer.poll(f.nodeId, epoch, lease, rollbackReceiver, () -> true);
+            assertThat(rollbackOffer.path("taskId").asText()).isEqualTo(restored.getTaskId());
+            assertThat(rollbackOffer.path("update").path("publicationTaskId").asText()).isEqualTo(original);
+            String rollbackDispatch = rollbackOffer.path("dispatchId").asText();
+            rollbackReceiver.put("taskId", restored.getTaskId()).put("dispatchId", rollbackDispatch)
+                    .remove("previousPackageRollbackReady");
+            assertThat(offer.poll(f.nodeId, epoch, lease, rollbackReceiver, () -> true).booleanValue()).isFalse();
+            rollbackReceiver.put("previousPackageRollbackReady", true);
+            assertThat(offer.poll(f.nodeId, epoch, lease, rollbackReceiver, () -> true).booleanValue()).isTrue();
+            MaintenanceResult rollbackResult = MaintenanceResult.previousPackageRollback(restored.getTaskId(), rollbackDispatch,
+                    Operation.WAR_PREVIOUS_ROLLBACK, MaintenanceResult.Outcome.SUCCEEDED,
+                    json.objectNode().put("retained", true).put("sizeBytes", 12), null);
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(rollbackResult), () -> true)).isTrue();
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(rollbackResult), () -> true)).isTrue();
+            assertThat(views.findJob(f.nodeId, account, restored.getTaskId(), Operation.WAR_PREVIOUS_ROLLBACK)
+                    .path("previousPackage").path("sizeBytes").asInt()).isEqualTo(12);
+            assertThat(f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision, "rollback-retire",
+                    Operation.WAR_PREVIOUS_ROLLBACK, rollback.getUpdate()), () -> true, security, () -> true, window)
+                    .isNewlyQueued()).isTrue();
             assertThat(new MaintenanceQueueRetirement(f.accounts, f.repository).retireCurrent(window)).isEqualTo(1);
             String finalDeletion = f.store.admit(owner, anotherDelete, () -> true, security, () -> true, window).getTaskId();
             com.fasterxml.jackson.databind.node.ObjectNode newReceiver = json.objectNode()

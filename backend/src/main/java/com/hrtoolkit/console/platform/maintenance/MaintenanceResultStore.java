@@ -39,12 +39,12 @@ public final class MaintenanceResultStore {
             + "AND b.operation_id=? AND t.feature_id=? ";
     private static final String DISPATCH =
             "SELECT m.account_id,m.node_id,m.resource_id,t.task_state,"
-            + "COALESCE(r.outcome,br.outcome,sr.outcome,fr.outcome,ur.outcome,pr.outcome,rr.outcome,os.outcome,pd.outcome),r.table_count,"
-            + "COALESCE(r.reason,br.reason,sr.reason,fr.reason,ur.reason,pr.reason,rr.reason,os.reason,pd.reason),"
+            + "COALESCE(r.outcome,br.outcome,sr.outcome,fr.outcome,ur.outcome,pr.outcome,rr.outcome,os.outcome,pd.outcome,px.outcome),r.table_count,"
+            + "COALESCE(r.reason,br.reason,sr.reason,fr.reason,ur.reason,pr.reason,rr.reason,os.reason,pd.reason,px.reason),"
             + "EXISTS (SELECT 1 FROM maintenance_resource_locks l "
             + "WHERE l.task_id=m.task_id AND l.node_id=m.node_id AND l.resource_id=m.resource_id),"
             + "EXISTS (SELECT 1 FROM account_active_tasks a WHERE a.task_id=m.task_id AND a.account_id=m.account_id),"
-            + "EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id),m.update_json,COALESCE(br.data_json,rr.data_json,os.data_json,fr.previous_package,pr.previous_package) "
+            + "EXISTS (SELECT 1 FROM maintenance_task_outbox o WHERE o.task_id=m.task_id),m.update_json,COALESCE(br.data_json,rr.data_json,os.data_json,fr.previous_package,pr.previous_package,px.previous_package) "
             + "FROM maintenance_task_dispatches d " + RESULT_BINDING
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
             + "LEFT JOIN maintenance_backup_task_results br ON br.task_id=m.task_id AND br.operation_id=m.operation_id "
@@ -54,6 +54,7 @@ public final class MaintenanceResultStore {
             + "LEFT JOIN maintenance_backend_results pr ON pr.task_id=m.task_id AND pr.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_relation_results rr ON rr.task_id=m.task_id AND rr.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_object_source_results os ON os.task_id=m.task_id AND os.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_previous_rollback_results px ON px.task_id=m.task_id AND px.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_previous_delete_results pd ON pd.task_id=m.task_id AND pd.operation_id=m.operation_id "
             + EXACT_RESULT;
     private static final String UNGRANTED_OFFER =
@@ -427,9 +428,9 @@ public final class MaintenanceResultStore {
                 s.executeUpdate();
             }
         } else if (result.getOperation().isMiddleware() || result.getOperation().usesSourcePackage()
-                || result.getOperation().isPreviousPackageDeletion()) {
+                || result.getOperation().isPreviousPackageMutation()) {
             String table = executionResultTable(result.getOperation());
-            boolean publication = result.getOperation().isPackagePublication();
+            boolean publication = result.getOperation().isPackagePublication() || result.getOperation().isPreviousPackageRollback();
             String columns = publication ? "(task_id,operation_id,outcome,reason,previous_package) VALUES (?,?,?,?,?)"
                     : "(task_id,operation_id,outcome,reason) VALUES (?,?,?,?)";
             try (PreparedStatement s = c.prepareStatement("INSERT INTO " + table + columns)) {
@@ -468,6 +469,9 @@ public final class MaintenanceResultStore {
             case FRONTEND_PREVIOUS_DELETE:
             case WAR_PREVIOUS_DELETE:
             case INTERFACE_PREVIOUS_DELETE: return "maintenance_previous_delete_results";
+            case FRONTEND_PREVIOUS_ROLLBACK:
+            case WAR_PREVIOUS_ROLLBACK:
+            case INTERFACE_PREVIOUS_ROLLBACK: return "maintenance_previous_rollback_results";
             default: return "maintenance_middleware_results";
         }
     }

@@ -31,6 +31,37 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NodeMaintenanceJournalTest {
+    @Test void rollbackReceiptsSurviveRestartAndUnfinishedRollbackDoesNotReplay() throws Exception {
+        String source = uuid();
+        ObjectNode input = JsonNodeFactory.instance.objectNode().put("publicationTaskId", source);
+        MaintenanceDispatch completed = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
+                Operation.WAR_PREVIOUS_ROLLBACK, EPOCH, 1, FINGERPRINT, input);
+        MaintenanceDispatch interrupted = new MaintenanceDispatch(uuid(), uuid(), NODE, 1, TARGET, RESOURCE,
+                Operation.FRONTEND_PREVIOUS_ROLLBACK, EPOCH, 1, FINGERPRINT, input);
+        MaintenanceResult success = MaintenanceResult.previousPackageRollback(TASK, DISPATCH, completed.getOperation(),
+                Outcome.SUCCEEDED, JsonNodeFactory.instance.objectNode().put("retained", true).put("sizeBytes", 5), null);
+        MaintenanceResult unknown = MaintenanceResult.previousPackageRollback(interrupted.getTaskId(),
+                interrupted.getDispatchId(), interrupted.getOperation(), Outcome.UNKNOWN, null, null);
+        try (NodeMaintenanceJournal first = NodeMaintenanceJournal.open(directory, NODE)) {
+            for (MaintenanceDispatch dispatch : new MaintenanceDispatch[]{completed, interrupted}) {
+                assertThat(first.recordOffer(dispatch, () -> true)).isEqualTo(NEW);
+                assertThat(first.authorizeOffer(dispatch, () -> true)).isTrue();
+                assertThat(first.begin(dispatch.withContinuousLease(1), () -> true)).isTrue();
+            }
+            assertThat(first.finish(completed.withContinuousLease(1), success)).isTrue();
+        }
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.settleAbandonedRuns()).isEqualTo(1);
+            assertThat(reopened.settleAbandonedRuns()).isZero();
+            assertThat(reopened.pendingResults(2)).containsExactlyInAnyOrder(success, unknown);
+            assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(success))).isEqualTo(success);
+            assertThat(reopened.recordOffer(interrupted, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(reopened.begin(interrupted.withContinuousLease(1), () -> true)).isFalse();
+            assertThat(reopened.acknowledge(success)).isTrue();
+            assertThat(reopened.pendingResults(2)).containsExactly(unknown);
+        }
+    }
+
     @Test void deletionSurvivesRestartWithoutReplayingAnAuthorizedWrite() throws Exception {
         MaintenanceDispatch dispatch = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
                 Operation.WAR_PREVIOUS_DELETE, EPOCH, 1, FINGERPRINT,
@@ -780,6 +811,7 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_previous_rollback_result");
             s.executeUpdate("DROP TABLE maintenance_node_previous_delete_result");
             s.executeUpdate("DROP TABLE maintenance_node_relation_result");
             s.executeUpdate("DROP TABLE maintenance_node_backend_result");
@@ -788,7 +820,7 @@ class NodeMaintenanceJournalTest {
             s.executeUpdate("DROP TABLE maintenance_node_middleware_result");
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
-            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_previous_delete_parameters");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_previous_rollback_parameters");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");

@@ -32,9 +32,9 @@ public final class MaintenanceTaskViews {
             + "WHERE node_id=b.executor_node_id)";
     private static final String CURRENT_TARGETS = "SELECT b.target_id,b.settings_revision" + CURRENT_TARGETS_FROM;
     private static final String OWN_JOB =
-            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome,p.outcome,d.outcome,os.outcome,pd.outcome),r.table_count,"
-            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason,d.reason,os.reason,pd.reason),COALESCE(b.data_json,d.data_json,os.data_json),v.verified_outcome,"
-            + "COALESCE(mr.task_id,fr.task_id,ur.task_id,pr.task_id) "
+            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome,p.outcome,d.outcome,os.outcome,pd.outcome,px.outcome),r.table_count,"
+            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason,d.reason,os.reason,pd.reason,px.reason),COALESCE(b.data_json,d.data_json,os.data_json),v.verified_outcome,"
+            + "COALESCE(mr.task_id,fr.task_id,ur.task_id,pr.task_id),px.previous_package "
             + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
             + "LEFT JOIN maintenance_task_results r ON r.task_id=m.task_id AND m.operation_id='RELATIONS_OVERVIEW' "
@@ -45,6 +45,7 @@ public final class MaintenanceTaskViews {
             + "LEFT JOIN maintenance_backend_results p ON p.task_id=m.task_id AND p.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_relation_results d ON d.task_id=m.task_id AND d.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_object_source_results os ON os.task_id=m.task_id AND os.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_previous_rollback_results px ON px.task_id=m.task_id AND px.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_previous_delete_results pd ON pd.task_id=m.task_id AND pd.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_middleware_reconciliations mr ON mr.task_id=s.task_id "
             + "LEFT JOIN maintenance_frontend_reconciliations fr ON fr.task_id=f.task_id "
@@ -281,6 +282,13 @@ public final class MaintenanceTaskViews {
                 }
                 String reason = r.getString(4);
                 if (reason != null) response.put("reason", reason);
+                if (operation.isPreviousPackageRollback() && r.getString(8) != null) {
+                    try {
+                        response.set("previousPackage", MaintenanceResult.previousPackageData(operation, JSON.readTree(r.getString(8))));
+                    } catch (JsonProcessingException | IllegalArgumentException invalid) {
+                        throw new SQLException("Invalid stored retained package rollback result", invalid);
+                    }
+                }
                 if (r.getString(7) != null) response.put("reviewed", true);
                 String verifiedOutcome = r.getString(6);
                 if (verifiedOutcome != null) response.put("verifiedOutcome", verifiedOutcome);

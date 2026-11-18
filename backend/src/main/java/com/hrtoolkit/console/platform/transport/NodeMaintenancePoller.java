@@ -135,6 +135,7 @@ public final class NodeMaintenancePoller {
         if (scope.getTargets().stream().anyMatch(target -> target.getOperation().isPackagePublication())) {
             request.put("previousPackageDeleteReady", true);
         }
+        if (frontendReady || !readyBackendTargets.isEmpty()) request.put("previousPackageRollbackReady", true);
         if (databaseUpgradeReady) request.put("databaseUpgradeReady", true);
         if (!readyBackendTargets.isEmpty()) request.put("backendPackageReady", true);
         if (scope.getTargets().stream().anyMatch(target -> target.getOperation() == Operation.RELATIONS_ANALYSIS)) {
@@ -152,10 +153,12 @@ public final class NodeMaintenancePoller {
         if (dispatch == null || !connector.nodeId().equals(dispatch.getExecutorNodeId()) || !eligible.getAsBoolean()) {
             return Optional.empty();
         }
-        if (!scope.allows(dispatch) || (dispatch.getOperation().isBackendPublication()
-                && !readyBackendTargets.getOrDefault(dispatch.getOperation(), Collections.emptySet())
-                        .contains(dispatch.getResourceId()))
-                || (dispatch.getOperation() == Operation.DATABASE_UPGRADE && !databaseUpgradeReady)) {
+        Operation operation = dispatch.getOperation();
+        Operation targetOperation = operation.isPreviousPackageRollback() ? operation.publicationForHistoryMutation() : operation;
+        if (!scope.allows(dispatch) || (targetOperation.isBackendPublication()
+                && !readyBackendTargets.getOrDefault(targetOperation, Collections.emptySet()).contains(dispatch.getResourceId()))
+                || (operation.isPreviousPackageRollback() && targetOperation == Operation.FRONTEND_PUBLISH && !frontendReady)
+                || (operation == Operation.DATABASE_UPGRADE && !databaseUpgradeReady)) {
             journal.refuseScopeMismatch(dispatch, eligible);
             return Optional.empty();
         }

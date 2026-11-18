@@ -58,6 +58,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, r.outcome, CAST(NULL AS INTEGER), CAST(NULL AS VARCHAR(32)), "
             + "CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_previous_delete_result' "
             + "FROM maintenance_node_previous_delete_result r JOIN maintenance_node_acceptance a ON r.task_id=a.task_id "
+            + "UNION ALL SELECT a.task_id,a.dispatch_id,a.operation_id,r.outcome,CAST(NULL AS INTEGER),CAST(NULL AS VARCHAR(32)), "
+            + "r.previous_package,r.acknowledged_at,'maintenance_node_previous_rollback_result' "
+            + "FROM maintenance_node_previous_rollback_result r JOIN maintenance_node_acceptance a ON r.task_id=a.task_id "
             + "UNION ALL SELECT a.task_id, a.dispatch_id, a.operation_id, 'FAILED_SAFE', CAST(NULL AS INTEGER), r.reason, "
             + "CAST(NULL AS VARCHAR(65536)), r.acknowledged_at, 'maintenance_node_refusal' "
             + "FROM maintenance_node_refusal r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
@@ -139,6 +142,8 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             for (Operation operation : Operation.values()) {
                 if (operation.isPreviousPackageDeletion()) {
                     offers += settleAbandonedRun(c, operation, "maintenance_node_previous_delete_result", Outcome.UNKNOWN);
+                } else if (operation.isPreviousPackageRollback()) {
+                    offers += settleAbandonedRun(c, operation, "maintenance_node_previous_rollback_result", Outcome.UNKNOWN);
                 }
             }
             offers += settleAbandonedRun(c, Operation.FRONTEND_PUBLISH, "maintenance_node_frontend_result", Outcome.UNKNOWN);
@@ -286,7 +291,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     /** Records the last point from which this run may have handed stop to the service manager. */
     public boolean recordBackendStopIntent(MaintenanceDispatch dispatch) throws SQLException {
         checkDispatchNode(dispatch);
-        if (!dispatch.getOperation().isBackendPublication()) return false;
+        Operation operation = dispatch.getOperation();
+        if (!operation.isBackendPublication() && !(operation.isPreviousPackageRollback()
+                && operation.publicationForHistoryMutation().isBackendPublication())) return false;
         return database.transaction(c -> {
             lockNode(c);
             Run run = readOwnedRun(c, dispatch);
@@ -320,7 +327,10 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 return Optional.empty();
             }
             Operation operation = dispatch.getOperation();
-            MaintenanceResult result = operation.isPreviousPackageDeletion()
+            MaintenanceResult result = operation.isPreviousPackageRollback()
+                    ? MaintenanceResult.previousPackageRollback(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
+                            Outcome.FAILED_SAFE, null, null)
+                    : operation.isPreviousPackageDeletion()
                     ? MaintenanceResult.previousPackageDeletion(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
                             Outcome.FAILED_SAFE, null)
                     : operation == Operation.DATABASE_UPGRADE
@@ -444,6 +454,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 if (!run.offered || !run.authorized
                         || (!run.backendStopIntent && result.getOutcome() != Outcome.FAILED_SAFE)) return false;
                 insertSimpleResult(c, result, "maintenance_node_backend_result");
+            } else if (result.getOperation().isPreviousPackageRollback()) {
+                if (!run.offered || !run.authorized) return false;
+                insertSimpleResult(c, result, "maintenance_node_previous_rollback_result");
             } else if (result.getOperation().isPreviousPackageDeletion()) {
                 if (!run.offered || !run.authorized) return false;
                 insertSimpleResult(c, result, "maintenance_node_previous_delete_result");
@@ -456,7 +469,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     }
 
     private static void insertSimpleResult(Connection c, MaintenanceResult result, String table) throws SQLException {
-        boolean publication = result.getOperation().isPackagePublication();
+        boolean publication = result.getOperation().isPackagePublication() || result.getOperation().isPreviousPackageRollback();
         String columns = publication ? " (task_id,outcome,previous_package) VALUES (?,?,?)"
                 : " (task_id,outcome) VALUES (?,?)";
         try (PreparedStatement s = c.prepareStatement("INSERT INTO " + table + columns)) {
@@ -574,9 +587,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     private Run readOwnedRun(Connection c, MaintenanceDispatch dispatch) throws SQLException {
         try (PreparedStatement s = c.prepareStatement(
                 "SELECT a.*, r.started_at, r.backend_stop_intent_at, o.task_id AS offered_task_id, o.authorized_at, "
-                        + "COALESCE(b.outcome, m.outcome, f.outcome, u.outcome, p.outcome, rr.outcome, pd.outcome, r.outcome, "
+                        + "COALESCE(b.outcome, m.outcome, f.outcome, u.outcome, p.outcome, rr.outcome, pd.outcome, px.outcome, r.outcome, "
                         + "CASE WHEN o.failed_at IS NOT NULL THEN 'FAILED_SAFE' END) AS outcome, "
-                        + "r.table_count, b.reason, COALESCE(b.result_json, rr.result_json, f.previous_package, p.previous_package) AS result_json "
+                        + "r.table_count, b.reason, COALESCE(b.result_json, rr.result_json, f.previous_package, p.previous_package, px.previous_package) AS result_json "
                         + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
                         + "LEFT JOIN maintenance_node_backup_result b ON b.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_middleware_result m ON m.task_id = r.task_id "
@@ -584,6 +597,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                         + "LEFT JOIN maintenance_node_upgrade_result u ON u.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_backend_result p ON p.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_relation_result rr ON rr.task_id = r.task_id "
+                        + "LEFT JOIN maintenance_node_previous_rollback_result px ON px.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_previous_delete_result pd ON pd.task_id = r.task_id "
                         + "LEFT JOIN maintenance_node_offer o ON o.task_id = r.task_id "
                         + "WHERE a.task_id = ? AND r.owner_id = ?")) {
@@ -615,6 +629,11 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 String data = r.getString("result_json");
                 return MaintenanceResult.backup(taskId, dispatchId, operation, outcome,
                         data == null ? null : JSON.readTree(data), reason);
+            }
+            if (operation.isPreviousPackageRollback()) {
+                String previous = r.getString("result_json");
+                return MaintenanceResult.previousPackageRollback(taskId, dispatchId, operation, outcome,
+                        previous == null ? null : JSON.readTree(previous), reason);
             }
             if (operation.isPreviousPackageDeletion()) {
                 return MaintenanceResult.previousPackageDeletion(taskId, dispatchId, operation, outcome, reason);

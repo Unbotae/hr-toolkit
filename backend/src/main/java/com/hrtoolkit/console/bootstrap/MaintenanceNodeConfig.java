@@ -2,6 +2,8 @@ package com.hrtoolkit.console.bootstrap;
 
 import com.hrtoolkit.console.features.database.debug.SqlDebugService;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.nodes.NodeLeaseCoordinator;
 import java.util.function.BooleanSupplier;
 import com.fasterxml.jackson.core.JsonParser;
@@ -144,20 +146,82 @@ public final class MaintenanceNodeConfig {
                 target.getOperation() == Operation.FRONTEND_PUBLISH, staging, eligible));
     }
 
-    boolean deletePreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
-                                  MaintenanceDispatch dispatch, BooleanSupplier eligible) throws SQLException, IOException {
-        if (!dispatch.getOperation().isPreviousPackageDeletion() || !scope.allows(dispatch)) return false;
-        Operation publication = dispatch.getOperation().publicationForHistoryMutation();
-        UUID task = UUID.fromString(dispatch.getUpdate().path("publicationTaskId").textValue());
-        for (ExecutionTarget target : scope.getTargets()) {
-            if (publication != target.getOperation() || !target.getTargetId().equals(dispatch.getExecutorTargetId())
-                    || !recordedPreviousPackage(journal, history, target, task)) continue;
-            String resource = target.getResourceId();
-            return publication == Operation.FRONTEND_PUBLISH
-                    ? frontendTargets.get(resource).deletePreviousPackage(task, eligible)
-                    : backendPackages(publication).get(resource).deletePreviousPackage(task, eligible);
+    MaintenanceResult mutatePreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
+                                            MaintenanceDispatch dispatch, BooleanSupplier eligible) throws SQLException {
+        Operation operation = dispatch.getOperation();
+        Operation publication = operation.publicationForHistoryMutation();
+        UUID previous = UUID.fromString(dispatch.getUpdate().path("publicationTaskId").textValue());
+        ExecutionTarget selected = null;
+        if (scope.allows(dispatch) && eligible.getAsBoolean()) {
+            try {
+                for (ExecutionTarget target : scope.getTargets()) {
+                    if (publication == target.getOperation() && target.getTargetId().equals(dispatch.getExecutorTargetId())
+                            && recordedPreviousPackage(journal, history, target, previous)) {
+                        selected = target;
+                        break;
+                    }
+                }
+            } catch (SQLException | RuntimeException unavailable) {
+                // No filesystem or service operation has started.
+            }
         }
-        return false;
+        if (operation.isPreviousPackageRollback()) {
+            return rollbackPreviousPackage(journal, dispatch, eligible, previous, selected);
+        }
+        Outcome outcome = Outcome.FAILED_SAFE;
+        if (selected != null) {
+            try {
+                String resource = selected.getResourceId();
+                boolean deleted = publication == Operation.FRONTEND_PUBLISH
+                        ? frontendTargets.get(resource).deletePreviousPackage(previous, eligible)
+                        : backendPackages(publication).get(resource).deletePreviousPackage(previous, eligible);
+                if (deleted) outcome = Outcome.SUCCEEDED;
+            } catch (IOException | RuntimeException uncertain) {
+                outcome = Outcome.UNKNOWN;
+            }
+        }
+        return MaintenanceResult.previousPackageDeletion(dispatch.getTaskId(), dispatch.getDispatchId(),
+                operation, outcome, null);
+    }
+
+    private MaintenanceResult rollbackPreviousPackage(NodeMaintenanceJournal journal, MaintenanceDispatch dispatch,
+            BooleanSupplier eligible, UUID previous, ExecutionTarget selected) {
+        Operation operation = dispatch.getOperation();
+        Outcome outcome = Outcome.FAILED_SAFE;
+        ObjectNode retention = null;
+        if (selected != null) {
+            UUID task = UUID.fromString(dispatch.getTaskId());
+            Operation publication = selected.getOperation();
+            String resource = selected.getResourceId();
+            if (publication == Operation.FRONTEND_PUBLISH) {
+                java.util.concurrent.atomic.AtomicBoolean enteringExchange = new java.util.concurrent.atomic.AtomicBoolean();
+                try {
+                    frontendTargets.get(resource).rollback(previous, task, eligible, () -> enteringExchange.set(true));
+                    outcome = Outcome.SUCCEEDED;
+                } catch (IOException | RuntimeException uncertain) {
+                    if (enteringExchange.get()) outcome = Outcome.UNKNOWN;
+                }
+            } else {
+                outcome = backendPackages(publication).get(resource).rollback(previous, task, publication, eligible, () -> {
+                    try {
+                        if (!journal.recordBackendStopIntent(dispatch)) throw new IllegalStateException("Missing rollback stop intent");
+                    } catch (SQLException failed) {
+                        throw new IllegalStateException("Cannot record rollback stop intent", failed);
+                    }
+                });
+            }
+            if (outcome == Outcome.SUCCEEDED) {
+                try {
+                    ObjectNode evidence = previousPackageEvidence(selected, task);
+                    retention = JsonNodeFactory.instance.objectNode().put("retained", evidence.path("available").asBoolean());
+                    if (evidence.has("sizeBytes")) retention.set("sizeBytes", evidence.get("sizeBytes"));
+                } catch (IOException | RuntimeException unavailable) {
+                    // The original rollback result remains available.
+                }
+            }
+        }
+        return MaintenanceResult.previousPackageRollback(dispatch.getTaskId(), dispatch.getDispatchId(),
+                operation, outcome, retention, null);
     }
 
     private boolean recordedPreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
