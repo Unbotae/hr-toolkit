@@ -37,7 +37,15 @@ public final class MaintenanceTargets {
             throws SQLException {
         identifier(nodeId);
         requireExpectedRevision(expectedRevision);
-        List<ExecutionTarget> inventory = copyInventory(targets);
+        List<ExecutionTarget> declared = copyInventory(targets);
+        List<ExecutionTarget> inventory = new ArrayList<>(declared);
+        for (ExecutionTarget target : declared) {
+            if (target.operation.isPreviousPackageDeletion()) throw new IllegalArgumentException("Deletion target is derived");
+            if (target.operation.isPackagePublication()) {
+                inventory.add(new ExecutionTarget(target.targetId, target.operation.deletionForPublication(),
+                        target.resourceId, target.scopeFingerprint));
+            }
+        }
         Set<String> keys = new HashSet<>();
         Map<String, String> sharedResources = new HashMap<>();
         for (ExecutionTarget target : inventory) {
@@ -84,7 +92,15 @@ public final class MaintenanceTargets {
             throws SQLException {
         identifier(entryNodeId);
         requireExpectedRevision(expectedRevision);
-        List<EntryTarget> inventory = copyInventory(targets);
+        List<EntryTarget> declared = copyInventory(targets);
+        List<EntryTarget> inventory = new ArrayList<>(declared);
+        for (EntryTarget target : declared) {
+            if (target.operation.isPreviousPackageDeletion()) throw new IllegalArgumentException("Deletion target is derived");
+            if (target.operation.isPackagePublication()) {
+                inventory.add(new EntryTarget(target.targetId, target.operation.deletionForPublication(),
+                        target.executorNodeId, target.executorRevision, target.executorTargetId));
+            }
+        }
         Set<String> keys = new HashSet<>();
         Map<String, EntryTarget> sharedScopes = new HashMap<>();
         Set<String> nodes = new TreeSet<>();

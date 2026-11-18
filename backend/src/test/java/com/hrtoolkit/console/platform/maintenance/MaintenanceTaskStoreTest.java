@@ -94,6 +94,81 @@ class MaintenanceTaskStoreTest {
         }
     }
 
+    @Test void retainedPackageDeletionRequiresOwnedSuccessfulPublicationAndSharesItsLock() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            String digest = String.join("", Collections.nCopies(64, "a"));
+            long executor = f.targets.publishExecution(f.nodeId, 1, Collections.singletonList(
+                    new ExecutionTarget("war", Operation.WAR_PUBLISH, "service-a", digest)));
+            long revision = f.targets.publishEntry(f.nodeId, 1, Collections.singletonList(
+                    new EntryTarget("app", Operation.WAR_PUBLISH, f.nodeId, executor, "war")));
+            String account = publisher(f, "release-owner");
+            String other = publisher(f, "other-publisher");
+            AccountService.SessionAuthorization owner = f.accounts.authenticateForSession("release-owner", LOGIN);
+            AccountService.SessionAuthorization stranger = f.accounts.authenticateForSession("other-publisher", LOGIN);
+            String window = java.util.UUID.randomUUID().toString();
+            long security = f.accounts.get(account).getSecurityRevision();
+            long otherSecurity = f.accounts.get(other).getSecurityRevision();
+            com.fasterxml.jackson.databind.node.JsonNodeFactory json = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance;
+            MaintenanceTaskRequest publish = new MaintenanceTaskRequest(f.nodeId, "app", revision, "publish",
+                    Operation.WAR_PUBLISH, json.objectNode().put("sha256", digest).put("sizeBytes", 3));
+            String original = f.store.admit(owner, publish, () -> true, security, () -> true, window).getTaskId();
+            MaintenanceTaskRequest delete = new MaintenanceTaskRequest(f.nodeId, "app", revision, "remove",
+                    Operation.WAR_PREVIOUS_DELETE, json.objectNode().put("publicationTaskId", original));
+            assertThatThrownBy(() -> f.store.admit(owner, delete)).hasMessage("TARGET_UNAVAILABLE");
+            assertThatThrownBy(() -> f.store.admit(owner, delete, () -> true, security, () -> true, window))
+                    .hasMessage("TARGET_UNAVAILABLE");
+
+            String epoch = java.util.UUID.randomUUID().toString();
+            String lease = java.util.UUID.randomUUID().toString();
+            MaintenanceOfferEndpoint offer = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db, window), () -> true,
+                    null, MaintenancePackageStore.openPrivate(directory.resolve("fixture-sources")));
+            com.fasterxml.jackson.databind.node.ObjectNode poll = json.objectNode()
+                    .put("receiverId", java.util.UUID.randomUUID().toString()).put("backendPackageReady", true);
+            com.fasterxml.jackson.databind.JsonNode action = offer.poll(f.nodeId, epoch, lease, poll, () -> true);
+            assertThat(action.path("taskId").asText()).isEqualTo(original);
+            String dispatch = action.path("dispatchId").asText();
+            poll.put("taskId", original).put("dispatchId", dispatch);
+            assertThat(offer.poll(f.nodeId, epoch, lease, poll, () -> true).booleanValue()).isTrue();
+            MaintenanceResultEndpoint endpoint = new MaintenanceResultEndpoint(new MaintenanceResultStore(f.accounts, f.repository));
+            MaintenanceResult result = MaintenanceResult.publication(original, dispatch, Operation.WAR_PUBLISH,
+                    MaintenanceResult.Outcome.SUCCEEDED, json.objectNode().put("retained", true).put("sizeBytes", 3), null);
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(result), () -> true)).isTrue();
+
+            assertThatThrownBy(() -> f.store.admit(stranger, delete, () -> true, otherSecurity, () -> true, window))
+                    .hasMessage("TARGET_UNAVAILABLE");
+            assertThatThrownBy(() -> f.store.admit(owner, delete, () -> true, security, () -> false, window))
+                    .hasMessage("UNLOCK_DENIED");
+            assertThatThrownBy(() -> new MaintenanceTaskRequest(f.nodeId, "app", revision, "bad",
+                    Operation.WAR_PREVIOUS_DELETE, json.objectNode().put("publicationTaskId", original).put("path", "other")))
+                    .isInstanceOf(IllegalArgumentException.class);
+            MaintenanceTaskStore.Admission admitted = f.store.admit(owner, delete, () -> true, security, () -> true, window);
+            assertThat(admitted.isNewlyQueued()).isTrue();
+            assertThat(f.store.admit(owner, delete, () -> true, security, () -> true, window).getTaskId())
+                    .isEqualTo(admitted.getTaskId());
+            assertThatThrownBy(() -> f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision, "publish-next",
+                    Operation.WAR_PUBLISH, publish.getUpdate()), () -> true, security, () -> true, window)).hasMessage("TARGET_BUSY");
+            try (Connection c = db.openConnection(); PreparedStatement q = c.prepareStatement(
+                    "SELECT resource_id,details_json FROM maintenance_resource_locks l "
+                    + "JOIN task_events e ON e.task_id=l.task_id WHERE l.task_id=?")) {
+                q.setString(1, admitted.getTaskId());
+                try (ResultSet rows = q.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo("service-a");
+                    assertThat(rows.getString(2)).contains(original);
+                }
+            }
+        }
+    }
+
+    private static String publisher(Fixture f, String name) {
+        String account = f.accounts.createOperator(f.admin, name, INITIAL, Collections.singleton(f.nodeId),
+                Collections.singleton("package.war")).getId();
+        f.accounts.changeLoginPassword(account, INITIAL, LOGIN);
+        f.accounts.setSecondaryPassword(account, LOGIN, SECONDARY);
+        return account;
+    }
+
     @Test void warWithRedisCleanupRequiresBothPermissions() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);
@@ -405,6 +480,7 @@ class MaintenanceTaskStoreTest {
         final NodeRegistrationService registration;
         final String nodeId;
         final AccountService accounts;
+        final JdbcAccountRepository repository;
         final String admin;
         final AccountService.SessionAuthorization login;
         final MaintenanceTaskStore store;
@@ -420,7 +496,7 @@ class MaintenanceTaskStoreTest {
                     execution("other", "other-db")));
             targets.publishEntry(nodeId, 0, Arrays.asList(entry("primary", nodeId, 1, "primary"),
                     entry("alias", nodeId, 1, "primary"), entry("other", nodeId, 1, "other")));
-            JdbcAccountRepository repository = new JdbcAccountRepository(db);
+            repository = new JdbcAccountRepository(db);
             accounts = new AccountService(repository, new SecretHasher(), ignored -> { });
             admin = accounts.initializeAdministrator("administrator", INITIAL).getId();
             accounts.changeLoginPassword(admin, INITIAL, LOGIN);

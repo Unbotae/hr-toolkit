@@ -38,7 +38,10 @@ public final class MaintenanceTaskRequest {
         FRONTEND_PUBLISH("package.frontend"),
         WAR_PUBLISH("package.war"),
         INTERFACE_PUBLISH("package.interface"),
-        DATABASE_UPGRADE("db.update");
+        DATABASE_UPGRADE("db.update"),
+        FRONTEND_PREVIOUS_DELETE("package.frontend"),
+        WAR_PREVIOUS_DELETE("package.war"),
+        INTERFACE_PREVIOUS_DELETE("package.interface");
 
         final String feature;
         Operation(String feature) { this.feature = feature; }
@@ -56,13 +59,37 @@ public final class MaintenanceTaskRequest {
         }
         public boolean isPackagePublication() { return this == FRONTEND_PUBLISH || isBackendPublication(); }
 
+        public boolean isPreviousPackageDeletion() {
+            return this == FRONTEND_PREVIOUS_DELETE || this == WAR_PREVIOUS_DELETE || this == INTERFACE_PREVIOUS_DELETE;
+        }
+
+        public Operation publicationForDeletion() {
+            switch (this) {
+                case FRONTEND_PREVIOUS_DELETE: return FRONTEND_PUBLISH;
+                case WAR_PREVIOUS_DELETE: return WAR_PUBLISH;
+                case INTERFACE_PREVIOUS_DELETE: return INTERFACE_PUBLISH;
+                default: throw new IllegalStateException("Expected retained package deletion");
+            }
+        }
+
+        public Operation deletionForPublication() {
+            switch (this) {
+                case FRONTEND_PUBLISH: return FRONTEND_PREVIOUS_DELETE;
+                case WAR_PUBLISH: return WAR_PREVIOUS_DELETE;
+                case INTERFACE_PUBLISH: return INTERFACE_PREVIOUS_DELETE;
+                default: throw new IllegalStateException("Expected package publication");
+            }
+        }
+
         public boolean isRelationDetail() { return this == RELATIONS_ANALYSIS || this == RELATIONS_SOURCE; }
         boolean requiresScopeFingerprint() {
-            return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || isRelationDetail();
+            return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || isRelationDetail()
+                    || isPreviousPackageDeletion();
         }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
         public boolean hasParameters() {
-            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage() || isRelationDetail();
+            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage() || isRelationDetail()
+                    || isPreviousPackageDeletion();
         }
     }
 
@@ -94,6 +121,13 @@ public final class MaintenanceTaskRequest {
     boolean clearsRedis() { return operation == Operation.WAR_PUBLISH && update.path("clearRedis").asBoolean(); }
 
     static ObjectNode canonicalUpdate(Operation operation, JsonNode value) {
+        if (operation.isPreviousPackageDeletion()) {
+            if (value == null || !value.isObject() || value.size() != 1) {
+                throw new IllegalArgumentException("Retained package deletion requires a publication task");
+            }
+            return JsonNodeFactory.instance.objectNode().put("publicationTaskId",
+                    MaintenanceDispatch.canonicalUuid(value.path("publicationTaskId").textValue(), "publication task"));
+        }
         if (operation == Operation.RELATIONS_ANALYSIS) return canonicalRelationQuery(value);
         if (operation == Operation.RELATIONS_SOURCE) return canonicalObjectSource(value);
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);

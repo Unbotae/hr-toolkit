@@ -313,7 +313,39 @@ public final class MaintenanceDatabase {
                 "ALTER TABLE maintenance_frontend_results ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)",
                 "ALTER TABLE maintenance_backend_results ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)"
         ), c -> { }));
+        String parameterOperations = "('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD',"
+                + "'FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH','INTERFACE_PUBLISH','RELATIONS_ANALYSIS',"
+                + "'RELATIONS_SOURCE','FRONTEND_PREVIOUS_DELETE','WAR_PREVIOUS_DELETE','INTERFACE_PREVIOUS_DELETE')";
+        migrations.add(new SchemaMigration(28, "scoped retained package deletion admission", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_previous_delete_parameters "
+                        + "CHECK ((operation_id IN " + parameterOperations + " AND update_json IS NOT NULL "
+                        + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) OR (operation_id NOT IN "
+                        + parameterOperations + " AND update_json IS NULL))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_object_source_parameters"
+        ), MaintenanceDatabase::deriveRetainedPackageTargets));
         return migrations;
+    }
+
+    private static void deriveRetainedPackageTargets(java.sql.Connection c) throws SQLException {
+        String publications = "('FRONTEND_PUBLISH','WAR_PUBLISH','INTERFACE_PUBLISH')";
+        String deletion = "REPLACE(operation_id,'_PUBLISH','_PREVIOUS_DELETE')";
+        try (java.sql.Statement s = c.createStatement()) {
+            s.executeUpdate("MERGE INTO maintenance_execution_targets "
+                    + "(node_id,revision,target_id,operation_id,resource_id,scope_fingerprint) "
+                    + "KEY (node_id,revision,target_id,operation_id) SELECT node_id,revision,target_id,"
+                    + deletion + ",resource_id,scope_fingerprint FROM maintenance_execution_targets "
+                    + "WHERE operation_id IN " + publications);
+            s.executeUpdate("MERGE INTO maintenance_targets "
+                    + "(node_id,settings_revision,target_id,operation_id,resource_id) "
+                    + "KEY (node_id,settings_revision,target_id,operation_id) SELECT node_id,settings_revision,target_id,"
+                    + deletion + ",resource_id FROM maintenance_target_bindings WHERE operation_id IN " + publications);
+            s.executeUpdate("MERGE INTO maintenance_target_bindings "
+                    + "(node_id,settings_revision,target_id,operation_id,resource_id,executor_node_id,"
+                    + "executor_revision,executor_target_id) KEY (node_id,settings_revision,target_id,operation_id) "
+                    + "SELECT node_id,settings_revision,target_id," + deletion + ",resource_id,executor_node_id,"
+                    + "executor_revision,executor_target_id FROM maintenance_target_bindings "
+                    + "WHERE operation_id IN " + publications);
+        }
     }
 
     private static void indexSubmittedPackages(Connection connection) throws SQLException {

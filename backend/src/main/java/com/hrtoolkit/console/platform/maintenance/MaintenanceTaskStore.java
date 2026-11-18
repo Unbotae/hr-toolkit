@@ -49,7 +49,7 @@ public final class MaintenanceTaskStore {
         Objects.requireNonNull(request, "request");
         if (request.operation == MaintenanceTaskRequest.Operation.SQL_OBSERVATION
                 || ((request.operation == MaintenanceTaskRequest.Operation.DATABASE_UPGRADE
-                    || request.operation.isBackendPublication())
+                    || request.operation.isBackendPublication() || request.operation.isPreviousPackageDeletion())
                     && (generation == null || securityRevision == null))) {
             throw new IllegalStateException("TARGET_UNAVAILABLE");
         }
@@ -73,6 +73,7 @@ public final class MaintenanceTaskStore {
         }
 
         TargetBinding binding = currentTarget(c, request);
+        if (request.operation.isPreviousPackageDeletion()) requireOwnedPublication(c, accountId, request, binding);
         String resourceId = binding.resourceId;
         requireAvailable(c, resourceId);
         String taskId = UUID.randomUUID().toString();
@@ -136,6 +137,29 @@ public final class MaintenanceTaskStore {
         }
         requireOpen(windowOpen, unlockCurrent);
         return new Admission(taskId, true);
+    }
+
+    private static void requireOwnedPublication(Connection c, String accountId, MaintenanceTaskRequest request,
+                                                TargetBinding binding) throws SQLException {
+        try (PreparedStatement s = c.prepareStatement(
+                "SELECT 1 FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id "
+                + "AND t.account_id=m.account_id AND t.node_id=m.node_id "
+                + "JOIN maintenance_task_bindings b ON b.task_id=m.task_id "
+                + "WHERE m.task_id=? AND m.account_id=? AND m.node_id=? AND m.target_id=? AND m.operation_id=? "
+                + "AND t.task_state='SUCCEEDED' AND b.executor_node_id=? AND b.executor_target_id=? "
+                + "AND b.resource_id=?")) {
+            s.setString(1, request.getUpdate().path("publicationTaskId").textValue());
+            s.setString(2, accountId);
+            s.setString(3, request.nodeId);
+            s.setString(4, request.targetId);
+            s.setString(5, request.operation.publicationForDeletion().name());
+            s.setString(6, binding.executorNodeId);
+            s.setString(7, binding.executorTargetId);
+            s.setString(8, binding.resourceId);
+            try (ResultSet rows = s.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("TARGET_UNAVAILABLE");
+            }
+        }
     }
 
     private static void requireOpen(BooleanSupplier windowOpen, BooleanSupplier unlockCurrent) {
@@ -245,6 +269,9 @@ public final class MaintenanceTaskStore {
                 .put("executorRevision", binding.executorRevision)
                 .put("executorTargetId", binding.executorTargetId);
         if (request.operation.usesSourcePackage()) event.set("source", request.getUpdate());
+        if (request.operation.isPreviousPackageDeletion()) {
+            event.put("publicationTaskId", request.getUpdate().path("publicationTaskId").textValue());
+        }
         String details = event.toString();
         try (PreparedStatement s = c.prepareStatement("INSERT INTO task_events "
                 + "(task_id,event_sequence,event_type,details_json) VALUES (?,1,'QUEUED',?)")) {
