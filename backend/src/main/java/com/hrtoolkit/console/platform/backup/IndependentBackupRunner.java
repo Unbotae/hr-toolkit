@@ -150,7 +150,7 @@ final class IndependentBackupRunner {
     }
 
     private static String targetName(IndependentBackupPlan plan) {
-        return "dm-" + plan.port + "-" + plan.schema;
+        return LocalDatabaseLock.targetName(LocalDatabaseLock.Engine.DM, plan.port, plan.schema);
     }
 
     private Outcome finish(ObjectNode status, Path pending, Path attempt, Path failed, Path unverified,

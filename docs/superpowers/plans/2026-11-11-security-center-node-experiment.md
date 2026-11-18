@@ -290,6 +290,12 @@ java -jar hr-toolkit-maintenance.jar \
 HR2 写入验收前重新串联 81 端口、代理配置、Tomcat PID、外置配置及数据库会话，并确认实际模式为 DMDEMOTEST。核对测试包来源、可恢复基线和可用磁盘空间后，再按授权范围做发布、备份或恢复。单机 Linux 验证已覆盖前端发布流程，跨机链路及 HR2 业务验收仍待完成。
 
 
+### MySQL 备份与数据库升级共用的本机互斥
+
+备份和升级继续由不同的本机账号持有各自状态目录。两者使用已预置的同一个操作锁。MySQL 锁目录为 mysql-端口-大写库名，如 mysql-3306-HR_WORK。锁编号统一折叠大小写，数据库连接仍须使用已登记的实际库名。若同一实例上大小写敏感且存在仅大小写不同的库，两者共用互斥以防别名重叠。达梦既有 dm- 前缀、标记和目录沿用。MySQL 首段接受由 ASCII 字母、数字、下划线、连字符组成的 1 至 64 字符库名，首字符不能为连字符。两端真正接入时均须按相同库名和端口调用锁。
+
+接入独立执行器时，由本机配置选择 MySQL，使用独立的原生连接配置和 SQL 产物类型。采用单个已登记数据库参数，避免导出全实例。选项文件和退出码按 MySQL 原生工具核对，凭据只写本机私有临时文件。导出产物、历史、下载和验证按实际类型处理，已有 DMP 记录保持可查。完成本机原生 MySQL 导出和限定恢复后，再验证真实脚本升级和备份共享同一把锁。 [MySQL mysqldump 手册](https://dev.mysql.com/doc/refman/8.0/en/mysqldump.html) · [MySQL 选项文件手册](https://dev.mysql.com/doc/refman/8.0/en/option-files.html)
+
 ## S5 数据库升级接入
 
 正式升级显示结果未知时，现场先核对执行节点的 `database-upgrade-jobs/<taskId>/updtab.log`、退出码和实际数据库状态，记录核验编号。节点停机后，由节点运行账号在其工作目录的私有 `reconciliation/<taskId>.json` 写入 `taskId`、`inspectionReference`，用原节点清单执行 `--inventory-action=verify-database-upgrade-hold --config=<节点清单> --work-dir=<节点工作目录> --task-id=<任务编号>`。命令需要同一派发的持久 UNKNOWN、原作用域、退出记录和匹配的本地占用标记，持数据库共享锁归档标记后输出回执。缺少退出证据时继续保留占用。

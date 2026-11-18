@@ -24,9 +24,20 @@ import java.util.function.BooleanSupplier;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
-/** Coordinates local Dameng operations across the maintenance and backup processes. */
+/** Coordinates local database operations across the maintenance and backup processes. */
 public final class LocalDatabaseLock {
-    private static final Pattern SCHEMA = Pattern.compile("[A-Za-z][A-Za-z0-9_]{0,127}");
+    public enum Engine {
+        DM("dm", "[A-Za-z][A-Za-z0-9_]{0,127}"),
+        MYSQL("mysql", "[A-Za-z0-9_][A-Za-z0-9_-]{0,63}");
+
+        private final String prefix;
+        private final Pattern databaseName;
+
+        Engine(String prefix, String databaseName) {
+            this.prefix = prefix;
+            this.databaseName = Pattern.compile(databaseName);
+        }
+    }
     private static final String UNIX_ATTRIBUTES = "unix:uid,gid,mode,nlink,fileKey,isDirectory,isRegularFile";
     private static final String UPGRADE_MARKER = "upgrade.pending.json";
     private static final Set<Object> ACTIVE_INODES = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -42,18 +53,30 @@ public final class LocalDatabaseLock {
 
     /** Checks the provisioned layout and the current service's access without opening the lock file. */
     public void verifyTarget(int port, String schema) throws IOException {
-        inspect(targetDirectory(port, schema));
+        verifyTarget(Engine.DM, port, schema);
+    }
+
+    public void verifyTarget(Engine engine, int port, String schema) throws IOException {
+        inspect(root.resolve(targetName(engine, port, schema)));
     }
 
     public void verifyUpgradeTarget(int port, String schema) throws IOException {
-        Target target = inspect(targetDirectory(port, schema));
+        verifyUpgradeTarget(Engine.DM, port, schema);
+    }
+
+    public void verifyUpgradeTarget(Engine engine, int port, String schema) throws IOException {
+        Target target = inspect(root.resolve(targetName(engine, port, schema)));
         if (target.upgradeAttributes == null || !Files.isWritable(target.upgrade)) {
             throw new IOException("Database upgrade state directory is unavailable");
         }
     }
 
     public Optional<Lease> tryAcquire(int port, String schema) throws IOException {
-        Path directory = targetDirectory(port, schema);
+        return tryAcquire(Engine.DM, port, schema);
+    }
+
+    public Optional<Lease> tryAcquire(Engine engine, int port, String schema) throws IOException {
+        Path directory = root.resolve(targetName(engine, port, schema));
         Target target = inspect(directory);
         Object inode = target.lockAttributes.get("fileKey");
         // Closing any descriptor for an inode can release this JVM's POSIX locks on it.
@@ -86,11 +109,12 @@ public final class LocalDatabaseLock {
         }
     }
 
-    private Path targetDirectory(int port, String schema) {
-        if (port < 1 || port > 65535 || schema == null || !SCHEMA.matcher(schema).matches()) {
+    public static String targetName(Engine engine, int port, String schema) {
+        if (engine == null || port < 1 || port > 65535 || schema == null || !engine.databaseName.matcher(schema).matches()) {
             throw new IllegalArgumentException("Invalid database lock port or schema");
         }
-        return root.resolve("dm-" + port + "-" + schema.toUpperCase(Locale.ROOT));
+        // Case variants share the lock even on MySQL hosts that distinguish them.
+        return engine.prefix + "-" + port + "-" + schema.toUpperCase(Locale.ROOT);
     }
 
     private Target inspect(Path directory) throws IOException {

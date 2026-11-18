@@ -45,6 +45,18 @@ class LocalDatabaseLockTest {
     }
 
     @Test
+    void mysqlBackupAndUpgradeShareOneCaseFoldedLockKeySeparateFromDameng() {
+        LocalDatabaseLock.Engine mysql = LocalDatabaseLock.Engine.MYSQL;
+        assertThat(LocalDatabaseLock.targetName(mysql, 3306, "Hr_Work"))
+                .isEqualTo(LocalDatabaseLock.targetName(mysql, 3306, "hr_work"))
+                .isEqualTo("mysql-3306-HR_WORK");
+        assertThat(LocalDatabaseLock.targetName(mysql, 3307, "Hr_Work")).isNotEqualTo("mysql-3306-HR_WORK");
+        assertThat(LocalDatabaseLock.targetName(LocalDatabaseLock.Engine.DM, 3306, "Hr_Work")).isEqualTo("dm-3306-HR_WORK");
+        for (String invalid : new String[]{"--help", "../hr", "hr/work", "hr work", "x" + new String(new char[64]).replace('\0', 'a')}) {
+            assertThatIllegalArgumentException().isThrownBy(() -> LocalDatabaseLock.targetName(mysql, 3306, invalid));
+        }
+    }
+    @Test
     void rejectsAmbiguousRootsAndInvalidTargetNamesBeforeResolving() {
         assertThatIllegalArgumentException().isThrownBy(() -> new LocalDatabaseLock(Paths.get("registry")));
         assertThatIllegalArgumentException().isThrownBy(() -> new LocalDatabaseLock(tempDir.resolve("../registry")));
