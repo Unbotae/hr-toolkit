@@ -5,9 +5,13 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceBatchStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceQueueRetirement;
 import com.hrtoolkit.console.platform.maintenance.CenterSqlObservations;
 import com.hrtoolkit.console.platform.maintenance.SqlObservationAction;
+import java.util.Set;
+import java.util.LinkedHashSet;
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
@@ -63,6 +67,9 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|war-publish|interface-publish)-previous(-download)?");
     private static final Pattern OBSERVATION_ACTION = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation");
+    private static final Pattern BATCH_ROUTE = Pattern.compile(
+            "/api/maintenance/package-batches/(frontend|war|interface)(?:/([a-f0-9-]{36})(?:/steps/(0|[1-9][0-9]{0,9}))?)?");
+    private final MaintenanceBatchStore batches;
     private final CenterSqlObservations observations;
     private final MaintenancePackageStore packages;
     private final Semaphore uploadSlots = new Semaphore(2);
@@ -102,6 +109,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             BackupDownloadBroker downloads, MaintenancePackageStore packages, CenterSqlObservations observations) {
         this.observations = observations;
         this.packages = packages;
+        this.batches = packages == null || generation == null ? null : new MaintenanceBatchStore(accounts, repository, packages);
         this.accounts = Objects.requireNonNull(accounts, "accounts");
         this.downloads = downloads;
         this.retirement = new MaintenanceQueueRetirement(accounts, repository);
@@ -318,6 +326,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     }
 
     @Override public String allowedMethod(String path) {
+        Matcher batch = BATCH_ROUTE.matcher(path);
+        if (batches != null && batch.matches()) return batch.group(2) != null && batch.group(3) == null ? "GET" : "POST";
         if (OBSERVATION_TARGETS.matcher(path).matches()) return "GET";
         if (observations != null && PREVIOUS_PACKAGE.matcher(path).matches()) return "POST";
         if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || SOURCE_HISTORY.matcher(path).matches()
@@ -334,6 +344,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         Matcher match = ROUTE.matcher(path);
         if (allowedMethod(path) == null) return error(404, "NOT_FOUND", "接口不存在");
         if (request.uri().indexOf('?') >= 0) return error(400, "INVALID_QUERY", "该接口不接受查询参数");
+        Matcher batch = BATCH_ROUTE.matcher(path);
+        if (batches != null && batch.matches()) return packageBatch(batch, request, session, body, unlocks);
         Matcher observation = OBSERVATION_TARGETS.matcher(path);
         if (observation.matches()) return observationTargets(observation.group(1), session);
         Matcher versions = PACKAGE_VERSIONS.matcher(path);
@@ -369,6 +381,99 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             return taskId == null ? denied(operation) : missingJob();
         } catch (SQLException | IllegalStateException unavailable) {
             return error(503, "MAINTENANCE_UNAVAILABLE", featureLabel(operation) + "任务暂不可用，请稍后重试");
+        }
+    }
+
+    private FullHttpResponse packageBatch(Matcher route, FullHttpRequest request,
+                                          CenterSessionService.Session session, JsonNode body,
+                                          PersonalUnlockService unlocks) {
+        Operation kind = operation(route.group(1) + "-publish");
+        String batchId = route.group(2);
+        String position = route.group(3);
+        try {
+            if (batchId != null && position == null) {
+                ObjectNode batch = views.packageBatch(batchId, session.getAccountId(), kind);
+                if (batch == null) return missingJob();
+                Set<String> entries = new LinkedHashSet<>();
+                for (JsonNode step : batch.path("steps")) entries.add(step.path("entryNodeId").asText());
+                return entries.stream().allMatch(entry -> authorized(session, entry, kind))
+                        ? json(200, batch) : missingJob();
+            }
+
+            List<MaintenanceBatchStore.Target> targets = new ArrayList<>();
+            Set<String> entries = new LinkedHashSet<>();
+            if (batchId == null) {
+                fields(body, "batchId", "source", "targets", "windowId");
+                batchId = text(body, "batchId", "批次编号");
+                fields(body.path("source"), "sha256", "sizeBytes");
+                if (!body.path("targets").isArray()) throw invalidRequest(kind);
+                for (JsonNode target : body.path("targets")) {
+                    fields(target, "entryNodeId", "targetId", "settingsRevision");
+                    String entry = text(target, "entryNodeId", "应用服务器");
+                    entries.add(entry);
+                    targets.add(new MaintenanceBatchStore.Target(entry,
+                            batchNumber(target.path("settingsRevision"), kind), text(target, "targetId", "发布目标")));
+                }
+                if (targets.size() < 2) throw invalidRequest(kind);
+            } else {
+                fields(body, "entryNodeId", "windowId");
+                entries.add(text(body, "entryNodeId", "应用服务器"));
+            }
+
+            if (!entries.stream().allMatch(entry -> authorized(session, entry, kind))) return denied(kind);
+            List<String> tokens = request.headers().getAll("X-Unlock-Token");
+            if (tokens.size() != 1) return unlockDenied();
+            Optional<PersonalUnlockService.VerifiedGrant> verified = unlocks.verifyGrant(
+                    session.getAccountId(), session.getToken(), window(text(body, "windowId", "浏览器窗口标识")),
+                    tokens.get(0), ignored -> entries.stream().allMatch(entry -> authorized(session, entry, kind)));
+            if (!verified.isPresent()) return unlockDenied();
+            PersonalUnlockService.VerifiedGrant grant = verified.get();
+
+            if (position == null) {
+                JsonNode source = body.path("source");
+                String created = batches.create(session.getAuthorization(), batchId, kind,
+                        text(source, "sha256", "安装包摘要"), batchNumber(source.path("sizeBytes"), kind),
+                        targets, windowOpen, grant.getSecurityRevision(), () -> unlocks.isCurrent(grant));
+                return json(200, Collections.singletonMap("batchId", created));
+            }
+            MaintenanceTaskStore.Admission admitted = batches.submit(session.getAuthorization(), batchId,
+                    Integer.parseInt(position), entries.iterator().next(), kind, generation, windowOpen,
+                    grant.getSecurityRevision(), () -> unlocks.isCurrent(grant));
+            if (admitted.isNewlyQueued()) acceptedActivity.run();
+            return json(admitted.isNewlyQueued() ? 202 : 200, Collections.singletonMap("taskId", admitted.getTaskId()));
+        } catch (CenterRoutes.ApiFailure rejected) {
+            return error(rejected.status, rejected.code, rejected.getMessage());
+        } catch (IllegalArgumentException invalid) {
+            return error(400, "INVALID_BATCH", "批量发布请求无效");
+        } catch (SecurityException unauthorized) {
+            return denied(kind);
+        } catch (IllegalStateException conflict) {
+            return batchFailure(conflict);
+        } catch (SQLException unavailable) {
+            return error(503, "MAINTENANCE_UNAVAILABLE", "批量发布暂不可用，请稍后重试");
+        }
+    }
+
+    private static long batchNumber(JsonNode value, Operation kind) {
+        if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 1) throw invalidRequest(kind);
+        return value.longValue();
+    }
+
+    private static FullHttpResponse batchFailure(IllegalStateException conflict) {
+        String code = String.valueOf(conflict.getMessage());
+        switch (code) {
+            case "UNLOCK_DENIED": return unlockDenied();
+            case "BATCH_UNAVAILABLE": return missingJob();
+            case "BATCH_WAITING": return error(409, code, "上一台尚未完成");
+            case "BATCH_PAUSED": return error(409, code, "批次已暂停，请核对上一台的任务结果");
+            case "BATCH_REQUEST_CONFLICT": return error(409, code, "批次编号已用于其他计划");
+            case "DUPLICATE_BATCH_RESOURCE": return error(409, code, "请选择不同的发布目标");
+            case "PACKAGE_UNAVAILABLE": return error(409, code, "主控中找不到对应的完整安装包");
+            case "MAINTENANCE_WINDOW_CLOSED": return error(409, code, "维护窗口已关闭");
+            case "TARGET_UNAVAILABLE":
+            case "NODE_UNAVAILABLE": return error(409, "TARGET_UNAVAILABLE", "任务目标已不可用，请刷新目标后重试");
+            case "TARGET_BUSY": return error(409, code, "目标已有任务，请稍后重试");
+            default: return error(503, "MAINTENANCE_UNAVAILABLE", "批量发布暂不可用，请稍后重试");
         }
     }
 

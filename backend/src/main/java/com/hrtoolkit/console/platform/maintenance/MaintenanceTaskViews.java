@@ -271,6 +271,44 @@ public final class MaintenanceTaskViews {
         }
     }
 
+    /** Read the ordered steps and their task state from one database statement. */
+    public ObjectNode packageBatch(String batchId, String owner, Operation kind) throws SQLException {
+        String sql = "SELECT b.source_sha256,b.size_bytes,b.closed,s.step_index,s.entry_node_id,s.target_id,"
+                + "s.settings_revision,s.task_id,t.task_state,"
+                + "EXISTS(SELECT 1 FROM maintenance_resource_locks r WHERE r.task_id=t.id),"
+                + "EXISTS(SELECT 1 FROM account_active_tasks a WHERE a.task_id=t.id) "
+                + "FROM maintenance_package_batches b JOIN maintenance_batch_steps s ON s.batch_id=b.id "
+                + "LEFT JOIN tasks t ON t.id=s.task_id WHERE b.id=? AND b.account_id=? AND b.operation_id=? "
+                + "ORDER BY s.step_index";
+        try (Connection c = database.openConnection(); PreparedStatement query = c.prepareStatement(sql)) {
+            query.setString(1, batchId);
+            query.setString(2, owner);
+            query.setString(3, kind.name());
+            try (ResultSet row = query.executeQuery()) {
+                if (!row.next()) return null;
+                ObjectNode batch = JsonNodeFactory.instance.objectNode().put("batchId", batchId);
+                batch.putObject("source").put("sha256", row.getString(1)).put("sizeBytes", row.getLong(2));
+                ArrayNode steps = batch.putArray("steps");
+                boolean closed = row.getBoolean(3);
+                String state = "SUCCEEDED";
+                do {
+                    String status = row.getString(9);
+                    ObjectNode step = steps.addObject().put("position", row.getInt(4)).put("entryNodeId", row.getString(5))
+                            .put("targetId", row.getString(6)).put("settingsRevision", row.getLong(7))
+                            .put("status", status == null ? "WAITING" : status);
+                    String task = row.getString(8);
+                    if (task != null) step.put("taskId", task);
+                    if (!"SUCCEEDED".equals(state)) continue;
+                    if (status == null) state = "READY";
+                    else if ("QUEUED".equals(status) || "DISPATCHED".equals(status)) state = "RUNNING";
+                    else if (!"SUCCEEDED".equals(status)) state = "PAUSED";
+                    else if (row.getBoolean(10) || row.getBoolean(11)) state = "RUNNING";
+                } while (row.next());
+                return batch.put("status", closed ? "CLOSED" : state);
+            }
+        }
+    }
+
     public ObjectNode sourceHistory(String entryNodeId, String accountId, Operation operation) throws SQLException {
         if (!operation.usesSourcePackage()) throw new IllegalArgumentException("Expected a source operation");
         ObjectNode response = JsonNodeFactory.instance.objectNode();

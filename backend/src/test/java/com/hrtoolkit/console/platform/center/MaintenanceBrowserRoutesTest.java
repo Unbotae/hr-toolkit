@@ -93,6 +93,50 @@ class MaintenanceBrowserRoutesTest {
         if (database != null) database.close();
     }
 
+    @Test void exposesOnlyOwnedBatchesAndDoesNotSkipTheCurrentStep() throws Exception {
+        Operation kind = Operation.WAR_PUBLISH;
+        com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore packages =
+                com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore.openPrivate(directory.resolve("batch-sources"));
+        String digest = packages.receive(new java.io.ByteArrayInputStream(new byte[] {1, 2, 3}), 3, () -> true);
+        long execution = targets.publishExecution(executor, 1, Arrays.asList(
+                new ExecutionTarget("a", kind, "batch-a", digest),
+                new ExecutionTarget("b", kind, "batch-b", digest)));
+        long revision = targets.publishEntry(entry, 1, Arrays.asList(
+                new EntryTarget("a", kind, executor, execution, "a"),
+                new EntryTarget("b", kind, executor, execution, "b")));
+        String window = java.util.UUID.randomUUID().toString();
+        String batch = java.util.UUID.randomUUID().toString();
+        routes = new MaintenanceBrowserRoutes(database, accounts, repository, windowOpen::get,
+                activity::incrementAndGet, window, null, packages);
+        CenterSessionService.Session publisher = operator("batch-publisher", kind.getFeature());
+        CenterSessionService.Session other = operator("batch-observer", kind.getFeature());
+        String proof = unlocks.issue(publisher.getAccountId(), publisher.getToken(), "batch-window", SECONDARY,
+                ignored -> true).getSecret();
+        String collection = "/api/maintenance/package-batches/war";
+        String path = collection + "/" + batch;
+        ObjectNode creation = JSON.createObjectNode().put("batchId", batch).put("windowId", "batch-window");
+        creation.putObject("source").put("sha256", digest).put("sizeBytes", 3);
+        creation.putArray("targets").addObject().put("entryNodeId", entry).put("settingsRevision", revision).put("targetId", "a");
+        ((com.fasterxml.jackson.databind.node.ArrayNode) creation.path("targets"))
+                .addObject().put("entryNodeId", entry).put("settingsRevision", revision).put("targetId", "b");
+        call(HttpMethod.POST, collection, publisher, creation, null, 403);
+        assertThat(call(HttpMethod.POST, collection, publisher, creation, proof, 200)
+                .path("batchId").asText()).isEqualTo(batch);
+        call(HttpMethod.GET, path, other, null, null, 404);
+        assertThat(call(HttpMethod.GET, path, publisher, null, null, 200).path("status").asText()).isEqualTo("READY");
+        ObjectNode step = JSON.createObjectNode().put("entryNodeId", entry).put("windowId", "batch-window");
+        assertThat(call(HttpMethod.POST, path + "/steps/1", publisher, step, proof, 409)
+                .path("error").path("code").asText()).isEqualTo("BATCH_WAITING");
+        String first = call(HttpMethod.POST, path + "/steps/0", publisher, step, proof, 202).path("taskId").asText();
+        assertThat(call(HttpMethod.POST, path + "/steps/0", publisher, step, proof, 200)
+                .path("taskId").asText()).isEqualTo(first);
+        JsonNode running = call(HttpMethod.GET, path, publisher, null, null, 200);
+        assertThat(running.path("status").asText()).isEqualTo("RUNNING");
+        assertThat(running.path("steps").get(0).path("taskId").asText()).isEqualTo(first);
+        assertThat(running.path("steps").get(1).path("status").asText()).isEqualTo("WAITING");
+        assertThat(activity.get()).isEqualTo(1);
+    }
+
     @Test void listsSqlObservationTargetsOnlyForTheDedicatedFeature() throws Exception {
         Operation operation = Operation.SQL_OBSERVATION;
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
