@@ -41,7 +41,7 @@ import static com.hrtoolkit.console.platform.center.CenterRoutes.text;
 public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExtension {
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
-            "/api/maintenance/nodes/(" + ID + ")/(relations|backup-plan-read|backup-plan-update|backup-history"
+            "/api/maintenance/nodes/(" + ID + ")/(relations|relations-analysis|backup-plan-read|backup-plan-update|backup-history"
                     + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart"
                     + "|frontend-publish|war-publish|interface-publish|database-upgrade)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
@@ -320,7 +320,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         JsonNode parameters = null;
         if (operation.hasParameters()) {
             String parameterField = operation.usesSourcePackage() ? "source"
-                    : operation == Operation.BACKUP_PLAN_UPDATE ? "update" : "artifact";
+                    : operation == Operation.BACKUP_PLAN_UPDATE ? "update"
+                    : operation == Operation.RELATIONS_ANALYSIS ? "query" : "artifact";
             fields(body, "targetId", "settingsRevision", "requestKey", "windowId", parameterField);
             parameters = body.get(parameterField);
         } else {
@@ -401,6 +402,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static Operation operation(String route) {
         switch (route) {
             case "relations": return Operation.RELATIONS_OVERVIEW;
+            case "relations-analysis": return Operation.RELATIONS_ANALYSIS;
             case "backup-plan-read": return Operation.BACKUP_PLAN_READ;
             case "backup-plan-update": return Operation.BACKUP_PLAN_UPDATE;
             case "backup-history": return Operation.BACKUP_HISTORY;

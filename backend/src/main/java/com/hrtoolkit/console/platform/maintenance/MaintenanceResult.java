@@ -96,7 +96,7 @@ public final class MaintenanceResult {
                 && request.path("analysis").equals(graph.path("analysis"));
     }
 
-    private static ObjectNode relationGraph(JsonNode data) {
+    static ObjectNode relationGraph(JsonNode data) {
         if (data == null || !data.isObject() || data.size() != (data.has("startOperation") ? 13 : 12)
                 || !data.path("schema").isTextual() || data.path("schema").textValue().isEmpty()
                 || data.path("schema").textValue().length() > 128 || !"DM".equals(data.path("databaseType").textValue())

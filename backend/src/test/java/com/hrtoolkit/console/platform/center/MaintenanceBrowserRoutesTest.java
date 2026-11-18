@@ -495,6 +495,59 @@ class MaintenanceBrowserRoutesTest {
         assertThat(activity.get()).isEqualTo(1);
     }
 
+    @Test void readsDetailedRelationsOnlyFromTheAuthorizedEntryAndRequestOwner() throws Exception {
+        Operation operation = Operation.RELATIONS_ANALYSIS;
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("private-db", operation, "resource-db", fingerprint)));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("fields", operation, executor, 2, "private-db")));
+        String route = base + "/relations-analysis";
+        assertThat(call(HttpMethod.GET, route + "-targets", owner, null, null, 200)
+                .path("targets").get(0).path("targetId").asText()).isEqualTo("fields");
+        String proof = unlocks.issue(owner.getAccountId(), owner.getToken(), "analysis-window", SECONDARY,
+                ignored -> true).getSecret();
+        ObjectNode body = JSON.createObjectNode().put("targetId", "fields").put("settingsRevision", 2)
+                .put("requestKey", "analysis-1").put("windowId", "analysis-window");
+        body.putObject("query").put("query", "EMP.ID").put("direction", "both").put("depth", 2)
+                .put("candidates", false).put("analysis", "update");
+        call(HttpMethod.POST, route + "-jobs", owner, body, null, 403);
+        ObjectNode malformed = body.deepCopy();
+        ((ObjectNode) malformed.get("query")).put("schema", "OTHER");
+        call(HttpMethod.POST, route + "-jobs", owner, malformed, proof, 400);
+        String id = call(HttpMethod.POST, route + "-jobs", owner, body, proof, 202).path("taskId").asText();
+        String job = route + "-jobs/" + id;
+        assertThat(call(HttpMethod.GET, job, owner, null, null, 200).path("data").isNull()).isTrue();
+
+        MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(database), () -> true);
+        String epoch = java.util.UUID.randomUUID().toString();
+        String lease = java.util.UUID.randomUUID().toString();
+        ObjectNode poll = JSON.createObjectNode().put("receiverId", java.util.UUID.randomUUID().toString())
+                .put("relationAnalysisReady", true);
+        JsonNode dispatch = endpoint.poll(executor, epoch, lease, poll, () -> true);
+        String dispatchId = dispatch.path("dispatchId").asText();
+        assertThat(endpoint.poll(executor, epoch, lease, poll.put("taskId", id).put("dispatchId", dispatchId),
+                () -> true).asBoolean()).isTrue();
+        ObjectNode graph = JSON.createObjectNode().put("schema", "HR_LOCAL").put("query", "EMP.ID")
+                .put("databaseType", "DM").put("analysis", "update").put("truncated", false).put("cached", false)
+                .put("rootId", "object:1:column:ID").putNull("snapshotAt");
+        graph.putArray("nodes");
+        graph.putArray("edges");
+        graph.putArray("warnings");
+        graph.putObject("coverage");
+        assertThat(new com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore(accounts, repository).accept(
+                executor, com.hrtoolkit.console.platform.maintenance.MaintenanceResult.relationAnalysis(id, dispatchId,
+                        com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome.SUCCEEDED, graph, null))).isTrue();
+        assertThat(call(HttpMethod.GET, job, owner, null, null, 200).path("data")).isEqualTo(graph);
+        call(HttpMethod.GET, base + "/relations-jobs/" + id, owner, null, null, 404);
+        call(HttpMethod.GET, job, operator("other-reader"), null, null, 404);
+        call(HttpMethod.GET, "/api/maintenance/nodes/" + executor + "/relations-analysis-jobs/" + id,
+                owner, null, null, 404);
+        accounts.replaceGrants(admin, owner.getAccountId(), Collections.singleton(executor),
+                Collections.singleton("db.relations"));
+        call(HttpMethod.GET, job, owner, null, null, 404);
+    }
+
     @Test void backupOperationsRequireTheirOwnFeatureAndExposeOnlyOwnedTypedJobs() throws Exception {
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
         targets.publishExecution(executor, 1, Arrays.asList(
