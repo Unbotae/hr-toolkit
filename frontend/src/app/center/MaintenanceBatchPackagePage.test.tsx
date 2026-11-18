@@ -9,7 +9,7 @@ afterEach(() => vi.unstubAllGlobals());
 it("reuses the same plan after a lost response and stops submitting after the next target fails", async () => {
   const plans: { batchId: string; source: { sha256: string; sizeBytes: number };
     targets: { entryNodeId: string; targetId: string; settingsRevision: number }[] }[] = [];
-  let submissions = 0;
+  let submissions = 0, closures = 0;
   const sha256 = "a".repeat(64);
   const json = (value: unknown) => new Response(JSON.stringify(value));
   const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
@@ -29,8 +29,13 @@ it("reuses the same plan after a lost response and stops submitting after the ne
       submissions++;
       return json({ taskId: "task-" + submissions });
     }
+    if (path.endsWith("/close")) {
+      expect(init?.method).toBe("POST");
+      closures++;
+      return json({ batchId: plans[0].batchId });
+    }
     if (path.endsWith(plans[0]?.batchId)) return json({
-      batchId: plans[0].batchId, source: plans[0].source, status: submissions === 2 ? "PAUSED" : "READY",
+      batchId: plans[0].batchId, source: plans[0].source, status: closures ? "CLOSED" : submissions === 2 ? "PAUSED" : "READY",
       steps: plans[0].targets.map((target, position) => ({ ...target, position,
         status: submissions > position ? position === 0 ? "SUCCEEDED" : "FAILED_SAFE" : "WAITING" })),
     });
@@ -72,4 +77,12 @@ it("reuses the same plan after a lost response and stops submitting after the ne
   expect(screen.getByText("尚未提交")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "确认发布下一台" })).toBeNull();
   await waitFor(() => expect(submissions).toBe(2));
+  fireEvent.click(screen.getByRole("button", { name: "关闭批次" }));
+  expect(closures).toBe(0);
+  fireEvent.click(screen.getByRole("button", { name: "确认关闭批次" }));
+  await screen.findByText("批次已关闭");
+  expect(screen.getByText("发布成功")).toBeInTheDocument();
+  expect(screen.getByText("发布失败")).toBeInTheDocument();
+  expect(submissions).toBe(2);
+  expect(closures).toBe(1);
 });

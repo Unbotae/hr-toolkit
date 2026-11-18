@@ -115,6 +115,34 @@ public final class MaintenanceBatchStore {
             }));
     }
 
+    public void close(SessionAuthorization login, String batchId, Operation kind, Set<String> entries,
+                      BooleanSupplier windowOpen, long securityRevision, BooleanSupplier unlockCurrent) {
+        MaintenanceDispatch.canonicalUuid(batchId, "batch ID");
+        if (kind == null || !kind.isPackagePublication()) throw new IllegalArgumentException("Invalid batch package type");
+        accounts.withTaskAdmissionForNodes(login, entries, kind.getFeature(), null, securityRevision,
+                (session, unused) -> repository.withConnection(session, c -> {
+                    MaintenanceTaskStore.requireOpen(windowOpen, unlockCurrent);
+                    try (PreparedStatement update = c.prepareStatement("UPDATE maintenance_package_batches SET closed=TRUE "
+                            + "WHERE id=? AND account_id=? AND operation_id=? AND NOT closed")) {
+                        update.setString(1, batchId);
+                        update.setString(2, login.getAccountId());
+                        update.setString(3, kind.name());
+                        if (update.executeUpdate() == 1) auditClosure(c, login.getAccountId(), batchId, kind);
+                    }
+                    MaintenanceTaskStore.requireOpen(windowOpen, unlockCurrent);
+                    return null;
+                }));
+    }
+
+    private static void auditClosure(Connection c, String actor, String batchId, Operation kind) throws SQLException {
+        try (PreparedStatement insert = c.prepareStatement("INSERT INTO audit_events "
+                + "(account_id,event_type,details_json) VALUES (?,'MAINTENANCE_BATCH_CLOSED',?)")) {
+            insert.setString(1, actor);
+            insert.setString(2, JsonNodeFactory.instance.objectNode().put("batchId", batchId)
+                    .put("operation", kind.name()).toString());
+            insert.executeUpdate();
+        }
+    }
     private void requireSource(String digest, long size) {
         try {
             if (packages.contains(digest, size)) return;

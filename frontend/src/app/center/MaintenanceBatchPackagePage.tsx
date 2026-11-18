@@ -167,6 +167,7 @@ function BatchProgress({ kind, batchId, nodes, csrfToken }: {
   const [batch, setBatch] = useState<Batch>();
   const [error, setError] = useState("");
   const [reload, refresh] = useState(0);
+  const [confirmClose, setConfirmClose] = useState(false);
   const path = batchPath(kind) + "/" + batchId;
   useEffect(() => {
     const controller = new AbortController();
@@ -180,7 +181,9 @@ function BatchProgress({ kind, batchId, nodes, csrfToken }: {
           throw new Error("批次回执不一致");
         }
         setBatch(result);
-        if (result.status === "RUNNING") timer = window.setTimeout(() => void read(), 1500);
+        if (result.status === "RUNNING" || result.steps.some(step => step.status === "QUEUED" || step.status === "DISPATCHED")) {
+          timer = window.setTimeout(() => void read(), 1500);
+        }
       } catch { if (!controller.signal.aborted) setError("批次状态读取失败，请重试。"); }
     };
     void read();
@@ -200,7 +203,7 @@ function BatchProgress({ kind, batchId, nodes, csrfToken }: {
           {step.taskId && <details><summary>任务编号</summary><code>{step.taskId}</code></details>}
         </li>)}</ol>
       {batch.status === "PAUSED" && <p>核对该台的发布结果后再安排后续任务。</p>}
-      {next && !error && <BatchAction key={next.position} csrfToken={csrfToken} label="确认发布下一台"
+      {next && !error && !confirmClose && <BatchAction key={next.position} csrfToken={csrfToken} label="确认发布下一台"
         run={async (headers, windowId, signal) => {
           await request(path + "/steps/" + next.position, { method: "POST", headers, signal,
             body: JSON.stringify({ entryNodeId: next.entryNodeId, windowId }) });
@@ -210,6 +213,21 @@ function BatchProgress({ kind, batchId, nodes, csrfToken }: {
           }
         }} />}
     </>}
+    {batch && !error && batch.status !== "CLOSED" && batch.status !== "SUCCEEDED" &&
+      (confirmClose ? <section aria-label="确认关闭">
+        <p>关闭后停止提交剩余服务器，已提交的任务继续收尾。</p>
+        <BatchAction csrfToken={csrfToken} label="确认关闭批次" run={async (headers, windowId, signal) => {
+          const result = await request<{ batchId: string }>(path + "/close", { method: "POST", headers, signal,
+            body: JSON.stringify({ windowId }) });
+          if (result.batchId !== batchId) throw new Error("关闭回执不一致，请刷新确认");
+          if (!signal.aborted) {
+            setConfirmClose(false);
+            setBatch(undefined);
+            refresh(value => value + 1);
+          }
+        }} />
+        <button className="center-button" type="button" onClick={() => setConfirmClose(false)}>取消关闭</button>
+      </section> : <button className="center-button" type="button" onClick={() => setConfirmClose(true)}>关闭批次</button>)}
     <button className="center-button" type="button" onClick={() => refresh(value => value + 1)}>刷新批次状态</button>
   </div>;
 }

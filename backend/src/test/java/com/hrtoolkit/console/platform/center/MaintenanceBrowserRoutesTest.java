@@ -8,6 +8,8 @@ import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceQueueRetirement;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskViews;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore;
@@ -134,6 +136,50 @@ class MaintenanceBrowserRoutesTest {
         assertThat(running.path("status").asText()).isEqualTo("RUNNING");
         assertThat(running.path("steps").get(0).path("taskId").asText()).isEqualTo(first);
         assertThat(running.path("steps").get(1).path("status").asText()).isEqualTo("WAITING");
+        ObjectNode closing = JSON.createObjectNode().put("windowId", "batch-window");
+        call(HttpMethod.POST, path + "/close", other, closing, null, 404);
+        call(HttpMethod.POST, path + "/close", publisher, closing, null, 403);
+        windowOpen.set(false);
+        assertThat(call(HttpMethod.POST, path + "/close", publisher, closing, proof, 409)
+                .path("error").path("code").asText()).isEqualTo("MAINTENANCE_WINDOW_CLOSED");
+        windowOpen.set(true);
+        call(HttpMethod.POST, path + "/close", publisher, closing, proof, 200);
+        call(HttpMethod.POST, path + "/close", publisher, closing, proof, 200);
+        JsonNode closed = call(HttpMethod.GET, path, publisher, null, null, 200);
+        assertThat(closed.path("status").asText()).isEqualTo("CLOSED");
+        assertThat(closed.path("steps").get(0).path("taskId").asText()).isEqualTo(first);
+        assertThat(closed.path("steps").get(0).path("status").asText()).isEqualTo("QUEUED");
+        assertThat(closed.path("steps").get(1).path("status").asText()).isEqualTo("WAITING");
+        MaintenanceTaskViews retention = new MaintenanceTaskViews(database);
+        String newer = packages.receive(new java.io.ByteArrayInputStream(new byte[] {4, 5, 6}), 3, () -> true);
+        retention.recordPackageVersion(kind, digest, 3, "batch.war");
+        retention.recordPackageVersion(kind, newer, 3, "newest.war");
+        try (java.sql.Connection connection = database.openConnection();
+             java.sql.PreparedStatement update = connection.prepareStatement(
+                     "UPDATE maintenance_package_versions SET uploaded_at=DATEADD('DAY',-1,uploaded_at) WHERE sha256=?")) {
+            update.setString(1, digest);
+            assertThat(update.executeUpdate()).isEqualTo(1);
+        }
+        assertThat(retention.prunePackageSources(packages, 1).path("removed").asInt()).isZero();
+        assertThat(packages.contains(digest, 3)).isTrue();
+        assertThat(call(HttpMethod.POST, path + "/steps/1", publisher, step, proof, 409)
+                .path("error").path("code").asText()).isEqualTo("BATCH_PAUSED");
+        assertThat(new MaintenanceQueueRetirement(accounts, repository).retireCurrent(window)).isEqualTo(1);
+        JsonNode retired = call(HttpMethod.GET, path, publisher, null, null, 200);
+        assertThat(retired.path("status").asText()).isEqualTo("CLOSED");
+        assertThat(retired.path("steps").get(0).path("status").asText()).isEqualTo("EXPIRED_BEFORE_DISPATCH");
+        assertThat(retention.prunePackageSources(packages, 1).path("removed").asInt()).isEqualTo(1);
+        assertThat(packages.contains(digest, 3)).isFalse();
+        assertThat(packages.contains(newer, 3)).isTrue();
+        try (java.sql.Connection connection = database.openConnection();
+             java.sql.PreparedStatement query = connection.prepareStatement(
+                     "SELECT COUNT(*) FROM audit_events WHERE event_type='MAINTENANCE_BATCH_CLOSED' AND account_id=?")) {
+            query.setString(1, publisher.getAccountId());
+            try (java.sql.ResultSet result = query.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getInt(1)).isEqualTo(1);
+            }
+        }
         assertThat(activity.get()).isEqualTo(1);
     }
 

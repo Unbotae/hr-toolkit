@@ -68,7 +68,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final Pattern OBSERVATION_ACTION = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation");
     private static final Pattern BATCH_ROUTE = Pattern.compile(
-            "/api/maintenance/package-batches/(frontend|war|interface)(?:/([a-f0-9-]{36})(?:/steps/(0|[1-9][0-9]{0,9}))?)?");
+            "/api/maintenance/package-batches/(frontend|war|interface)(?:/([a-f0-9-]{36})(?:/steps/(0|[1-9][0-9]{0,9})|/(close))?)?");
     private final MaintenanceBatchStore batches;
     private final CenterSqlObservations observations;
     private final MaintenancePackageStore packages;
@@ -327,7 +327,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
 
     @Override public String allowedMethod(String path) {
         Matcher batch = BATCH_ROUTE.matcher(path);
-        if (batches != null && batch.matches()) return batch.group(2) != null && batch.group(3) == null ? "GET" : "POST";
+        if (batches != null && batch.matches()) return batch.group(2) != null && batch.group(3) == null && batch.group(4) == null ? "GET" : "POST";
         if (OBSERVATION_TARGETS.matcher(path).matches()) return "GET";
         if (observations != null && PREVIOUS_PACKAGE.matcher(path).matches()) return "POST";
         if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || SOURCE_HISTORY.matcher(path).matches()
@@ -390,19 +390,18 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         Operation kind = operation(route.group(1) + "-publish");
         String batchId = route.group(2);
         String position = route.group(3);
+        boolean closing = route.group(4) != null;
         try {
+            List<MaintenanceBatchStore.Target> targets = new ArrayList<>();
+            Set<String> entries = new LinkedHashSet<>();
             if (batchId != null && position == null) {
                 ObjectNode batch = views.packageBatch(batchId, session.getAccountId(), kind);
                 if (batch == null) return missingJob();
-                Set<String> entries = new LinkedHashSet<>();
                 for (JsonNode step : batch.path("steps")) entries.add(step.path("entryNodeId").asText());
-                return entries.stream().allMatch(entry -> authorized(session, entry, kind))
-                        ? json(200, batch) : missingJob();
-            }
-
-            List<MaintenanceBatchStore.Target> targets = new ArrayList<>();
-            Set<String> entries = new LinkedHashSet<>();
-            if (batchId == null) {
+                if (!entries.stream().allMatch(entry -> authorized(session, entry, kind))) return missingJob();
+                if (!closing) return json(200, batch);
+                fields(body, "windowId");
+            } else if (batchId == null) {
                 fields(body, "batchId", "source", "targets", "windowId");
                 batchId = text(body, "batchId", "批次编号");
                 fields(body.path("source"), "sha256", "sizeBytes");
@@ -429,6 +428,11 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             if (!verified.isPresent()) return unlockDenied();
             PersonalUnlockService.VerifiedGrant grant = verified.get();
 
+            if (closing) {
+                batches.close(session.getAuthorization(), batchId, kind, entries, windowOpen,
+                        grant.getSecurityRevision(), () -> unlocks.isCurrent(grant));
+                return json(200, Collections.singletonMap("batchId", batchId));
+            }
             if (position == null) {
                 JsonNode source = body.path("source");
                 String created = batches.create(session.getAuthorization(), batchId, kind,

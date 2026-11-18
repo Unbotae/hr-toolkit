@@ -106,6 +106,7 @@ class MaintenanceTaskStoreTest {
             MaintenanceTaskViews views = new MaintenanceTaskViews(db);
             views.recordPackageVersion(kind, hash, 3, "rollout.war");
             views.recordPackageVersion(kind, newest, 3, "other.war");
+            markOlderPackage(db, hash);
             Invitation invitation = f.registration.createInvitation("second batch executor", Duration.ofMinutes(5));
             String executorB = invitation.getNodeId();
             f.registration.pair(executorB, invitation.getCode());
@@ -221,6 +222,7 @@ class MaintenanceTaskStoreTest {
             String newer = packages.receive(new java.io.ByteArrayInputStream(new byte[]{4, 5, 6}), 3, () -> true);
             retention.recordPackageVersion(Operation.WAR_PUBLISH, digest, 3, "queued.war");
             retention.recordPackageVersion(Operation.WAR_PUBLISH, newer, 3, "newest.war");
+            markOlderPackage(db, digest);
             assertThat(retention.prunePackageSources(packages, 1).path("removed").asInt()).isZero();
             assertThat(packages.contains(digest, 3)).isTrue();
             MaintenanceTaskRequest delete = new MaintenanceTaskRequest(f.nodeId, "app", revision, "remove",
@@ -417,6 +419,14 @@ class MaintenanceTaskStoreTest {
         }
     }
 
+    private static void markOlderPackage(ToolkitDatabase db, String digest) throws SQLException {
+        // The fixture requires an older package even when adjacent writes share a clock tick.
+        try (Connection c = db.openConnection(); PreparedStatement update = c.prepareStatement(
+                "UPDATE maintenance_package_versions SET uploaded_at=DATEADD('DAY',-1,uploaded_at) WHERE sha256=?")) {
+            update.setString(1, digest);
+            assertThat(update.executeUpdate()).isEqualTo(1);
+        }
+    }
     private static String publisher(Fixture f, String name) {
         String account = f.accounts.createOperator(f.admin, name, INITIAL, Collections.singleton(f.nodeId),
                 Collections.singleton("package.war")).getId();
