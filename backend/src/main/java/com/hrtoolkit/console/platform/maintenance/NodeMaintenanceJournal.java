@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongFunction;
 
 /** Persists acceptance before any execution can start. A replay never receives a second NEW result. */
 public final class NodeMaintenanceJournal implements AutoCloseable {
@@ -341,33 +342,38 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         });
     }
 
-    /** Returns successful replacement task IDs for one registered package binding. */
-    public List<UUID> previousPackageTasks(Operation operation, String target, String resource,
-                                           String scopeFingerprint, int limit) throws SQLException {
+    /** Returns successful replacements whose saved scope matches the current binding at their original revision. */
+    public List<UUID> previousPackageTasks(Operation operation, String target, String resource, long latestRevision,
+                                           LongFunction<String> expectedScope, int limit) throws SQLException {
         final String outcomes;
         if (operation == Operation.FRONTEND_PUBLISH) outcomes = "maintenance_node_frontend_result";
         else if (operation.isBackendPublication()) outcomes = "maintenance_node_backend_result";
         else throw new IllegalArgumentException("Expected a publication operation");
-        if (scopeFingerprint == null || limit < 1 || limit > 128) {
+        if (latestRevision < 1 || expectedScope == null || limit < 1 || limit > 128) {
             throw new IllegalArgumentException("Invalid package history scope or limit");
         }
-        String sql = "SELECT a.task_id FROM maintenance_node_acceptance a "
+        String sql = "SELECT a.task_id,a.executor_revision,a.scope_fingerprint FROM maintenance_node_acceptance a "
                 + "JOIN maintenance_node_offer o ON o.task_id=a.task_id AND o.authorized_at IS NOT NULL "
                 + "JOIN maintenance_node_run r ON r.task_id=a.task_id AND r.started_at IS NOT NULL "
                 + "JOIN " + outcomes + " p ON p.task_id=a.task_id AND p.outcome='SUCCEEDED' "
                 + "WHERE a.executor_node_id=? AND a.operation_id=? AND a.executor_target_id=? "
-                + "AND a.resource_id=? AND a.scope_fingerprint=? "
-                + "ORDER BY r.started_at DESC,a.task_id FETCH FIRST ? ROWS ONLY";
+                + "AND a.resource_id=? AND a.executor_revision<=? "
+                + "ORDER BY r.started_at DESC,a.task_id";
         List<UUID> results = new ArrayList<>();
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
             s.setString(1, nodeId);
             s.setString(2, operation.name());
             s.setString(3, MaintenanceTaskRequest.identifier(target));
             s.setString(4, MaintenanceTaskRequest.identifier(resource));
-            s.setString(5, MaintenanceDispatch.canonicalScopeFingerprint(scopeFingerprint));
-            s.setInt(6, limit);
+            s.setLong(5, latestRevision);
+            java.util.Map<Long, String> fingerprints = new java.util.HashMap<>();
             try (ResultSet rows = s.executeQuery()) {
-                while (rows.next()) results.add(UUID.fromString(rows.getString(1)));
+                while (results.size() < limit && rows.next()) {
+                    long revision = rows.getLong(2);
+                    String stored = rows.getString(3);
+                    String expected = fingerprints.computeIfAbsent(revision, expectedScope::apply);
+                    if (stored != null && stored.equals(expected)) results.add(UUID.fromString(rows.getString(1)));
+                }
             }
         }
         return results;

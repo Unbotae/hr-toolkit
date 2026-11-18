@@ -94,9 +94,10 @@ final class MaintenanceInventory {
         Path journalPath = work.resolve("maintenance-journal");
         String missing = "Package history requires an existing maintenance node work directory";
         requireExistingState(work, journalPath, missing);
-        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE)) {
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE);
+             MaintenanceNodeConfig.PackageHistoryScopes history = new MaintenanceNodeConfig.PackageHistoryScopes()) {
             requireExistingState(work, journalPath, missing);
-            MaintenanceNodeConfig node = MaintenanceNodeConfig.load(config);
+            MaintenanceNodeConfig node = MaintenanceNodeConfig.load(config, history);
             MaintenanceNodeScope scope = node.getScope();
             ObjectNode result = receipt(scope.getNodeId(), scope.getRevision());
             ArrayNode targets = result.putArray("targets");
@@ -109,7 +110,7 @@ final class MaintenanceInventory {
                     ArrayNode versions = targets.addObject().put("targetId", target.getTargetId())
                             .put("operation", operation.name()).putArray("versions");
                     for (UUID task : journal.previousPackageTasks(operation, target.getTargetId(), resource,
-                            target.getScopeFingerprint(), 30)) {
+                            scope.getRevision(), revision -> history.atRevision(target, revision), 30)) {
                         Optional<Path> previous = frontend ? node.getFrontendTargets().get(resource).previousPackage(task)
                                 : node.backendPackages(operation).get(resource).previousPackage(task);
                         ObjectNode version = versions.addObject().put("taskId", task.toString())

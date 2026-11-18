@@ -3,7 +3,11 @@ package com.hrtoolkit.console.bootstrap;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskViews;
+import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
 import com.hrtoolkit.console.platform.registration.Invitation;
 import com.hrtoolkit.console.platform.registration.NodeRegistrationService;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
@@ -17,6 +21,8 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -25,6 +31,65 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenanceInventoryTest {
     @TempDir Path root;
     private static final ObjectMapper JSON = new ObjectMapper();
+
+    @Test void keepsPreviousPackagesAcrossRevisionChangesOnlyForTheSameBinding() throws Exception {
+        Path work = root.resolve("package-node");
+        Path live = Files.createDirectory(root.resolve("live")).toRealPath();
+        Path other = Files.createDirectory(root.resolve("other")).toRealPath();
+        Path config = root.resolve("package-config.json");
+        ObjectNode inventory = JSON.createObjectNode().put("nodeId", "node-a").put("revision", 1)
+                .put("scopeKey", String.join("", Collections.nCopies(64, "a")));
+        inventory.putArray("targets");
+        ObjectNode entry = inventory.putArray("frontendTargets").addObject()
+                .put("targetId", "web").put("resourceId", "web-resource")
+                .put("directory", live.toString().replace('\\', '/')).put("directoryMode", "0755")
+                .put("fileMode", "0644").put("expandedLimitBytes", 4096);
+        MaintenanceApplicationTest.writePrivate(config, inventory.toString());
+        String original = output("--inventory-action=export-execution", "--config=" + config)
+                .path("targets").get(0).path("scopeFingerprint").asText();
+        String task = recordPackageSuccess(work, original, 1);
+        String[] command = {"--inventory-action=list-previous-packages", "--config=" + config, "--work-dir=" + work};
+        assertThat(output(command).path("targets").get(0).path("versions").path(0).path("taskId").asText())
+                .isEqualTo(task);
+        inventory.put("revision", 2);
+        Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
+        String newer = output("--inventory-action=export-execution", "--config=" + config)
+                .path("targets").get(0).path("scopeFingerprint").asText();
+        assertThat(newer).isNotEqualTo(original);
+        recordPackageSuccess(work, newer, 2);
+        inventory.put("revision", 1);
+        Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
+        assertThat(output(command).path("targets").get(0).path("versions").size()).isEqualTo(1);
+        inventory.put("revision", 2);
+        Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
+        assertThat(output(command).path("targets").get(0).path("versions")).extracting(row -> row.path("taskId").asText())
+                .contains(task).hasSize(2);
+        String key = inventory.path("scopeKey").asText();
+        inventory.put("scopeKey", String.join("", Collections.nCopies(64, "b")));
+        Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
+        assertThat(output(command).path("targets").get(0).path("versions").isEmpty()).isTrue();
+        inventory.put("scopeKey", key);
+        entry.put("directory", other.toString().replace('\\', '/'));
+        Files.write(config, inventory.toString().getBytes(StandardCharsets.UTF_8));
+        assertThat(output(command).path("targets").get(0).path("versions").isEmpty()).isTrue();
+    }
+
+    private static String recordPackageSuccess(Path work, String fingerprint, long revision) throws Exception {
+        String task = UUID.randomUUID().toString();
+        String dispatch = UUID.randomUUID().toString();
+        MaintenanceDispatch offer = new MaintenanceDispatch(task, dispatch, "node-a", revision,
+                        "web", "web-resource", Operation.FRONTEND_PUBLISH, UUID.randomUUID().toString(), 1, fingerprint,
+                        JSON.createObjectNode().put("sha256", fingerprint).put("sizeBytes", 1));
+        try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.NODE);
+             NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(work.resolve("maintenance-journal"), "node-a")) {
+            assertThat(journal.recordOffer(offer, () -> true).name()).isEqualTo("NEW");
+            assertThat(journal.authorizeOffer(offer, () -> true)).isTrue();
+            assertThat(journal.begin(offer.withContinuousLease(1), () -> true)).isTrue();
+            assertThat(journal.finish(offer.withContinuousLease(1),
+                    MaintenanceResult.frontend(task, dispatch, MaintenanceResult.Outcome.SUCCEEDED, null))).isTrue();
+        }
+        return task;
+    }
 
     @Test void exportsOnlyTheNodeInventoryAndStartsNoWorkDirectory() throws Exception {
         Path config = root.resolve("empty.json");

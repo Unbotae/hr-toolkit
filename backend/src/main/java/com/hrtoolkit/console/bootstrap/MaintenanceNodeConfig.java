@@ -191,6 +191,10 @@ public final class MaintenanceNodeConfig {
     }
 
     public static MaintenanceNodeConfig load(Path path) throws IOException {
+        return load(path, null);
+    }
+
+    static MaintenanceNodeConfig load(Path path, PackageHistoryScopes history) throws IOException {
         if (path == null) throw new IOException("Local maintenance inventory is required");
         byte[] scopeKey = null;
         try {
@@ -307,13 +311,15 @@ public final class MaintenanceNodeConfig {
                     nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
             Map<Operation, Map<String, BackendPackagePublication>> backendPackages = new EnumMap<>(Operation.class);
             Map<String, SystemdMiddlewareControl> controls = middlewareControls(inventory.get(MIDDLEWARE_TARGETS),
-                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds, backendPackages);
+                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds, backendPackages, history);
             Map<String, FrontendPackagePublication> frontend = frontendTargets(inventory.get(FRONTEND_TARGETS),
-                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds);
+                    nodeId, revision.longValue(), scopeKey, executionTargets, targetIds, history);
             Map<String, MaintenanceSqlObservationTarget> observations = sqlObservationTargets(
                     config.getParent(), inventory.get(SQL_OBSERVATION_TARGETS), targetIds,
                     nodeId, revision.longValue(), scopeKey, executionTargets);
-            return new MaintenanceNodeConfig(new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets),
+            MaintenanceNodeScope nodeScope = new MaintenanceNodeScope(nodeId, revision.longValue(), executionTargets);
+            if (history != null && !history.fields.isEmpty()) history.key = scopeKey.clone();
+            return new MaintenanceNodeConfig(nodeScope,
                     readers, backupMailboxes, controls, backendPackages, frontend, upgrades, observations);
         } catch (IllegalArgumentException | SecurityException invalid) {
             throw new IOException("Invalid local maintenance inventory");
@@ -396,7 +402,8 @@ public final class MaintenanceNodeConfig {
 
     private static Map<String, SystemdMiddlewareControl> middlewareControls(JsonNode targets, String nodeId, long revision,
             byte[] scopeKey, List<ExecutionTarget> executionTargets, Set<String> targetIds,
-            Map<Operation, Map<String, BackendPackagePublication>> backendPackages) throws IOException {
+            Map<Operation, Map<String, BackendPackagePublication>> backendPackages, PackageHistoryScopes history)
+            throws IOException {
         Map<String, SystemdMiddlewareControl> controls = new LinkedHashMap<>();
         if (targets == null) return controls;
         if (!targets.isArray() || targets.size() > MAX_TARGETS - executionTargets.size()) {
@@ -447,17 +454,17 @@ public final class MaintenanceNodeConfig {
             List<String> serviceScope = Arrays.asList(nodeId, Long.toString(revision), targetId,
                     resourceId, executable, unit, timeout.asText());
             registerBackendPackage(target.get("warPackage"), Operation.WAR_PUBLISH, control, targetId,
-                    resourceId, serviceScope, scopeKey, packageFiles, executionTargets, backendPackages);
+                    resourceId, serviceScope, scopeKey, packageFiles, executionTargets, backendPackages, history);
             registerBackendPackage(target.get("interfacePackage"), Operation.INTERFACE_PUBLISH, control, targetId,
-                    resourceId, serviceScope, scopeKey, packageFiles, executionTargets, backendPackages);
+                    resourceId, serviceScope, scopeKey, packageFiles, executionTargets, backendPackages, history);
         }
         return controls;
     }
 
     private static void registerBackendPackage(JsonNode packageConfig, Operation operation, SystemdMiddlewareControl control,
             String targetId, String resourceId, List<String> serviceScope, byte[] scopeKey, Set<Path> packageFiles,
-            List<ExecutionTarget> executionTargets, Map<Operation, Map<String, BackendPackagePublication>> publications)
-            throws IOException {
+            List<ExecutionTarget> executionTargets, Map<Operation, Map<String, BackendPackagePublication>> publications,
+            PackageHistoryScopes historyScopes) throws IOException {
         if (packageConfig == null) return;
         boolean probeConfigured = packageConfig.has("startupPort") || packageConfig.has("startupTimeoutSeconds");
         List<String> fields = new ArrayList<>(Arrays.asList("path", "historyDirectory"));
@@ -506,12 +513,15 @@ public final class MaintenanceNodeConfig {
         }
         BackendPackagePublication publication = new BackendPackagePublication(path, history, control, startupPort,
                 Duration.ofSeconds(startupTimeout), redis);
-        executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, scopeFingerprint(scopeKey, scope)));
+        ExecutionTarget target = new ExecutionTarget(targetId, operation, resourceId, scopeFingerprint(scopeKey, scope));
+        executionTargets.add(target);
+        if (historyScopes != null) historyScopes.fields.put(target, scope);
         publications.computeIfAbsent(operation, ignored -> new LinkedHashMap<>()).put(resourceId, publication);
     }
 
     private static Map<String, FrontendPackagePublication> frontendTargets(JsonNode targets, String nodeId, long revision,
-            byte[] scopeKey, List<ExecutionTarget> executionTargets, Set<String> targetIds) throws IOException {
+            byte[] scopeKey, List<ExecutionTarget> executionTargets, Set<String> targetIds, PackageHistoryScopes history)
+            throws IOException {
         Map<String, FrontendPackagePublication> publications = new LinkedHashMap<>();
         if (targets == null) return publications;
         if (!targets.isArray() || targets.size() > MAX_TARGETS - executionTargets.size()
@@ -539,9 +549,11 @@ public final class MaintenanceNodeConfig {
             directories.add(path);
             publications.put(resourceId, new FrontendPackagePublication(path, directoryMode, fileMode, limit.longValue()));
             Operation operation = Operation.FRONTEND_PUBLISH;
-            String fingerprint = scopeFingerprint(scopeKey, Arrays.asList(nodeId, Long.toString(revision), targetId,
-                    resourceId, operation.name(), directory, directoryMode, fileMode, limit.asText()));
-            executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
+            List<String> fields = Arrays.asList(nodeId, Long.toString(revision), targetId, resourceId,
+                    operation.name(), directory, directoryMode, fileMode, limit.asText());
+            ExecutionTarget execution = new ExecutionTarget(targetId, operation, resourceId, scopeFingerprint(scopeKey, fields));
+            executionTargets.add(execution);
+            if (history != null) history.fields.put(execution, fields);
         }
         return publications;
     }
@@ -576,6 +588,27 @@ public final class MaintenanceNodeConfig {
         byte[] key = new byte[32];
         for (int i = 0; i < key.length; i++) key[i] = (byte) Integer.parseInt(encoded.substring(i * 2, i * 2 + 2), 16);
         return key;
+    }
+
+    /** Used only during history inspection. Recomputes each stored revision against today's exact binding. */
+    static final class PackageHistoryScopes implements AutoCloseable {
+        private final Map<ExecutionTarget, List<String>> fields = new LinkedHashMap<>();
+        private byte[] key;
+
+        String atRevision(ExecutionTarget target, long revision) {
+            List<String> scoped = new ArrayList<>(fields.get(target));
+            scoped.set(1, Long.toString(revision));
+            try {
+                return scopeFingerprint(key, scoped);
+            } catch (IOException failure) {
+                throw new IllegalStateException("Cannot verify package history scope", failure);
+            }
+        }
+
+        @Override public void close() {
+            if (key != null) Arrays.fill(key, (byte) 0);
+            fields.clear();
+        }
     }
 
     private static String scopeFingerprint(byte[] key, List<String> fields) throws IOException {

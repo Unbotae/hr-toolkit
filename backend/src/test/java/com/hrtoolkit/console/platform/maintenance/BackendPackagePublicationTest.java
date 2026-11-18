@@ -89,16 +89,16 @@ class BackendPackagePublicationTest {
             unknown = publishAndFinish(publication, journal, operation, fingerprint, false);
         }
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, "local-node")) {
-            assertThat(journal.previousPackageTasks(operation, "interface", "service", fingerprint, 10))
+            assertThat(journal.previousPackageTasks(operation, "interface", "service", 1, revision -> fingerprint, 10))
                     .containsExactly(second, first);
-            assertThat(journal.previousPackageTasks(operation, "interface", "service", fingerprint, 1))
+            assertThat(journal.previousPackageTasks(operation, "interface", "service", 1, revision -> fingerprint, 1))
                     .containsExactly(second);
-            assertThat(journal.previousPackageTasks(operation, "different", "service", fingerprint, 10)).isEmpty();
-            assertThat(journal.previousPackageTasks(operation, "interface", "other", fingerprint, 10)).isEmpty();
-            assertThat(journal.previousPackageTasks(operation, "interface", "service", fingerprint.replace('a', 'b'), 10))
+            assertThat(journal.previousPackageTasks(operation, "different", "service", 1, revision -> fingerprint, 10)).isEmpty();
+            assertThat(journal.previousPackageTasks(operation, "interface", "other", 1, revision -> fingerprint, 10)).isEmpty();
+            assertThat(journal.previousPackageTasks(operation, "interface", "service", 1, revision -> fingerprint.replace('a', 'b'), 10))
                     .isEmpty();
             assertThat(journal.previousPackageTasks(other,
-                    "interface", "service", fingerprint, 10)).isEmpty();
+                    "interface", "service", 1, revision -> fingerprint, 10)).isEmpty();
             assertThat(Files.readAllBytes(publication.previousPackage(first).get())).containsExactly(1);
             assertThat(Files.readAllBytes(publication.previousPackage(second).get())).containsExactly(2);
             assertThat(history.resolve(unknown.toString()).resolve("previous")).isRegularFile();
