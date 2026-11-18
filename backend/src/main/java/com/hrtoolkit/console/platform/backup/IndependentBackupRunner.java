@@ -27,7 +27,7 @@ final class IndependentBackupRunner {
     enum Outcome { ARTIFACT_UNVERIFIED, FAILED, BUSY, RECOVERY_REQUIRED, NOT_DUE }
 
     private enum NativeExit {
-        EXITED, DEXP_TIMEOUT, DEXP_INTERRUPTED, DEXP_STDIN_CLOSE_FAILED, UNCONFIRMED, INTERRUPTED_UNCONFIRMED
+        EXITED, TIMEOUT, INTERRUPTED, STDIN_CLOSE_FAILED, UNCONFIRMED, INTERRUPTED_UNCONFIRMED
     }
 
     @FunctionalInterface
@@ -41,6 +41,7 @@ final class IndependentBackupRunner {
     }
 
     private static final String NATIVE_CONFIG = "dexp.conf";
+    private static final String MYSQL_CONFIG = "mysqldump.cnf";
     private static final String NATIVE_LOG = "dexp.log";
     private static final String PROCESS_LOG = "process.log";
     private static final String ARTIFACT = "backup.dmp";
@@ -54,10 +55,10 @@ final class IndependentBackupRunner {
     }
 
     Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit) throws IOException {
-        Optional<LocalDatabaseLock.Lease> acquired = registry.tryAcquire(plan.port, plan.schema);
+        Optional<LocalDatabaseLock.Lease> acquired = registry.tryAcquire(plan.engine, plan.port, plan.schema);
         if (!acquired.isPresent()) return Outcome.BUSY;
         try (LocalDatabaseLock.Lease lease = acquired.get()) {
-            Path oldPending = plan.backupRoot.resolve("locks").resolve(targetName(plan) + ".pending.json");
+            Path oldPending = plan.backupRoot.resolve("locks").resolve(plan.targetName() + ".pending.json");
             if (lease.hasPending() || !Files.notExists(oldPending, LinkOption.NOFOLLOW_LINKS)) {
                 return Outcome.RECOVERY_REQUIRED;
             }
@@ -72,17 +73,20 @@ final class IndependentBackupRunner {
         requireExecutable(plan.executable);
         JsonNode credential = IndependentBackupPlan.object(
                 BackupFiles.readPrivateFile(plan.credential, owner), Arrays.asList("username", "password"));
-        String config = connectionConfig(IndependentBackupPlan.text(credential, "username"),
-                IndependentBackupPlan.text(credential, "password"), plan.port);
+        String username = IndependentBackupPlan.text(credential, "username");
+        String password = IndependentBackupPlan.text(credential, "password");
+        String config = plan.mysql() ? mysqlConnectionConfig(username, password, plan.port)
+                : connectionConfig(username, password, plan.port);
 
         Path tasks = BackupFiles.ensureDirectory(plan.backupRoot.resolve("tasks"), owner);
         Path task = BackupFiles.ensureDirectory(tasks.resolve(plan.taskId), owner);
-        bindTaskToTarget(task, owner, targetName(plan));
+        bindTaskToTarget(task, owner, plan.targetName());
         Path unverified = BackupFiles.ensureDirectory(task.resolve("unverified"), owner);
         Path failed = BackupFiles.ensureDirectory(task.resolve("failed"), owner);
         String attemptId = UUID.randomUUID().toString();
         Path attempt = task.resolve(".attempt-" + attemptId);
-        List<String> command = command(plan.executable, attempt, plan.schema, plan.fileVersion);
+        List<String> command = plan.mysql() ? mysqlCommand(plan, attempt)
+                : command(plan.executable, attempt, plan.schema, plan.fileVersion);
         BackupFiles.ensureDirectory(attempt, owner);
         BackupFiles.createPrivateFile(attempt.resolve(PROCESS_LOG), new byte[0]);
         BackupFiles.syncDirectory(attempt);
@@ -93,6 +97,7 @@ final class IndependentBackupRunner {
         status.put("attemptId", attemptId);
         status.put("schema", plan.schema);
         status.put("port", plan.port);
+        if (plan.mysql()) status.put("databaseType", plan.engine.name());
         status.put("maxRuntimeSeconds", plan.maxRuntimeSeconds);
         if (plan.fileVersion != null) status.put("fileVersion", plan.fileVersion);
         status.put("startedAt", clock.instant().toString());
@@ -117,19 +122,19 @@ final class IndependentBackupRunner {
             return Outcome.NOT_DUE;
         }
 
-        Path configFile = attempt.resolve(NATIVE_CONFIG);
+        Path configFile = attempt.resolve(plan.mysql() ? MYSQL_CONFIG : NATIVE_CONFIG);
         try {
             BackupFiles.createPrivateFile(configFile, config.getBytes(StandardCharsets.UTF_8));
         } catch (IOException setupFailure) {
             Files.deleteIfExists(configFile);
-            return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, "DEXP_SETUP_FAILED");
+            return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, plan.nativeReason("SETUP_FAILED"));
         }
         Process process;
         try {
-            process = launcher.start(processBuilder(command, plan.executable, attempt));
+            process = launcher.start(processBuilder(command, plan, attempt));
         } catch (IOException startupFailure) {
             Files.delete(configFile);
-            return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, "DEXP_START_FAILED");
+            return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, plan.nativeReason("START_FAILED"));
         }
 
         NativeExit nativeExit = awaitExit(process, plan.maxRuntimeSeconds);
@@ -137,54 +142,50 @@ final class IndependentBackupRunner {
             if (nativeExit == NativeExit.UNCONFIRMED || nativeExit == NativeExit.INTERRUPTED_UNCONFIRMED) {
                 return Outcome.RECOVERY_REQUIRED;
             }
-            return finish(status, pending, attempt, failed.resolve(attemptId), unverified.resolve(attemptId),
+            return finish(plan, status, pending, attempt, failed.resolve(attemptId), unverified.resolve(attemptId),
                     owner, process.exitValue(), nativeExit);
         } catch (IOException cleanupFailure) {
             // The pending marker remains when cleanup or publication could not be confirmed.
             return Outcome.RECOVERY_REQUIRED;
         } finally {
-            if (nativeExit == NativeExit.DEXP_INTERRUPTED || nativeExit == NativeExit.INTERRUPTED_UNCONFIRMED) {
+            if (nativeExit == NativeExit.INTERRUPTED || nativeExit == NativeExit.INTERRUPTED_UNCONFIRMED) {
                 Thread.currentThread().interrupt();
             }
         }
     }
 
-    private static String targetName(IndependentBackupPlan plan) {
-        return LocalDatabaseLock.targetName(LocalDatabaseLock.Engine.DM, plan.port, plan.schema);
-    }
-
-    private Outcome finish(ObjectNode status, Path pending, Path attempt, Path failed, Path unverified,
+    private Outcome finish(IndependentBackupPlan plan, ObjectNode status, Path pending, Path attempt, Path failed, Path unverified,
                            UserPrincipal owner, int exitCode, NativeExit nativeExit) throws IOException {
-        Files.delete(attempt.resolve(NATIVE_CONFIG));
+        Files.delete(attempt.resolve(plan.mysql() ? MYSQL_CONFIG : NATIVE_CONFIG));
         status.put("nativeExitCode", exitCode);
         protectLogs(attempt, owner);
-        Path artifact = attempt.resolve(ARTIFACT);
+        Path artifact = attempt.resolve(plan.artifactName());
         BackupFiles.FileIdentity identity = Files.isRegularFile(artifact, LinkOption.NOFOLLOW_LINKS)
                 ? BackupFiles.protectAndIdentifyArtifact(artifact, owner) : null;
         if (nativeExit != NativeExit.EXITED) {
-            return publish(status, pending, attempt, failed, Outcome.FAILED, nativeExit.name());
+            return publish(status, pending, attempt, failed, Outcome.FAILED, plan.nativeReason(nativeExit.name()));
         }
         if (exitCode != 0 || identity == null || identity.size == 0) {
             return publish(status, pending, attempt, failed, Outcome.FAILED,
-                    exitCode != 0 ? "DEXP_EXIT_NONZERO" : "ARTIFACT_MISSING_OR_EMPTY");
+                    exitCode != 0 ? plan.nativeReason("EXIT_NONZERO") : "ARTIFACT_MISSING_OR_EMPTY");
         }
-        status.put("artifact", ARTIFACT);
+        status.put("artifact", plan.artifactName());
         status.put("sizeBytes", identity.size).set("artifactIdentity", identity.published.json());
-        return publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED, "DEXP_EXIT_ZERO");
+        return publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED, plan.nativeReason("EXIT_ZERO"));
     }
 
     private static NativeExit awaitExit(Process process, int maxRuntimeSeconds) {
         try {
             process.getOutputStream().close();
         } catch (IOException stdinFailure) {
-            return stop(process, NativeExit.DEXP_STDIN_CLOSE_FAILED);
+            return stop(process, NativeExit.STDIN_CLOSE_FAILED);
         }
         try {
             if (process.waitFor(maxRuntimeSeconds, TimeUnit.SECONDS)) return NativeExit.EXITED;
         } catch (InterruptedException interrupted) {
-            return stop(process, NativeExit.DEXP_INTERRUPTED);
+            return stop(process, NativeExit.INTERRUPTED);
         }
-        return stop(process, NativeExit.DEXP_TIMEOUT);
+        return stop(process, NativeExit.TIMEOUT);
     }
 
     private static NativeExit stop(Process process, NativeExit reason) {
@@ -193,18 +194,18 @@ final class IndependentBackupRunner {
             try {
                 if (process.waitFor(STOP_WAIT_SECONDS, TimeUnit.SECONDS)) return reason;
             } catch (InterruptedException interrupted) {
-                reason = NativeExit.DEXP_INTERRUPTED;
+                reason = NativeExit.INTERRUPTED;
             }
             process.destroyForcibly();
             try {
                 if (process.waitFor(STOP_WAIT_SECONDS, TimeUnit.SECONDS)) return reason;
             } catch (InterruptedException interrupted) {
-                reason = NativeExit.DEXP_INTERRUPTED;
+                reason = NativeExit.INTERRUPTED;
             }
         } catch (SecurityException | UnsupportedOperationException stopFailure) {
             // The process exit has not been observed.
         }
-        return reason == NativeExit.DEXP_INTERRUPTED ? NativeExit.INTERRUPTED_UNCONFIRMED : NativeExit.UNCONFIRMED;
+        return reason == NativeExit.INTERRUPTED ? NativeExit.INTERRUPTED_UNCONFIRMED : NativeExit.UNCONFIRMED;
     }
 
     private Outcome publish(ObjectNode status, Path pending, Path attempt, Path destination,
@@ -245,7 +246,7 @@ final class IndependentBackupRunner {
         Set<PosixFilePermission> mode = Files.getPosixFilePermissions(executable, LinkOption.NOFOLLOW_LINKS);
         if (!Files.isExecutable(executable) || mode.contains(PosixFilePermission.GROUP_WRITE)
                 || mode.contains(PosixFilePermission.OTHERS_WRITE)) {
-            throw new IOException("Expected a trusted executable dexp");
+            throw new IOException("Expected a trusted native export executable");
         }
     }
 
@@ -270,13 +271,33 @@ final class IndependentBackupRunner {
         return "DUMP_CONN_STR=(" + username + "/" + encoded + "@127.0.0.1:" + port + ")\n";
     }
 
-    private static ProcessBuilder processBuilder(List<String> command, Path executable, Path attempt) {
+    static List<String> mysqlCommand(IndependentBackupPlan plan, Path attempt) {
+        return Arrays.asList(plan.executable.toString(), "--defaults-file=" + attempt.resolve(MYSQL_CONFIG),
+                "--single-transaction", "--quick", "--skip-lock-tables", "--no-tablespaces", "--set-gtid-purged=OFF",
+                "--default-character-set=utf8mb4", "--hex-blob", "--routines", "--events", "--triggers",
+                "--result-file=" + attempt.resolve(plan.artifactName()), "--", plan.schema);
+    }
+
+    static String mysqlConnectionConfig(String username, String password, int port) {
+        return "[mysqldump]\nprotocol=TCP\nhost=127.0.0.1\nport=" + port + "\nuser=" + mysqlOption(username)
+                + "\npassword=" + mysqlOption(password) + "\n";
+    }
+
+    private static String mysqlOption(String value) {
+        if (value.isEmpty() || value.length() > 256 || value.chars().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException("Unsupported character or length in backup credential");
+        }
+        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    private static ProcessBuilder processBuilder(List<String> command, IndependentBackupPlan plan, Path attempt) {
         ProcessBuilder builder = new ProcessBuilder(command).directory(attempt.toFile())
                 .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(attempt.resolve(PROCESS_LOG).toFile()));
         Map<String, String> environment = builder.environment();
         environment.clear();
         environment.put("LC_ALL", "C");
-        environment.put("LD_LIBRARY_PATH", executable.getParent().toString());
+        if (plan.mysql()) environment.put("HOME", attempt.toString());
+        else environment.put("LD_LIBRARY_PATH", plan.executable.getParent().toString());
         return builder;
     }
 }

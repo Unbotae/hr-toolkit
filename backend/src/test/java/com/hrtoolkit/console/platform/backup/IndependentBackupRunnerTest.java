@@ -45,6 +45,59 @@ class IndependentBackupRunnerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void mysqlPlanUsesOneNamedDatabaseAndASeparatePrivateOptionFile() throws Exception {
+        Path attempt = directory.resolve("attempt");
+        com.fasterxml.jackson.databind.node.ObjectNode mysql = mysqlPlanJson();
+        IndependentBackupPlan plan = IndependentBackupPlan.parse(mysql.toString(), directory.resolve("plan.json"));
+        assertThat(plan.targetName()).isEqualTo("mysql-3306-HR_WORK");
+        assertThat(plan.schema).isEqualTo("Hr_Work");
+        assertThat(plan.artifactName()).isEqualTo("backup.sql");
+        assertThat(IndependentBackupRunner.mysqlCommand(plan, attempt)).containsExactly(
+                plan.executable.toString(), "--defaults-file=" + attempt.resolve("mysqldump.cnf"),
+                "--single-transaction", "--quick", "--skip-lock-tables", "--no-tablespaces", "--set-gtid-purged=OFF",
+                "--default-character-set=utf8mb4", "--hex-blob", "--routines", "--events", "--triggers",
+                "--result-file=" + attempt.resolve("backup.sql"), "--", "Hr_Work");
+        assertThat(IndependentBackupRunner.mysqlConnectionConfig("fixture", "pa #\"\\ss", 3306))
+                .isEqualTo("[mysqldump]\nprotocol=TCP\nhost=127.0.0.1\nport=3306\nuser=\"fixture\"\npassword=\"pa #\\\"\\\\ss\"\n");
+        assertThatThrownBy(() -> IndependentBackupRunner.mysqlConnectionConfig("fixture", "bad\n[client]", 3306))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(mysql.put("fileVersion", 9).toString(), directory.resolve("plan.json")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void publishesMysqlDumpAndRemovesTemporaryCredentialsOnConfirmedExit() throws Exception {
+        Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
+        Files.createFile(directory.resolve("mysqldump"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path credential = Files.createFile(directory.resolve("credential.json"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Files.write(credential, Collections.singletonList("{\"username\":\"fixture\",\"password\":\"test-credential\"}"), StandardCharsets.UTF_8);
+        IndependentBackupPlan plan = IndependentBackupPlan.parse(mysqlPlanJson().toString(), directory.resolve("plan.json"));
+        IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> {
+            Path attempt = builder.directory().toPath();
+            assertThat(builder.command()).noneMatch(arg -> arg.contains("test-credential"));
+            assertThat(attempt.resolve("mysqldump.cnf")).content().contains("password=\"test-credential\"");
+            Files.write(attempt.resolve("backup.sql"), "CREATE TABLE test (id INT);\n".getBytes(StandardCharsets.UTF_8));
+            return exited(0);
+        });
+        assertThat(runner.runLocked(plan, pending(), () -> true)).isEqualTo(IndependentBackupRunner.Outcome.ARTIFACT_UNVERIFIED);
+        Path attempt;
+        try (Stream<Path> versions = Files.list(directory.resolve("tasks/js-backup/unverified"))) {
+            attempt = versions.findFirst().get();
+        }
+        assertThat(attempt.resolve("backup.sql")).isRegularFile();
+        assertThat(attempt.resolve("mysqldump.cnf")).doesNotExist();
+        assertThat(attempt.resolve("status.json")).content().contains("\"databaseType\":\"MYSQL\"", "\"reason\":\"MYSQLDUMP_EXIT_ZERO\"");
+    }
+
+    private com.fasterxml.jackson.databind.node.ObjectNode mysqlPlanJson() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode plan = (com.fasterxml.jackson.databind.node.ObjectNode)
+                IndependentBackupPlan.JSON.readTree(planJson("Hr_Work"));
+        plan.remove("dexpPath");
+        return plan.put("databaseType", "MYSQL").put("port", 3306)
+                .put("mysqldumpPath", directory.resolve("mysqldump").toString());
+    }
     @Test void planRejectsCaseFoldingMultipleSchemasAndUnrecognizedFields() throws Exception {
         for (String schema : Arrays.asList("Js", "JS,GD", "JS*")) {
             assertThatThrownBy(() -> IndependentBackupPlan.parse(planJson(schema), directory.resolve("plan.json")))

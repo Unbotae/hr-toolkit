@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Clock;
 
-/** One scheduled Dameng schema export on the local Linux database host. */
+/** One scheduled database export on the local Linux database host. */
 public final class IndependentBackupMain {
     private IndependentBackupMain() { }
 
@@ -46,7 +46,7 @@ public final class IndependentBackupMain {
             }
             UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
             BackupFiles.requirePrivateFile(source, owner);
-            BackupExecutablePolicy.verify(plan.executable, plan.dexpOwnerUid, backupUid);
+            BackupExecutablePolicy.verify(plan.executable, plan.executableOwnerUid, backupUid);
             IndependentBackupRunner.Permit permit = command.action == BackupCommand.Action.TICK
                     ? schedule::claimDue : () -> true;
             IndependentBackupRunner.Outcome outcome = new IndependentBackupRunner(clock, ProcessBuilder::start)

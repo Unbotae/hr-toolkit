@@ -294,7 +294,7 @@ HR2 写入验收前重新串联 81 端口、代理配置、Tomcat PID、外置�
 
 备份和升级继续由不同的本机账号持有各自状态目录。两者使用已预置的同一个操作锁。MySQL 锁目录为 mysql-端口-大写库名，如 mysql-3306-HR_WORK。锁编号统一折叠大小写，数据库连接仍须使用已登记的实际库名。若同一实例上大小写敏感且存在仅大小写不同的库，两者共用互斥以防别名重叠。达梦既有 dm- 前缀、标记和目录沿用。MySQL 首段接受由 ASCII 字母、数字、下划线、连字符组成的 1 至 64 字符库名，首字符不能为连字符。两端真正接入时均须按相同库名和端口调用锁。
 
-接入独立执行器时，由本机配置选择 MySQL，使用独立的原生连接配置和 SQL 产物类型。采用单个已登记数据库参数，避免导出全实例。选项文件和退出码按 MySQL 原生工具核对，凭据只写本机私有临时文件。导出产物、历史、下载和验证按实际类型处理，已有 DMP 记录保持可查。完成本机原生 MySQL 导出和限定恢复后，再验证真实脚本升级和备份共享同一把锁。 [MySQL mysqldump 手册](https://dev.mysql.com/doc/refman/8.0/en/mysqldump.html) · [MySQL 选项文件手册](https://dev.mysql.com/doc/refman/8.0/en/option-files.html)
+独立执行器本机计划以 databaseType=MYSQL 和 mysqldumpPath 选择原生导出，必要时用 mysqldumpOwnerUid 指定可信工具属主。沿用 schema 字段登记实际库名。达梦计划继续使用 dexpPath 和文件兼容参数。MySQL 导出只传一个数据库名，凭据写入私有临时选项文件，核对原生退出码和产物后登记 backup.sql 与状态 JSON。异常时保留既有待核查标记规则。当前使用 InnoDB 事务快照，非事务表的一致性未纳入此验证。后续接通目录、机器回执和网页下载的产物类型，已有 DMP 记录及默认保存名保持兼容。再验证真实 MySQL 脚本升级和备份从正常入口共用同一把锁。 [MySQL mysqldump 手册](https://dev.mysql.com/doc/refman/8.0/en/mysqldump.html) · [MySQL 选项文件手册](https://dev.mysql.com/doc/refman/8.0/en/option-files.html)
 
 ## S5 数据库升级接入
 

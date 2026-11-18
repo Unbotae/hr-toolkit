@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -18,7 +19,8 @@ final class IndependentBackupPlan {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final List<String> FIELDS = Arrays.asList("version", "taskId", "schema", "port", "dexpPath",
-            "credentialFile", "backupRoot", "fileVersion", "maxRuntimeSeconds", "dexpOwnerUid");
+            "credentialFile", "backupRoot", "fileVersion", "maxRuntimeSeconds", "dexpOwnerUid",
+            "databaseType", "mysqldumpPath", "mysqldumpOwnerUid");
     private static final int DEFAULT_RUNTIME_SECONDS = 12 * 60 * 60;
     private static final Pattern DM_IDENTIFIER = Pattern.compile("[A-Z][A-Z0-9_]{0,127}");
     private static final Pattern TASK_ID = Pattern.compile("[a-z][a-z0-9-]{0,63}");
@@ -32,24 +34,34 @@ final class IndependentBackupPlan {
     final Path backupRoot;
     final Integer fileVersion;
     final int maxRuntimeSeconds;
-    final long dexpOwnerUid;
+    final long executableOwnerUid;
+    final LocalDatabaseLock.Engine engine;
 
     private IndependentBackupPlan(JsonNode data, Path source) {
         integer(data, "version", 1, 1);
         this.source = source;
         this.taskId = text(data, "taskId");
         if (!TASK_ID.matcher(taskId).matches()) throw new IllegalArgumentException("Invalid task ID");
-        this.schema = identifier(text(data, "schema"));
+        this.engine = data.has("databaseType")
+                ? LocalDatabaseLock.Engine.valueOf(text(data, "databaseType")) : LocalDatabaseLock.Engine.DM;
+        this.schema = mysql() ? text(data, "schema") : identifier(text(data, "schema"));
         this.port = integer(data, "port", 1, 65535);
-        this.executable = absolute(text(data, "dexpPath"));
-        if (!"dexp".equals(executable.getFileName().toString())) throw new IllegalArgumentException("Invalid dexp path");
+        targetName();
+        if (mysql() ? data.has("dexpPath") || data.has("dexpOwnerUid") || data.has("fileVersion")
+                : data.has("mysqldumpPath") || data.has("mysqldumpOwnerUid")) {
+            throw new IllegalArgumentException("Backup options must match the database type");
+        }
+        String tool = mysql() ? "mysqldump" : "dexp";
+        this.executable = absolute(text(data, tool + "Path"));
+        if (!tool.equals(executable.getFileName().toString())) throw new IllegalArgumentException("Invalid export tool path");
+        String owner = tool + "OwnerUid";
+        this.executableOwnerUid = data.has(owner) ? number(data, owner, 0, 4294967294L) : 0;
         this.credential = absolute(text(data, "credentialFile"));
         if (credential.equals(source)) throw new IllegalArgumentException("Credential must be separate");
         this.backupRoot = absolute(text(data, "backupRoot"));
         this.fileVersion = data.has("fileVersion") ? integer(data, "fileVersion", 1, Integer.MAX_VALUE) : null;
         this.maxRuntimeSeconds = data.has("maxRuntimeSeconds")
                 ? integer(data, "maxRuntimeSeconds", 1, 86400) : DEFAULT_RUNTIME_SECONDS;
-        this.dexpOwnerUid = data.has("dexpOwnerUid") ? number(data, "dexpOwnerUid", 0, 4294967294L) : 0;
     }
 
     static IndependentBackupPlan parse(String json, Path source) throws IOException {
@@ -68,8 +80,24 @@ final class IndependentBackupPlan {
         return data;
     }
 
+    boolean mysql() {
+        return engine == LocalDatabaseLock.Engine.MYSQL;
+    }
+
+    String targetName() {
+        return LocalDatabaseLock.targetName(engine, port, schema);
+    }
+
+    String artifactName() {
+        return mysql() ? "backup.sql" : "backup.dmp";
+    }
+
+    String nativeReason(String reason) {
+        return (mysql() ? "MYSQLDUMP_" : "DEXP_") + reason;
+    }
+
     String bindingIdentity() {
-        return taskId + ":" + port + ":" + schema + ":" + backupRoot;
+        return (mysql() ? "mysql:" : "") + taskId + ":" + port + ":" + schema + ":" + backupRoot;
     }
 
     String mailboxIdentity() {
