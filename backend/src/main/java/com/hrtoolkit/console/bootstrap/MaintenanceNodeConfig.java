@@ -65,6 +65,7 @@ import org.yaml.snakeyaml.events.Event;
 import org.yaml.snakeyaml.events.NodeEvent;
 import org.yaml.snakeyaml.events.ScalarEvent;
 import org.yaml.snakeyaml.reader.UnicodeReader;
+import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.RELATIONS_ANALYSIS;
 import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
 
 /** Reads the local maintenance inventory and opens connections only when a task needs one. */
@@ -276,15 +277,19 @@ public final class MaintenanceNodeConfig {
                     }
                     readers.put(resourceId, reader);
                 }
-                String fingerprint = null;
-                if (scopeKey != null) {
-                    List<String> fields = new ArrayList<>(Arrays.asList(nodeId, Long.toString(revision.longValue()),
-                            targetId, resourceId, RELATIONS_OVERVIEW.name(), driver, endpoint,
-                            catalog == null ? "" : catalog, schema, username));
-                    if (guarded) fields.add(lockDirectory.toString());
-                    fingerprint = scopeFingerprint(scopeKey, fields);
+                Set<Operation> relationOperations = "DM".equals(driver)
+                        ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS) : EnumSet.of(RELATIONS_OVERVIEW);
+                for (Operation operation : relationOperations) {
+                    String fingerprint = null;
+                    if (scopeKey != null) {
+                        List<String> fields = new ArrayList<>(Arrays.asList(nodeId, Long.toString(revision.longValue()),
+                                targetId, resourceId, operation.name(), driver, endpoint,
+                                catalog == null ? "" : catalog, schema, username));
+                        if (guarded) fields.add(lockDirectory.toString());
+                        fingerprint = scopeFingerprint(scopeKey, fields);
+                    }
+                    executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
                 }
-                executionTargets.add(new ExecutionTarget(targetId, RELATIONS_OVERVIEW, resourceId, fingerprint));
                 if (upgrade) {
                     if (!schema.equals(username)) throw new IOException("Database upgrade requires its Dameng schema account");
                     int port = target.get("port").intValue();

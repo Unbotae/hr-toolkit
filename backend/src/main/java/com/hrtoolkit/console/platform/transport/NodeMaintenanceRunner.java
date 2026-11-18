@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.platform.transport;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.JdbcRelationOverview;
@@ -42,6 +43,7 @@ import java.util.function.LongSupplier;
 
 /** Executes accepted maintenance tasks against the provisioned local scope. */
 public final class NodeMaintenanceRunner implements AutoCloseable {
+    private static final ObjectMapper JSON = new ObjectMapper();
     private static final Duration DEFAULT_READ_DEADLINE = Duration.ofSeconds(10);
     private enum ReadState { WAITING, READING, ENDED, PREVENTED }
     private interface Attempt extends NodeLeaseCoordinator.CancellationHandle {
@@ -208,7 +210,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     private Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
                                                  OutputStream destination) throws SQLException {
         Operation operation = dispatch.getOperation();
-        JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW ? readers.get(dispatch.getResourceId()) : null;
+        JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW || operation == Operation.RELATIONS_ANALYSIS
+                ? readers.get(dispatch.getResourceId()) : null;
         NodeBackupMailbox mailbox = operation.isBackup() ? backupMailboxes.get(dispatch.getResourceId()) : null;
         SystemdMiddlewareControl middleware = operation.isMiddleware() ? middlewareControls.get(dispatch.getResourceId()) : null;
         FrontendPackagePublication frontend = operation == Operation.FRONTEND_PUBLISH
@@ -390,6 +393,21 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 if (stopped.get() || closed.get() || !windowOpen.getAsBoolean() || !leaseValid) {
                     return result(dispatch, Outcome.FAILED_SAFE, null);
                 }
+                if (dispatch.getOperation() == Operation.RELATIONS_ANALYSIS) {
+                    ObjectNode request = dispatch.getUpdate();
+                    Map<String, Object> graph = reader.analyze(request.path("query").textValue(),
+                            request.path("direction").textValue(), request.path("depth").intValue(),
+                            request.path("candidates").booleanValue(), request.path("analysis").textValue(),
+                            this::eligibleDuringRead);
+                    if (!eligibleDuringRead()) return result(dispatch, Outcome.UNKNOWN, null);
+                    try {
+                        return MaintenanceResult.relationAnalysis(dispatch.getTaskId(), dispatch.getDispatchId(),
+                                Outcome.SUCCEEDED, JSON.valueToTree(graph), null);
+                    } catch (IllegalArgumentException invalidResult) {
+                        // The read and connection cleanup already completed. No result was sent.
+                        return result(dispatch, Outcome.FAILED_SAFE, null);
+                    }
+                }
                 int count = reader.countTables(this::eligibleDuringRead);
                 return eligibleDuringRead() ? result(dispatch, Outcome.SUCCEEDED, count)
                         : result(dispatch, Outcome.UNKNOWN, null);
@@ -528,6 +546,9 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     }
 
     private static MaintenanceResult result(MaintenanceDispatch dispatch, Outcome outcome, Integer count) {
+        if (dispatch.getOperation() == Operation.RELATIONS_ANALYSIS) {
+            return MaintenanceResult.relationAnalysis(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, null, null);
+        }
         return new MaintenanceResult(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, count);
     }
 }

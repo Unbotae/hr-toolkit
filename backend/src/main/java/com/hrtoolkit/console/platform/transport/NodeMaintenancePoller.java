@@ -134,6 +134,9 @@ public final class NodeMaintenancePoller {
         if (frontendReady) request.put("frontendReady", true);
         if (databaseUpgradeReady) request.put("databaseUpgradeReady", true);
         if (!readyBackendTargets.isEmpty()) request.put("backendPackageReady", true);
+        if (scope.getTargets().stream().anyMatch(target -> target.getOperation() == Operation.RELATIONS_ANALYSIS)) {
+            request.put("relationAnalysisReady", true);
+        }
         Optional<JsonNode> reply = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH, request,
                 remainingNanos);
         if (!reply.isPresent()) return Optional.empty();

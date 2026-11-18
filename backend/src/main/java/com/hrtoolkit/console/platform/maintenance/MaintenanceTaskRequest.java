@@ -132,7 +132,7 @@ public final class MaintenanceTaskRequest {
                 || depth.intValue() < 1 || depth.intValue() > ("update".equals(analysis) ? 6 : 3)) {
             throw new IllegalArgumentException("Invalid relation analysis parameters");
         }
-        return JsonNodeFactory.instance.objectNode().put("query", query).put("direction", direction)
+        return JsonNodeFactory.instance.objectNode().put("query", query.trim()).put("direction", direction)
                 .put("depth", depth.intValue()).put("candidates", value.path("candidates").booleanValue())
                 .put("analysis", analysis);
     }

@@ -380,6 +380,24 @@ class MaintenanceNodeConfigTest {
         }
     }
 
+    @Test void registersDetailedAnalysisOnlyForDamengAndPinsItsOwnScope() throws Exception {
+        String dameng = networkTarget("DM", "db.example.test", "5236", "Fixture_1", "fixture-credentials.yml");
+        String mysql = networkTarget("MYSQL", "127.0.0.1", "3306", "Fixture_1", "fixture-credentials.yml")
+                .replace("network-relations", "mysql-relations").replace("network-db", "mysql-db");
+        writePrivate(configuration, inventory(dameng + mysql));
+        MaintenanceNodeConfig config = MaintenanceNodeConfig.load(configuration);
+        com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget detailed = config.getScope()
+                .getTargets().stream().filter(value -> value.getOperation() == Operation.RELATIONS_ANALYSIS)
+                .findFirst().orElseThrow(AssertionError::new);
+        assertThat(detailed.getResourceId()).isEqualTo("network-db");
+        String overview = config.getScope().getTargets().stream()
+                .filter(value -> value.getOperation() == Operation.RELATIONS_OVERVIEW && value.getResourceId().equals("network-db"))
+                .findFirst().orElseThrow(AssertionError::new).getScopeFingerprint();
+        assertThat(detailed.getScopeFingerprint()).matches("[a-f0-9]{64}").isNotEqualTo(overview);
+        assertThat(config.getScope().getTargets()).filteredOn(value -> value.getOperation() == Operation.RELATIONS_ANALYSIS)
+                .hasSize(1);
+    }
+
     @Test void interruptsTheBundledDamengDriverWhenTheServerStallsBeforeAuthentication() throws Exception {
         InetAddress address = networkFixtureAddress();
         ExecutorService executor = Executors.newSingleThreadExecutor();

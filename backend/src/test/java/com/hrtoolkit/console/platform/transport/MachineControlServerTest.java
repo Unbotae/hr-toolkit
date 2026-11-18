@@ -1219,6 +1219,91 @@ class MachineControlServerTest {
         }
     }
 
+    @Test void returnsAnExecutedRelationGraphOverTheConfirmedTlsOffer() throws Exception {
+        TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
+            NodeRegistrationService registration = new NodeRegistrationService(db);
+            NodeCredential entry = enroll(registration, "application");
+            NodeCredential node = enroll(registration, "database");
+            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_ANALYSIS;
+            MaintenanceTargets.ExecutionTarget target = new MaintenanceTargets.ExecutionTarget(
+                    "local-db", operation, "resource-a", String.join("", Collections.nCopies(64, "a")));
+            MaintenanceTargets targets = new MaintenanceTargets(db);
+            targets.publishExecution(node.getNodeId(), 0, Collections.singletonList(target));
+            targets.publishEntry(entry.getNodeId(), 0, Collections.singletonList(
+                    new MaintenanceTargets.EntryTarget("db", operation, node.getNodeId(), 1, "local-db")));
+            JdbcAccountRepository repo = new JdbcAccountRepository(db);
+            AccountService accounts = new AccountService(repo, new SecretHasher(), ignored -> { });
+            String taskId = queueTask(accounts, repo, entry.getNodeId(), operation, json.createObjectNode()
+                    .put("query", " EMP.ID ").put("direction", "both").put("depth", 2)
+                    .put("candidates", true).put("analysis", "update"));
+            org.h2.jdbcx.JdbcDataSource fixture = new org.h2.jdbcx.JdbcDataSource();
+            fixture.setURL("jdbc:h2:mem:" + UUID.randomUUID());
+            try (Connection dictionary = fixture.getConnection();
+                 Statement sql = dictionary.createStatement();
+                 MachineControlServer server = new MachineControlServer(identity, registration,
+                         new MaintenanceOfferEndpoint(new MaintenanceClaimStore(db), () -> true),
+                         new MaintenanceResultEndpoint(new MaintenanceResultStore(accounts, repo)), System::nanoTime);
+                 NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(
+                         directory.resolve("relations-node"), node.getNodeId())) {
+                sql.execute("CREATE SCHEMA HR_LOCAL");
+                sql.execute("CREATE TABLE ALL_OBJECTS(OWNER VARCHAR, OBJECT_ID INT, OBJECT_NAME VARCHAR, OBJECT_TYPE VARCHAR)");
+                sql.execute("INSERT INTO ALL_OBJECTS VALUES ('HR_LOCAL',1,'EMP','TABLE')");
+                sql.execute("CREATE TABLE ALL_TAB_COLUMNS(OWNER VARCHAR, TABLE_NAME VARCHAR, COLUMN_NAME VARCHAR, COLUMN_ID INT)");
+                sql.execute("INSERT INTO ALL_TAB_COLUMNS VALUES ('HR_LOCAL','EMP','ID',1)");
+                JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> {
+                    Connection delegate = fixture.getConnection();
+                    return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                            new Class<?>[] { Connection.class }, (proxy, method, args) -> {
+                                if (method.getName().equals("getCatalog")) return null;
+                                if (method.getName().equals("getMetaData")) {
+                                    return (java.sql.DatabaseMetaData) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                                            new Class<?>[] { java.sql.DatabaseMetaData.class }, (meta, info, parameters) -> {
+                                                if (info.getName().equals("getSearchStringEscape")) return "!";
+                                                if (!info.getName().equals("getSchemas")) throw new AssertionError(info.getName());
+                                                assertThat(parameters).containsExactly(null, "HR!_LOCAL");
+                                                // Dameng reports no JDBC catalog for a schema, unlike H2.
+                                                javax.sql.rowset.CachedRowSet schemas = javax.sql.rowset.RowSetProvider
+                                                        .newFactory().createCachedRowSet();
+                                                try (Statement metadata = delegate.createStatement();
+                                                     ResultSet rows = metadata.executeQuery("SELECT 'HR_LOCAL' AS TABLE_SCHEM, "
+                                                             + "CAST(NULL AS VARCHAR) AS TABLE_CATALOG")) {
+                                                    schemas.populate(rows);
+                                                }
+                                                return schemas;
+                                            });
+                                }
+                                try {
+                                    return method.invoke(delegate, args);
+                                } catch (java.lang.reflect.InvocationTargetException failure) {
+                                    throw failure.getCause();
+                                }
+                            });
+                }, "HR_LOCAL");
+                MaintenanceNodeScope scope = new MaintenanceNodeScope(node.getNodeId(), 1, Collections.singletonList(target));
+                server.start(new InetSocketAddress("127.0.0.1", 0));
+                try (NodeConnector connector = new NodeConnector(URI.create("https://127.0.0.1:" + server.port()),
+                            node.getNodeId(), node.getCredential(), identity.fingerprint(), System::nanoTime);
+                     NodeMaintenanceRunner runner = new NodeMaintenanceRunner(connector, journal, scope, () -> true,
+                             Collections.singletonMap("resource-a", reader))) {
+                    assertThat(connector.heartbeatOnce()).isTrue();
+                    NodeMaintenancePoller poller = new NodeMaintenancePoller(connector, RuntimeEdition.MAINTENANCE,
+                            journal, scope, () -> true, true);
+                    MaintenanceDispatch dispatch = poller.pollOnce().orElseThrow(AssertionError::new);
+                    assertThat(dispatch.getTaskId()).isEqualTo(taskId);
+                    assertThat(dispatch.getLeaseGeneration()).isPositive();
+                    MaintenanceResult result = runner.execute(dispatch).orElseThrow(AssertionError::new);
+                    assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+                    assertThat(result.getData().path("query").textValue()).isEqualTo("EMP.ID");
+                    assertThat(result.getData().path("rootId").textValue()).isEqualTo("object:1:column:ID");
+                    assertThat(new NodeMaintenanceResultReporter(connector, journal).flushOnce()).isEqualTo(1);
+                    assertThat(journal.pendingResults(1)).isEmpty();
+                    assertThat(runner.execute(dispatch)).isEmpty();
+                }
+            }
+        }
+    }
+
     private MachineControlServer claimServer(TlsIdentity identity, NodeRegistrationService registration,
                                              ToolkitDatabase db, AtomicLong clock) {
         return new MachineControlServer(identity, registration, new MaintenanceClaimEndpoint(new MaintenanceClaimStore(db)),
@@ -1247,6 +1332,11 @@ class MachineControlServerTest {
 
     private static String queueTask(AccountService accounts, JdbcAccountRepository repo, String node,
                                     MaintenanceTaskRequest.Operation operation) {
+        return queueTask(accounts, repo, node, operation, null);
+    }
+
+    private static String queueTask(AccountService accounts, JdbcAccountRepository repo, String node,
+                                    MaintenanceTaskRequest.Operation operation, JsonNode parameters) {
         String admin = accounts.initializeAdministrator("admin", "fixture-admin-initial").getId();
         accounts.changeLoginPassword(admin, "fixture-admin-initial", "fixture-admin-login");
         accounts.setSecondaryPassword(admin, "fixture-admin-login", "fixture-admin-secondary");
@@ -1256,7 +1346,7 @@ class MachineControlServerTest {
         accounts.setSecondaryPassword(operator, "fixture-operator-login", "fixture-operator-secondary");
         AccountService.SessionAuthorization login = accounts.authenticateForSession("operator", "fixture-operator-login");
         return new MaintenanceTaskStore(accounts, repo).admit(login,
-                new MaintenanceTaskRequest(node, "db", 1, "fixture-request", operation)).getTaskId();
+                new MaintenanceTaskRequest(node, "db", 1, "fixture-request", operation, parameters)).getTaskId();
     }
 
     private JsonNode heartbeat(MachineControlServer server, TlsIdentity identity, NodeCredential node) throws Exception {
