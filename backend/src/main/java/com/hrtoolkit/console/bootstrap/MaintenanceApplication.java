@@ -26,6 +26,7 @@ public final class MaintenanceApplication {
         private static final Logger LOG = LoggerFactory.getLogger(MaintenanceApplication.class);
     }
     private static final String TARGETS = "targets-config";
+    private static final String PACKAGE_RETENTION = "package-retention-config";
     private static final String WINDOW = "window-seconds";
     private static final String DRAIN = "drain-seconds";
     private static final String IDLE = "idle-seconds";
@@ -40,7 +41,7 @@ public final class MaintenanceApplication {
         for (String argument : args) {
             int equals = argument.indexOf('=');
             String name = argument.startsWith("--") && equals > 2 ? argument.substring(2, equals) : "";
-            if (TARGETS.equals(name) || WINDOW.equals(name) || DRAIN.equals(name) || IDLE.equals(name)) {
+            if (TARGETS.equals(name) || PACKAGE_RETENTION.equals(name) || WINDOW.equals(name) || DRAIN.equals(name) || IDLE.equals(name)) {
                 if (own.put(name, argument.substring(equals + 1)) != null) {
                     throw new IllegalArgumentException("Duplicate maintenance option: " + name);
                 }
@@ -66,22 +67,26 @@ public final class MaintenanceApplication {
             throw new IllegalArgumentException("Maintenance node requires --targets-config; center does not use it");
         }
         if (isNode && own.containsKey(IDLE)) throw new IllegalArgumentException("Idle timing applies to the center");
+        String retentionPath = own.get(PACKAGE_RETENTION);
+        if (!isNode && retentionPath != null) throw new IllegalArgumentException("Package retention startup option requires a node");
+        int keepPackages = retentionPath == null ? 0 : MaintenanceNodeConfig.readPackageRetention(
+                application.resolve(Paths.get(retentionPath)).toAbsolutePath().normalize());
         long duration = seconds(own, WINDOW, 14400, 14400);
         long idle = isNode ? duration : seconds(own, IDLE, Math.min(900, duration), 14400);
         long grace = seconds(own, DRAIN, 20, 60);
         try (MaintenanceNodeConfig.PackageHistoryScopes history = new MaintenanceNodeConfig.PackageHistoryScopes()) {
             MaintenanceNodeConfig nodeConfig = isNode
                     ? MaintenanceNodeConfig.load(application.resolve(Paths.get(targetPath)), history) : null;
-            run(options, browser, nodeConfig, history, duration, idle, grace);
+            run(options, browser, nodeConfig, history, duration, idle, grace, keepPackages);
         }
     }
 
     private static void run(RuntimeOptions options, InetSocketAddress browser, MaintenanceNodeConfig nodeConfig,
-                            MaintenanceNodeConfig.PackageHistoryScopes history, long duration, long idle, long grace)
+                            MaintenanceNodeConfig.PackageHistoryScopes history, long duration, long idle, long grace, int keepPackages)
             throws Exception {
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(options.getWorkDir(), options.getRole())) {
             MaintenanceWindow window = new MaintenanceWindow(duration, idle, grace, System::nanoTime);
-            if (nodeConfig != null) runNode(options, nodeConfig, history, window);
+            if (nodeConfig != null) runNode(options, nodeConfig, history, window, keepPackages);
             else runCenter(options, browser, window);
         }
     }
@@ -115,7 +120,7 @@ public final class MaintenanceApplication {
     }
 
     private static void runNode(RuntimeOptions options, MaintenanceNodeConfig config,
-                                MaintenanceNodeConfig.PackageHistoryScopes history, MaintenanceWindow window) throws Exception {
+                                MaintenanceNodeConfig.PackageHistoryScopes history, MaintenanceWindow window, int keepPackages) throws Exception {
         try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(
                 options.getWorkDir().resolve("maintenance-journal"), config.getScope().getNodeId())) {
             journal.settleAbandonedRuns();
@@ -129,14 +134,14 @@ public final class MaintenanceApplication {
             } catch (java.io.IOException unavailable) {
                 Logging.LOG.warn("Unable to remove abandoned package download snapshots");
             }
-            runNodeSession(options, config, history, window, journal);
+            runNodeSession(options, config, history, window, journal, keepPackages);
         }
         Logging.LOG.info("Maintenance node window closed");
     }
 
     private static void runNodeSession(RuntimeOptions options, MaintenanceNodeConfig config,
                                        MaintenanceNodeConfig.PackageHistoryScopes history,
-                                       MaintenanceWindow window, NodeMaintenanceJournal journal) throws Exception {
+                                       MaintenanceWindow window, NodeMaintenanceJournal journal, int keepPackages) throws Exception {
         java.nio.file.Path upgradeJobs = null;
         if (!config.getUpgradeTargets().isEmpty()) {
             upgradeJobs = options.getWorkDir().resolve("database-upgrade-jobs");
@@ -172,7 +177,17 @@ public final class MaintenanceApplication {
                     if (window.isOpen() && runner.isAvailable()) {
                         Optional<MaintenanceDispatch> task = poller.pollOnce(window::remainingNanos);
                         if (task.isPresent()) runner.execute(task.get(), window::remainingNanos,
-                                (dispatch, eligible) -> config.mutatePreviousPackage(journal, history, dispatch, eligible));
+                                (dispatch, eligible) -> config.mutatePreviousPackage(journal, history, dispatch, eligible),
+                                keepPackages == 0 ? null : (dispatch, result, eligible) -> {
+                                    try {
+                                        int removed = config.retainPreviousPackages(journal, history, dispatch,
+                                                result, keepPackages, eligible);
+                                        if (removed > 0) Logging.LOG.info("Package retention removed {} copies after task {}",
+                                                removed, dispatch.getTaskId());
+                                    } catch (java.io.IOException | java.sql.SQLException | RuntimeException failure) {
+                                        Logging.LOG.warn("Previous package retention unavailable after task {}", dispatch.getTaskId());
+                                    }
+                                });
                     }
                     unavailable = false;
                 } catch (java.io.IOException | java.sql.SQLException | RuntimeException failure) {

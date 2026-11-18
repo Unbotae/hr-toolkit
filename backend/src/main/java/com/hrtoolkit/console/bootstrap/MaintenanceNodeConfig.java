@@ -60,6 +60,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import java.sql.SQLException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -129,6 +130,18 @@ public final class MaintenanceNodeConfig {
         this.sqlObservationTargets = Collections.unmodifiableMap(sqlObservationTargets);
     }
 
+    private final ReentrantLock previousPackageAccess = new ReentrantLock();
+
+    static int readPackageRetention(Path policy) throws IOException {
+        JsonNode settings = readYaml(policy, 4096);
+        requireFields(settings, "keepCopies");
+        JsonNode keep = settings.path("keepCopies");
+        if (!keep.isIntegralNumber() || !keep.canConvertToInt() || keep.intValue() < 1) {
+            throw new IOException("Invalid package retention count");
+        }
+        return keep.intValue();
+    }
+
     /** Resolves the result for one known history task without exposing its local path. */
     Optional<ObjectNode> previousPackageEvidence(NodeMaintenanceJournal journal, PackageHistoryScopes history,
                                                           ExecutionTarget target, UUID task)
@@ -139,11 +152,57 @@ public final class MaintenanceNodeConfig {
 
     Optional<PreviousPackageSnapshot> preparePreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
             ExecutionTarget target, UUID task, Path staging, BooleanSupplier eligible) throws SQLException, IOException {
-        if (!recordedPreviousPackage(journal, history, target, task)) return Optional.empty();
-        Optional<Path> previous = previousPackagePath(target, task);
-        if (!previous.isPresent()) return Optional.empty();
-        return Optional.of(PreviousPackageSnapshot.prepare(previous.get(),
-                target.getOperation() == Operation.FRONTEND_PUBLISH, staging, eligible));
+        if (!previousPackageAccess.tryLock()) throw new IOException("Previous package is busy");
+        try {
+            if (!recordedPreviousPackage(journal, history, target, task)) return Optional.empty();
+            Optional<Path> previous = previousPackagePath(target, task);
+            if (!previous.isPresent()) return Optional.empty();
+            return Optional.of(PreviousPackageSnapshot.prepare(previous.get(),
+                    target.getOperation() == Operation.FRONTEND_PUBLISH, staging, eligible));
+        } finally {
+            previousPackageAccess.unlock();
+        }
+    }
+
+    int retainPreviousPackages(NodeMaintenanceJournal journal, PackageHistoryScopes history, MaintenanceDispatch dispatch,
+                               MaintenanceResult result, int keepCopies, BooleanSupplier eligible)
+            throws SQLException, IOException {
+        Operation operation = dispatch.getOperation();
+        Operation kind = operation.isPreviousPackageRollback() ? operation.publicationForHistoryMutation() : operation;
+        if (keepCopies < 1 || !kind.isPackagePublication() || result.getOutcome() != Outcome.SUCCEEDED
+                || !scope.allows(dispatch) || !eligible.getAsBoolean()) return 0;
+        ObjectNode evidence = result.getData();
+        if (evidence == null || !evidence.path("retained").asBoolean() || !previousPackageAccess.tryLock()) return 0;
+        try {
+            for (ExecutionTarget target : scope.getTargets()) {
+                if (target.getOperation() != kind || !target.getTargetId().equals(dispatch.getExecutorTargetId())) continue;
+                UUID current = UUID.fromString(dispatch.getTaskId());
+                if (!previousPackagePath(target, current).isPresent()) return 0;
+                int retained = 1;
+                int removed = 0;
+                for (UUID task : journal.retainedPackagesForPruning(kind, target.getTargetId(), target.getResourceId(),
+                        scope.getRevision(), revision -> history.atRevision(target, revision))) {
+                    if (!eligible.getAsBoolean()) break;
+                    if (task.equals(current) || !previousPackagePath(target, task).isPresent()) continue;
+                    if (retained < keepCopies) {
+                        retained++;
+                    } else if (deleteRetainedPackage(target, task, eligible)) {
+                        removed++;
+                    }
+                }
+                return removed;
+            }
+            return 0;
+        } finally {
+            previousPackageAccess.unlock();
+        }
+    }
+
+    private boolean deleteRetainedPackage(ExecutionTarget target, UUID task, BooleanSupplier eligible) throws IOException {
+        String resource = target.getResourceId();
+        Operation kind = target.getOperation();
+        return kind == Operation.FRONTEND_PUBLISH ? frontendTargets.get(resource).deletePreviousPackage(task, eligible)
+                : backendPackages(kind).get(resource).deletePreviousPackage(task, eligible);
     }
 
     MaintenanceResult mutatePreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
@@ -171,11 +230,15 @@ public final class MaintenanceNodeConfig {
         Outcome outcome = Outcome.FAILED_SAFE;
         if (selected != null) {
             try {
-                String resource = selected.getResourceId();
-                boolean deleted = publication == Operation.FRONTEND_PUBLISH
-                        ? frontendTargets.get(resource).deletePreviousPackage(previous, eligible)
-                        : backendPackages(publication).get(resource).deletePreviousPackage(previous, eligible);
-                if (deleted) outcome = Outcome.SUCCEEDED;
+                if (!previousPackageAccess.tryLock()) {
+                    return MaintenanceResult.previousPackageDeletion(dispatch.getTaskId(), dispatch.getDispatchId(),
+                            operation, Outcome.FAILED_SAFE, null);
+                }
+                try {
+                    if (deleteRetainedPackage(selected, previous, eligible)) outcome = Outcome.SUCCEEDED;
+                } finally {
+                    previousPackageAccess.unlock();
+                }
             } catch (IOException | RuntimeException uncertain) {
                 outcome = Outcome.UNKNOWN;
             }

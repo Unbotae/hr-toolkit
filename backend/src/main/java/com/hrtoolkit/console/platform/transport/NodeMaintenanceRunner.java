@@ -199,14 +199,25 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         MaintenanceResult run(MaintenanceDispatch dispatch, BooleanSupplier eligible) throws SQLException;
     }
 
+    @FunctionalInterface
+    public interface PublicationRetention {
+        void apply(MaintenanceDispatch dispatch, MaintenanceResult result, BooleanSupplier eligible);
+    }
+
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
                                                PreviousPackageMutation historyOperation) throws SQLException {
+        return execute(dispatch, remainingNanos, historyOperation, null);
+    }
+
+    public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
+                                               PreviousPackageMutation historyOperation, PublicationRetention retention)
+            throws SQLException {
         if ((dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getOperation().isMiddleware()
                 || dispatch.getOperation().usesSourcePackage() || dispatch.getOperation().isPreviousPackageMutation())
                 && dispatch.getLeaseGeneration() == 0) {
             return failBeforeStart(dispatch);
         }
-        return execute(dispatch, remainingNanos, null, historyOperation);
+        return execute(dispatch, remainingNanos, null, historyOperation, retention);
     }
 
     /** The transport owns the destination and must bound writes and abort it on unsuccessful completion. */
@@ -215,11 +226,12 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         if (dispatch.getOperation() != Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getLeaseGeneration() == 0) {
             return failBeforeStart(dispatch);
         }
-        return execute(dispatch, remainingNanos, Objects.requireNonNull(destination), null);
+        return execute(dispatch, remainingNanos, Objects.requireNonNull(destination), null, null);
     }
 
     private Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
-                                                 OutputStream destination, PreviousPackageMutation historyOperation)
+                                                 OutputStream destination, PreviousPackageMutation historyOperation,
+                                                 PublicationRetention retention)
             throws SQLException {
         Operation operation = dispatch.getOperation();
         JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW || operation.isRelationDetail()
@@ -267,6 +279,11 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 result = backup == null ? result(dispatch, Outcome.UNKNOWN, null) : backup.unavailable();
             }
             if (!journal.finish(dispatch, result)) throw new SQLException("Maintenance result could not be recorded");
+            if (retention != null && result.getOutcome() == Outcome.SUCCEEDED
+                    && (operation.isPackagePublication() || operation.isPreviousPackageRollback())) {
+                // The center still holds the publication resource until it receives this terminal result.
+                retention.apply(dispatch, result, eligible);
+            }
             return Optional.of(result);
         } finally {
             running.set(false);

@@ -366,6 +366,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
     /** Returns successful replacements whose saved scope matches the current binding at their original revision. */
     public List<UUID> previousPackageTasks(Operation operation, String target, String resource, long latestRevision,
                                            LongFunction<String> expectedScope, int limit) throws SQLException {
+        if (limit < 1 || limit > 128) throw new IllegalArgumentException("Invalid package history limit");
         return previousPackageTasks(operation, target, resource, latestRevision, expectedScope, limit, null);
     }
 
@@ -375,13 +376,19 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 Objects.requireNonNull(taskId, "taskId")).isEmpty();
     }
 
+    /** Retention must consider available copies beyond the bounded history UI. */
+    public List<UUID> retainedPackagesForPruning(Operation operation, String target, String resource, long latestRevision,
+                                                LongFunction<String> expectedScope) throws SQLException {
+        return previousPackageTasks(operation, target, resource, latestRevision, expectedScope, Integer.MAX_VALUE, null);
+    }
+
     private List<UUID> previousPackageTasks(Operation operation, String target, String resource, long latestRevision,
                                             LongFunction<String> expectedScope, int limit, UUID taskId) throws SQLException {
         final String outcomes;
         if (operation == Operation.FRONTEND_PUBLISH) outcomes = "maintenance_node_frontend_result";
         else if (operation.isBackendPublication()) outcomes = "maintenance_node_backend_result";
         else throw new IllegalArgumentException("Expected a publication operation");
-        if (latestRevision < 1 || expectedScope == null || limit < 1 || limit > 128) {
+        if (latestRevision < 1 || expectedScope == null) {
             throw new IllegalArgumentException("Invalid package history scope or limit");
         }
         String sql = "SELECT a.task_id,a.executor_revision,a.scope_fingerprint FROM maintenance_node_acceptance a "

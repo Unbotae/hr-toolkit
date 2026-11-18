@@ -109,15 +109,10 @@ final class MaintenanceInventory {
         requireExistingCenter(work);
         try (RuntimeInstanceLock ignored = MaintenanceWorkDirectory.acquire(work, RuntimeRole.CENTER)) {
             requireExistingCenter(work);
-            JsonNode settings = readYaml(policy, 4096);
-            requireFields(settings, "keepCopies");
-            JsonNode keep = settings.path("keepCopies");
-            if (!keep.isIntegralNumber() || !keep.canConvertToInt() || keep.intValue() < 1) {
-                throw new IOException("Invalid package retention count");
-            }
+            int keep = MaintenanceNodeConfig.readPackageRetention(policy);
             try (ToolkitDatabase database = MaintenanceDatabase.open(work.resolve("data"))) {
                 MaintenancePackageStore store = MaintenancePackageStore.openPrivate(work.resolve("source-packages"));
-                return new MaintenanceTaskViews(database).prunePackageSources(store, keep.intValue());
+                return new MaintenanceTaskViews(database).prunePackageSources(store, keep);
             }
         }
     }
