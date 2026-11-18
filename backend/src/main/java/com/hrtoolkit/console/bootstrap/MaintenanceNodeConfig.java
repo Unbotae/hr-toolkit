@@ -147,7 +147,7 @@ public final class MaintenanceNodeConfig {
     boolean deletePreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
                                   MaintenanceDispatch dispatch, BooleanSupplier eligible) throws SQLException, IOException {
         if (!dispatch.getOperation().isPreviousPackageDeletion() || !scope.allows(dispatch)) return false;
-        Operation publication = dispatch.getOperation().publicationForDeletion();
+        Operation publication = dispatch.getOperation().publicationForHistoryMutation();
         UUID task = UUID.fromString(dispatch.getUpdate().path("publicationTaskId").textValue());
         for (ExecutionTarget target : scope.getTargets()) {
             if (publication != target.getOperation() || !target.getTargetId().equals(dispatch.getExecutorTargetId())

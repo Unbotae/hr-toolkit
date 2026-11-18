@@ -41,7 +41,10 @@ public final class MaintenanceTaskRequest {
         DATABASE_UPGRADE("db.update"),
         FRONTEND_PREVIOUS_DELETE("package.frontend"),
         WAR_PREVIOUS_DELETE("package.war"),
-        INTERFACE_PREVIOUS_DELETE("package.interface");
+        INTERFACE_PREVIOUS_DELETE("package.interface"),
+        FRONTEND_PREVIOUS_ROLLBACK("package.frontend"),
+        WAR_PREVIOUS_ROLLBACK("package.war"),
+        INTERFACE_PREVIOUS_ROLLBACK("package.interface");
 
         final String feature;
         Operation(String feature) { this.feature = feature; }
@@ -63,12 +66,24 @@ public final class MaintenanceTaskRequest {
             return this == FRONTEND_PREVIOUS_DELETE || this == WAR_PREVIOUS_DELETE || this == INTERFACE_PREVIOUS_DELETE;
         }
 
-        public Operation publicationForDeletion() {
+        public boolean isPreviousPackageRollback() {
+            return this == FRONTEND_PREVIOUS_ROLLBACK || this == WAR_PREVIOUS_ROLLBACK
+                    || this == INTERFACE_PREVIOUS_ROLLBACK;
+        }
+
+        public boolean isPreviousPackageMutation() {
+            return isPreviousPackageDeletion() || isPreviousPackageRollback();
+        }
+
+        public Operation publicationForHistoryMutation() {
             switch (this) {
-                case FRONTEND_PREVIOUS_DELETE: return FRONTEND_PUBLISH;
-                case WAR_PREVIOUS_DELETE: return WAR_PUBLISH;
-                case INTERFACE_PREVIOUS_DELETE: return INTERFACE_PUBLISH;
-                default: throw new IllegalStateException("Expected retained package deletion");
+                case FRONTEND_PREVIOUS_DELETE:
+                case FRONTEND_PREVIOUS_ROLLBACK: return FRONTEND_PUBLISH;
+                case WAR_PREVIOUS_DELETE:
+                case WAR_PREVIOUS_ROLLBACK: return WAR_PUBLISH;
+                case INTERFACE_PREVIOUS_DELETE:
+                case INTERFACE_PREVIOUS_ROLLBACK: return INTERFACE_PUBLISH;
+                default: throw new IllegalStateException("Expected retained package operation");
             }
         }
 
@@ -81,15 +96,24 @@ public final class MaintenanceTaskRequest {
             }
         }
 
+        public Operation rollbackForPublication() {
+            switch (this) {
+                case FRONTEND_PUBLISH: return FRONTEND_PREVIOUS_ROLLBACK;
+                case WAR_PUBLISH: return WAR_PREVIOUS_ROLLBACK;
+                case INTERFACE_PUBLISH: return INTERFACE_PREVIOUS_ROLLBACK;
+                default: throw new IllegalStateException("Expected package publication");
+            }
+        }
+
         public boolean isRelationDetail() { return this == RELATIONS_ANALYSIS || this == RELATIONS_SOURCE; }
         boolean requiresScopeFingerprint() {
             return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || isRelationDetail()
-                    || isPreviousPackageDeletion();
+                    || isPreviousPackageMutation();
         }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
         public boolean hasParameters() {
             return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage() || isRelationDetail()
-                    || isPreviousPackageDeletion();
+                    || isPreviousPackageMutation();
         }
     }
 
@@ -121,9 +145,9 @@ public final class MaintenanceTaskRequest {
     boolean clearsRedis() { return operation == Operation.WAR_PUBLISH && update.path("clearRedis").asBoolean(); }
 
     static ObjectNode canonicalUpdate(Operation operation, JsonNode value) {
-        if (operation.isPreviousPackageDeletion()) {
+        if (operation.isPreviousPackageMutation()) {
             if (value == null || !value.isObject() || value.size() != 1) {
-                throw new IllegalArgumentException("Retained package deletion requires a publication task");
+                throw new IllegalArgumentException("Retained package operation requires a publication task");
             }
             return JsonNodeFactory.instance.objectNode().put("publicationTaskId",
                     MaintenanceDispatch.canonicalUuid(value.path("publicationTaskId").textValue(), "publication task"));

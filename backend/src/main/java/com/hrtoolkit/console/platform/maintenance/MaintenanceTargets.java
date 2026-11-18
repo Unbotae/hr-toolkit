@@ -40,9 +40,11 @@ public final class MaintenanceTargets {
         List<ExecutionTarget> declared = copyInventory(targets);
         List<ExecutionTarget> inventory = new ArrayList<>(declared);
         for (ExecutionTarget target : declared) {
-            if (target.operation.isPreviousPackageDeletion()) throw new IllegalArgumentException("Deletion target is derived");
+            if (target.operation.isPreviousPackageMutation()) throw new IllegalArgumentException("History target is derived");
             if (target.operation.isPackagePublication()) {
                 inventory.add(new ExecutionTarget(target.targetId, target.operation.deletionForPublication(),
+                        target.resourceId, target.scopeFingerprint));
+                inventory.add(new ExecutionTarget(target.targetId, target.operation.rollbackForPublication(),
                         target.resourceId, target.scopeFingerprint));
             }
         }
@@ -95,9 +97,11 @@ public final class MaintenanceTargets {
         List<EntryTarget> declared = copyInventory(targets);
         List<EntryTarget> inventory = new ArrayList<>(declared);
         for (EntryTarget target : declared) {
-            if (target.operation.isPreviousPackageDeletion()) throw new IllegalArgumentException("Deletion target is derived");
+            if (target.operation.isPreviousPackageMutation()) throw new IllegalArgumentException("History target is derived");
             if (target.operation.isPackagePublication()) {
                 inventory.add(new EntryTarget(target.targetId, target.operation.deletionForPublication(),
+                        target.executorNodeId, target.executorRevision, target.executorTargetId));
+                inventory.add(new EntryTarget(target.targetId, target.operation.rollbackForPublication(),
                         target.executorNodeId, target.executorRevision, target.executorTargetId));
             }
         }

@@ -322,7 +322,7 @@ public final class MaintenanceDatabase {
                         + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) OR (operation_id NOT IN "
                         + parameterOperations + " AND update_json IS NULL))",
                 "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_object_source_parameters"
-        ), MaintenanceDatabase::deriveRetainedPackageTargets));
+        ), c -> deriveRetainedPackageTargets(c, "_PREVIOUS_DELETE")));
         migrations.add(new SchemaMigration(29, "durable retained package deletion result", Arrays.asList(
                 "CREATE TABLE IF NOT EXISTS maintenance_previous_delete_results ("
                         + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
@@ -339,26 +339,35 @@ public final class MaintenanceDatabase {
                         + "verified_outcome VARCHAR(16) NOT NULL CHECK(verified_outcome IN ('SUCCEEDED','FAILED_SAFE')), "
                         + "reviewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL)"
         ), c -> { }));
+        String rollbackParameters = parameterOperations.substring(0, parameterOperations.length() - 1)
+                + ",'FRONTEND_PREVIOUS_ROLLBACK','WAR_PREVIOUS_ROLLBACK','INTERFACE_PREVIOUS_ROLLBACK')";
+        migrations.add(new SchemaMigration(31, "scoped retained package rollback admission", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_previous_rollback_parameters "
+                        + "CHECK ((operation_id IN " + rollbackParameters + " AND update_json IS NOT NULL "
+                        + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) OR (operation_id NOT IN "
+                        + rollbackParameters + " AND update_json IS NULL))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_previous_delete_parameters"
+        ), c -> deriveRetainedPackageTargets(c, "_PREVIOUS_ROLLBACK")));
         return migrations;
     }
 
-    private static void deriveRetainedPackageTargets(java.sql.Connection c) throws SQLException {
+    private static void deriveRetainedPackageTargets(Connection c, String suffix) throws SQLException {
         String publications = "('FRONTEND_PUBLISH','WAR_PUBLISH','INTERFACE_PUBLISH')";
-        String deletion = "REPLACE(operation_id,'_PUBLISH','_PREVIOUS_DELETE')";
+        String operation = "REPLACE(operation_id,'_PUBLISH','" + suffix + "')";
         try (java.sql.Statement s = c.createStatement()) {
             s.executeUpdate("MERGE INTO maintenance_execution_targets "
                     + "(node_id,revision,target_id,operation_id,resource_id,scope_fingerprint) "
                     + "KEY (node_id,revision,target_id,operation_id) SELECT node_id,revision,target_id,"
-                    + deletion + ",resource_id,scope_fingerprint FROM maintenance_execution_targets "
+                    + operation + ",resource_id,scope_fingerprint FROM maintenance_execution_targets "
                     + "WHERE operation_id IN " + publications);
             s.executeUpdate("MERGE INTO maintenance_targets "
                     + "(node_id,settings_revision,target_id,operation_id,resource_id) "
                     + "KEY (node_id,settings_revision,target_id,operation_id) SELECT node_id,settings_revision,target_id,"
-                    + deletion + ",resource_id FROM maintenance_target_bindings WHERE operation_id IN " + publications);
+                    + operation + ",resource_id FROM maintenance_target_bindings WHERE operation_id IN " + publications);
             s.executeUpdate("MERGE INTO maintenance_target_bindings "
                     + "(node_id,settings_revision,target_id,operation_id,resource_id,executor_node_id,"
                     + "executor_revision,executor_target_id) KEY (node_id,settings_revision,target_id,operation_id) "
-                    + "SELECT node_id,settings_revision,target_id," + deletion + ",resource_id,executor_node_id,"
+                    + "SELECT node_id,settings_revision,target_id," + operation + ",resource_id,executor_node_id,"
                     + "executor_revision,executor_target_id FROM maintenance_target_bindings "
                     + "WHERE operation_id IN " + publications);
         }

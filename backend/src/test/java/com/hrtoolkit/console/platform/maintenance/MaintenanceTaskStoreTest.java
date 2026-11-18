@@ -115,6 +115,11 @@ class MaintenanceTaskStoreTest {
             String original = f.store.admit(owner, publish, () -> true, security, () -> true, window).getTaskId();
             MaintenanceTaskRequest delete = new MaintenanceTaskRequest(f.nodeId, "app", revision, "remove",
                     Operation.WAR_PREVIOUS_DELETE, json.objectNode().put("publicationTaskId", original));
+            MaintenanceTaskRequest rollback = new MaintenanceTaskRequest(f.nodeId, "app", revision, "rollback",
+                    Operation.WAR_PREVIOUS_ROLLBACK, json.objectNode().put("publicationTaskId", original));
+            assertThatThrownBy(() -> f.store.admit(owner, rollback)).hasMessage("TARGET_UNAVAILABLE");
+            assertThatThrownBy(() -> f.store.admit(owner, rollback, () -> true, security, () -> true, window))
+                    .hasMessage("TARGET_UNAVAILABLE");
             assertThatThrownBy(() -> f.store.admit(owner, delete)).hasMessage("TARGET_UNAVAILABLE");
             assertThatThrownBy(() -> f.store.admit(owner, delete, () -> true, security, () -> true, window))
                     .hasMessage("TARGET_UNAVAILABLE");
@@ -143,7 +148,13 @@ class MaintenanceTaskStoreTest {
             assertThatThrownBy(() -> new MaintenanceTaskRequest(f.nodeId, "app", revision, "bad",
                     Operation.WAR_PREVIOUS_DELETE, json.objectNode().put("publicationTaskId", original).put("path", "other")))
                     .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> f.store.admit(stranger, rollback, () -> true, otherSecurity, () -> true, window))
+                    .hasMessage("TARGET_UNAVAILABLE");
+            assertThatThrownBy(() -> f.store.admit(owner, rollback, () -> true, security, () -> false, window))
+                    .hasMessage("UNLOCK_DENIED");
             MaintenanceTaskStore.Admission admitted = f.store.admit(owner, delete, () -> true, security, () -> true, window);
+            assertThatThrownBy(() -> f.store.admit(owner, rollback, () -> true, security, () -> true, window))
+                    .hasMessage("TARGET_BUSY");
             assertThat(admitted.isNewlyQueued()).isTrue();
             assertThat(f.store.admit(owner, delete, () -> true, security, () -> true, window).getTaskId())
                     .isEqualTo(admitted.getTaskId());
@@ -198,8 +209,34 @@ class MaintenanceTaskStoreTest {
                     .path("outcome").asText()).isEqualTo("UNKNOWN");
             assertThat(views.sourceHistory(f.nodeId, account, Operation.WAR_PUBLISH).path("jobs").path(0)
                     .path("previousDeletion").path("status").asText()).isEqualTo("FAILED_SAFE");
-            assertThat(f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision, "publish-next",
-                    Operation.WAR_PUBLISH, publish.getUpdate()), () -> true, security, () -> true, window).isNewlyQueued()).isTrue();
+            MaintenanceTaskStore.Admission restored = f.store.admit(owner, rollback, () -> true, security, () -> true, window);
+            assertThat(restored.isNewlyQueued()).isTrue();
+            assertThat(f.store.admit(owner, rollback, () -> true, security, () -> true, window).getTaskId())
+                    .isEqualTo(restored.getTaskId());
+            assertThatThrownBy(() -> f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision, "publish-next",
+                    Operation.WAR_PUBLISH, publish.getUpdate()), () -> true, security, () -> true, window))
+                    .hasMessage("TARGET_BUSY");
+            MaintenanceTaskRequest anotherDelete = new MaintenanceTaskRequest(f.nodeId, "app", revision, "remove-next",
+                    Operation.WAR_PREVIOUS_DELETE, json.objectNode().put("publicationTaskId", original));
+            assertThatThrownBy(() -> f.store.admit(owner, anotherDelete, () -> true, security, () -> true, window))
+                    .hasMessage("TARGET_BUSY");
+
+            assertThat(new MaintenanceQueueRetirement(f.accounts, f.repository).retireCurrent(window)).isEqualTo(1);
+            String finalDeletion = f.store.admit(owner, anotherDelete, () -> true, security, () -> true, window).getTaskId();
+            com.fasterxml.jackson.databind.node.ObjectNode newReceiver = json.objectNode()
+                    .put("receiverId", java.util.UUID.randomUUID().toString()).put("previousPackageDeleteReady", true);
+            com.fasterxml.jackson.databind.JsonNode selected = offer.poll(f.nodeId, epoch, lease, newReceiver, () -> true);
+            assertThat(selected.path("taskId").asText()).isEqualTo(finalDeletion);
+            String finalDispatch = selected.path("dispatchId").asText();
+            newReceiver.put("taskId", finalDeletion).put("dispatchId", finalDispatch);
+            assertThat(offer.poll(f.nodeId, epoch, lease, newReceiver, () -> true).booleanValue()).isTrue();
+            MaintenanceResult removed = MaintenanceResult.previousPackageDeletion(finalDeletion, finalDispatch,
+                    Operation.WAR_PREVIOUS_DELETE, MaintenanceResult.Outcome.SUCCEEDED, null);
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(removed), () -> true)).isTrue();
+            MaintenanceTaskRequest unavailable = new MaintenanceTaskRequest(f.nodeId, "app", revision, "rollback-after-delete",
+                    Operation.WAR_PREVIOUS_ROLLBACK, rollback.getUpdate());
+            assertThatThrownBy(() -> f.store.admit(owner, unavailable, () -> true, security, () -> true, window))
+                    .hasMessage("TARGET_UNAVAILABLE");
         }
     }
 
