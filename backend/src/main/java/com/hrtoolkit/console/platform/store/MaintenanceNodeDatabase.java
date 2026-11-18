@@ -187,6 +187,17 @@ public final class MaintenanceNodeDatabase {
         ), c -> { }), new SchemaMigration(15, "previous node publication evidence", Arrays.asList(
                 "ALTER TABLE maintenance_node_frontend_result ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)",
                 "ALTER TABLE maintenance_node_backend_result ADD COLUMN IF NOT EXISTS previous_package VARCHAR(128)"
+        ), c -> { }), new SchemaMigration(16, "durable node retained package deletion", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_previous_delete_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH',"
+                        + "'INTERFACE_PUBLISH','RELATIONS_ANALYSIS','RELATIONS_SOURCE','FRONTEND_PREVIOUS_DELETE',"
+                        + "'WAR_PREVIOUS_DELETE','INTERFACE_PREVIOUS_DELETE')) = (update_json IS NOT NULL))",
+                "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_object_source_parameters",
+                "CREATE TABLE IF NOT EXISTS maintenance_node_previous_delete_result ("
+                        + "task_id VARCHAR(36) PRIMARY KEY REFERENCES maintenance_node_run(task_id), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "acknowledged_at TIMESTAMP WITH TIME ZONE)"
         ), c -> { }));
     }
 }

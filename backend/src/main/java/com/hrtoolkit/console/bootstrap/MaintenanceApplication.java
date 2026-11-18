@@ -166,7 +166,8 @@ public final class MaintenanceApplication {
                     reporter.flushOnce(window::remainingNanos);
                     if (window.isOpen() && runner.isAvailable()) {
                         Optional<MaintenanceDispatch> task = poller.pollOnce(window::remainingNanos);
-                        if (task.isPresent()) runner.execute(task.get(), window::remainingNanos);
+                        if (task.isPresent()) runner.execute(task.get(), window::remainingNanos,
+                                (dispatch, eligible) -> config.deletePreviousPackage(journal, history, dispatch, eligible));
                     }
                     unavailable = false;
                 } catch (java.io.IOException | java.sql.SQLException | RuntimeException failure) {

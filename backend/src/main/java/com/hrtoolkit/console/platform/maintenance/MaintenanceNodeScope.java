@@ -35,7 +35,9 @@ public final class MaintenanceNodeScope {
 
     public boolean allows(MaintenanceDispatch dispatch) {
         if (!nodeId.equals(dispatch.getExecutorNodeId()) || revision != dispatch.getExecutorRevision()) return false;
-        ExecutionTarget target = targetsByOperation.get(key(dispatch.getExecutorTargetId(), dispatch.getOperation()));
+        MaintenanceTaskRequest.Operation operation = dispatch.getOperation();
+        if (operation.isPreviousPackageDeletion()) operation = operation.publicationForDeletion();
+        ExecutionTarget target = targetsByOperation.get(key(dispatch.getExecutorTargetId(), operation));
         return target != null && target.resourceId.equals(dispatch.getResourceId())
                 && Objects.equals(target.getScopeFingerprint(), dispatch.getScopeFingerprint());
     }

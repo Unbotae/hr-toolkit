@@ -144,6 +144,22 @@ public final class MaintenanceNodeConfig {
                 target.getOperation() == Operation.FRONTEND_PUBLISH, staging, eligible));
     }
 
+    boolean deletePreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
+                                  MaintenanceDispatch dispatch, BooleanSupplier eligible) throws SQLException, IOException {
+        if (!dispatch.getOperation().isPreviousPackageDeletion() || !scope.allows(dispatch)) return false;
+        Operation publication = dispatch.getOperation().publicationForDeletion();
+        UUID task = UUID.fromString(dispatch.getUpdate().path("publicationTaskId").textValue());
+        for (ExecutionTarget target : scope.getTargets()) {
+            if (publication != target.getOperation() || !target.getTargetId().equals(dispatch.getExecutorTargetId())
+                    || !recordedPreviousPackage(journal, history, target, task)) continue;
+            String resource = target.getResourceId();
+            return publication == Operation.FRONTEND_PUBLISH
+                    ? frontendTargets.get(resource).deletePreviousPackage(task, eligible)
+                    : backendPackages(publication).get(resource).deletePreviousPackage(task, eligible);
+        }
+        return false;
+    }
+
     private boolean recordedPreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
             ExecutionTarget target, UUID task) throws SQLException {
         Operation operation = target.getOperation();

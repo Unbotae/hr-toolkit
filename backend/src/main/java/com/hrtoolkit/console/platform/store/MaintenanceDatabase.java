@@ -323,6 +323,15 @@ public final class MaintenanceDatabase {
                         + parameterOperations + " AND update_json IS NULL))",
                 "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_object_source_parameters"
         ), MaintenanceDatabase::deriveRetainedPackageTargets));
+        migrations.add(new SchemaMigration(29, "durable retained package deletion result", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_previous_delete_results ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
+                        + "operation_id VARCHAR(64) NOT NULL CHECK(operation_id IN "
+                        + "('FRONTEND_PREVIOUS_DELETE','WAR_PREVIOUS_DELETE','INTERFACE_PREVIOUS_DELETE')), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "reason VARCHAR(32) CHECK(reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH')), "
+                        + "FOREIGN KEY (task_id,operation_id) REFERENCES maintenance_tasks(task_id,operation_id))"
+        ), c -> { }));
         return migrations;
     }
 

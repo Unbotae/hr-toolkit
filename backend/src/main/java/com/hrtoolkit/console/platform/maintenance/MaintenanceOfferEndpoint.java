@@ -73,13 +73,18 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
         if (relationSourceEnabled && !BooleanNode.TRUE.equals(payload.get("relationSourceReady"))) {
             throw new IllegalArgumentException("Invalid relation source capability");
         }
+        boolean previousDeletionEnabled = payload.has("previousPackageDeleteReady");
+        if (previousDeletionEnabled && !BooleanNode.TRUE.equals(payload.get("previousPackageDeleteReady"))) {
+            throw new IllegalArgumentException("Invalid retained package deletion capability");
+        }
         int baseFields = 1 + (advertisesFrontend ? 1 : 0) + (advertisesDatabaseUpgrade ? 1 : 0)
-                + (advertisesBackendPackage ? 1 : 0) + (relationAnalysisEnabled ? 1 : 0) + (relationSourceEnabled ? 1 : 0);
+                + (advertisesBackendPackage ? 1 : 0) + (relationAnalysisEnabled ? 1 : 0) + (relationSourceEnabled ? 1 : 0)
+                + (previousDeletionEnabled ? 1 : 0);
         if (payload.size() == baseFields) {
             if (!eligible.getAsBoolean()) return NullNode.getInstance();
             return store.offer(nodeId, centerEpoch, leaseId, receiver, eligible,
                             task -> downloads == null || downloads.isWaiting(task), frontendEnabled, databaseUpgradeEnabled,
-                            backendPackageEnabled, relationAnalysisEnabled, relationSourceEnabled)
+                            backendPackageEnabled, relationAnalysisEnabled, relationSourceEnabled, previousDeletionEnabled)
                     .<JsonNode>map(MaintenanceClaimStore.Claim::dispatchEnvelope)
                     .orElseGet(NullNode::getInstance);
         }
@@ -97,6 +102,7 @@ public final class MaintenanceOfferEndpoint implements MachineControlServer.Leas
                             && !relationAnalysisEnabled) return false;
                     if (claim.getOperation() == MaintenanceTaskRequest.Operation.RELATIONS_SOURCE
                             && !relationSourceEnabled) return false;
+                    if (claim.getOperation().isPreviousPackageDeletion() && !previousDeletionEnabled) return false;
                     stream[0] = downloads != null
                             && claim.getOperation() == MaintenanceTaskRequest.Operation.BACKUP_ARTIFACT_DOWNLOAD;
                     return !stream[0] || downloads.bind(claim.streamDispatch());

@@ -93,6 +93,12 @@ public final class MaintenanceResult {
         return new MaintenanceResult(taskId, dispatchId, operation, outcome, null, previousPackage, reason);
     }
 
+    public static MaintenanceResult previousPackageDeletion(String taskId, String dispatchId, Operation operation,
+                                                           Outcome outcome, Reason reason) {
+        if (!operation.isPreviousPackageDeletion()) throw new IllegalArgumentException("Expected retained package deletion");
+        return new MaintenanceResult(taskId, dispatchId, operation, outcome, null, null, reason);
+    }
+
     static ObjectNode previousPackageData(Operation operation, JsonNode data) {
         JsonNode size = data.path("sizeBytes");
         boolean retained = data.path("retained").asBoolean();

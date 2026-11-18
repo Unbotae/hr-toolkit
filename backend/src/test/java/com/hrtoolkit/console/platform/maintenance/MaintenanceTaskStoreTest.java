@@ -148,6 +148,31 @@ class MaintenanceTaskStoreTest {
                     .isEqualTo(admitted.getTaskId());
             assertThatThrownBy(() -> f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision, "publish-next",
                     Operation.WAR_PUBLISH, publish.getUpdate()), () -> true, security, () -> true, window)).hasMessage("TARGET_BUSY");
+            com.fasterxml.jackson.databind.node.ObjectNode receiver = json.objectNode()
+                    .put("receiverId", java.util.UUID.randomUUID().toString());
+            assertThat(offer.poll(f.nodeId, epoch, lease, receiver, () -> true).isNull()).isTrue();
+            assertThat(new MaintenanceClaimStore(db, window).claim(f.nodeId, epoch, () -> true)).isEmpty();
+            receiver.put("previousPackageDeleteReady", true);
+            com.fasterxml.jackson.databind.JsonNode deletion = offer.poll(f.nodeId, epoch, lease, receiver, () -> true);
+            assertThat(deletion.path("taskId").asText()).isEqualTo(admitted.getTaskId());
+            assertThat(deletion.path("operation").asText()).isEqualTo("WAR_PREVIOUS_DELETE");
+            assertThat(deletion.path("update").path("publicationTaskId").asText()).isEqualTo(original);
+            String deleteDispatch = deletion.path("dispatchId").asText();
+            receiver.put("taskId", admitted.getTaskId()).put("dispatchId", deleteDispatch);
+            receiver.remove("previousPackageDeleteReady");
+            assertThat(offer.poll(f.nodeId, epoch, lease, receiver, () -> true).booleanValue()).isFalse();
+            receiver.put("previousPackageDeleteReady", true);
+            assertThat(offer.poll(f.nodeId, epoch, lease, receiver, () -> true).booleanValue()).isTrue();
+            MaintenanceResult unknown = MaintenanceResult.previousPackageDeletion(admitted.getTaskId(), deleteDispatch,
+                    Operation.WAR_PREVIOUS_DELETE, MaintenanceResult.Outcome.UNKNOWN, null);
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(unknown), () -> false)).isFalse();
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(unknown), () -> true)).isTrue();
+            assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(unknown), () -> true)).isTrue();
+            assertThat(new MaintenanceTaskViews(db).findJob(f.nodeId, account, admitted.getTaskId(),
+                    Operation.WAR_PREVIOUS_DELETE).path("outcome").asText()).isEqualTo("UNKNOWN");
+            assertThat(offer.poll(f.nodeId, epoch, lease, json.objectNode()
+                    .put("receiverId", java.util.UUID.randomUUID().toString()).put("previousPackageDeleteReady", true),
+                    () -> true).isNull()).isTrue();
             try (Connection c = db.openConnection(); PreparedStatement q = c.prepareStatement(
                     "SELECT resource_id,details_json FROM maintenance_resource_locks l "
                     + "JOIN task_events e ON e.task_id=l.task_id WHERE l.task_id=?")) {

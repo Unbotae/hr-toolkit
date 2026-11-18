@@ -31,6 +31,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NodeMaintenanceJournalTest {
+    @Test void deletionSurvivesRestartWithoutReplayingAnAuthorizedWrite() throws Exception {
+        MaintenanceDispatch dispatch = new MaintenanceDispatch(TASK, DISPATCH, NODE, 1, TARGET, RESOURCE,
+                Operation.WAR_PREVIOUS_DELETE, EPOCH, 1, FINGERPRINT,
+                JsonNodeFactory.instance.objectNode().put("publicationTaskId", UUID.randomUUID().toString()));
+        try (NodeMaintenanceJournal first = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(first.recordOffer(dispatch, () -> true)).isEqualTo(NEW);
+            assertThat(first.authorizeOffer(dispatch, () -> true)).isTrue();
+            assertThat(first.begin(dispatch.withContinuousLease(1), () -> true)).isTrue();
+        }
+        MaintenanceResult unknown = MaintenanceResult.previousPackageDeletion(TASK, DISPATCH,
+                Operation.WAR_PREVIOUS_DELETE, Outcome.UNKNOWN, null);
+        try (NodeMaintenanceJournal reopened = NodeMaintenanceJournal.open(directory, NODE)) {
+            assertThat(reopened.settleAbandonedRuns()).isEqualTo(1);
+            assertThat(reopened.settleAbandonedRuns()).isZero();
+            assertThat(reopened.recordOffer(dispatch, () -> true)).isEqualTo(DUPLICATE);
+            assertThat(reopened.begin(dispatch.withContinuousLease(1), () -> true)).isFalse();
+            assertThat(reopened.pendingResults(1)).containsExactly(unknown);
+            assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(unknown))).isEqualTo(unknown);
+            assertThat(reopened.acknowledge(unknown)).isTrue();
+            assertThat(reopened.pendingResults(1)).isEmpty();
+        }
+    }
+
+
     private static final String NODE = "node-a";
     private static final String TARGET = "target-a";
     private static final String RESOURCE = "resource-a";
@@ -756,6 +780,7 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_previous_delete_result");
             s.executeUpdate("DROP TABLE maintenance_node_relation_result");
             s.executeUpdate("DROP TABLE maintenance_node_backend_result");
             s.executeUpdate("DROP TABLE maintenance_node_upgrade_result");
@@ -763,7 +788,7 @@ class NodeMaintenanceJournalTest {
             s.executeUpdate("DROP TABLE maintenance_node_middleware_result");
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
-            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_object_source_parameters");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_previous_delete_parameters");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");

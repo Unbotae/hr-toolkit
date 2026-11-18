@@ -132,6 +132,9 @@ public final class NodeMaintenancePoller {
         }
         ObjectNode request = JsonNodeFactory.instance.objectNode().put("receiverId", receiverId);
         if (frontendReady) request.put("frontendReady", true);
+        if (scope.getTargets().stream().anyMatch(target -> target.getOperation().isPackagePublication())) {
+            request.put("previousPackageDeleteReady", true);
+        }
         if (databaseUpgradeReady) request.put("databaseUpgradeReady", true);
         if (!readyBackendTargets.isEmpty()) request.put("backendPackageReady", true);
         if (scope.getTargets().stream().anyMatch(target -> target.getOperation() == Operation.RELATIONS_ANALYSIS)) {

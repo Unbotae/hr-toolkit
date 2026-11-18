@@ -191,12 +191,22 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
 
     public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos)
             throws SQLException {
+        return execute(dispatch, remainingNanos, null);
+    }
+
+    @FunctionalInterface
+    public interface PreviousPackageDeletion {
+        boolean remove(MaintenanceDispatch dispatch, BooleanSupplier eligible) throws IOException, SQLException;
+    }
+
+    public Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
+                                               PreviousPackageDeletion deletePrevious) throws SQLException {
         if ((dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getOperation().isMiddleware()
-                || dispatch.getOperation().usesSourcePackage())
+                || dispatch.getOperation().usesSourcePackage() || dispatch.getOperation().isPreviousPackageDeletion())
                 && dispatch.getLeaseGeneration() == 0) {
             return failBeforeStart(dispatch);
         }
-        return execute(dispatch, remainingNanos, null);
+        return execute(dispatch, remainingNanos, null, deletePrevious);
     }
 
     /** The transport owns the destination and must bound writes and abort it on unsuccessful completion. */
@@ -205,11 +215,12 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
         if (dispatch.getOperation() != Operation.BACKUP_ARTIFACT_DOWNLOAD || dispatch.getLeaseGeneration() == 0) {
             return failBeforeStart(dispatch);
         }
-        return execute(dispatch, remainingNanos, Objects.requireNonNull(destination));
+        return execute(dispatch, remainingNanos, Objects.requireNonNull(destination), null);
     }
 
     private Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
-                                                 OutputStream destination) throws SQLException {
+                                                 OutputStream destination, PreviousPackageDeletion deletePrevious)
+            throws SQLException {
         Operation operation = dispatch.getOperation();
         JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW || operation.isRelationDetail()
                 ? readers.get(dispatch.getResourceId()) : null;
@@ -221,9 +232,11 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 ? backendTargets.getOrDefault(operation, Collections.emptyMap()).get(dispatch.getResourceId()) : null;
         UpdTabNodeRuntime.Target upgrade = operation == Operation.DATABASE_UPGRADE
                 ? upgradeTargets.get(dispatch.getResourceId()) : null;
+        boolean deleting = operation.isPreviousPackageDeletion() && deletePrevious != null;
         if (closed.get() || remainingNanos.getAsLong() <= 0 || !windowOpen.getAsBoolean() || !scope.allows(dispatch)
                 || (backend != null && !backend.hasStartupProbe())
-                || (reader == null && mailbox == null && middleware == null && frontend == null && upgrade == null && backend == null)) {
+                || (!deleting && reader == null && mailbox == null && middleware == null
+                    && frontend == null && upgrade == null && backend == null)) {
             return failBeforeStart(dispatch);
         }
         if (!running.compareAndSet(false, true)) return Optional.empty();
@@ -243,7 +256,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             BackupAttempt backup = mailbox == null ? null : new BackupAttempt(dispatch, mailbox, receipt, remainingNanos, destination);
             MaintenanceResult result;
             try {
-                if (frontend != null) result = runFrontend(dispatch, frontend, eligible, remainingNanos);
+                if (deleting) result = runPreviousPackageDeletion(dispatch, eligible, deletePrevious);
+                else if (frontend != null) result = runFrontend(dispatch, frontend, eligible, remainingNanos);
                 else if (backend != null) result = runBackend(dispatch, backend, eligible, remainingNanos);
                 else if (upgrade != null) result = runUpgrade(dispatch, upgrade, eligible, remainingNanos);
                 else if (middleware != null) result = runMiddleware(dispatch, middleware, eligible);
@@ -258,6 +272,18 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
             running.set(false);
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    private MaintenanceResult runPreviousPackageDeletion(MaintenanceDispatch dispatch, BooleanSupplier eligible,
+                                                         PreviousPackageDeletion deletion) {
+        Outcome outcome;
+        try {
+            outcome = eligible.getAsBoolean() && deletion.remove(dispatch, eligible) ? Outcome.SUCCEEDED : Outcome.FAILED_SAFE;
+        } catch (IOException | SQLException | RuntimeException uncertain) {
+            outcome = Outcome.UNKNOWN;
+        }
+        return MaintenanceResult.previousPackageDeletion(dispatch.getTaskId(), dispatch.getDispatchId(),
+                dispatch.getOperation(), outcome, null);
     }
 
     private MaintenanceResult runBackend(MaintenanceDispatch dispatch, BackendPackagePublication backend,

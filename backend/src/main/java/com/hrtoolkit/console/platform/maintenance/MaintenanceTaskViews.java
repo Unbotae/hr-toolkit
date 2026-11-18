@@ -32,8 +32,8 @@ public final class MaintenanceTaskViews {
             + "WHERE node_id=b.executor_node_id)";
     private static final String CURRENT_TARGETS = "SELECT b.target_id,b.settings_revision" + CURRENT_TARGETS_FROM;
     private static final String OWN_JOB =
-            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome,p.outcome,d.outcome,os.outcome),r.table_count,"
-            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason,d.reason,os.reason),COALESCE(b.data_json,d.data_json,os.data_json),v.verified_outcome,"
+            "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome,p.outcome,d.outcome,os.outcome,pd.outcome),r.table_count,"
+            + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason,d.reason,os.reason,pd.reason),COALESCE(b.data_json,d.data_json,os.data_json),v.verified_outcome,"
             + "COALESCE(mr.task_id,fr.task_id,ur.task_id,pr.task_id) "
             + "FROM maintenance_tasks m "
             + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
@@ -45,6 +45,7 @@ public final class MaintenanceTaskViews {
             + "LEFT JOIN maintenance_backend_results p ON p.task_id=m.task_id AND p.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_relation_results d ON d.task_id=m.task_id AND d.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_object_source_results os ON os.task_id=m.task_id AND os.operation_id=m.operation_id "
+            + "LEFT JOIN maintenance_previous_delete_results pd ON pd.task_id=m.task_id AND pd.operation_id=m.operation_id "
             + "LEFT JOIN maintenance_middleware_reconciliations mr ON mr.task_id=s.task_id "
             + "LEFT JOIN maintenance_frontend_reconciliations fr ON fr.task_id=f.task_id "
             + "LEFT JOIN maintenance_database_upgrade_reconciliations ur ON ur.task_id=u.task_id "

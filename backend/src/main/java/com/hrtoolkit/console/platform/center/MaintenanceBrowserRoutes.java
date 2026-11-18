@@ -44,7 +44,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final Pattern ROUTE = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(relations|relations-analysis|relations-source|backup-plan-read|backup-plan-update|backup-history"
                     + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart"
-                    + "|frontend-publish|war-publish|interface-publish|database-upgrade)"
+                    + "|frontend-publish|war-publish|interface-publish|database-upgrade"
+                    + "|frontend-previous-delete|war-previous-delete|interface-previous-delete)"
                     + "-(targets|jobs(?:/(" + ID + "))?)");
 
     private static final Pattern OBSERVATION_TARGETS = Pattern.compile(
@@ -409,6 +410,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         JsonNode parameters = null;
         if (operation.hasParameters()) {
             String parameterField = operation.usesSourcePackage() ? "source"
+                    : operation.isPreviousPackageDeletion() ? "previous"
                     : operation == Operation.BACKUP_PLAN_UPDATE ? "update"
                     : operation == Operation.RELATIONS_ANALYSIS ? "query"
                     : operation == Operation.RELATIONS_SOURCE ? "object" : "artifact";
@@ -506,11 +508,15 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "war-publish": return Operation.WAR_PUBLISH;
             case "interface-publish": return Operation.INTERFACE_PUBLISH;
             case "database-upgrade": return Operation.DATABASE_UPGRADE;
+            case "frontend-previous-delete": return Operation.FRONTEND_PREVIOUS_DELETE;
+            case "war-previous-delete": return Operation.WAR_PREVIOUS_DELETE;
+            case "interface-previous-delete": return Operation.INTERFACE_PREVIOUS_DELETE;
             default: throw new AssertionError(route);
         }
     }
 
     private static String featureLabel(Operation operation) {
+        if (operation.isPreviousPackageDeletion()) return "历史包删除";
         if (operation == Operation.SQL_OBSERVATION) return "SQL 调试";
         if (operation == Operation.FRONTEND_PUBLISH) return "前端包";
         if (operation == Operation.WAR_PUBLISH) return "WAR 包";
