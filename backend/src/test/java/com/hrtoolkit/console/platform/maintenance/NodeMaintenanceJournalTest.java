@@ -755,6 +755,7 @@ class NodeMaintenanceJournalTest {
                 assertThat(r.getString(1)).isEqualTo("cc479100401bf125519db17454b3f6862764d0111a9d854d61f83c9a2700351e");
             }
             // Recreate a version-one file by removing the additive schema and its history from this fixture.
+            s.executeUpdate("DROP TABLE maintenance_node_relation_result");
             s.executeUpdate("DROP TABLE maintenance_node_backend_result");
             s.executeUpdate("DROP TABLE maintenance_node_upgrade_result");
             s.executeUpdate("DROP TABLE maintenance_node_frontend_result");
@@ -767,8 +768,8 @@ class NodeMaintenanceJournalTest {
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN scope_fingerprint");
             s.executeUpdate("DROP TABLE maintenance_node_run");
-            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(11);
-            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(11);
+            assertThat(s.executeUpdate("DELETE FROM schema_migrations WHERE version > 1")).isEqualTo(12);
+            assertThat(s.executeUpdate("DELETE FROM migration_journal WHERE version > 1")).isEqualTo(12);
             assertThat(database.schemaVersion()).isEqualTo(1);
         }
         try (NodeMaintenanceJournal upgraded = NodeMaintenanceJournal.open(directory, NODE)) {

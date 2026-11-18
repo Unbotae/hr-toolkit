@@ -171,6 +171,13 @@ public final class MaintenanceNodeDatabase {
                         + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH',"
                         + "'INTERFACE_PUBLISH','RELATIONS_ANALYSIS')) = (update_json IS NOT NULL))",
                 "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_backend_parameters"
+        ), c -> { }), new SchemaMigration(13, "durable node relation analysis results", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_node_relation_result ("
+                        + "task_id VARCHAR(36) PRIMARY KEY REFERENCES maintenance_node_run(task_id), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "result_json VARCHAR(49152), acknowledged_at TIMESTAMP WITH TIME ZONE, "
+                        + "CHECK ((outcome='SUCCEEDED' AND result_json IS NOT NULL "
+                        + "AND result_json IS JSON OBJECT WITH UNIQUE KEYS) OR (outcome<>'SUCCEEDED' AND result_json IS NULL)))"
         ), c -> { }));
     }
 }

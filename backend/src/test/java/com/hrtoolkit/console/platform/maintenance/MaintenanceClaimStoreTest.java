@@ -89,10 +89,40 @@ class MaintenanceClaimStoreTest {
             }
             MaintenanceDispatch dispatch = new MaintenanceDispatch(task, dispatchId, f.executor, 2,
                     "relations", "resource-current", operation, epoch, 1, fingerprint, request.getUpdate());
+            com.fasterxml.jackson.databind.node.ObjectNode graph = com.fasterxml.jackson.databind.node.JsonNodeFactory
+                    .instance.objectNode().put("schema", "HR_LOCAL").put("query", "EMP.ID").put("databaseType", "DM")
+                    .put("analysis", "update").put("truncated", false).put("cached", false).putNull("rootId")
+                    .put("snapshotAt", "2026-11-18T00:00:00Z");
+            graph.putArray("nodes");
+            graph.putArray("edges");
+            graph.putArray("warnings");
+            graph.putObject("coverage");
+            MaintenanceResult result = MaintenanceResult.relationAnalysis(task, dispatchId,
+                    MaintenanceResult.Outcome.SUCCEEDED, graph, null);
+            assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(result))).isEqualTo(result);
+            MaintenanceResult unrelated = MaintenanceResult.relationAnalysis(task, dispatchId,
+                    MaintenanceResult.Outcome.SUCCEEDED, graph.deepCopy().put("query", "EMP.NAME"), null);
+            com.fasterxml.jackson.databind.node.ObjectNode oversized = graph.deepCopy();
+            oversized.withArray("warnings").add(String.join("", Collections.nCopies(17000, "测")));
+            assertThatThrownBy(() -> MaintenanceResult.relationAnalysis(task, dispatchId,
+                    MaintenanceResult.Outcome.SUCCEEDED, oversized, null)).isInstanceOf(IllegalArgumentException.class);
             try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, f.executor)) {
                 assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+                assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+                assertThat(journal.begin(dispatch, () -> true)).isTrue();
+                assertThat(journal.finish(dispatch, result)).isTrue();
             }
             try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, f.executor)) {
+                assertThat(journal.settleAbandonedRuns()).isZero();
+                assertThat(journal.pendingResults(1)).containsExactly(result);
+                assertThat(f.results.accept(f.entry, result)).isFalse();
+                assertThat(f.results.accept(f.executor, unrelated)).isFalse();
+                assertThat(f.results.accept(f.executor, result)).isTrue();
+                assertThat(f.results.accept(f.executor, result)).isTrue();
+                assertThat(journal.acknowledge(result)).isTrue();
+                assertThat(journal.pendingResults(1)).isEmpty();
+                assertCount(db, "maintenance_resource_locks", 0);
+                assertCount(db, "account_active_tasks", 0);
                 assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.DUPLICATE);
                 MaintenanceDispatch changed = new MaintenanceDispatch(task, dispatchId, f.executor, 2,
                         "relations", "resource-current", operation, epoch, 1, fingerprint,
@@ -641,6 +671,7 @@ class MaintenanceClaimStoreTest {
         private final String executor;
         private final MaintenanceTargets targets;
         private final MaintenanceTaskStore tasks;
+        private final MaintenanceResultStore results;
         private final MaintenanceQueueRetirement retirement;
         private final AccountService.SessionAuthorization login;
 
@@ -670,6 +701,7 @@ class MaintenanceClaimStoreTest {
             accounts.changeLoginPassword(operator, initial, password);
             accounts.setSecondaryPassword(operator, password, secondary);
             login = accounts.authenticateForSession("operator", password);
+            results = new MaintenanceResultStore(accounts, repository);
             tasks = new MaintenanceTaskStore(accounts, repository);
             retirement = new MaintenanceQueueRetirement(accounts, repository);
         }

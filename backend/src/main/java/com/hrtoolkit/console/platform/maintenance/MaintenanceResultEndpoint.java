@@ -46,11 +46,13 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
                         : MaintenanceResult.middleware(task, dispatch, operation, outcome, reason);
             }
             if (payload.size() != (hasReason ? 6 : 5) || !payload.has("data") || payload.has("tableCount")) {
-                throw new IllegalArgumentException("Invalid backup result");
+                throw new IllegalArgumentException("Invalid structured maintenance result");
             }
             JsonNode data = payload.get("data");
-            return MaintenanceResult.backup(task, dispatch, operation, outcome,
-                    data.isNull() ? null : data, reason);
+            if (operation == Operation.RELATIONS_ANALYSIS) {
+                return MaintenanceResult.relationAnalysis(task, dispatch, outcome, data.isNull() ? null : data, reason);
+            }
+            return MaintenanceResult.backup(task, dispatch, operation, outcome, data.isNull() ? null : data, reason);
         }
         JsonNode count = payload.path("tableCount");
         if (payload.size() != (hasReason ? 5 : 4) || !payload.has("tableCount")
@@ -64,7 +66,7 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         ObjectNode payload = JsonNodeFactory.instance.objectNode()
                 .put("taskId", result.getTaskId()).put("dispatchId", result.getDispatchId())
                 .put("outcome", result.getOutcome().name());
-        if (result.getOperation().isBackup()) {
+        if (result.getOperation().isBackup() || result.getOperation() == Operation.RELATIONS_ANALYSIS) {
             payload.put("operation", result.getOperation().name());
             payload.set("data", result.getData());
         } else if (result.getOperation().isMiddleware() || result.getOperation().usesSourcePackage()) {

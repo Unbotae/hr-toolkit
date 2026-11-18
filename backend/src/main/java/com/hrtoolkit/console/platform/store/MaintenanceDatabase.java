@@ -262,6 +262,17 @@ public final class MaintenanceDatabase {
                         + "'DATABASE_UPGRADE','WAR_PUBLISH','INTERFACE_PUBLISH','RELATIONS_ANALYSIS') AND update_json IS NULL))",
                 "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_backend_parameters"
         ), c -> { }));
+        migrations.add(new SchemaMigration(24, "durable relation analysis results", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_relation_results ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
+                        + "operation_id VARCHAR(64) NOT NULL CHECK(operation_id='RELATIONS_ANALYSIS'), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "data_json VARCHAR(49152), reason VARCHAR(32), "
+                        + "CHECK ((outcome='SUCCEEDED' AND data_json IS NOT NULL "
+                        + "AND data_json IS JSON OBJECT WITH UNIQUE KEYS) OR (outcome<>'SUCCEEDED' AND data_json IS NULL)), "
+                        + "CHECK (reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH')), "
+                        + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id))"
+        ), c -> { }));
         return migrations;
     }
 }
