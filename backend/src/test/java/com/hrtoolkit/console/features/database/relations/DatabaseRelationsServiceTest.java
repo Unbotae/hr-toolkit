@@ -14,6 +14,26 @@ import static org.assertj.core.api.Assertions.*;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class DatabaseRelationsServiceTest {
+    @Test void revocationDuringDictionaryReadStopsBeforeTheNextStatementAndDoesNotCache() {
+        AtomicBoolean allowed = new AtomicBoolean(true);
+        Fixture fixture = new Fixture() {
+            @Override PreparedStatement statement(String query) {
+                PreparedStatement statement = super.statement(query);
+                if (sql.size() == 1) allowed.set(false);
+                return statement;
+            }
+        };
+        try (DatabaseRelationsService service = new DatabaseRelationsService(fixture.config,
+                (db, username, password) -> fixture.connection())) {
+            assertThatThrownBy(() -> service.inspect("EMP", "both", allowed::get))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("授权已失效");
+            assertThat(fixture.sql).hasSize(1);
+            allowed.set(true);
+            assertThat(service.inspect("EMP", "both", allowed::get)).containsEntry("cached", false);
+            assertThat(fixture.sql).hasSize(6);
+        }
+    }
+
     @Test void blankDoesNotConnect() {
         Fixture f = new Fixture();
         Map<String, Object> graph = f.inspect(" ", "both");
@@ -571,7 +591,7 @@ class DatabaseRelationsServiceTest {
                 .isInstanceOf(InvocationTargetException.class).hasCauseInstanceOf(RuntimeException.class);
     }
 
-    @Test void evidenceAttachmentBudgetRetainsNativeEdgesButReportsPartialEvidence() throws Exception {
+    @Test void evidenceAttachmentBudgetRetainsNativeEdgesButReportsPartialEvidence() {
         RelationMetadata data = new RelationMetadata();
         RelationMetadata.Node owner = new RelationMetadata.Node("p", "P", "PROCEDURE", null);
         RelationMetadata.Node table = new RelationMetadata.Node("t", "EMP", "TABLE", null);
@@ -579,10 +599,7 @@ class DatabaseRelationsServiceTest {
         RelationMetadata.Source source = new RelationMetadata.Source(owner); source.append(1, "SELECT ID FROM EMP;"); source.scan();
         data.sources.put("p", source);
         data.edges.add(RelationMetadata.edge("p", "t", "DEPENDENCY", "SYS.SYSDEPENDENCIES", "", null, "resolved"));
-        Method attach;
-        try { attach = RelationMetadata.class.getDeclaredMethod("attachEvidence", String.class, long.class); }
-        catch (NoSuchMethodException e) { throw new AssertionError("Evidence attachment must have a deadline", e); }
-        attach.invoke(data, "HR3", System.nanoTime() - 1);
+        data.attachEvidence("HR3", System.nanoTime() - 1, () -> true);
         assertThat(data.edges).hasSize(1);
         assertThat(data.truncated).isTrue();
         assertThat(data.nativeComplete).isTrue();

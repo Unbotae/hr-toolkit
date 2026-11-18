@@ -3,6 +3,7 @@ package com.hrtoolkit.console.features.database.relations;
 import java.sql.*;
 import java.util.*;
 import java.time.Instant;
+import java.util.function.BooleanSupplier;
 import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 
 /** One bounded dictionary pass; never reads business rows or invokes business code. */
@@ -32,13 +33,22 @@ final class RelationMetadata {
     }
 
     static RelationMetadata load(Connection connection, String schema, long maxHeap) {
+        return load(connection, schema, maxHeap, () -> true);
+    }
+
+    static RelationMetadata load(Connection connection, String schema, BooleanSupplier authorized) {
+        return load(connection, schema, Runtime.getRuntime().maxMemory(), authorized);
+    }
+
+    private static RelationMetadata load(Connection connection, String schema, long maxHeap, BooleanSupplier authorized) {
         RelationMetadata data = new RelationMetadata(maxHeap);
-        data.objects(connection, schema);
-        data.dependencies(connection, schema);
-        data.triggers(connection, schema);
-        data.columns(connection, schema);
-        data.source(connection, schema);
-        data.attachEvidence(schema, data.deadline);
+        data.objects(connection, schema, authorized);
+        data.dependencies(connection, schema, authorized);
+        data.triggers(connection, schema, authorized);
+        data.columns(connection, schema, authorized);
+        data.source(connection, schema, authorized);
+        data.attachEvidence(schema, data.deadline, authorized);
+        requireAuthorized(authorized);
         data.snapshotAt = Instant.now().toString();
         data.warnings.add("源码标识符命中仅为候选，不能证明执行、调用、读写或字段归属；不分析动态 SQL 字符串。");
         data.warnings.add("源码证据仅覆盖 ALL_SOURCE 中的过程、函数和触发器；不展开视图定义及跨模式依赖。元数据快照最多缓存 60 秒。");
@@ -46,14 +56,14 @@ final class RelationMetadata {
         return data;
     }
 
-    private void objects(Connection connection, String schema) {
+    private void objects(Connection connection, String schema, BooleanSupplier authorized) {
         String sql = "SELECT A.OBJECT_ID,A.OBJECT_NAME,A.OBJECT_TYPE FROM ALL_OBJECTS A "
                 + "WHERE A.OWNER=? AND A.OBJECT_TYPE IN ('TABLE','VIEW','PROCEDURE','FUNCTION','TRIGGER') "
                 + "ORDER BY A.OBJECT_ID";
-        try (PreparedStatement statement = prepare(connection, sql, OBJECT_LIMIT + 1, schema);
+        try (PreparedStatement statement = prepare(connection, authorized, sql, OBJECT_LIMIT + 1, schema);
              ResultSet rows = statement.executeQuery()) {
             while (rows.next()) {
-                if (expired()) break;
+                if (expired(authorized)) break;
                 if (objects.size() >= OBJECT_LIMIT) { partial("对象读取达到 5000 个上限，未覆盖其余对象。"); break; }
                 String id = "object:" + rows.getString(1);
                 objects.put(id, new Node(id, rows.getString(2), rows.getString(3), null));
@@ -61,7 +71,7 @@ final class RelationMetadata {
         } catch (SQLException e) { partial("无法完整读取对象字典，请检查元数据权限或查询超时。"); }
     }
 
-    private void dependencies(Connection connection, String schema) {
+    private void dependencies(Connection connection, String schema, BooleanSupplier authorized) {
         String sql = "SELECT D.ID,D.REFED_ID FROM SYS.SYSDEPENDENCIES D "
                 + "JOIN SYS.SYSOBJECTS O ON O.ID=D.ID "
                 + "JOIN ALL_OBJECTS A ON A.OBJECT_ID=O.ID "
@@ -69,11 +79,11 @@ final class RelationMetadata {
                 + "JOIN ALL_OBJECTS B ON B.OBJECT_ID=R.ID WHERE A.OWNER=? AND B.OWNER=? "
                 + "ORDER BY D.ID,D.REFED_ID";
         Set<String> seen = new HashSet<String>();
-        try (PreparedStatement statement = prepare(connection, sql, ROW_LIMIT + 1, schema, schema);
+        try (PreparedStatement statement = prepare(connection, authorized, sql, ROW_LIMIT + 1, schema, schema);
              ResultSet rows = statement.executeQuery()) {
             int count = 0;
             while (rows.next()) {
-                if (expired()) break;
+                if (expired(authorized)) break;
                 if (++count > ROW_LIMIT) { partial("原生依赖读取达到 20000 行上限，未覆盖其余依赖。"); break; }
                 String source = "object:" + rows.getString(1), target = "object:" + rows.getString(2);
                 if (objects.containsKey(source) && objects.containsKey(target) && seen.add(source + ":" + target))
@@ -82,15 +92,15 @@ final class RelationMetadata {
         } catch (SQLException e) { partial("无法完整读取原生依赖字典，请检查元数据权限或查询超时。"); }
     }
 
-    private void columns(Connection connection, String schema) {
+    private void columns(Connection connection, String schema, BooleanSupplier authorized) {
         String sql = "SELECT TABLE_NAME,COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER=? ORDER BY TABLE_NAME,COLUMN_ID";
         Map<String, Node> tables = new HashMap<String, Node>();
         for (Node node : objects.values()) if (node.table()) tables.put(node.name, node);
-        try (PreparedStatement statement = prepare(connection, sql, COLUMN_LIMIT + 1, schema);
+        try (PreparedStatement statement = prepare(connection, authorized, sql, COLUMN_LIMIT + 1, schema);
              ResultSet rows = statement.executeQuery()) {
             int count = 0;
             while (rows.next()) {
-                if (expired()) break;
+                if (expired(authorized)) break;
                 if (++count > COLUMN_LIMIT) { partial("字段字典读取达到 100000 行上限，未覆盖其余字段。"); break; }
                 Node table = tables.get(rows.getString(1));
                 String column = rows.getString(2);
@@ -100,7 +110,7 @@ final class RelationMetadata {
         } catch (SQLException e) { partial("无法完整读取字段字典，请检查元数据权限或查询超时。"); }
     }
 
-    private void triggers(Connection connection, String schema) {
+    private void triggers(Connection connection, String schema, BooleanSupplier authorized) {
         String sql = "SELECT TRIGGER_NAME,TABLE_NAME,TRIGGERING_EVENT,STATUS,TRIGGERING_TYPE FROM ALL_TRIGGERS WHERE OWNER=? AND TABLE_OWNER=? "
                 + "AND BASE_OBJECT_TYPE IN ('TABLE','VIEW') ORDER BY TRIGGER_NAME";
         Map<String, Node> triggers = new HashMap<String, Node>(), tables = new HashMap<String, Node>();
@@ -110,11 +120,11 @@ final class RelationMetadata {
         }
         Set<String> existing = new HashSet<String>();
         for (Map<String, Object> edge : edges) existing.add(edge.get("source") + "|" + edge.get("target") + "|" + edge.get("kind"));
-        try (PreparedStatement statement = prepare(connection, sql, ROW_LIMIT + 1, schema, schema);
+        try (PreparedStatement statement = prepare(connection, authorized, sql, ROW_LIMIT + 1, schema, schema);
              ResultSet rows = statement.executeQuery()) {
             int count = 0;
             while (rows.next()) {
-                if (expired()) break;
+                if (expired(authorized)) break;
                 if (++count > ROW_LIMIT || edges.size() >= ROW_LIMIT) { partial("触发器挂接关系达到读取上限，未完整覆盖。"); break; }
                 Node source = triggers.get(rows.getString(1)), target = tables.get(rows.getString(2));
                 if (source != null && target != null && existing.add(source.id + "|" + target.id + "|TRIGGER_ATTACHMENT")) {
@@ -126,7 +136,7 @@ final class RelationMetadata {
         } catch (SQLException e) { partial("无法完整读取触发器挂接字典，请检查元数据权限或查询超时。"); }
     }
 
-    private void source(Connection connection, String schema) {
+    private void source(Connection connection, String schema, BooleanSupplier authorized) {
         readingSource = true;
         if (sourceCharBudget == 0) {
             partial("最大堆内存不足 32 MiB，未读取源码；原生依赖仍可查看。"); readingSource = false; return;
@@ -140,11 +150,11 @@ final class RelationMetadata {
             named.add(node);
         }
         Set<String> coverage = new HashSet<String>();
-        try (PreparedStatement statement = prepare(connection, sql, ROW_LIMIT + 1, schema);
+        try (PreparedStatement statement = prepare(connection, authorized, sql, ROW_LIMIT + 1, schema);
              ResultSet rows = statement.executeQuery()) {
             int count = 0;
             while (rows.next()) {
-                if (expired()) break;
+                if (expired(authorized)) break;
                 if (++count > ROW_LIMIT) { partial("源码读取达到 20000 行上限，未覆盖其余源码。"); break; }
                 String name = rows.getString(1), type = rows.getString(2), key = name + ":" + type;
                 if (!coverage.contains(key) && coverage.size() >= SOURCE_LIMIT) {
@@ -173,6 +183,7 @@ final class RelationMetadata {
                 sourceCharacters += text.length(); source.characters += text.length();
                 source.append(rows.getInt(3), text);
                 if (sourceCharacters >= sourceCharBudget) {
+                    requireAuthorized(authorized);
                     if (rows.next()) partial("源码总量达到固定 " + sourceCharBudget + " 字符上限，未覆盖其余源码。");
                     break;
                 }
@@ -184,7 +195,7 @@ final class RelationMetadata {
         int indexedTokens = 0;
         while (iterator.hasNext()) {
             Source source = iterator.next();
-            if (expired()) break;
+            if (expired(authorized)) break;
             source.scan(sourceTokenBudget - indexedTokens, deadline);
             indexedTokens += source.scanned.tokens.size();
             if (!source.scanned.complete) {
@@ -212,9 +223,10 @@ final class RelationMetadata {
         result.put("nativeComplete", nativeComplete); return result;
     }
 
-    void attachEvidence(String schema, long deadline) {
+    void attachEvidence(String schema, long deadline, BooleanSupplier authorized) {
         try {
             for (Map<String, Object> edge : edges) {
+                requireAuthorized(authorized);
                 SqlIdentifiers.checkBudget(deadline);
                 Source source = sources.get(edge.get("source")); Node target = objects.get(edge.get("target"));
                 if (source == null || source.scanned == null || target == null) continue;
@@ -232,18 +244,32 @@ final class RelationMetadata {
                 || ("TRIG".equals(source) && "TRIGGER".equals(object));
     }
 
-    private PreparedStatement prepare(Connection connection, String sql, int rows, String... values) throws SQLException {
-        if (expired()) throw new SQLTimeoutException();
+    private PreparedStatement prepare(Connection connection, BooleanSupplier authorized, String sql, int rows, String... values) throws SQLException {
+        if (expired(authorized)) throw new SQLTimeoutException();
         PreparedStatement statement = connection.prepareStatement(sql);
         try {
             int seconds = (int) Math.max(1L, Math.min(5L, (deadline - System.nanoTime()) / 1000000000L));
             statement.setQueryTimeout(seconds); statement.setMaxRows(rows);
             for (int i = 0; i < values.length; i++) statement.setString(i + 1, values[i]);
+            requireAuthorized(authorized);
             return statement;
-        } catch (SQLException e) { statement.close(); throw e; }
+        } catch (SQLException | RuntimeException e) {
+            try { statement.close(); }
+            catch (SQLException closeFailure) { e.addSuppressed(closeFailure); }
+            throw e;
+        }
     }
 
-    private boolean expired() {
+    private static void requireAuthorized(BooleanSupplier authorized) {
+        if (!authorized.getAsBoolean()) throw new AuthorizationExpired();
+    }
+
+    static final class AuthorizationExpired extends IllegalArgumentException {
+        AuthorizationExpired() { super("关系查询授权已失效，请重新验证"); }
+    }
+
+    private boolean expired(BooleanSupplier authorized) {
+        requireAuthorized(authorized);
         if (System.nanoTime() < deadline) return false;
         partial("元数据读取已达到 15 秒总预算，结果覆盖不完整。"); return true;
     }

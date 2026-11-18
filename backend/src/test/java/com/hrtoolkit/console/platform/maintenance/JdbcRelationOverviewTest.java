@@ -125,6 +125,68 @@ class JdbcRelationOverviewTest {
         assertThat(JdbcRelationOverview.forDameng(eligible -> connection, schema).countTables(() -> true)).isEqualTo(1);
     }
 
+    @Test void damengAnalysisUsesRegisteredSchemaAndHoldsLeaseThroughConnectionClose() throws SQLException {
+        AtomicBoolean leased = new AtomicBoolean();
+        AtomicBoolean closed = new AtomicBoolean();
+        AtomicInteger dictionaryReads = new AtomicInteger();
+        DatabaseMetaData metadata = fixture(DatabaseMetaData.class, (proxy, method, args) -> {
+            if ("getSearchStringEscape".equals(method.getName())) return "!";
+            if ("getSchemas".equals(method.getName())) {
+                assertThat(args).containsExactly(null, "HR!_LOCAL");
+                return rows(1, (row, column) -> "TABLE_SCHEM".equals(column) ? "HR_LOCAL" : null);
+            }
+            throw new AssertionError(method.getName());
+        });
+        Connection connection = fixture(Connection.class, (proxy, method, args) -> {
+            assertThat(leased).isTrue();
+            switch (method.getName()) {
+                case "setReadOnly": assertThat(args).containsExactly(true); return null;
+                case "getCatalog": return null;
+                case "getMetaData": return metadata;
+                case "close": closed.set(true); return null;
+                case "prepareStatement":
+                    dictionaryReads.incrementAndGet();
+                    String sql = (String) args[0];
+                    return fixture(PreparedStatement.class, (p, operation, values) -> {
+                        switch (operation.getName()) {
+                            case "setString": assertThat(values[1]).isEqualTo("HR_LOCAL"); return null;
+                            case "setQueryTimeout":
+                            case "setMaxRows":
+                            case "close": return null;
+                            case "executeQuery":
+                                if (sql.contains("FROM ALL_OBJECTS A")) {
+                                    return rows(1, (row, column) -> new String[] {"1", "EMP", "TABLE"}[(Integer) column - 1]);
+                                }
+                                if (sql.contains("FROM ALL_TAB_COLUMNS")) {
+                                    return rows(1, (row, column) -> (Integer) column == 1 ? "EMP" : "ID");
+                                }
+                                return rows(0, (row, column) -> null);
+                            default: throw new AssertionError(operation.getName());
+                        }
+                    });
+                default: throw new AssertionError(method.getName());
+            }
+        });
+        JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> connection, "HR_LOCAL")
+                .withReadGuard(() -> {
+                    closed.set(false);
+                    leased.set(true);
+                    return () -> {
+                        assertThat(closed).isTrue();
+                        leased.set(false);
+                    };
+                });
+
+        assertThat(reader.analyze("OTHER.EMP.ID", "both", 1, false, "update", () -> true))
+                .containsEntry("schema", "HR_LOCAL");
+        assertThat(dictionaryReads).hasValue(0);
+        assertThat(reader.analyze("EMP.ID", "both", 1, false, "update", () -> true))
+                .containsEntry("schema", "HR_LOCAL").containsEntry("analysis", "update")
+                .containsEntry("rootId", "object:1:column:ID");
+        assertThat(dictionaryReads).hasValue(5);
+        assertThat(leased).isFalse();
+    }
+
     @Test void mysqlCountsOnlyBaseTablesWithTheExactCatalogSpelling() throws SQLException {
         Connection connection = mysql("Hr_Local", "hr_local", "Hr_Local");
         assertThat(JdbcRelationOverview.forMysql(eligible -> connection, "Hr_Local").countTables(() -> true)).isEqualTo(2);

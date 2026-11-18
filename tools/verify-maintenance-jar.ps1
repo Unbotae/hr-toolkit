@@ -88,7 +88,7 @@ try {
             $name -match '(?i)^(?:embedded/|drivers/|com/jcraft/jsch/|org/jetbrains/pty4j/|com/pty4j/|jtermios/|purejavacomm/|com/sun/jna/platform/|dm/jdbc/|com/mysql/)' -or
             ($name -match '\.(?:jar|war|zip|tar|gz|tgz|rar|7z|sh|bash|cmd|bat|ps1|exe)$' -and $name -cne 'org/h2/util/data.zip') -or
             ($name -match '\.(?:dll|so|dylib|jnilib|a)$' -and $name -cnotmatch '^com/sun/jna/[^/]+/(?:lib)?jnidispatch\.(?:dll|so|jnilib|a)$') -or
-            $name -match '^com/hrtoolkit/console/(?:features/(?:(?:files|terminal|packages|middleware)/|database/(?!debug/|$))|platform/http/|platform/center/RegisteredTerminals|bootstrap/(?:HrToolkitApplication|RegularApplication))') {
+            $name -match '^com/hrtoolkit/console/(?:features/(?:(?:files|terminal|packages|middleware)/|database/(?!debug/|relations/|$)|database/relations/(?:DatabaseRelationsService|RelationConnector)(?:[$.]|$))|platform/http/|platform/center/RegisteredTerminals|bootstrap/(?:HrToolkitApplication|RegularApplication))') {
             throw "Forbidden maintenance JAR entry: $name"
         }
         if ($name.EndsWith('/')) { continue }

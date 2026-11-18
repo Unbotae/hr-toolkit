@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
+import com.hrtoolkit.console.features.database.relations.RelationAnalysis;
+
 import java.io.Closeable;
 import java.io.IOException;
 import java.sql.Connection;
@@ -9,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLRecoverableException;
 import java.sql.SQLTimeoutException;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import javax.sql.DataSource;
@@ -17,6 +20,11 @@ import javax.sql.DataSource;
 public final class JdbcRelationOverview {
     // The bundled DM driver reports EC_RN_STMT_TIMEOUT with a blank SQLState.
     private static final int DM_STATEMENT_TIMEOUT = -7049;
+
+    @FunctionalInterface
+    private interface MetadataRead<T> {
+        T execute(Connection connection, BooleanSupplier eligible) throws SQLException;
+    }
 
     private enum Scope { H2_SCHEMA, DM_SCHEMA, MYSQL_CATALOG }
 
@@ -106,6 +114,26 @@ public final class JdbcRelationOverview {
     }
 
     public int countTables(BooleanSupplier eligible) throws SQLException {
+        return read(eligible, this::readTables);
+    }
+
+    public Map<String, Object> analyze(String query, String direction, int depth, boolean candidates, String analysis,
+            BooleanSupplier eligible) throws SQLException {
+        if (scope != Scope.DM_SCHEMA) throw new IllegalArgumentException("Detailed relations require a Dameng schema");
+        return read(eligible, (connection, current) -> {
+            verifyCatalog(connection, current);
+            DatabaseMetaData metadata = connection.getMetaData();
+            requireEligible(current);
+            verifySchema(metadata, schemaPattern(metadata), current);
+            requireEligible(current);
+            Map<String, Object> result = RelationAnalysis.inspectDameng(connection, schema, query, direction,
+                    depth, candidates, analysis, current);
+            requireEligible(current);
+            return result;
+        });
+    }
+
+    private <T> T read(BooleanSupplier eligible, MetadataRead<T> operation) throws SQLException {
         requireEligible(eligible);
         // This method runs on the JDBC worker. The caller can time out before the driver returns.
         Closeable held = acquireReadGuard();
@@ -113,7 +141,7 @@ public final class JdbcRelationOverview {
             if (lease != null) requireEligible(eligible);
             try (Connection connection = open(eligible)) {
                 try {
-                    return readTables(connection, eligible);
+                    return operation.execute(connection, eligible);
                 } catch (SQLException failure) {
                     throw mayStillBeExecuting(failure) ? failure : classify(failure);
                 }
@@ -166,7 +194,7 @@ public final class JdbcRelationOverview {
                 || (scope == Scope.DM_SCHEMA && failure.getErrorCode() == DM_STATEMENT_TIMEOUT);
     }
 
-    private int readTables(Connection connection, BooleanSupplier eligible) throws SQLException {
+    private void verifyCatalog(Connection connection, BooleanSupplier eligible) throws SQLException {
         requireEligible(eligible);
         connection.setReadOnly(true);
         requireEligible(eligible);
@@ -174,6 +202,10 @@ public final class JdbcRelationOverview {
             throw new SQLException("Configured database catalog does not match the connection");
         }
         requireEligible(eligible);
+    }
+
+    private int readTables(Connection connection, BooleanSupplier eligible) throws SQLException {
+        verifyCatalog(connection, eligible);
         if (scope == Scope.MYSQL_CATALOG) return countMysqlTables(connection, eligible);
         DatabaseMetaData metadata = connection.getMetaData();
         requireEligible(eligible);
