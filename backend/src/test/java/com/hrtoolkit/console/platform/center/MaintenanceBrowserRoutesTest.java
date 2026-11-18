@@ -8,6 +8,9 @@ import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceClaimStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceOfferEndpoint;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResult.Outcome;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.EntryTarget;
@@ -279,15 +282,19 @@ class MaintenanceBrowserRoutesTest {
 
     @ParameterizedTest
     @EnumSource(value = Operation.class, names = {"FRONTEND_PUBLISH", "WAR_PUBLISH", "INTERFACE_PUBLISH"})
-    void streamsARealHttpBodyLargerThanTheJsonLimitAndDiscardsADisconnect(Operation operation) throws Exception {
+    void recoversUploadCapacityAndReusesOneSourceAcrossAuthorizedNodes(Operation operation) throws Exception {
         String stem = operation == Operation.FRONTEND_PUBLISH ? "frontend"
                 : operation == Operation.WAR_PUBLISH ? "war" : "interface";
         String targetPath = operation == Operation.FRONTEND_PUBLISH ? "/frontend-source-targets" : "/" + stem + "-publish-targets";
         String fingerprint = String.join("", Collections.nCopies(64, "a"));
         targets.publishExecution(executor, 1, Collections.singletonList(
                 new ExecutionTarget("web", operation, "web-resource", fingerprint)));
-        targets.publishEntry(entry, 1, Collections.singletonList(
-                new EntryTarget("app", operation, executor, 2, "web")));
+        String secondExecutor = pair("second-package-executor");
+        targets.publishExecution(secondExecutor, 0, Collections.singletonList(
+                new ExecutionTarget("web", operation, "second-web-resource", fingerprint)));
+        targets.publishEntry(entry, 1, Arrays.asList(
+                new EntryTarget("app", operation, executor, 2, "web"),
+                new EntryTarget("app-second", operation, secondExecutor, 1, "web")));
         CenterSessionService.Session publisher = operator("package-upload-http", operation.getFeature());
         Path packages = directory.resolve("source-packages");
         if (java.nio.file.Files.getFileStore(directory).supportsFileAttributeView("posix")) {
@@ -296,7 +303,7 @@ class MaintenanceBrowserRoutesTest {
         } else java.nio.file.Files.createDirectory(packages);
         com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore packageStore =
                 new com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore(packages.toRealPath(), 2_000_000);
-        String generation = operation.isBackendPublication() ? java.util.UUID.randomUUID().toString() : null;
+        String generation = java.util.UUID.randomUUID().toString();
         MaintenanceBrowserRoutes extension = new MaintenanceBrowserRoutes(database, accounts, repository,
                 windowOpen::get, activity::incrementAndGet, generation, null, packageStore);
         try (CenterHttpServer server = new CenterHttpServer(accounts, sessions,
@@ -341,20 +348,38 @@ class MaintenanceBrowserRoutesTest {
                     + "\r\nX-Target-Id: app\r\nX-Settings-Revision: 2\r\nX-Window-Id: upload-window"
                     + "\r\nContent-Type: application/octet-stream\r\nContent-Length: 1100000\r\n"
                     + "Expect: 100-continue\r\n\r\n";
-            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
-                socket.setSoTimeout(5000);
-                socket.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
-                readHeaders(socket, "100");
-                socket.getOutputStream().write(new byte[32]);
+            try (java.net.Socket orderly = startUpload(port, headers, "100");
+                 java.net.Socket reset = startUpload(port, headers, "100")) {
+                byte[] partial = new byte[256 * 1024];
+                orderly.getOutputStream().write(partial);
+                reset.getOutputStream().write(partial);
+                try (java.net.Socket ignored = startUpload(port, headers, "429")) {
+                    awaitStagedUploads(packages, 2, 128 * 1024);
+                }
+                reset.setSoLinger(true, 0);
             }
-            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
-                socket.setSoTimeout(10000);
-                socket.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
-                readHeaders(socket, "100");
-                socket.getOutputStream().write(new byte[1_100_000]);
+            awaitStagedUploads(packages, 0, 0);
+            assertThat(activity.get()).isZero();
+            if (operation == Operation.WAR_PUBLISH) {
+                try (java.net.Socket silent = startUpload(port, headers, "100")) {
+                    silent.getOutputStream().write(new byte[256 * 1024]);
+                    awaitStagedUploads(packages, 1, 128 * 1024);
+                    silent.setSoTimeout(30000);
+                    readHeaders(silent, "408");
+                }
+                awaitStagedUploads(packages, 0, 0);
+                assertThat(activity.get()).isZero();
+            }
+            String uploadedDigest;
+            try (java.net.Socket socket = startUpload(port, headers, "100");
+                 java.net.Socket secondSlot = startUpload(port, headers, "100")) {
+                byte[] complete = new byte[1_100_000];
+                socket.getOutputStream().write(complete);
                 readHeaders(socket, "201");
-                assertThat(JSON.readTree(socket.getInputStream()).path("sha256").asText()).matches("[a-f0-9]{64}");
+                uploadedDigest = JSON.readTree(socket.getInputStream()).path("sha256").asText();
+                assertThat(uploadedDigest).isEqualTo("66ae7500c59710bf2e1479639f4cb3c6316eafd42409946612ce1a2069b035c5");
             }
+            awaitStagedUploads(packages, 0, 0);
             try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
                 socket.setSoTimeout(5000);
                 socket.getOutputStream().write(headers.replace(proof, "invalid").getBytes(StandardCharsets.US_ASCII));
@@ -366,10 +391,7 @@ class MaintenanceBrowserRoutesTest {
                         .asString().endsWith(".pkg");
             }
             assertThat(extension.allowedMethod(base + "/" + stem + "-publish-jobs")).isEqualTo("POST");
-            String digest;
-            try (java.util.stream.Stream<Path> entries = java.nio.file.Files.list(packages)) {
-                digest = entries.findFirst().get().getFileName().toString().substring(0, 64);
-            }
+            String digest = uploadedDigest;
             ObjectNode draft = JSON.createObjectNode().put("targetId", "app").put("settingsRevision", 2)
                     .put("requestKey", "publish-1").put("windowId", "upload-window");
             draft.putObject("source").put("sha256", digest).put("sizeBytes", 1_100_001);
@@ -398,19 +420,15 @@ class MaintenanceBrowserRoutesTest {
                     assertThat(JSON.readTree(otherHistory.content().toString(StandardCharsets.UTF_8)).path("jobs").size()).isZero();
                 } finally { otherHistory.release(); }
             } finally { historyRequest.release(); }
-            if (operation.isBackendPublication()) {
-                MaintenanceOfferEndpoint offers = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(database, generation),
-                        windowOpen::get, null, packageStore);
-                String epoch = java.util.UUID.randomUUID().toString();
-                String lease = java.util.UUID.randomUUID().toString();
-                ObjectNode poll = JSON.createObjectNode().put("receiverId", java.util.UUID.randomUUID().toString())
-                        .put("backendPackageReady", true);
-                JsonNode offer = offers.poll(executor, epoch, lease, poll, () -> true);
-                assertThat(offer.path("taskId")).isEqualTo(queued.path("taskId"));
-                assertThat(offer.path("operation").asText()).isEqualTo(operation.name());
-                assertThat(offer.path("update").path("sha256").asText()).isEqualTo(digest);
-            }
-            assertThat(activity.get()).isEqualTo(2);
+            MaintenanceOfferEndpoint offers = new MaintenanceOfferEndpoint(new MaintenanceClaimStore(database, generation),
+                    windowOpen::get, null, packageStore);
+            consumePackageOffer(offers, operation, executor, secondExecutor, queued.path("taskId").asText(), digest);
+
+            draft.put("targetId", "app-second").put("requestKey", "publish-2");
+            JsonNode second = publishRequest(submit, publisher, proof, draft, 202);
+            assertThat(second.path("taskId")).isNotEqualTo(queued.path("taskId"));
+            consumePackageOffer(offers, operation, secondExecutor, executor, second.path("taskId").asText(), digest);
+            assertThat(activity.get()).isEqualTo(3);
         }
     }
 
@@ -435,6 +453,73 @@ class MaintenanceBrowserRoutesTest {
                 return response;
             }
         } finally { request.disconnect(); }
+    }
+
+    private void consumePackageOffer(MaintenanceOfferEndpoint offers, Operation operation, String node, String otherNode,
+                                     String taskId, String digest) throws Exception {
+        String epoch = java.util.UUID.randomUUID().toString();
+        String lease = java.util.UUID.randomUUID().toString();
+        ObjectNode poll = JSON.createObjectNode().put("receiverId", java.util.UUID.randomUUID().toString())
+                .put(operation.isBackendPublication() ? "backendPackageReady" : "frontendReady", true);
+        assertThat(offers.poll(otherNode, epoch, lease, poll, () -> true).isNull()).isTrue();
+        JsonNode offer = offers.poll(node, epoch, lease, poll, () -> true);
+        assertThat(offer.path("taskId").asText()).isEqualTo(taskId);
+        assertThat(offer.path("operation").asText()).isEqualTo(operation.name());
+        assertThat(offer.path("update").path("sha256").asText()).isEqualTo(digest);
+        String dispatchId = offer.path("dispatchId").asText();
+        ObjectNode transfer = JSON.createObjectNode().put("taskId", taskId).put("dispatchId", dispatchId)
+                .put("sourceOffset", 0);
+        assertThat(offers.poll(node, epoch, lease, transfer, () -> true).isNull()).isTrue();
+        poll.put("taskId", taskId).put("dispatchId", dispatchId);
+        assertThat(offers.poll(node, epoch, lease, poll, () -> true).booleanValue()).isTrue();
+        assertThat(offers.poll(otherNode, epoch, lease, transfer, () -> true).isNull()).isTrue();
+        java.io.ByteArrayOutputStream downloaded = new java.io.ByteArrayOutputStream();
+        while (downloaded.size() < 1_100_000) {
+            transfer.put("sourceOffset", downloaded.size());
+            JsonNode chunk = offers.poll(node, epoch, lease, transfer, () -> true);
+            assertThat(chunk.path("offset").asInt(-1)).isEqualTo(downloaded.size());
+            byte[] bytes = chunk.path("bytes").binaryValue();
+            assertThat(bytes).isNotEmpty();
+            downloaded.write(bytes);
+        }
+        assertThat(downloaded.toByteArray()).isEqualTo(new byte[1_100_000]);
+        MaintenanceResult result = operation.isBackendPublication()
+                ? MaintenanceResult.backendPublication(taskId, dispatchId,
+                        operation, Outcome.SUCCEEDED, null)
+                : MaintenanceResult.frontend(taskId, dispatchId,
+                        Outcome.SUCCEEDED, null);
+        assertThat(new MaintenanceResultStore(accounts, repository)
+                .accept(node, result)).isTrue();
+    }
+
+    private static java.net.Socket startUpload(int port, String headers, String status) throws Exception {
+        java.net.Socket socket = new java.net.Socket("127.0.0.1", port);
+        try {
+            socket.setSoTimeout(10000);
+            socket.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
+            readHeaders(socket, status);
+            return socket;
+        } catch (Exception | AssertionError failed) {
+            socket.close();
+            throw failed;
+        }
+    }
+
+    private static void awaitStagedUploads(Path packages, int expected, long minimumBytes) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        do {
+            int count = 0;
+            boolean written = true;
+            try (java.nio.file.DirectoryStream<Path> pending = java.nio.file.Files.newDirectoryStream(packages, "*.part")) {
+                for (Path part : pending) {
+                    count++;
+                    if (minimumBytes > 0 && java.nio.file.Files.size(part) < minimumBytes) written = false;
+                }
+            }
+            if (count == expected && written) return;
+            Thread.sleep(20);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Expected " + expected + " staged uploads with at least " + minimumBytes + " bytes each");
     }
 
     private static void readHeaders(java.net.Socket socket, String status) throws Exception {
