@@ -135,6 +135,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             offers += settleAbandonedRun(c, Operation.FRONTEND_PUBLISH, "maintenance_node_frontend_result", Outcome.UNKNOWN);
             offers += settleAbandonedRun(c, Operation.DATABASE_UPGRADE, "maintenance_node_upgrade_result", Outcome.UNKNOWN);
             offers += settleAbandonedRun(c, Operation.RELATIONS_ANALYSIS, "maintenance_node_relation_result", Outcome.FAILED_SAFE);
+            offers += settleAbandonedRun(c, Operation.RELATIONS_SOURCE, "maintenance_node_relation_result", Outcome.FAILED_SAFE);
             try (PreparedStatement s = c.prepareStatement(
                     "INSERT INTO maintenance_node_backend_result (task_id,outcome) "
                             + "SELECT r.task_id, CASE WHEN r.backend_stop_intent_at IS NULL "
@@ -317,8 +318,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                     : operation.isBackendPublication()
                     ? MaintenanceResult.backendPublication(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
                             Outcome.FAILED_SAFE, null)
-                    : operation == Operation.RELATIONS_ANALYSIS
-                    ? MaintenanceResult.relationAnalysis(dispatch.getTaskId(), dispatch.getDispatchId(), Outcome.FAILED_SAFE, null, null)
+                    : operation.isRelationDetail()
+                    ? MaintenanceResult.relationDetail(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
+                            Outcome.FAILED_SAFE, null, null)
                     : operation.isBackup()
                     ? MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
                             Outcome.FAILED_SAFE, null, null)
@@ -348,8 +350,8 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                 || !dispatch.getDispatchId().equals(result.getDispatchId())) {
             return false;
         }
-        if (dispatch.getOperation() == Operation.RELATIONS_ANALYSIS && result.getOutcome() == Outcome.SUCCEEDED
-                && !MaintenanceResult.matchesRelationQuery(dispatch.getUpdate(), result.getData())) return false;
+        if (dispatch.getOperation().isRelationDetail() && result.getOutcome() == Outcome.SUCCEEDED
+                && !MaintenanceResult.matchesRelationRequest(dispatch.getOperation(), dispatch.getUpdate(), result.getData())) return false;
         if (dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DELETE && result.getOutcome() == Outcome.SUCCEEDED
                 && !dispatch.getUpdate().path("attemptId").equals(result.getData().path("attemptId"))) {
             return false;
@@ -361,7 +363,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             Run run = readOwnedRun(c, dispatch);
             if (run == null || !run.started) return false;
             if (run.result != null) return run.result.equals(result);
-            if (result.getOperation() == Operation.RELATIONS_ANALYSIS) {
+            if (result.getOperation().isRelationDetail()) {
                 if (!run.offered || !run.authorized) return false;
                 try (PreparedStatement statement = c.prepareStatement(
                         "INSERT INTO maintenance_node_relation_result (task_id,outcome,result_json) VALUES (?,?,?)")) {
@@ -532,9 +534,9 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             Reason reason = reasonText == null ? null : Reason.valueOf(reasonText);
             Operation operation = Operation.valueOf(r.getString("operation_id"));
             Outcome outcome = Outcome.valueOf(r.getString("outcome"));
-            if (operation == Operation.RELATIONS_ANALYSIS) {
+            if (operation.isRelationDetail()) {
                 String data = r.getString("result_json");
-                return MaintenanceResult.relationAnalysis(taskId, dispatchId, outcome,
+                return MaintenanceResult.relationDetail(taskId, dispatchId, operation, outcome,
                         data == null ? null : JSON.readTree(data), reason);
             }
             if (operation.isBackup()) {

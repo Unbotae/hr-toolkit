@@ -66,6 +66,7 @@ import org.yaml.snakeyaml.events.NodeEvent;
 import org.yaml.snakeyaml.events.ScalarEvent;
 import org.yaml.snakeyaml.reader.UnicodeReader;
 import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.RELATIONS_ANALYSIS;
+import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.RELATIONS_SOURCE;
 import static com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation.RELATIONS_OVERVIEW;
 
 /** Reads the local maintenance inventory and opens connections only when a task needs one. */
@@ -278,7 +279,7 @@ public final class MaintenanceNodeConfig {
                     readers.put(resourceId, reader);
                 }
                 Set<Operation> relationOperations = "DM".equals(driver)
-                        ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS) : EnumSet.of(RELATIONS_OVERVIEW);
+                        ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS, RELATIONS_SOURCE) : EnumSet.of(RELATIONS_OVERVIEW);
                 for (Operation operation : relationOperations) {
                     String fingerprint = null;
                     if (scopeKey != null) {

@@ -273,6 +273,26 @@ public final class MaintenanceDatabase {
                         + "CHECK (reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH')), "
                         + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(25, "scoped object source requests and receipts", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_object_source_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH',"
+                        + "'INTERFACE_PUBLISH','RELATIONS_ANALYSIS','RELATIONS_SOURCE') AND update_json IS NOT NULL "
+                        + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) OR (operation_id NOT IN "
+                        + "('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH',"
+                        + "'DATABASE_UPGRADE','WAR_PUBLISH','INTERFACE_PUBLISH','RELATIONS_ANALYSIS','RELATIONS_SOURCE') "
+                        + "AND update_json IS NULL))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_relation_parameters",
+                "CREATE TABLE IF NOT EXISTS maintenance_object_source_results ("
+                        + "task_id VARCHAR(128) PRIMARY KEY REFERENCES maintenance_task_dispatches(task_id), "
+                        + "operation_id VARCHAR(64) NOT NULL CHECK(operation_id='RELATIONS_SOURCE'), "
+                        + "outcome VARCHAR(16) NOT NULL CHECK(outcome IN ('SUCCEEDED','FAILED_SAFE','UNKNOWN')), "
+                        + "data_json VARCHAR(49152), reason VARCHAR(32), "
+                        + "CHECK ((outcome='SUCCEEDED' AND data_json IS NOT NULL "
+                        + "AND data_json IS JSON OBJECT WITH UNIQUE KEYS) OR (outcome<>'SUCCEEDED' AND data_json IS NULL)), "
+                        + "CHECK (reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH')), "
+                        + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id))"
+        ), c -> { }));
         return migrations;
     }
 }

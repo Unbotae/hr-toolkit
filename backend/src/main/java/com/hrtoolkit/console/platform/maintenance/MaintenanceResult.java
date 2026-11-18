@@ -39,7 +39,13 @@ public final class MaintenanceResult {
 
     public static MaintenanceResult relationAnalysis(String taskId, String dispatchId, Outcome outcome,
                                                      JsonNode data, Reason reason) {
-        return new MaintenanceResult(taskId, dispatchId, Operation.RELATIONS_ANALYSIS, outcome, null, data, reason);
+        return relationDetail(taskId, dispatchId, Operation.RELATIONS_ANALYSIS, outcome, data, reason);
+    }
+
+    public static MaintenanceResult relationDetail(String taskId, String dispatchId, Operation operation, Outcome outcome,
+                                                    JsonNode data, Reason reason) {
+        if (!operation.isRelationDetail()) throw new IllegalArgumentException("Expected a detailed relation operation");
+        return new MaintenanceResult(taskId, dispatchId, operation, outcome, null, data, reason);
     }
 
     public static MaintenanceResult middleware(String taskId, String dispatchId, Operation operation, Outcome outcome,
@@ -72,7 +78,7 @@ public final class MaintenanceResult {
         this.dispatchId = MaintenanceDispatch.canonicalUuid(dispatchId, "dispatch ID");
         this.outcome = Objects.requireNonNull(outcome, "outcome");
         boolean needsCount = outcome == Outcome.SUCCEEDED && operation == Operation.RELATIONS_OVERVIEW;
-        boolean needsData = outcome == Outcome.SUCCEEDED && (operation.isBackup() || operation == Operation.RELATIONS_ANALYSIS);
+        boolean needsData = outcome == Outcome.SUCCEEDED && (operation.isBackup() || operation.isRelationDetail());
         if ((needsCount ? tableCount == null || tableCount < 0 || tableCount > MAX_TABLES : tableCount != null)
                 || (!needsData && data != null)) {
             throw new IllegalArgumentException("Invalid maintenance result payload");
@@ -87,13 +93,42 @@ public final class MaintenanceResult {
         this.tableCount = tableCount;
         this.reason = reason;
         this.operation = operation;
-        this.data = !needsData ? null : operation == Operation.RELATIONS_ANALYSIS
-                ? relationGraph(data) : BackupTaskPayload.success(operation, data);
+        this.data = !needsData ? null : operation.isRelationDetail()
+                ? relationData(operation, data) : BackupTaskPayload.success(operation, data);
     }
 
-    static boolean matchesRelationQuery(JsonNode request, JsonNode graph) {
-        return request != null && graph != null && request.path("query").equals(graph.path("query"))
-                && request.path("analysis").equals(graph.path("analysis"));
+    static boolean matchesRelationRequest(Operation operation, JsonNode request, JsonNode data) {
+        if (request == null || data == null) return false;
+        if (operation == Operation.RELATIONS_SOURCE) {
+            return request.path("name").equals(data.path("name")) && request.path("type").equals(data.path("type"))
+                    && request.path("line").equals(data.path("line")) && request.path("offset").equals(data.path("offset"));
+        }
+        return request.path("query").equals(data.path("query")) && request.path("analysis").equals(data.path("analysis"));
+    }
+
+    static ObjectNode relationData(Operation operation, JsonNode data) {
+        return operation == Operation.RELATIONS_SOURCE ? objectSourcePage(data) : relationGraph(data);
+    }
+
+    private static ObjectNode objectSourcePage(JsonNode data) {
+        if (data == null || !data.isObject() || data.size() != 9
+                || !JdbcRelationOverview.isSourceObject(data.path("name").textValue(), data.path("type").textValue())
+                || !data.path("schema").isTextual() || data.path("schema").textValue().isEmpty()
+                || data.path("schema").textValue().length() > 128 || !data.path("limited").isBoolean()
+                || !data.path("text").isTextual() || data.path("text").textValue().length() > JdbcRelationOverview.SOURCE_PAGE_CHARS
+                || !MaintenanceTaskRequest.sourcePosition(data.path("line"), data.path("offset"))) {
+            throw new IllegalArgumentException("Invalid relation source page");
+        }
+        JsonNode nextLine = data.path("nextLine");
+        JsonNode nextOffset = data.path("nextOffset");
+        if (!(nextLine.isNull() && nextOffset.isNull())
+                && (data.path("limited").booleanValue() || !MaintenanceTaskRequest.sourcePosition(nextLine, nextOffset)
+                    || nextLine.intValue() < data.path("line").intValue()
+                    || (nextLine.intValue() == data.path("line").intValue()
+                        && nextOffset.intValue() <= data.path("offset").intValue()))) {
+            throw new IllegalArgumentException("Invalid relation source continuation");
+        }
+        return boundedRelationData(data);
     }
 
     static ObjectNode relationGraph(JsonNode data) {
@@ -111,6 +146,10 @@ public final class MaintenanceResult {
                     || "CALL".equals(data.path("startOperation").textValue())))) {
             throw new IllegalArgumentException("Invalid relation analysis result");
         }
+        return boundedRelationData(data);
+    }
+
+    private static ObjectNode boundedRelationData(JsonNode data) {
         if (data.toString().getBytes(StandardCharsets.UTF_8).length > MAX_RELATION_BYTES) {
             throw new IllegalArgumentException("Relation analysis result exceeds the machine message budget");
         }

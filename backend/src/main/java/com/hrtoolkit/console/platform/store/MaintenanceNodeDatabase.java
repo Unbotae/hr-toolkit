@@ -178,6 +178,12 @@ public final class MaintenanceNodeDatabase {
                         + "result_json VARCHAR(49152), acknowledged_at TIMESTAMP WITH TIME ZONE, "
                         + "CHECK ((outcome='SUCCEEDED' AND result_json IS NOT NULL "
                         + "AND result_json IS JSON OBJECT WITH UNIQUE KEYS) OR (outcome<>'SUCCEEDED' AND result_json IS NULL)))"
+        ), c -> { }), new SchemaMigration(14, "scoped node object source parameters", Arrays.asList(
+                "ALTER TABLE maintenance_node_acceptance ADD CONSTRAINT IF NOT EXISTS maintenance_node_object_source_parameters "
+                        + "CHECK ((operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE',"
+                        + "'BACKUP_ARTIFACT_DOWNLOAD','FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH',"
+                        + "'INTERFACE_PUBLISH','RELATIONS_ANALYSIS','RELATIONS_SOURCE')) = (update_json IS NOT NULL))",
+                "ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT IF EXISTS maintenance_node_relation_parameters"
         ), c -> { }));
     }
 }

@@ -49,8 +49,8 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
                 throw new IllegalArgumentException("Invalid structured maintenance result");
             }
             JsonNode data = payload.get("data");
-            if (operation == Operation.RELATIONS_ANALYSIS) {
-                return MaintenanceResult.relationAnalysis(task, dispatch, outcome, data.isNull() ? null : data, reason);
+            if (operation.isRelationDetail()) {
+                return MaintenanceResult.relationDetail(task, dispatch, operation, outcome, data.isNull() ? null : data, reason);
             }
             return MaintenanceResult.backup(task, dispatch, operation, outcome, data.isNull() ? null : data, reason);
         }
@@ -66,7 +66,7 @@ public final class MaintenanceResultEndpoint implements MachineControlServer.Lea
         ObjectNode payload = JsonNodeFactory.instance.objectNode()
                 .put("taskId", result.getTaskId()).put("dispatchId", result.getDispatchId())
                 .put("outcome", result.getOutcome().name());
-        if (result.getOperation().isBackup() || result.getOperation() == Operation.RELATIONS_ANALYSIS) {
+        if (result.getOperation().isBackup() || result.getOperation().isRelationDetail()) {
             payload.put("operation", result.getOperation().name());
             payload.set("data", result.getData());
         } else if (result.getOperation().isMiddleware() || result.getOperation().usesSourcePackage()) {

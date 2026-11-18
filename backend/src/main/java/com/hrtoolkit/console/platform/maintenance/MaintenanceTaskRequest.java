@@ -25,6 +25,7 @@ public final class MaintenanceTaskRequest {
     public enum Operation {
         RELATIONS_OVERVIEW("db.relations"),
         RELATIONS_ANALYSIS("db.relations"),
+        RELATIONS_SOURCE("db.relations"),
         SQL_OBSERVATION("db.debug"),
         BACKUP_PLAN_READ("db.backup.schedule"),
         BACKUP_PLAN_UPDATE("db.backup.schedule"),
@@ -53,12 +54,13 @@ public final class MaintenanceTaskRequest {
         public boolean usesSourcePackage() {
             return this == FRONTEND_PUBLISH || this == DATABASE_UPGRADE || isBackendPublication();
         }
+        public boolean isRelationDetail() { return this == RELATIONS_ANALYSIS || this == RELATIONS_SOURCE; }
         boolean requiresScopeFingerprint() {
-            return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || this == RELATIONS_ANALYSIS;
+            return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || isRelationDetail();
         }
         public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
         public boolean hasParameters() {
-            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage() || this == RELATIONS_ANALYSIS;
+            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage() || isRelationDetail();
         }
     }
 
@@ -91,6 +93,7 @@ public final class MaintenanceTaskRequest {
 
     static ObjectNode canonicalUpdate(Operation operation, JsonNode value) {
         if (operation == Operation.RELATIONS_ANALYSIS) return canonicalRelationQuery(value);
+        if (operation == Operation.RELATIONS_SOURCE) return canonicalObjectSource(value);
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
         if (operation == Operation.BACKUP_ARTIFACT_DELETE) return BackupTaskPayload.artifact(value);
         if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) return BackupTaskPayload.download(value);
@@ -135,6 +138,23 @@ public final class MaintenanceTaskRequest {
         return JsonNodeFactory.instance.objectNode().put("query", query.trim()).put("direction", direction)
                 .put("depth", depth.intValue()).put("candidates", value.path("candidates").booleanValue())
                 .put("analysis", analysis);
+    }
+
+    private static ObjectNode canonicalObjectSource(JsonNode value) {
+        if (value == null || !value.isObject() || value.size() != 4
+                || !JdbcRelationOverview.isSourceObject(value.path("name").textValue(), value.path("type").textValue())
+                || !sourcePosition(value.path("line"), value.path("offset"))) {
+            throw new IllegalArgumentException("Invalid relation source parameters");
+        }
+        return JsonNodeFactory.instance.objectNode().put("name", value.path("name").textValue())
+                .put("type", value.path("type").textValue()).put("line", value.path("line").intValue())
+                .put("offset", value.path("offset").intValue());
+    }
+
+    static boolean sourcePosition(JsonNode line, JsonNode offset) {
+        return line.isIntegralNumber() && line.canConvertToInt() && line.intValue() >= 0
+                && offset.isIntegralNumber() && offset.canConvertToInt() && offset.intValue() >= 0
+                && offset.intValue() <= JdbcRelationOverview.MAX_SOURCE_ROW_CHARS;
     }
 
     private static ObjectNode canonicalSource(JsonNode value) {

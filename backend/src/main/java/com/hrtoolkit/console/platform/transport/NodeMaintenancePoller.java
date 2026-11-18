@@ -137,6 +137,9 @@ public final class NodeMaintenancePoller {
         if (scope.getTargets().stream().anyMatch(target -> target.getOperation() == Operation.RELATIONS_ANALYSIS)) {
             request.put("relationAnalysisReady", true);
         }
+        if (scope.getTargets().stream().anyMatch(target -> target.getOperation() == Operation.RELATIONS_SOURCE)) {
+            request.put("relationSourceReady", true);
+        }
         Optional<JsonNode> reply = connector.postContinuouslyLeased(receipt, MaintenanceOfferEndpoint.PATH, request,
                 remainingNanos);
         if (!reply.isPresent()) return Optional.empty();

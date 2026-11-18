@@ -1219,13 +1219,15 @@ class MachineControlServerTest {
         }
     }
 
-    @Test void returnsAnExecutedRelationGraphOverTheConfirmedTlsOffer() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = MaintenanceTaskRequest.Operation.class, names = { "RELATIONS_ANALYSIS", "RELATIONS_SOURCE" })
+    void returnsAnExecutedRelationReadOverTheConfirmedTlsOffer(MaintenanceTaskRequest.Operation operation) throws Exception {
         TlsIdentity identity = TlsIdentity.loadOrCreate(directory.resolve("identity"));
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory.resolve("center"))) {
             NodeRegistrationService registration = new NodeRegistrationService(db);
             NodeCredential entry = enroll(registration, "application");
             NodeCredential node = enroll(registration, "database");
-            MaintenanceTaskRequest.Operation operation = MaintenanceTaskRequest.Operation.RELATIONS_ANALYSIS;
+            boolean source = operation == MaintenanceTaskRequest.Operation.RELATIONS_SOURCE;
             MaintenanceTargets.ExecutionTarget target = new MaintenanceTargets.ExecutionTarget(
                     "local-db", operation, "resource-a", String.join("", Collections.nCopies(64, "a")));
             MaintenanceTargets targets = new MaintenanceTargets(db);
@@ -1234,9 +1236,11 @@ class MachineControlServerTest {
                     new MaintenanceTargets.EntryTarget("db", operation, node.getNodeId(), 1, "local-db")));
             JdbcAccountRepository repo = new JdbcAccountRepository(db);
             AccountService accounts = new AccountService(repo, new SecretHasher(), ignored -> { });
-            String taskId = queueTask(accounts, repo, entry.getNodeId(), operation, json.createObjectNode()
-                    .put("query", " EMP.ID ").put("direction", "both").put("depth", 2)
-                    .put("candidates", true).put("analysis", "update"));
+            ObjectNode requestParameters = source
+                    ? json.createObjectNode().put("name", "P_TEST").put("type", "PROCEDURE").put("line", 0).put("offset", 0)
+                    : json.createObjectNode().put("query", " EMP.ID ").put("direction", "both").put("depth", 2)
+                            .put("candidates", true).put("analysis", "update");
+            String taskId = queueTask(accounts, repo, entry.getNodeId(), operation, requestParameters);
             org.h2.jdbcx.JdbcDataSource fixture = new org.h2.jdbcx.JdbcDataSource();
             fixture.setURL("jdbc:h2:mem:" + UUID.randomUUID());
             try (Connection dictionary = fixture.getConnection();
@@ -1251,6 +1255,11 @@ class MachineControlServerTest {
                 sql.execute("INSERT INTO ALL_OBJECTS VALUES ('HR_LOCAL',1,'EMP','TABLE')");
                 sql.execute("CREATE TABLE ALL_TAB_COLUMNS(OWNER VARCHAR, TABLE_NAME VARCHAR, COLUMN_NAME VARCHAR, COLUMN_ID INT)");
                 sql.execute("INSERT INTO ALL_TAB_COLUMNS VALUES ('HR_LOCAL','EMP','ID',1)");
+                if (source) {
+                    sql.execute("CREATE TABLE ALL_SOURCE(OWNER VARCHAR, NAME VARCHAR, TYPE VARCHAR, LINE INT, TEXT VARCHAR)");
+                    sql.execute("INSERT INTO ALL_OBJECTS VALUES ('HR_LOCAL',2,'P_TEST','PROCEDURE')");
+                    sql.execute("INSERT INTO ALL_SOURCE VALUES ('HR_LOCAL','P_TEST','PROC',1,'BEGIN NULL; END;')");
+                }
                 JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> {
                     Connection delegate = fixture.getConnection();
                     return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
@@ -1294,8 +1303,13 @@ class MachineControlServerTest {
                     assertThat(dispatch.getLeaseGeneration()).isPositive();
                     MaintenanceResult result = runner.execute(dispatch).orElseThrow(AssertionError::new);
                     assertThat(result.getOutcome()).isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
-                    assertThat(result.getData().path("query").textValue()).isEqualTo("EMP.ID");
-                    assertThat(result.getData().path("rootId").textValue()).isEqualTo("object:1:column:ID");
+                    if (source) {
+                        assertThat(result.getData().path("text").textValue()).isEqualTo("BEGIN NULL; END;\n");
+                        assertThat(result.getData().path("name").textValue()).isEqualTo("P_TEST");
+                    } else {
+                        assertThat(result.getData().path("query").textValue()).isEqualTo("EMP.ID");
+                        assertThat(result.getData().path("rootId").textValue()).isEqualTo("object:1:column:ID");
+                    }
                     assertThat(new NodeMaintenanceResultReporter(connector, journal).flushOnce()).isEqualTo(1);
                     assertThat(journal.pendingResults(1)).isEmpty();
                     assertThat(runner.execute(dispatch)).isEmpty();

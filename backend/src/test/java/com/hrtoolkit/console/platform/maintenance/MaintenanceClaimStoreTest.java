@@ -36,6 +36,72 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MaintenanceClaimStoreTest {
     @TempDir Path directory;
 
+    @Test void sourcePageDispatchRequiresItsOwnCapabilityAndMatchingDurableReceipt() throws Exception {
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture f = new Fixture(db);
+            Operation operation = Operation.RELATIONS_SOURCE;
+            String fingerprint = String.join("", Collections.nCopies(64, "b"));
+            f.targets.publishExecution(f.executor, 1, Collections.singletonList(
+                    new ExecutionTarget("source", operation, "resource-current", fingerprint)));
+            f.targets.publishEntry(f.entry, 1, Collections.singletonList(
+                    new EntryTarget("source", operation, f.executor, 2, "source")));
+            com.fasterxml.jackson.databind.node.ObjectNode payload = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("name", "P_TEST").put("type", "PROCEDURE").put("line", 12).put("offset", 3);
+            MaintenanceTaskRequest request = new MaintenanceTaskRequest(f.entry, "source", 2, "source-1", operation, payload);
+            assertThatThrownBy(() -> new MaintenanceTaskRequest(f.entry, "source", 2, "bad", operation,
+                    payload.deepCopy().put("schema", "OTHER"))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new MaintenanceTaskRequest(f.entry, "source", 2, "bad", operation,
+                    payload.deepCopy().put("type", "VIEW"))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new MaintenanceTaskRequest(f.entry, "source", 2, "bad", operation,
+                    payload.deepCopy().put("offset", -1))).isInstanceOf(IllegalArgumentException.class);
+            String task = f.tasks.admit(f.login, request).getTaskId();
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            MaintenanceClaimStore claims = new MaintenanceClaimStore(db);
+            assertThat(claims.claim(f.executor, epoch, () -> true)).isEmpty();
+            MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(claims, () -> true);
+            com.fasterxml.jackson.databind.node.ObjectNode poll = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance
+                    .objectNode().put("receiverId", UUID.randomUUID().toString()).put("relationAnalysisReady", true);
+            assertThat(endpoint.poll(f.executor, epoch, lease, poll, () -> true).isNull()).isTrue();
+            JsonNode offer = endpoint.poll(f.executor, epoch, lease, poll.deepCopy().put("relationSourceReady", true), () -> true);
+            assertThat(offer.path("taskId").asText()).isEqualTo(task);
+            assertThat(offer.path("update")).isEqualTo(payload);
+            assertThat(offer.path("scopeFingerprint").asText()).isEqualTo(fingerprint);
+            String dispatchId = offer.path("dispatchId").asText();
+            poll.put("taskId", task).put("dispatchId", dispatchId);
+            assertThat(endpoint.poll(f.executor, epoch, lease, poll, () -> true).booleanValue()).isFalse();
+            assertThat(endpoint.poll(f.executor, epoch, lease, poll.put("relationSourceReady", true),
+                    () -> true).booleanValue()).isTrue();
+
+            MaintenanceDispatch dispatch = new MaintenanceDispatch(task, dispatchId, f.executor, 2,
+                    "source", "resource-current", operation, epoch, 1, fingerprint, payload);
+            com.fasterxml.jackson.databind.node.ObjectNode page = payload.deepCopy().put("schema", "HR_LOCAL")
+                    .put("text", "RETURN 1;\n").putNull("nextLine").putNull("nextOffset").put("limited", false);
+            MaintenanceResult result = MaintenanceResult.relationDetail(task, dispatchId, operation, MaintenanceResult.Outcome.SUCCEEDED, page, null);
+            MaintenanceResult unrelated = MaintenanceResult.relationDetail(task, dispatchId, operation, MaintenanceResult.Outcome.SUCCEEDED,
+                    page.deepCopy().put("offset", 2), null);
+            assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(result))).isEqualTo(result);
+            Path journalPath = directory.resolve("source-node");
+            try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, f.executor)) {
+                assertThat(journal.recordOffer(dispatch, () -> true)).isEqualTo(NodeMaintenanceJournal.Acceptance.NEW);
+                assertThat(journal.authorizeOffer(dispatch, () -> true)).isTrue();
+                assertThat(journal.begin(dispatch, () -> true)).isTrue();
+                assertThat(journal.finish(dispatch, unrelated)).isFalse();
+                assertThat(journal.finish(dispatch, result)).isTrue();
+            }
+            try (NodeMaintenanceJournal journal = NodeMaintenanceJournal.open(journalPath, f.executor)) {
+                assertThat(journal.pendingResults(1)).containsExactly(result);
+                assertThat(f.results.accept(f.executor, unrelated)).isFalse();
+                assertThat(f.results.accept(f.entry, result)).isFalse();
+                assertThat(f.results.accept(f.executor, result)).isTrue();
+                assertThat(f.results.accept(f.executor, result)).isTrue();
+                assertThat(journal.acknowledge(result)).isTrue();
+                assertCount(db, "maintenance_resource_locks", 0);
+                assertCount(db, "account_active_tasks", 0);
+            }
+        }
+    }
+
     @Test void detailedRelationsPreserveExactRequestAndRequireAContinuousScopedOffer() throws Exception {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
             Fixture f = new Fixture(db);

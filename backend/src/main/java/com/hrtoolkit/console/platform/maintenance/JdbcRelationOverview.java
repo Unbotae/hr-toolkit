@@ -22,7 +22,7 @@ import javax.sql.DataSource;
 public final class JdbcRelationOverview {
     // The bundled DM driver reports EC_RN_STMT_TIMEOUT with a blank SQLState.
     private static final int DM_STATEMENT_TIMEOUT = -7049;
-    private static final int SOURCE_PAGE_CHARS = 7000;
+    static final int SOURCE_PAGE_CHARS = 7000;
     static final int MAX_SOURCE_ROW_CHARS = 262144;
     private static final int SOURCE_PAGE_ROWS = 128;
     private static final String READ_OBJECT_SOURCE =
@@ -152,7 +152,10 @@ public final class JdbcRelationOverview {
         }
         return read(eligible, (connection, current) -> {
             verifyDamengSchema(connection, current);
-            return readSourcePage(connection, name, type, firstLine, offset, current);
+            Map<String, Object> page = readSourcePage(connection, name, type, firstLine, offset, current);
+            page.put("line", firstLine);
+            page.put("offset", offset);
+            return page;
         });
     }
 

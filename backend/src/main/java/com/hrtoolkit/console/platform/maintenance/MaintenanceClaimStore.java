@@ -48,7 +48,7 @@ public final class MaintenanceClaimStore {
             + "WHEN 'BACKUP_ARTIFACT_DELETE' THEN ? WHEN 'BACKUP_ARTIFACT_DOWNLOAD' THEN ? "
             + "WHEN 'MIDDLEWARE_START' THEN ? WHEN 'MIDDLEWARE_STOP' THEN ? WHEN 'MIDDLEWARE_RESTART' THEN ? "
             + "WHEN 'FRONTEND_PUBLISH' THEN ? WHEN 'DATABASE_UPGRADE' THEN ? "
-            + "WHEN 'WAR_PUBLISH' THEN ? WHEN 'INTERFACE_PUBLISH' THEN ? WHEN 'RELATIONS_ANALYSIS' THEN ? END "
+            + "WHEN 'WAR_PUBLISH' THEN ? WHEN 'INTERFACE_PUBLISH' THEN ? WHEN 'RELATIONS_ANALYSIS' THEN ? WHEN 'RELATIONS_SOURCE' THEN ? END "
             + "AND (b.operation_id='RELATIONS_OVERVIEW' OR e.scope_fingerprint IS NOT NULL) "
             + "AND m.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=m.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
@@ -57,7 +57,7 @@ public final class MaintenanceClaimStore {
             "t.task_state='QUEUED' AND o.task_id IS NOT NULL AND d.task_id IS NULL";
     private static final String LEGACY_CLAIM = " AND " + QUEUED + " AND f.task_id IS NULL "
             + "AND b.operation_id NOT LIKE 'MIDDLEWARE_%' "
-            + "AND b.operation_id NOT IN ('FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH','INTERFACE_PUBLISH','RELATIONS_ANALYSIS')";
+            + "AND b.operation_id NOT IN ('FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH','INTERFACE_PUBLISH','RELATIONS_ANALYSIS','RELATIONS_SOURCE')";
     private static final String ACTIVE_OFFER = "f.center_epoch=? AND f.lease_id=? AND f.receiver_id=? AND f.expires_at>?";
     private static final String OFFERABLE = " AND " + QUEUED + " AND (f.task_id IS NULL OR (" + ACTIVE_OFFER + "))";
     private static final String AUTHORIZABLE = " AND ((" + QUEUED + ") OR (t.task_state='DISPATCHED' "
@@ -124,13 +124,13 @@ public final class MaintenanceClaimStore {
     /** Reserves a queued task for one continuous receiver lease without allowing execution. */
     public Optional<Claim> offer(String executor, String centerEpoch, String leaseId, String receiverId,
                                  BooleanSupplier eligible) throws SQLException {
-        return offer(executor, centerEpoch, leaseId, receiverId, eligible, taskId -> true, true, false, false, false);
+        return offer(executor, centerEpoch, leaseId, receiverId, eligible, taskId -> true, true, false, false, false, false);
     }
 
     Optional<Claim> offer(String executor, String centerEpoch, String leaseId, String receiverId,
                           BooleanSupplier eligible, java.util.function.Predicate<String> downloadWaiting,
                           boolean frontendEnabled, boolean databaseUpgradeEnabled, boolean backendPackageEnabled,
-                          boolean relationAnalysisEnabled)
+                          boolean relationAnalysisEnabled, boolean relationSourceEnabled)
             throws SQLException {
         MaintenanceTaskRequest.identifier(executor);
         MaintenanceDispatch.canonicalUuid(centerEpoch, "center epoch");
@@ -143,7 +143,8 @@ public final class MaintenanceClaimStore {
                 String offerable = OFFERABLE + (frontendEnabled ? "" : " AND b.operation_id<>'FRONTEND_PUBLISH'")
                         + (databaseUpgradeEnabled ? "" : " AND b.operation_id<>'DATABASE_UPGRADE'")
                         + (backendPackageEnabled ? "" : " AND b.operation_id NOT IN ('WAR_PUBLISH','INTERFACE_PUBLISH')")
-                        + (relationAnalysisEnabled ? "" : " AND b.operation_id<>'RELATIONS_ANALYSIS'");
+                        + (relationAnalysisEnabled ? "" : " AND b.operation_id<>'RELATIONS_ANALYSIS'")
+                        + (relationSourceEnabled ? "" : " AND b.operation_id<>'RELATIONS_SOURCE'");
                 Candidate first = candidate(c, executor, offerable + OFFER_ORDER,
                         row -> row.operation != Operation.BACKUP_ARTIFACT_DOWNLOAD || downloadWaiting.test(row.taskId),
                         centerEpoch, leaseId, receiverId, databaseTime());
@@ -294,7 +295,8 @@ public final class MaintenanceClaimStore {
             s.setString(13, Operation.WAR_PUBLISH.getFeature());
             s.setString(14, Operation.INTERFACE_PUBLISH.getFeature());
             s.setString(15, Operation.RELATIONS_ANALYSIS.getFeature());
-            int parameter = 16;
+            s.setString(16, Operation.RELATIONS_SOURCE.getFeature());
+            int parameter = 17;
             if (windowId != null) s.setString(parameter++, windowId);
             for (Object value : parameters) s.setObject(parameter++, value);
             try (ResultSet r = s.executeQuery()) {

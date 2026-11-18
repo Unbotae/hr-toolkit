@@ -210,7 +210,7 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     private Optional<MaintenanceResult> execute(MaintenanceDispatch dispatch, LongSupplier remainingNanos,
                                                  OutputStream destination) throws SQLException {
         Operation operation = dispatch.getOperation();
-        JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW || operation == Operation.RELATIONS_ANALYSIS
+        JdbcRelationOverview reader = operation == Operation.RELATIONS_OVERVIEW || operation.isRelationDetail()
                 ? readers.get(dispatch.getResourceId()) : null;
         NodeBackupMailbox mailbox = operation.isBackup() ? backupMailboxes.get(dispatch.getResourceId()) : null;
         SystemdMiddlewareControl middleware = operation.isMiddleware() ? middlewareControls.get(dispatch.getResourceId()) : null;
@@ -393,16 +393,20 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                 if (stopped.get() || closed.get() || !windowOpen.getAsBoolean() || !leaseValid) {
                     return result(dispatch, Outcome.FAILED_SAFE, null);
                 }
-                if (dispatch.getOperation() == Operation.RELATIONS_ANALYSIS) {
+                Operation operation = dispatch.getOperation();
+                if (operation.isRelationDetail()) {
                     ObjectNode request = dispatch.getUpdate();
-                    Map<String, Object> graph = reader.analyze(request.path("query").textValue(),
+                    Map<String, Object> data = operation == Operation.RELATIONS_SOURCE
+                            ? reader.objectSource(request.path("name").textValue(), request.path("type").textValue(),
+                                    request.path("line").intValue(), request.path("offset").intValue(), this::eligibleDuringRead)
+                            : reader.analyze(request.path("query").textValue(),
                             request.path("direction").textValue(), request.path("depth").intValue(),
                             request.path("candidates").booleanValue(), request.path("analysis").textValue(),
                             this::eligibleDuringRead);
                     if (!eligibleDuringRead()) return result(dispatch, Outcome.UNKNOWN, null);
                     try {
-                        return MaintenanceResult.relationAnalysis(dispatch.getTaskId(), dispatch.getDispatchId(),
-                                Outcome.SUCCEEDED, JSON.valueToTree(graph), null);
+                        return MaintenanceResult.relationDetail(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
+                                Outcome.SUCCEEDED, JSON.valueToTree(data), null);
                     } catch (IllegalArgumentException invalidResult) {
                         // The read and connection cleanup already completed. No result was sent.
                         return result(dispatch, Outcome.FAILED_SAFE, null);
@@ -546,8 +550,9 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
     }
 
     private static MaintenanceResult result(MaintenanceDispatch dispatch, Outcome outcome, Integer count) {
-        if (dispatch.getOperation() == Operation.RELATIONS_ANALYSIS) {
-            return MaintenanceResult.relationAnalysis(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, null, null);
+        if (dispatch.getOperation().isRelationDetail()) {
+            return MaintenanceResult.relationDetail(dispatch.getTaskId(), dispatch.getDispatchId(), dispatch.getOperation(),
+                    outcome, null, null);
         }
         return new MaintenanceResult(dispatch.getTaskId(), dispatch.getDispatchId(), outcome, count);
     }
