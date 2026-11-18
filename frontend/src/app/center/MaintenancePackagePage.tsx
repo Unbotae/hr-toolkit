@@ -1,3 +1,4 @@
+import { bufferedDownloadLimit, chooseBackupDestination, saveMaintenanceAttachment } from "../../api/maintenanceAttachment";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { request } from "../../api/client";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession } from "../../api/maintenanceRelations";
@@ -427,50 +428,100 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
         </p>}
         {kind === "war" && row.status === "UNKNOWN" && !row.reviewed && <WarPublicationReviewHint />}
         {!databaseUpgrade && row.status === "SUCCEEDED" && <PreviousPackageCheck
-          path={path.replace(/-history$/, "-previous")} taskId={row.taskId} csrfToken={csrfToken} kind={kind} />}
+          path={path.replace(/-history$/, "-previous")} taskId={row.taskId} csrfToken={csrfToken} kind={kind}
+          hintSize={row.previousPackage?.sizeBytes} />}
         <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
       </li>)}</ul>}
   </section>;
 }
 
-function PreviousPackageCheck({ path, taskId, csrfToken, kind }:
-  { path: string; taskId: string; csrfToken: string; kind: PublicationKind }) {
+function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize }:
+  { path: string; taskId: string; csrfToken: string; kind: PublicationKind; hintSize?: number }) {
   const running = useRef<AbortController>();
-  const [loading, setLoading] = useState(false);
+  const [working, setWorking] = useState<"check" | "download">();
+  const [available, setAvailable] = useState<boolean>();
+  const [liveSize, setLiveSize] = useState<number>();
   const [message, setMessage] = useState("");
+  const [percent, setPercent] = useState<number>();
+  const [large, setLarge] = useState(false);
   useEffect(() => () => running.current?.abort(), []);
 
-  async function check() {
+  async function act(action: "check" | "download") {
     if (running.current) return;
     const controller = new AbortController();
     running.current = controller;
-    setLoading(true);
+    setWorking(action);
     setMessage("");
+    setPercent(undefined);
+    const init: RequestInit = {
+      method: "POST", signal: controller.signal, headers: { "X-CSRF-Token": csrfToken },
+      body: JSON.stringify({ taskId }),
+    };
     try {
-      const reply = await request<{ taskId: string; available: boolean; sizeBytes?: number }>(path, {
-        method: "POST", signal: controller.signal, headers: { "X-CSRF-Token": csrfToken },
-        body: JSON.stringify({ taskId }),
-      });
-      if (controller.signal.aborted) return;
-      const { taskId: returnedTask, available, ...details } = reply;
-      if (returnedTask !== taskId || typeof available !== "boolean" || Object.keys(details).some(key => key !== "sizeBytes")
-          || !validPreviousPackage({ retained: available, ...details }, kind)) {
-        throw new Error("Invalid previous package response");
+      if (action === "check") {
+        const reply = await request<{ taskId: string; available: boolean; sizeBytes?: number }>(path, init);
+        if (controller.signal.aborted) return;
+        const { taskId: returnedTask, available: found, ...details } = reply;
+        if (returnedTask !== taskId || typeof found !== "boolean" || Object.keys(details).some(key => key !== "sizeBytes")
+            || !validPreviousPackage({ retained: found, ...details }, kind)) {
+          throw new Error("Invalid previous package response");
+        }
+        const size = details.sizeBytes;
+        setAvailable(found);
+        setLiveSize(size);
+        setMessage(found ? `节点旧包当前可用${size === undefined ? "" : ` · ${size.toLocaleString("zh-CN")} 字节`}`
+          : "节点旧包当前不可用");
+        return;
       }
-      const size = details.sizeBytes;
-      setMessage(available ? `节点旧包当前可用${size === undefined ? "" : ` · ${size.toLocaleString("zh-CN")} 字节`}`
-        : "节点旧包当前不可用");
-    } catch {
-      if (!controller.signal.aborted) setMessage("暂时无法核对节点旧包，请重试");
+      const fileName = `previous-${taskId}.${kind === "frontend" ? "zip" : kind === "war" ? "war" : "jar"}`;
+      const estimate = liveSize ?? hintSize;
+      const destination = await chooseBackupDestination(large || (estimate === undefined && "showSaveFilePicker" in window)
+        ? bufferedDownloadLimit + 1 : estimate ?? 0, fileName);
+      if (controller.signal.aborted) return;
+      const response = await fetch(new URL(`${path}-download`, document.baseURI).href, {
+        ...init, credentials: "same-origin", redirect: "error",
+        headers: { ...init.headers, "Content-Type": "application/json", Accept: "application/octet-stream" },
+      });
+      if (!response.ok) {
+        const reply = await response.json().catch(() => null);
+        if (reply?.error?.code === "PACKAGE_MISSING") {
+          setAvailable(false);
+          setMessage("原包已不存在");
+          return;
+        }
+        throw new Error(reply?.error?.message || "旧包下载未完成，请重试");
+      }
+      const size = Number(response.headers.get("Content-Length"));
+      if (!Number.isSafeInteger(size) || size <= 0 || size > 2 * 1024 * 1024 * 1024) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error("旧包下载未完成，请重试");
+      }
+      await saveMaintenanceAttachment(response, size, fileName, controller.signal,
+        bytes => setPercent(Math.min(100, Math.floor(bytes * 100 / size))), destination);
+      if (!controller.signal.aborted) setMessage("历史包下载完成");
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (action === "check") setMessage("暂时无法核对节点旧包，请重试");
+      else if (error instanceof DOMException && error.name === "AbortError") setMessage("已取消选择保存位置");
+      else if (typeof error === "object" && error !== null && "code" in error && error.code === "DOWNLOAD_TOO_LARGE") {
+        setLarge(true);
+        setMessage("历史包较大，请通过 HTTPS 或本机地址打开工具箱后重试");
+      } else {
+        setMessage("旧包下载未完成，请重试");
+      }
     } finally {
       running.current = undefined;
-      if (!controller.signal.aborted) setLoading(false);
+      if (!controller.signal.aborted) setWorking(undefined);
     }
   }
 
   return <div>
-    <button type="button" className="center-button" disabled={loading} onClick={() => void check()}>核对节点旧包</button>
-    {(loading || message) && <p role="status">{loading ? "正在核对节点旧包" : message}</p>}
+    <button type="button" className="center-button" disabled={!!working} onClick={() => void act("check")}>核对节点旧包</button>
+    <button type="button" className="center-button" disabled={!!working || available === false}
+      title={available === false ? "原包已不存在" : undefined} onClick={() => void act("download")}>下载历史包</button>
+    {(working || message) && <p role="status">{working === "check" ? "正在核对节点旧包"
+      : working === "download" ? percent === undefined ? "正在准备历史包" : `正在下载历史包 · ${percent}%`
+        : message}</p>}
   </div>;
 }
 

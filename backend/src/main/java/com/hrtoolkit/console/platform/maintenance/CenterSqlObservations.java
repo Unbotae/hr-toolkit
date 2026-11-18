@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskViews.ObservationTarget;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import com.hrtoolkit.console.platform.transport.MachineControlServer;
+import java.util.function.Function;
+import org.bouncycastle.util.encoders.Hex;
 import com.hrtoolkit.console.platform.transport.MachineControlServer.ObservationLease;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -73,6 +75,79 @@ public final class CenterSqlObservations {
                         throw new IllegalStateException("Previous package scope unavailable", unavailable);
                     }
                 }, completion);
+    }
+
+    public CompletableFuture<PreparedDownload> preparePreviousPackage(String account, String entry,
+            MaintenanceTaskRequest.Operation operation, String taskId, BooleanSupplier authorized, Executor completion)
+            throws SQLException {
+        if (!authorized.getAsBoolean()) throw new SecurityException();
+        ObservationTarget target = views.currentPreviousPackageTarget(entry, account, operation, taskId)
+                .orElseThrow(IllegalStateException::new);
+        ObservationLease lease = machine.observationLease(target.getNodeId()).orElseThrow(IllegalStateException::new);
+        String ticket = UUID.randomUUID().toString();
+        BooleanSupplier active = () -> windowOpen.getAsBoolean() && lease.current.getAsBoolean() && authorized.getAsBoolean();
+        BooleanSupplier binding = () -> {
+            if (!active.getAsBoolean()) return false;
+            try {
+                return views.currentPreviousPackageTarget(entry, account, operation, taskId).filter(now ->
+                        now.getNodeId().equals(target.getNodeId()) && now.getRevision() == target.getRevision()
+                        && now.getTargetId().equals(target.getTargetId()) && now.getResourceId().equals(target.getResourceId())
+                        && now.getScopeFingerprint().equals(target.getScopeFingerprint())).isPresent();
+            } catch (SQLException unavailable) {
+                return false;
+            }
+        };
+        return packageDownload(target, lease, taskId, operation, ticket, false, active)
+                .thenApplyAsync(reply -> {
+                    if (!binding.getAsBoolean()) throw new IllegalStateException("Package scope unavailable");
+                    if (!taskId.equals(reply.path("taskId").textValue())) throw new IllegalArgumentException();
+                    if (reply.size() == 2 && reply.path("available").isBoolean() && !reply.path("available").booleanValue()) {
+                        return null;
+                    }
+                    JsonNode size = reply.path("sizeBytes");
+                    String hash = reply.path("sha256").textValue();
+                    if (reply.size() != 4 || !reply.path("available").isBoolean()
+                            || !reply.path("available").booleanValue() || !size.isIntegralNumber()
+                            || !size.canConvertToLong() || size.longValue() <= 0
+                            || size.longValue() > MaintenancePackageStore.MAX_SOURCE_PACKAGE_BYTES
+                            || hash == null || !hash.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
+                    return new PreparedDownload(ticket, target.getNodeId(), size.longValue(), Hex.decode(hash),
+                            active, connected -> packageDownload(target, lease, taskId, operation, ticket, true,
+                                    () -> connected.getAsBoolean() && binding.getAsBoolean()));
+                }, completion);
+    }
+
+    private CompletableFuture<JsonNode> packageDownload(ObservationTarget target, ObservationLease lease, String task,
+            MaintenanceTaskRequest.Operation operation, String ticket, boolean send, BooleanSupplier active) {
+        return endpoint.requestPackageDownload(target.getNodeId(), lease.epoch, lease.id, target.getTargetId(),
+                target.getRevision(), target.getResourceId(), target.getScopeFingerprint(), task, operation,
+                ticket, send, active);
+    }
+
+    public static final class PreparedDownload {
+        public final String ticket;
+        public final String node;
+        public final long size;
+        private final byte[] sha256;
+        public final BooleanSupplier active;
+        private final Function<BooleanSupplier, CompletableFuture<JsonNode>> send;
+
+        private PreparedDownload(String ticket, String node, long size, byte[] sha256, BooleanSupplier active,
+                                 Function<BooleanSupplier, CompletableFuture<JsonNode>> send) {
+            this.ticket = ticket;
+            this.node = node;
+            this.size = size;
+            this.sha256 = sha256;
+            this.active = active;
+            this.send = send;
+        }
+
+        public byte[] sha256() { return sha256.clone(); }
+
+        public CompletableFuture<Boolean> start(BooleanSupplier connected) {
+            return send.apply(connected).thenApply(reply -> reply.size() == 1 && reply.path("sending").isBoolean()
+                    && reply.path("sending").booleanValue());
+        }
     }
 
     public synchronized Pending request(String login, String account, String window, String entry, String target,

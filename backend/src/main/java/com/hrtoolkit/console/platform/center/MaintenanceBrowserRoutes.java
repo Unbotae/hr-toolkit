@@ -58,7 +58,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final Pattern SOURCE_HISTORY = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|war-publish|interface-publish|database-upgrade)-history");
     private static final Pattern PREVIOUS_PACKAGE = Pattern.compile(
-            "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|war-publish|interface-publish)-previous");
+            "/api/maintenance/nodes/(" + ID + ")/(frontend-publish|war-publish|interface-publish)-previous(-download)?");
     private static final Pattern OBSERVATION_ACTION = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/sql-observation");
     private final CenterSqlObservations observations;
@@ -119,7 +119,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             CenterSessionService.Session session, JsonNode body, PersonalUnlockService unlocks, Executor completion) {
         Matcher previous = PREVIOUS_PACKAGE.matcher(path);
         if (previous.matches()) {
-            return previousPackage(previous.group(1), operation(previous.group(2)), request, session, body, completion);
+            return previousPackage(previous.group(1), operation(previous.group(2)), request, session, body, completion,
+                    previous.group(3) != null);
         }
         Operation feature = Operation.SQL_OBSERVATION;
         Matcher match = OBSERVATION_ACTION.matcher(path);
@@ -173,13 +174,24 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     }
 
     private CompletableFuture<FullHttpResponse> previousPackage(String entry, Operation operation, FullHttpRequest request,
-            CenterSessionService.Session session, JsonNode body, Executor completion) {
+            CenterSessionService.Session session, JsonNode body, Executor completion, boolean download) {
         if (!authorized(session, entry, operation)) return CompletableFuture.completedFuture(denied(operation));
         try {
             if (request.uri().contains("?")) throw new IllegalArgumentException();
             fields(body, "taskId");
             String task = text(body, "taskId", "发布任务");
             BooleanSupplier current = () -> windowOpen.getAsBoolean() && authorized(session, entry, operation);
+            if (download) {
+                if (downloads == null) return CompletableFuture.completedFuture(
+                        error(503, "PACKAGE_DOWNLOAD_UNAVAILABLE", "旧包下载暂不可用"));
+                return observations.preparePreviousPackage(session.getAccountId(), entry, operation, task, current, completion)
+                        .handle((prepared, failure) -> {
+                            if (!current.getAsBoolean()) return denied(operation);
+                            if (failure != null) return error(503, "PACKAGE_DOWNLOAD_UNAVAILABLE", "旧包下载未完成，请重试");
+                            if (prepared == null) return error(404, "PACKAGE_MISSING", "原包已不存在");
+                            return new MaintenanceDownloadResponse(downloads, prepared, task, operation);
+                        });
+            }
             return observations.requestPreviousPackage(session.getAccountId(), entry, operation, task, current, completion)
                     .handle((result, failure) -> {
                         if (!current.getAsBoolean()) return denied(operation);

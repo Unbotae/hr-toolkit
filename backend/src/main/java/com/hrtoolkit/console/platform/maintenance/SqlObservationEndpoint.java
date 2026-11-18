@@ -22,6 +22,7 @@ import java.util.function.LongSupplier;
 final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoint, AutoCloseable {
 
     private static final long TIMEOUT_NANOS = Duration.ofSeconds(10).toNanos();
+    static final long PACKAGE_PREPARE_NANOS = Duration.ofSeconds(60).toNanos();
     private static final int MAX_PENDING = 64;
     private final Map<String, Request> pending = new LinkedHashMap<>();
     private final BooleanSupplier windowOpen;
@@ -57,32 +58,49 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
                 .put("targetId", dispatch.getExecutorTargetId()).put("revision", dispatch.getExecutorRevision())
                 .put("resourceId", dispatch.getResourceId()).put("scopeFingerprint", dispatch.getScopeFingerprint())
                 .put("action", action.name()).set("arguments", validated);
-        return request(dispatch.getExecutorNodeId(), dispatch.getCenterEpoch(), lease, envelope, authorized);
+        return request(dispatch.getExecutorNodeId(), dispatch.getCenterEpoch(), lease, envelope, TIMEOUT_NANOS, authorized);
     }
 
     CompletableFuture<JsonNode> requestPreviousPackage(String node, String epoch, String lease,
             String target, long revision, String resource, String scope, String task,
             MaintenanceTaskRequest.Operation operation, BooleanSupplier authorized) {
+        return previousPackage(node, epoch, lease, target, revision, resource, scope, task, operation,
+                UUID.randomUUID().toString(), "PACKAGE_PREVIOUS", TIMEOUT_NANOS, authorized);
+    }
+
+    CompletableFuture<JsonNode> requestPackageDownload(String node, String epoch, String lease,
+            String target, long revision, String resource, String scope, String task,
+            MaintenanceTaskRequest.Operation operation, String ticket, boolean send, BooleanSupplier authorized) {
+        return previousPackage(node, epoch, lease, target, revision, resource, scope, task, operation,
+                ticket, send ? "PACKAGE_SEND" : "PACKAGE_PREPARE", send ? TIMEOUT_NANOS : PACKAGE_PREPARE_NANOS,
+                authorized);
+    }
+
+    private CompletableFuture<JsonNode> previousPackage(String node, String epoch, String lease,
+            String target, long revision, String resource, String scope, String task,
+            MaintenanceTaskRequest.Operation operation, String ticket, String action, long timeout,
+            BooleanSupplier authorized) {
         MaintenanceDispatch.canonicalUuid(task, "publication task");
+        MaintenanceDispatch.canonicalUuid(ticket, "package request");
         if (!operation.isPackagePublication() || revision < 1 || !MaintenanceTargets.isScopeFingerprint(scope)) {
             throw new IllegalArgumentException("Invalid previous package scope");
         }
-        ObjectNode envelope = JsonNodeFactory.instance.objectNode().put("requestId", UUID.randomUUID().toString())
-                .put("action", "PACKAGE_PREVIOUS").put("operation", operation.name()).put("taskId", task)
+        ObjectNode envelope = JsonNodeFactory.instance.objectNode().put("requestId", ticket)
+                .put("action", action).put("operation", operation.name()).put("taskId", task)
                 .put("targetId", MaintenanceTaskRequest.identifier(target)).put("revision", revision)
                 .put("resourceId", MaintenanceTaskRequest.identifier(resource)).put("scopeFingerprint", scope);
-        return request(node, epoch, lease, envelope, authorized);
+        return request(node, epoch, lease, envelope, timeout, authorized);
     }
 
     private CompletableFuture<JsonNode> request(String node, String epoch, String lease, ObjectNode envelope,
-                                                 BooleanSupplier authorized) {
+                                                 long timeout, BooleanSupplier authorized) {
         MaintenanceDispatch.canonicalUuid(lease, "node lease");
         expire();
         synchronized (this) {
             if (closed || !windowOpen.getAsBoolean() || pending.size() >= MAX_PENDING) {
                 throw new IllegalStateException("Observation exchange is unavailable");
             }
-            Request request = new Request(node, epoch, lease, envelope, clock.getAsLong(), authorized);
+            Request request = new Request(node, epoch, lease, envelope, clock.getAsLong(), timeout, authorized);
             if (pending.putIfAbsent(envelope.path("requestId").textValue(), request) != null) {
                 throw new IllegalArgumentException("Duplicate observation request");
             }
@@ -142,7 +160,7 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
         List<Request> expired = new ArrayList<>();
         synchronized (this) {
             pending.values().removeIf(request -> {
-                if (now - request.created < TIMEOUT_NANOS) return false;
+                if (now - request.created < request.timeout) return false;
                 expired.add(request);
                 return true;
             });
@@ -166,16 +184,18 @@ final class SqlObservationEndpoint implements MachineControlServer.LeasedEndpoin
         final String lease;
         final ObjectNode envelope;
         final long created;
+        final long timeout;
         final BooleanSupplier authorized;
         final CompletableFuture<JsonNode> result = new CompletableFuture<>();
         boolean delivered;
 
-        Request(String node, String epoch, String lease, ObjectNode envelope, long created, BooleanSupplier authorized) {
+        Request(String node, String epoch, String lease, ObjectNode envelope, long created, long timeout, BooleanSupplier authorized) {
             this.node = node;
             this.epoch = epoch;
             this.lease = lease;
             this.envelope = envelope;
             this.created = created;
+            this.timeout = timeout;
             this.authorized = authorized;
         }
 

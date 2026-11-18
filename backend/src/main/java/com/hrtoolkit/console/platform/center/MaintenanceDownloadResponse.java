@@ -1,6 +1,8 @@
 package com.hrtoolkit.console.platform.center;
 
 import com.hrtoolkit.console.platform.transport.BackupDownloadBroker;
+import com.hrtoolkit.console.platform.maintenance.CenterSqlObservations.PreparedDownload;
+import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
@@ -16,7 +18,8 @@ import java.util.function.BooleanSupplier;
 final class MaintenanceDownloadResponse extends DefaultFullHttpResponse implements CenterHttpServer.StreamResponse {
     private final BackupDownloadBroker broker;
     private final String taskId;
-    private final String attemptId;
+    private final String fileName;
+    private final PreparedDownload previous;
     private final long size;
     private final BooleanSupplier active;
     private final BooleanSupplier authorized;
@@ -27,11 +30,25 @@ final class MaintenanceDownloadResponse extends DefaultFullHttpResponse implemen
         super(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
         this.broker = broker;
         this.taskId = taskId;
-        this.attemptId = attemptId;
+        this.fileName = "backup-" + attemptId + ".dmp";
+        this.previous = null;
         this.size = size;
         this.active = active;
         this.authorized = authorized;
         this.retire = retire;
+    }
+
+    MaintenanceDownloadResponse(BackupDownloadBroker broker, PreparedDownload previous, String taskId, Operation operation) {
+        super(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+        this.broker = broker;
+        this.previous = previous;
+        this.taskId = taskId;
+        this.size = previous.size;
+        this.fileName = "previous-" + taskId + (operation == Operation.FRONTEND_PUBLISH ? ".zip"
+                : operation == Operation.WAR_PUBLISH ? ".war" : ".jar");
+        this.active = previous.active;
+        this.authorized = () -> true;
+        this.retire = () -> { };
     }
 
     @Override public void abandon() { retire.run(); }
@@ -39,6 +56,10 @@ final class MaintenanceDownloadResponse extends DefaultFullHttpResponse implemen
     @Override public void start(ChannelHandlerContext ctx) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
         BrowserBody body = new BrowserBody(ctx, deadline);
+        if (previous != null) {
+            startPrevious(ctx, body, deadline);
+            return;
+        }
         BackupDownloadBroker.WaitingDownload waiting;
         try {
             waiting = broker.awaitDispatch(taskId, body, deadline, () -> ctx.channel().isActive() && active.getAsBoolean());
@@ -56,6 +77,35 @@ final class MaintenanceDownloadResponse extends DefaultFullHttpResponse implemen
             ctx.channel().eventLoop().execute(() -> body.finish(Boolean.TRUE.equals(success)));
             if (!Boolean.TRUE.equals(success)) ctx.executor().execute(retire);
         });
+    }
+
+    private void startPrevious(ChannelHandlerContext ctx, BrowserBody body, long deadline) {
+        BooleanSupplier connected = () -> ctx.channel().isActive() && active.getAsBoolean();
+        BackupDownloadBroker.Transfer transfer;
+        try {
+            transfer = broker.reservePreviousPackage(previous.ticket, previous.node, size, previous.sha256(),
+                    body, deadline, connected);
+        } catch (IOException unavailable) {
+            body.finish(false);
+            return;
+        }
+        ChannelFutureListener onClose = ignored -> transfer.close();
+        ctx.channel().closeFuture().addListener(onClose);
+        io.netty.util.concurrent.ScheduledFuture<?> timeout =
+                ctx.channel().eventLoop().schedule(transfer::close, 90, TimeUnit.SECONDS);
+        transfer.completion().whenComplete((success, failure) -> {
+            timeout.cancel(false);
+            ctx.channel().closeFuture().removeListener(onClose);
+            transfer.close();
+            ctx.channel().eventLoop().execute(() -> body.finish(Boolean.TRUE.equals(success)));
+        });
+        try {
+            previous.start(connected).whenComplete((accepted, failure) -> {
+                if (!Boolean.TRUE.equals(accepted)) transfer.close();
+            });
+        } catch (RuntimeException unavailable) {
+            transfer.close();
+        }
     }
 
     private final class BrowserBody extends OutputStream {
@@ -82,7 +132,7 @@ final class MaintenanceDownloadResponse extends DefaultFullHttpResponse implemen
                     started = true;
                     HttpResponse response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
                     response.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/octet-stream");
-                    response.headers().set(HttpHeaderNames.CONTENT_DISPOSITION, "attachment; filename=\"backup-" + attemptId + ".dmp\"");
+                    response.headers().set(HttpHeaderNames.CONTENT_DISPOSITION, "attachment; filename=\"" + fileName + "\"");
                     response.headers().set(HttpHeaderNames.CONTENT_LENGTH, size);
                     response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
                     response.headers().set("X-Content-Type-Options", "nosniff");
@@ -113,7 +163,9 @@ final class MaintenanceDownloadResponse extends DefaultFullHttpResponse implemen
             } else if (started) {
                 ctx.close();
             } else {
-                FullHttpResponse error = CenterRoutes.error(503, "BACKUP_DOWNLOAD_UNAVAILABLE", "备份下载未完成，请重试");
+                FullHttpResponse error = previous == null
+                        ? CenterRoutes.error(503, "BACKUP_DOWNLOAD_UNAVAILABLE", "备份下载未完成，请重试")
+                        : CenterRoutes.error(503, "PACKAGE_DOWNLOAD_UNAVAILABLE", "旧包下载未完成，请重试");
                 HttpUtil.setContentLength(error, error.content().readableBytes());
                 error.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
                 error.headers().set(HttpHeaderNames.CONNECTION, "close");

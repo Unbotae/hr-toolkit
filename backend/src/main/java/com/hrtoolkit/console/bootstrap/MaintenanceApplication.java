@@ -145,7 +145,8 @@ public final class MaintenanceApplication {
                      config.getMiddlewareControls(), config.getFrontendTargets(),
                      MaintenancePackageStore.openPrivate(options.getWorkDir().resolve("source-packages")),
                      config.getUpgradeTargets(), upgradeJobs, config.backendPackageTargets());
-             NodeSqlObservationWorker observations = new NodeSqlObservationWorker(node.connector(), config, window, journal, history)) {
+             NodeSqlObservationWorker observations = new NodeSqlObservationWorker(node.connector(), config, window, journal, history,
+                     options.getWorkDir().toRealPath())) {
             NodeMaintenancePoller poller = new NodeMaintenancePoller(node.connector(), RuntimeEdition.MAINTENANCE,
                     journal, config.getScope(), window::isOpen, true, !config.getFrontendTargets().isEmpty(),
                     !config.getUpgradeTargets().isEmpty(), runner.readyBackendTargets());

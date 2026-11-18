@@ -32,6 +32,44 @@ class SqlObservationEndpointTest {
         }
     }
 
+    @Test void onlyTheBoundLeaseCanClaimTheTwoRetainedPackageActions() {
+        AtomicLong clock = new AtomicLong();
+        String epoch = UUID.randomUUID().toString();
+        String lease = UUID.randomUUID().toString();
+        String task = UUID.randomUUID().toString();
+        String ticket = UUID.randomUUID().toString();
+        String fingerprint = String.join("", java.util.Collections.nCopies(64, "a"));
+        JsonNode empty = JsonNodeFactory.instance.objectNode();
+        try (SqlObservationEndpoint endpoint = new SqlObservationEndpoint(() -> true, clock::get)) {
+            java.util.concurrent.CompletableFuture<JsonNode> prepared = endpoint.requestPackageDownload(
+                    "node-a", epoch, lease, "web", 3, "resource", fingerprint, task,
+                    MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH, ticket, false, () -> true);
+            clock.set(Duration.ofSeconds(11).toNanos());
+            assertThat(endpoint.poll("node-a", epoch, UUID.randomUUID().toString(), empty, () -> true).isNull()).isTrue();
+            JsonNode prep = endpoint.poll("node-a", epoch, lease, empty, () -> true);
+            assertThat(prep.path("action").asText()).isEqualTo("PACKAGE_PREPARE");
+            assertThat(prep.path("requestId").asText()).isEqualTo(ticket);
+            assertThat(prep.path("taskId").asText()).isEqualTo(task);
+            assertThat(prep.size()).isEqualTo(8);
+            JsonNode reply = JsonNodeFactory.instance.objectNode().put("requestId", ticket)
+                    .set("result", JsonNodeFactory.instance.objectNode().put("available", true));
+            assertThat(endpoint.poll("node-b", epoch, lease, reply, () -> true).asBoolean()).isFalse();
+            assertThat(endpoint.poll("node-a", epoch, lease, reply, () -> true).asBoolean()).isTrue();
+            assertThat(prepared.join().path("available").asBoolean()).isTrue();
+            java.util.concurrent.atomic.AtomicBoolean authorized = new java.util.concurrent.atomic.AtomicBoolean(true);
+            java.util.concurrent.CompletableFuture<JsonNode> sent = endpoint.requestPackageDownload(
+                    "node-a", epoch, lease, "web", 3, "resource", fingerprint, task,
+                    MaintenanceTaskRequest.Operation.FRONTEND_PUBLISH, ticket, true, authorized::get);
+            JsonNode send = endpoint.poll("node-a", epoch, lease, empty, () -> true);
+            assertThat(send.path("action").asText()).isEqualTo("PACKAGE_SEND");
+            assertThat(send.path("requestId").asText()).isEqualTo(ticket);
+            authorized.set(false);
+            assertThat(endpoint.poll("node-a", epoch, lease, reply, () -> true).asBoolean()).isFalse();
+            assertThat(sent.isCompletedExceptionally()).isTrue();
+        }
+    }
+
+
     @Test void bindsResultToTheNodeAndLeaseThatTookTheRequest() {
         AtomicLong clock = new AtomicLong();
         String epoch = UUID.randomUUID().toString();

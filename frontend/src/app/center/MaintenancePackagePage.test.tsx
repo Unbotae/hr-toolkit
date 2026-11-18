@@ -34,6 +34,31 @@ it("shows publication-time evidence and independently checks the current previou
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
+it("reports a missing old package and leaves its download disabled", async () => {
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    const json = { "Content-Type": "application/json" };
+    if (url.endsWith("-previous-download")) {
+      expect(init?.method).toBe("POST");
+      expect(init?.headers).toMatchObject({ "X-CSRF-Token": "history-csrf" });
+      expect(JSON.parse(String(init?.body))).toEqual({ taskId: "war-0" });
+      return new Response(JSON.stringify({ error: { code: "PACKAGE_MISSING" } }), { status: 404, headers: json });
+    }
+    return new Response(JSON.stringify(url.endsWith("-history") ? { jobs: [{
+      taskId: "war-0", targetId: "hr2", status: "SUCCEEDED",
+      previousPackage: { retained: true, sizeBytes: 42 },
+      createdAt: "2026-11-19T02:00:00Z", sha256: "a".repeat(64),
+    }] } : url.endsWith("-targets") ? { targets: [] } : { versions: [] }), { headers: json });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="history-csrf" packageKinds={["war"]} />);
+  const button = await screen.findByRole("button", { name: "下载历史包" });
+  await userEvent.click(button);
+  expect(await screen.findByText("原包已不存在")).toBeVisible();
+  expect(button).toBeDisabled();
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith("-previous-download"))).toHaveLength(1);
+});
+
+
 it.each([
   { clearRedis: false, status: "SUCCEEDED" },
   { clearRedis: true, status: "SUCCEEDED" },

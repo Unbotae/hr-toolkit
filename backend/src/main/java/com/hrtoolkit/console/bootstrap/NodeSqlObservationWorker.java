@@ -5,6 +5,9 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceDispatch;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTarget;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
+import com.hrtoolkit.console.platform.maintenance.MaintenancePackageStore;
+import com.hrtoolkit.console.platform.maintenance.PreviousPackageSnapshot;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.UUID;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
@@ -15,12 +18,18 @@ import com.hrtoolkit.console.platform.transport.NodeObservationExchange;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import org.slf4j.LoggerFactory;
 
 /** Owns node-local observers for one continuous maintenance lease. */
 final class NodeSqlObservationWorker implements AutoCloseable {
+    private static final long PREPARE_NANOS = TimeUnit.SECONDS.toNanos(50);
+    private static final long PREPARED_NANOS = TimeUnit.SECONDS.toNanos(20);
     private static final int MAX_SESSIONS = 8;
     private final Map<String, Session> sessions = new HashMap<>();
     private static final long SESSION_NANOS = TimeUnit.MINUTES.toNanos(6);
@@ -35,17 +44,26 @@ final class NodeSqlObservationWorker implements AutoCloseable {
         thread.setDaemon(true);
         return thread;
     });
+    private final Path staging;
+    private final ExecutorService upload = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "hr-node-previous-package");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private PreparedPackage prepared;
+    private volatile boolean sending;
     private volatile boolean closed;
     private NodeLeaseCoordinator.Lease current;
 
     NodeSqlObservationWorker(NodeConnector connector, MaintenanceNodeConfig config, MaintenanceWindow window,
-                             NodeMaintenanceJournal journal, MaintenanceNodeConfig.PackageHistoryScopes history) {
+                             NodeMaintenanceJournal journal, MaintenanceNodeConfig.PackageHistoryScopes history, Path staging) {
         this.connector = connector;
         this.exchange = new NodeObservationExchange(connector);
         this.config = config;
         this.window = window;
         this.journal = journal;
         this.history = history;
+        this.staging = staging;
     }
 
     void start() {
@@ -73,10 +91,13 @@ final class NodeSqlObservationWorker implements AutoCloseable {
             if (closed || !window.isOpen() || !connector.gate().isActive(lease)
                     || action.size() != 8 || !action.path("revision").isIntegralNumber()
                     || !action.path("revision").canConvertToLong()) throw new IllegalArgumentException();
-            if ("PACKAGE_PREVIOUS".equals(action.path("action").textValue())) return previousPackage(action);
             if (lease != current) {
                 clear();
                 current = lease;
+            }
+            String name = action.path("action").textValue();
+            if ("PACKAGE_PREVIOUS".equals(name) || "PACKAGE_PREPARE".equals(name) || "PACKAGE_SEND".equals(name)) {
+                return previousPackage(action, name, lease);
             }
             MaintenanceDispatch dispatch = new MaintenanceDispatch(action.path("sessionId").textValue(),
                     action.path("requestId").textValue(), config.getScope().getNodeId(),
@@ -125,7 +146,8 @@ final class NodeSqlObservationWorker implements AutoCloseable {
         }
     }
 
-    private JsonNode previousPackage(JsonNode action) throws IOException, SQLException {
+    private JsonNode previousPackage(JsonNode action, String name, NodeLeaseCoordinator.Lease lease)
+            throws IOException, SQLException {
         Operation operation = Operation.valueOf(action.path("operation").asText());
         String taskId = action.path("taskId").textValue();
         UUID task = UUID.fromString(taskId);
@@ -137,15 +159,84 @@ final class NodeSqlObservationWorker implements AutoCloseable {
             if (operation == target.getOperation() && target.getTargetId().equals(action.path("targetId").textValue())
                     && target.getResourceId().equals(action.path("resourceId").textValue())
                     && target.getScopeFingerprint().equals(action.path("scopeFingerprint").textValue())) {
-                return config.previousPackageEvidence(journal, history, target, task)
-                        .orElseGet(() -> JsonNodeFactory.instance.objectNode().put("taskId", taskId).put("available", false));
+                if ("PACKAGE_PREVIOUS".equals(name)) {
+                    return config.previousPackageEvidence(journal, history, target, task)
+                            .orElseGet(() -> JsonNodeFactory.instance.objectNode().put("taskId", taskId).put("available", false));
+                }
+                String ticket = action.path("requestId").textValue();
+                if (!UUID.fromString(ticket).toString().equals(ticket)) throw new IllegalArgumentException();
+                if ("PACKAGE_PREPARE".equals(name)) return preparePackage(target, task, ticket, lease);
+                return sendPackage(target, task, ticket, lease);
             }
         }
         throw new IllegalArgumentException("Invalid previous package target");
     }
 
+    private JsonNode preparePackage(ExecutionTarget target, UUID task, String ticket, NodeLeaseCoordinator.Lease lease)
+            throws IOException, SQLException {
+        if (prepared != null || sending) throw new IllegalStateException("Retained package channel busy");
+        long deadline = System.nanoTime() + PREPARE_NANOS;
+        BooleanSupplier eligible = () -> packageLeaseActive(lease) && deadline - System.nanoTime() > 0;
+        Optional<PreviousPackageSnapshot> copy = config.preparePreviousPackage(journal, history, target, task,
+                staging, eligible);
+        if (!copy.isPresent()) return JsonNodeFactory.instance.objectNode().put("taskId", task.toString())
+                .put("available", false);
+        PreviousPackageSnapshot snapshot = copy.get();
+        if (!eligible.getAsBoolean() || snapshot.sizeBytes() <= 0
+                || snapshot.sizeBytes() > MaintenancePackageStore.MAX_SOURCE_PACKAGE_BYTES) {
+            snapshot.close();
+            throw new IOException("Retained package is unavailable");
+        }
+        prepared = new PreparedPackage(ticket, task, target, lease, snapshot);
+        return JsonNodeFactory.instance.objectNode().put("taskId", task.toString()).put("available", true)
+                .put("sizeBytes", snapshot.sizeBytes()).put("sha256", snapshot.sha256());
+    }
+
+    private JsonNode sendPackage(ExecutionTarget target, UUID task, String ticket, NodeLeaseCoordinator.Lease lease) {
+        PreparedPackage selected = prepared;
+        if (selected == null || selected.lease != lease || !selected.ticket.equals(ticket) || !selected.task.equals(task)
+                || !selected.target.equals(target) || System.nanoTime() - selected.created >= PREPARED_NANOS) {
+            throw new IllegalStateException("Retained package is not prepared");
+        }
+        sending = true;
+        try {
+            upload.execute(() -> {
+                try (PreviousPackageSnapshot snapshot = selected.snapshot) {
+                    exchange.sendPreviousPackage(ticket, lease, snapshot,
+                            () -> packageLeaseActive(lease) ? window.remainingNanos() : 0L);
+                } catch (IOException | SQLException | RuntimeException failed) {
+                    // The receiver closes the unfinished stream. Paths and file content stay local.
+                } finally {
+                    sending = false;
+                }
+            });
+            prepared = null;
+            return JsonNodeFactory.instance.objectNode().put("sending", true);
+        } catch (java.util.concurrent.RejectedExecutionException closed) {
+            sending = false;
+            discardPrepared();
+            throw closed;
+        }
+    }
+
+    private boolean packageLeaseActive(NodeLeaseCoordinator.Lease lease) {
+        return !closed && window.isOpen() && connector.gate().isActive(lease);
+    }
+
+    private void discardPrepared() {
+        PreparedPackage selected = prepared;
+        prepared = null;
+        if (selected != null) {
+            try { selected.snapshot.close(); }
+            catch (IOException failed) {
+                LoggerFactory.getLogger(NodeSqlObservationWorker.class).warn("Unable to remove a retained package snapshot");
+            }
+        }
+    }
+
     private synchronized void expire() {
         long now = System.nanoTime();
+        if (prepared != null && now - prepared.created >= PREPARED_NANOS) discardPrepared();
         sessions.values().removeIf(session -> {
             if (now - session.created < SESSION_NANOS) return false;
             session.observer.close();
@@ -154,6 +245,7 @@ final class NodeSqlObservationWorker implements AutoCloseable {
     }
 
     private synchronized void clear() {
+        discardPrepared();
         sessions.values().forEach(session -> session.observer.close());
         sessions.clear();
     }
@@ -161,7 +253,27 @@ final class NodeSqlObservationWorker implements AutoCloseable {
     @Override public void close() {
         closed = true;
         worker.shutdownNow();
+        exchange.close();
         clear();
+        upload.shutdown();
+    }
+
+    private static final class PreparedPackage {
+        final String ticket;
+        final UUID task;
+        final ExecutionTarget target;
+        final NodeLeaseCoordinator.Lease lease;
+        final PreviousPackageSnapshot snapshot;
+        final long created = System.nanoTime();
+
+        PreparedPackage(String ticket, UUID task, ExecutionTarget target, NodeLeaseCoordinator.Lease lease,
+                        PreviousPackageSnapshot snapshot) {
+            this.ticket = ticket;
+            this.task = task;
+            this.target = target;
+            this.lease = lease;
+            this.snapshot = snapshot;
+        }
     }
 
     private static final class Session {

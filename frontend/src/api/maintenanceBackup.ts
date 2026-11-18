@@ -1,3 +1,5 @@
+import { chooseBackupDestination, saveMaintenanceAttachment } from "./maintenanceAttachment";
+export { chooseBackupDestination } from "./maintenanceAttachment";
 import { request } from "./client";
 import type { RelationsJobStatus } from "./maintenanceRelations";
 
@@ -83,15 +85,6 @@ function readHistory(history: BackupHistory): BackupHistory {
   return { attempts, limit: history.limit };
 }
 
-type DownloadPicker = (options: { suggestedName: string }) => Promise<{ createWritable(): Promise<WritableStream<Uint8Array>> }>;
-
-export async function chooseBackupDestination(size: number, name: string) {
-  if (size <= 128 * 1024 * 1024) return undefined;
-  const picker = (window as Window & { showSaveFilePicker?: DownloadPicker }).showSaveFilePicker;
-  if (!picker) throw new Error("大文件需要使用支持文件保存的浏览器，并通过 HTTPS 或本机地址打开工具箱");
-  return picker.call(window, { suggestedName: name });
-}
-
 export async function downloadBackup(nodeId: string, input: BackupDownload, csrfToken: string, proof: string,
   signal: AbortSignal, progress: (bytes: number) => void, destination?: Awaited<ReturnType<typeof chooseBackupDestination>>) {
   const { operation, ...body } = input;
@@ -106,45 +99,7 @@ export async function downloadBackup(nodeId: string, input: BackupDownload, csrf
     throw Object.assign(new Error(reply?.error?.message || "下载失败，请重试"), { code: reply?.error?.code });
   }
   const size = input.artifact.sizeBytes;
-  if (!response.body || response.headers.get("Content-Length") !== String(size)
-      || response.headers.get("Content-Type") !== "application/octet-stream") throw invalid();
-  const reader = response.body.getReader();
-  const blocks: ArrayBuffer[] = [];
-  let writer: WritableStreamDefaultWriter<Uint8Array> | undefined;
-  let bytes = 0;
-  try {
-    writer = destination ? (await destination.createWritable()).getWriter() : undefined;
-    progress(0);
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > size || signal.aborted) throw invalid();
-      if (writer) await writer.write(value);
-      else blocks.push(value.slice().buffer);
-      progress(bytes);
-    }
-    if (bytes !== size || signal.aborted) throw new Error("下载中断，请重新发起");
-    if (writer) {
-      await writer.close();
-    } else {
-      const url = URL.createObjectURL(new Blob(blocks, { type: "application/octet-stream" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `backup-${input.artifact.attemptId}.dmp`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    }
-  } catch (error) {
-    await writer?.abort().catch(() => {});
-    throw error;
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-    writer?.releaseLock();
-  }
+  await saveMaintenanceAttachment(response, size, `backup-${input.artifact.attemptId}.dmp`, signal, progress, destination);
 }
 
 export const maintenanceBackupApi = {
