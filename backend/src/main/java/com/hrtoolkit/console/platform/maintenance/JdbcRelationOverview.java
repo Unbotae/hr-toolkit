@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.hrtoolkit.console.features.database.relations.RelationAnalysis;
+import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -11,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLRecoverableException;
 import java.sql.SQLTimeoutException;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
@@ -20,6 +22,18 @@ import javax.sql.DataSource;
 public final class JdbcRelationOverview {
     // The bundled DM driver reports EC_RN_STMT_TIMEOUT with a blank SQLState.
     private static final int DM_STATEMENT_TIMEOUT = -7049;
+    private static final int SOURCE_PAGE_CHARS = 7000;
+    static final int MAX_SOURCE_ROW_CHARS = 262144;
+    private static final int SOURCE_PAGE_ROWS = 128;
+    private static final String READ_OBJECT_SOURCE =
+            "SELECT S.LINE,S.OWNER,S.NAME,S.TEXT FROM ALL_SOURCE S WHERE S.OWNER=? AND S.NAME=? AND S.LINE>=?"
+            + " AND EXISTS (SELECT 1 FROM ALL_OBJECTS O WHERE O.OWNER=S.OWNER AND O.OBJECT_NAME=S.NAME AND O.OBJECT_TYPE=?)"
+            + " AND S.TYPE IN (?,?)"
+            + " AND (S.TYPE NOT IN ('PROC','TRIG') OR NOT EXISTS (SELECT 1 FROM ALL_SOURCE C"
+            + " WHERE C.OWNER=S.OWNER AND C.NAME=S.NAME AND C.TYPE=?))"
+            + " AND (S.TYPE<>'PROC' OR (SELECT COUNT(DISTINCT O.OBJECT_TYPE) FROM ALL_OBJECTS O"
+            + " WHERE O.OWNER=S.OWNER AND O.OBJECT_NAME=S.NAME AND O.OBJECT_TYPE IN ('FUNCTION','PROCEDURE'))=1)"
+            + " ORDER BY S.LINE";
 
     @FunctionalInterface
     private interface MetadataRead<T> {
@@ -121,16 +135,105 @@ public final class JdbcRelationOverview {
             BooleanSupplier eligible) throws SQLException {
         if (scope != Scope.DM_SCHEMA) throw new IllegalArgumentException("Detailed relations require a Dameng schema");
         return read(eligible, (connection, current) -> {
-            verifyCatalog(connection, current);
-            DatabaseMetaData metadata = connection.getMetaData();
-            requireEligible(current);
-            verifySchema(metadata, schemaPattern(metadata), current);
-            requireEligible(current);
+            verifyDamengSchema(connection, current);
             Map<String, Object> result = RelationAnalysis.inspectDameng(connection, schema, query, direction,
                     depth, candidates, analysis, current);
             requireEligible(current);
             return result;
         });
+    }
+
+    /** Reads source for one exact routine in the registered schema, with a bounded line and character cursor. */
+    public Map<String, Object> objectSource(String name, String type, int firstLine, int offset,
+                                            BooleanSupplier eligible) throws SQLException {
+        if (scope != Scope.DM_SCHEMA || !isSourceObject(name, type) || firstLine < 0
+                || offset < 0 || offset > MAX_SOURCE_ROW_CHARS) {
+            throw new IllegalArgumentException("Invalid Dameng source object or position");
+        }
+        return read(eligible, (connection, current) -> {
+            verifyDamengSchema(connection, current);
+            return readSourcePage(connection, name, type, firstLine, offset, current);
+        });
+    }
+
+    static boolean isSourceObject(String name, String type) {
+        return name != null && !name.trim().isEmpty() && name.length() <= 128
+                && !name.chars().anyMatch(Character::isISOControl)
+                && ("TRIGGER".equals(type) || "PROCEDURE".equals(type) || "FUNCTION".equals(type));
+    }
+
+    private void verifyDamengSchema(Connection connection, BooleanSupplier eligible) throws SQLException {
+        verifyCatalog(connection, eligible);
+        DatabaseMetaData metadata = connection.getMetaData();
+        requireEligible(eligible);
+        verifySchema(metadata, schemaPattern(metadata), eligible);
+    }
+
+    private Map<String, Object> readSourcePage(Connection connection, String name, String type,
+                                               int firstLine, int offset, BooleanSupplier eligible) throws SQLException {
+        requireEligible(eligible);
+        StringBuilder text = new StringBuilder(SOURCE_PAGE_CHARS);
+        try (PreparedStatement statement = connection.prepareStatement(READ_OBJECT_SOURCE)) {
+            statement.setString(1, schema);
+            statement.setString(2, name);
+            statement.setInt(3, firstLine);
+            statement.setString(4, type);
+            statement.setString(5, type);
+            statement.setString(6, "TRIGGER".equals(type) ? "TRIG" : "PROC");
+            statement.setString(7, type);
+            statement.setQueryTimeout(5);
+            statement.setMaxRows(SOURCE_PAGE_ROWS + 1);
+            requireEligible(eligible);
+            try (ResultSet rows = statement.executeQuery()) {
+                int count = 0;
+                int previousLine = -1;
+                while (next(rows, eligible)) {
+                    int line = rows.getInt(1);
+                    if (!schema.equals(rows.getString(2)) || !name.equals(rows.getString(3))
+                            || line < firstLine || line <= previousLine || (offset > 0 && line != firstLine)) {
+                        throw new SQLException("Source dictionary row does not match the requested object or position");
+                    }
+                    if (++count > SOURCE_PAGE_ROWS || text.length() == SOURCE_PAGE_CHARS) {
+                        return sourcePage(name, type, text, line, 0, false);
+                    }
+                    previousLine = line;
+                    int remaining = SOURCE_PAGE_CHARS - text.length();
+                    int lookahead = Math.min(offset + remaining + 1, MAX_SOURCE_ROW_CHARS + 1);
+                    String row = JdbcTextReader.read(rows, 4, lookahead);
+                    requireEligible(eligible);
+                    if (row == null || row.isEmpty()) continue;
+                    if (offset > row.length() || (offset < row.length() && Character.isLowSurrogate(row.charAt(offset)))) {
+                        throw new SQLException("Source dictionary position is no longer available");
+                    }
+                    int end = Math.min(Math.min(offset + remaining, row.length()), MAX_SOURCE_ROW_CHARS);
+                    if (end < row.length() && end > offset && Character.isHighSurrogate(row.charAt(end - 1))) end--;
+                    text.append(row, offset, end);
+                    if (row.length() > MAX_SOURCE_ROW_CHARS && end >= MAX_SOURCE_ROW_CHARS - 1) {
+                        return sourcePage(name, type, text, null, null, true);
+                    }
+                    if (end < row.length() || (!row.endsWith("\n") && text.length() == SOURCE_PAGE_CHARS)) {
+                        return sourcePage(name, type, text, line, end, false);
+                    }
+                    if (!row.endsWith("\n")) text.append('\n');
+                    offset = 0;
+                }
+                if (offset > 0) throw new SQLException("Source dictionary position is no longer available");
+            }
+        }
+        return sourcePage(name, type, text, null, null, false);
+    }
+
+    private Map<String, Object> sourcePage(String name, String type, StringBuilder text,
+                                           Integer nextLine, Integer nextOffset, boolean limited) {
+        Map<String, Object> page = new LinkedHashMap<>();
+        page.put("schema", schema);
+        page.put("name", name);
+        page.put("type", type);
+        page.put("text", text.toString());
+        page.put("nextLine", nextLine);
+        page.put("nextOffset", nextOffset);
+        page.put("limited", limited);
+        return page;
     }
 
     private <T> T read(BooleanSupplier eligible, MetadataRead<T> operation) throws SQLException {

@@ -187,6 +187,118 @@ class JdbcRelationOverviewTest {
         assertThat(leased).isFalse();
     }
 
+    @Test void objectSourceReadsOnlyTheExactObjectAndResumesInsideALongDictionaryRow() throws SQLException {
+        AtomicBoolean guarded = new AtomicBoolean();
+        AtomicBoolean closed = new AtomicBoolean();
+        AtomicInteger lastLine = new AtomicInteger();
+        String full = String.join("", java.util.Collections.nCopies(6999, "测")) + "😀RETURN 1;";
+        DatabaseMetaData metadata = fixture(DatabaseMetaData.class, (proxy, method, args) -> {
+            if ("getSearchStringEscape".equals(method.getName())) return "!";
+            if ("getSchemas".equals(method.getName())) {
+                assertThat(args).containsExactly(null, "HR!_LOCAL");
+                return rows(1, (row, column) -> "TABLE_SCHEM".equals(column) ? "HR_LOCAL" : null);
+            }
+            throw new AssertionError(method.getName());
+        });
+        JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> fixture(Connection.class,
+                (connection, method, args) -> {
+                    assertThat(guarded).isTrue();
+                    switch (method.getName()) {
+                        case "setReadOnly": assertThat(args).containsExactly(true); return null;
+                        case "getCatalog": return null;
+                        case "getMetaData": return metadata;
+                        case "close": closed.set(true); return null;
+                        case "prepareStatement":
+                            assertThat(args[0].toString()).contains("FROM ALL_SOURCE S", "FROM ALL_OBJECTS", "S.LINE>=?");
+                            return fixture(PreparedStatement.class, (statement, action, values) -> {
+                                switch (action.getName()) {
+                                    case "setString":
+                                        String[] expected = {"HR_LOCAL", "F_CALC", null, "FUNCTION", "FUNCTION", "PROC", "FUNCTION"};
+                                        assertThat(values[1]).isEqualTo(expected[(Integer) values[0] - 1]); return null;
+                                    case "setInt": lastLine.set((Integer) values[1]); return null;
+                                    case "setQueryTimeout":
+                                    case "setMaxRows":
+                                    case "close": return null;
+                                    case "executeQuery":
+                                        AtomicInteger index = new AtomicInteger(-1);
+                                        return fixture(ResultSet.class, (result, step, columns) -> {
+                                            switch (step.getName()) {
+                                                case "next": return index.incrementAndGet() == 0;
+                                                case "getInt": return 1;
+                                                case "getString": return (Integer) columns[0] == 2 ? "HR_LOCAL" : "F_CALC";
+                                                case "getObject": return full;
+                                                case "close": return null;
+                                                default: throw new AssertionError(step.getName());
+                                            }
+                                        });
+                                    default: throw new AssertionError(action.getName());
+                                }
+                            });
+                        default: throw new AssertionError(method.getName());
+                    }
+                }), "HR_LOCAL").withReadGuard(() -> {
+            closed.set(false);
+            guarded.set(true);
+            return () -> {
+                assertThat(closed).isTrue();
+                guarded.set(false);
+            };
+        });
+
+        assertThatThrownBy(() -> reader.objectSource("F_CALC", "TABLE", 0, 0, () -> true))
+                .isInstanceOf(IllegalArgumentException.class);
+        java.util.Map<String, Object> first = reader.objectSource("F_CALC", "FUNCTION", 0, 0, () -> true);
+        assertThat(first).containsEntry("schema", "HR_LOCAL").containsEntry("name", "F_CALC")
+                .containsEntry("type", "FUNCTION").containsEntry("nextLine", 1).containsEntry("nextOffset", 6999);
+        assertThat(lastLine).hasValue(0);
+        java.util.Map<String, Object> second = reader.objectSource("F_CALC", "FUNCTION", 1, 6999, () -> true);
+        assertThat(second).containsEntry("nextLine", null).containsEntry("nextOffset", null);
+        assertThat(first.get("text").toString() + second.get("text")).isEqualTo(full + "\n");
+        assertThat(lastLine).hasValue(1);
+        assertThat(guarded).isFalse();
+    }
+
+    @Test void sourceQueryPrefersExactTypesAndRejectsAmbiguousNativeAliases() throws SQLException {
+        org.h2.jdbcx.JdbcDataSource database = new org.h2.jdbcx.JdbcDataSource();
+        database.setURL("jdbc:h2:mem:" + java.util.UUID.randomUUID());
+        try (Connection setup = database.getConnection(); java.sql.Statement sql = setup.createStatement()) {
+            sql.execute("CREATE TABLE ALL_OBJECTS (OWNER VARCHAR, OBJECT_NAME VARCHAR, OBJECT_TYPE VARCHAR)");
+            sql.execute("CREATE TABLE ALL_SOURCE (OWNER VARCHAR, NAME VARCHAR, TYPE VARCHAR, LINE INT, TEXT VARCHAR)");
+            sql.execute("INSERT INTO ALL_OBJECTS VALUES ('HR','F','FUNCTION'), ('HR','P','PROCEDURE'), "
+                    + "('HR','T','TRIGGER'), ('HR','CLASH','FUNCTION'), ('HR','CLASH','PROCEDURE'), ('OTHER','F','FUNCTION')");
+            sql.execute("INSERT INTO ALL_SOURCE VALUES ('HR','F','FUNCTION',1,'actual function'), "
+                    + "('HR','F','PROC',1,'native duplicate'), ('HR','P','PROC',1,'native procedure'), "
+                    + "('HR','P','PROC',2,'second line'), ('HR','T','TRIG',0,'native trigger'), "
+                    + "('HR','CLASH','PROC',1,'ambiguous'), ('OTHER','F','FUNCTION',1,'different owner')");
+            DatabaseMetaData metadata = fixture(DatabaseMetaData.class, (proxy, method, args) -> {
+                if ("getSearchStringEscape".equals(method.getName())) return "!";
+                if ("getSchemas".equals(method.getName())) {
+                    assertThat(args).containsExactly(null, "HR");
+                    return rows(1, (row, column) -> "TABLE_SCHEM".equals(column) ? "HR" : null);
+                }
+                throw new AssertionError(method.getName());
+            });
+            JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> {
+                Connection delegate = database.getConnection();
+                return fixture(Connection.class, (proxy, method, args) -> {
+                    if ("getMetaData".equals(method.getName())) return metadata;
+                    if ("getCatalog".equals(method.getName())) return null;
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+            }, "HR");
+            assertThat(reader.objectSource("F", "FUNCTION", 0, 0, () -> true)).containsEntry("text", "actual function\n");
+            assertThat(reader.objectSource("P", "PROCEDURE", 0, 0, () -> true))
+                    .containsEntry("text", "native procedure\nsecond line\n");
+            assertThat(reader.objectSource("T", "TRIGGER", 0, 0, () -> true)).containsEntry("text", "native trigger\n");
+            assertThat(reader.objectSource("CLASH", "FUNCTION", 0, 0, () -> true)).containsEntry("text", "");
+            assertThat(reader.objectSource("F", "PROCEDURE", 0, 0, () -> true)).containsEntry("text", "");
+        }
+    }
+
     @Test void mysqlCountsOnlyBaseTablesWithTheExactCatalogSpelling() throws SQLException {
         Connection connection = mysql("Hr_Local", "hr_local", "Hr_Local");
         assertThat(JdbcRelationOverview.forMysql(eligible -> connection, "Hr_Local").countTables(() -> true)).isEqualTo(2);
