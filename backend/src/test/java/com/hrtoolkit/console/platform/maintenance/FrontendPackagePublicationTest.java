@@ -48,6 +48,44 @@ class FrontendPackagePublicationTest {
                 .isEqualTo(FrontendPackagePublication.SwitchState.UNKNOWN);
     }
 
+    @Test void deletesOnlyTheVerifiedRetainedTreeAndCanFinishAnInterruptedCleanup() throws Exception {
+        Path parent = parent();
+        Path live = Files.createDirectory(parent.resolve("webapp"));
+        Path preserved = Files.write(parent.resolve("keep.txt"), new byte[]{3});
+        Files.createSymbolicLink(live.resolve("outside"), preserved);
+        Files.write(live.resolve("old.js"), new byte[]{1});
+        UUID task = UUID.randomUUID();
+        Path previous = publish(archive(parent), live, task, () -> true);
+        FrontendPackagePublication publication = new FrontendPackagePublication(live, "0755", "0644", 4096);
+        assertThat(publication.deletePreviousPackage(task, () -> false)).isFalse();
+        assertThat(previous).exists();
+        UUID otherTask = UUID.randomUUID();
+        assertThat(publication.deletePreviousPackage(otherTask, () -> true)).isFalse();
+
+        Path cleanup = previous.resolveSibling("previous-deleting");
+        Files.move(previous, cleanup);
+        assertThat(publication.previousPackage(task)).isEmpty();
+        assertThat(publication.deletePreviousPackage(task, () -> true)).isTrue();
+        assertThat(publication.deletePreviousPackage(task, () -> true)).isFalse();
+        assertThat(cleanup).doesNotExist();
+        assertThat(previous.resolveSibling("intent")).isRegularFile();
+        assertThat(Files.readAllBytes(preserved)).containsExactly(3);
+        assertThat(Files.readAllBytes(live.resolve("new.js"))).containsExactly(2);
+    }
+
+    @Test void deletesAnAvailablePreviousTreeAndPreservesTheCurrentRelease() throws Exception {
+        Path parent = parent();
+        Path live = Files.createDirectory(parent.resolve("webapp"));
+        Files.write(live.resolve("old.js"), new byte[]{1});
+        UUID task = UUID.randomUUID();
+        Path previous = publish(archive(parent), live, task, () -> true);
+        FrontendPackagePublication publication = new FrontendPackagePublication(live, "0755", "0644", 4096);
+        assertThat(publication.deletePreviousPackage(task, () -> true)).isTrue();
+        assertThat(previous).doesNotExist();
+        assertThat(previous.resolveSibling("previous-deleting")).doesNotExist();
+        assertThat(Files.readAllBytes(live.resolve("new.js"))).containsExactly(2);
+    }
+
     @Test void cancellationBeforeTheSwitchLeavesTheLiveDirectoryAndAllowsASeparateAttempt() throws Exception {
         Path parent = parent();
         Path target = Files.createDirectory(parent.resolve("webapp"));

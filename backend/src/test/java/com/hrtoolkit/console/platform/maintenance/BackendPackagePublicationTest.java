@@ -102,8 +102,15 @@ class BackendPackagePublicationTest {
             assertThat(Files.readAllBytes(publication.previousPackage(first).get())).containsExactly(1);
             assertThat(Files.readAllBytes(publication.previousPackage(second).get())).containsExactly(2);
             assertThat(history.resolve(unknown.toString()).resolve("previous")).isRegularFile();
-            Files.delete(publication.previousPackage(second).get());
+            assertThat(publication.deletePreviousPackage(second, () -> false)).isFalse();
+            assertThat(publication.previousPackage(second)).isPresent();
+            calls.clear();
+            assertThat(publication.deletePreviousPackage(second, () -> true)).isTrue();
+            assertThat(publication.deletePreviousPackage(second, () -> true)).isFalse();
             assertThat(publication.previousPackage(second)).isEmpty();
+            assertThat(publication.previousPackage(first)).isPresent();
+            assertThat(Files.readAllBytes(target)).containsExactly(5);
+            assertThat(calls).isEmpty();
         }
     }
 

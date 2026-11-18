@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.maintenance;
 import com.sun.jna.Library;
 import com.sun.jna.Native;
 import com.sun.jna.Platform;
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -10,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
@@ -133,6 +135,46 @@ public final class FrontendPackagePublication {
             return Optional.empty();
         }
         return Optional.of(previous);
+    }
+
+    /** The caller must verify successful publication ownership before invoking this local operation. */
+    public boolean deletePreviousPackage(UUID task, BooleanSupplier eligible) throws IOException {
+        Path history = target.getParent().resolve(".hr-toolkit-version-" + task);
+        String[] intent = readIntent(target, history);
+        if (intent == null) return false;
+        Path previous = history.resolve("previous");
+        Path deleting = history.resolve("previous-deleting");
+        if (Files.exists(previous, NOFOLLOW)) {
+            if (!retainedTree(previous, intent[1])) return false;
+            if (Files.exists(deleting, NOFOLLOW)) throw new IOException("Retained package cleanup already present");
+            requireUnmountedTree(previous);
+            if (!eligible.getAsBoolean()) return false;
+            Files.move(previous, deleting, StandardCopyOption.ATOMIC_MOVE);
+            forcePath(history);
+        } else {
+            if (!retainedTree(deleting, intent[1])) return false;
+            if (!eligible.getAsBoolean()) return false;
+        }
+        requireUnmountedTree(deleting);
+        FrontendPackageStaging.removeTree(deleting);
+        forcePath(history);
+        return true;
+    }
+
+    private static boolean retainedTree(Path path, String original) throws IOException {
+        return Files.isDirectory(path, NOFOLLOW) && path.equals(path.toRealPath()) && original.equals(identity(path));
+    }
+
+    private static void requireUnmountedTree(Path directory) throws IOException {
+        try (BufferedReader mounts = Files.newBufferedReader(Paths.get("/proc/self/mountinfo"), StandardCharsets.UTF_8)) {
+            for (String line; (line = mounts.readLine()) != null; ) {
+                String[] fields = line.split(" ", 6);
+                if (fields.length != 6) throw new IOException("Unable to identify mounted paths");
+                String mount = fields[4].replace("\\040", " ").replace("\\011", "\t")
+                        .replace("\\012", "\n").replace("\\134", "\\");
+                if (Paths.get(mount).startsWith(directory)) throw new IOException("Retained package contains a mounted path");
+            }
+        }
     }
 
     /** Classifies the current directory pair without changing either tree. */

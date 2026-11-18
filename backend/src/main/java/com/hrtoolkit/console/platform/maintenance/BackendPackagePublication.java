@@ -79,6 +79,16 @@ public final class BackendPackagePublication {
         return Optional.of(previous);
     }
 
+    /** The caller must verify successful publication ownership before invoking this local operation. */
+    public boolean deletePreviousPackage(UUID task, BooleanSupplier eligible) throws IOException {
+        Optional<Path> selected = previousPackage(task);
+        if (!selected.isPresent() || !eligible.getAsBoolean()) return false;
+        Path previous = selected.get();
+        boolean removed = Files.deleteIfExists(previous);
+        if (removed) forceDirectory(previous.getParent());
+        return removed;
+    }
+
     public MaintenanceResult execute(MaintenanceDispatch dispatch, Path source, NodeMaintenanceJournal journal,
                                      BooleanSupplier eligible) {
         return execute(dispatch, source, journal, () -> hasStartupProbe() && eligible.getAsBoolean(),
