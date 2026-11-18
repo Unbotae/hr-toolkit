@@ -4,13 +4,14 @@ export type RelationsTarget = { targetId: string; settingsRevision: number };
 export type RelationsSubmission = RelationsTarget & { requestKey: string; windowId: string; query?: RelationsQuery; object?: RelationSourceRequest };
 export type RelationsMode = "overview" | "analysis" | "source";
 export type RelationObject = { name: string; type: "PROCEDURE" | "TRIGGER" | "FUNCTION" };
-export type RelationSourceRequest = RelationObject & { line: number; offset: number };
+export type RelationSourceRequest = RelationObject & { line: number; offset: number; sourceVersion?: string };
 export type RelationSourcePage = RelationSourceRequest & {
   schema: string;
   text: string;
   nextLine: number | null;
   nextOffset: number | null;
   limited: boolean;
+  changed?: boolean;
 };
 export type RelationsQuery = {
   query: string;
@@ -108,6 +109,11 @@ function validSource(data: RelationSourcePage | null | undefined): data is Relat
   if (!data || !isSourceObject(data) || typeof data.schema !== "string" || !data.schema || data.schema.length > 128
       || typeof data.text !== "string" || data.text.length > 7000 || typeof data.limited !== "boolean"
       || !validPosition(data.line, data.offset)) return false;
+  if (data.sourceVersion !== undefined || data.changed !== undefined) {
+    if (typeof data.sourceVersion !== "string" || !/^[a-f0-9]{64}$/.test(data.sourceVersion)
+        || typeof data.changed !== "boolean") return false;
+  }
+  if (data.changed) return !data.text && data.nextLine === null && data.nextOffset === null && !data.limited;
   if (data.nextLine === null && data.nextOffset === null) return true;
   return !data.limited && data.nextLine !== null && data.nextOffset !== null && validPosition(data.nextLine, data.nextOffset)
     && (data.nextLine > data.line || (data.nextLine === data.line && data.nextOffset > data.offset));

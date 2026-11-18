@@ -114,8 +114,15 @@ public final class MaintenanceResult {
     static boolean matchesRelationRequest(Operation operation, JsonNode request, JsonNode data) {
         if (request == null || data == null) return false;
         if (operation == Operation.RELATIONS_SOURCE) {
-            return request.path("name").equals(data.path("name")) && request.path("type").equals(data.path("type"))
-                    && request.path("line").equals(data.path("line")) && request.path("offset").equals(data.path("offset"));
+            if (!request.path("name").equals(data.path("name")) || !request.path("type").equals(data.path("type"))
+                    || !request.path("line").equals(data.path("line")) || !request.path("offset").equals(data.path("offset"))) {
+                return false;
+            }
+            if (request.has("sourceVersion")) {
+                return data.has("sourceVersion") && (data.path("changed").asBoolean()
+                        != request.path("sourceVersion").equals(data.path("sourceVersion")));
+            }
+            return !data.path("changed").asBoolean() || request.path("line").asInt() != 0 || request.path("offset").asInt() != 0;
         }
         return request.path("query").equals(data.path("query")) && request.path("analysis").equals(data.path("analysis"));
     }
@@ -125,7 +132,10 @@ public final class MaintenanceResult {
     }
 
     private static ObjectNode objectSourcePage(JsonNode data) {
-        if (data == null || !data.isObject() || data.size() != 9
+        boolean versioned = data != null && data.has("sourceVersion");
+        if (data == null || !data.isObject() || data.size() != (versioned ? 11 : 9)
+                || (versioned && (!MaintenanceTargets.isScopeFingerprint(data.path("sourceVersion").textValue())
+                    || !data.path("changed").isBoolean()))
                 || !JdbcRelationOverview.isSourceObject(data.path("name").textValue(), data.path("type").textValue())
                 || !data.path("schema").isTextual() || data.path("schema").textValue().isEmpty()
                 || data.path("schema").textValue().length() > 128 || !data.path("limited").isBoolean()
@@ -135,6 +145,11 @@ public final class MaintenanceResult {
         }
         JsonNode nextLine = data.path("nextLine");
         JsonNode nextOffset = data.path("nextOffset");
+        if (data.path("changed").asBoolean()
+                && (!data.path("text").textValue().isEmpty() || !nextLine.isNull() || !nextOffset.isNull()
+                    || data.path("limited").asBoolean())) {
+            throw new IllegalArgumentException("Changed source page must not contain source text or a continuation");
+        }
         if (!(nextLine.isNull() && nextOffset.isNull())
                 && (data.path("limited").booleanValue() || !MaintenanceTaskRequest.sourcePosition(nextLine, nextOffset)
                     || nextLine.intValue() < data.path("line").intValue()

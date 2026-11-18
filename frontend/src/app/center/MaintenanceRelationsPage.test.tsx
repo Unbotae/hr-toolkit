@@ -61,7 +61,8 @@ describe("maintenance database relations", () => {
   });
 
 
-  it("opens source on the original target and reads the next section separately", async () => {
+  it.each([false, true])("checks the definition version on source continuation (changed=%s)", async (changed) => {
+    const sourceVersion = "a".repeat(64);
     let sourceSubmissions = 0;
     const fetch = vi.spyOn(window, "fetch").mockImplementation(async url => {
       switch (path(url)) {
@@ -78,18 +79,24 @@ describe("maintenance database relations", () => {
           } });
         case entry + "/relations-source-jobs": return json({ taskId: "source-" + ++sourceSubmissions }, 202);
         case entry + "/relations-source-jobs/source-1":
-        case entry + "/relations-source-jobs/source-2": {
-          const first = path(url).endsWith("-1");
-          return json({ taskId: first ? "source-1" : "source-2", status: "SUCCEEDED", outcome: "SUCCEEDED", data: {
-            schema: "HR_LOCAL", name: "P_EMP", type: "PROCEDURE", line: first ? 0 : 8, offset: first ? 0 : 4,
-            text: first ? "CREATE PROCEDURE P_EMP" : "END;", nextLine: first ? 8 : null,
-            nextOffset: first ? 4 : null, limited: false,
+        case entry + "/relations-source-jobs/source-2":
+        case entry + "/relations-source-jobs/source-3": {
+          const id = path(url).split("/").pop();
+          const first = id === "source-1";
+          const restarted = id === "source-3";
+          const versionChanged = changed && id === "source-2";
+          return json({ taskId: id, status: "SUCCEEDED", outcome: "SUCCEEDED", data: {
+            schema: "HR_LOCAL", name: "P_EMP", type: "PROCEDURE",
+            line: first || restarted ? 0 : 8, offset: first || restarted ? 0 : 4,
+            text: first ? "CREATE PROCEDURE P_EMP" : restarted ? "CREATE OR REPLACE PROCEDURE P_EMP" : versionChanged ? "" : "END;",
+            nextLine: first ? 8 : null, nextOffset: first ? 4 : null, limited: false, changed: versionChanged,
+            sourceVersion: versionChanged || restarted ? "b".repeat(64) : sourceVersion,
           } });
         }
         default: throw new Error("Unexpected path " + path(url));
       }
     });
-    render(<MaintenanceRelationsPage nodeId="a" csrfToken="object-source" />);
+    render(<MaintenanceRelationsPage nodeId="a" csrfToken={"object-source-" + changed} />);
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "关系分析" }));
     await user.type(await screen.findByLabelText("对象或字段"), "P_EMP");
@@ -101,16 +108,25 @@ describe("maintenance database relations", () => {
     await user.click(await screen.findByRole("button", { name: "读取源码" }));
     expect(await screen.findByText("CREATE PROCEDURE P_EMP")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "读取下一段" }));
-    expect(await screen.findByText("END;")).toBeInTheDocument();
+    if (changed) {
+      expect(await screen.findByText("源码定义已变更，请从头读取。")).toBeInTheDocument();
+      expect(screen.queryByLabelText("源码内容")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "从头读取" }));
+      expect(await screen.findByText("CREATE OR REPLACE PROCEDURE P_EMP")).toBeInTheDocument();
+    } else {
+      expect(await screen.findByText("END;")).toBeInTheDocument();
+    }
     expect(screen.queryByText("CREATE PROCEDURE P_EMP")).not.toBeInTheDocument();
     const submitted = fetch.mock.calls.filter(([url]) => path(url) === entry + "/relations-source-jobs")
       .map(([, init]) => JSON.parse(String(init?.body)));
-    expect(submitted).toMatchObject([
-      { ...target, object: { name: "P_EMP", type: "PROCEDURE", line: 0, offset: 0 } },
-      { ...target, object: { name: "P_EMP", type: "PROCEDURE", line: 8, offset: 4 } },
+    const initial = { name: "P_EMP", type: "PROCEDURE", line: 0, offset: 0 };
+    expect(submitted.map(request => request.object)).toEqual([
+      initial, { ...initial, line: 8, offset: 4, sourceVersion }, ...(changed ? [initial] : []),
     ]);
+    expect(submitted.every(request => request.targetId === target.targetId
+      && request.settingsRevision === target.settingsRevision)).toBe(true);
     await user.click(screen.getByRole("button", { name: "关闭源码" }));
-    expect(screen.queryByText("END;")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("源码内容")).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "对象引用结果" })).toBeInTheDocument();
   });
 

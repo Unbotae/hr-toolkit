@@ -141,14 +141,23 @@ public final class MaintenanceTaskRequest {
     }
 
     private static ObjectNode canonicalObjectSource(JsonNode value) {
-        if (value == null || !value.isObject() || value.size() != 4
+        boolean hasVersion = value != null && value.has("sourceVersion");
+        if (value == null || !value.isObject() || value.size() != (hasVersion ? 5 : 4)
+                || (hasVersion && !MaintenanceTargets.isScopeFingerprint(value.path("sourceVersion").textValue()))
                 || !JdbcRelationOverview.isSourceObject(value.path("name").textValue(), value.path("type").textValue())
                 || !sourcePosition(value.path("line"), value.path("offset"))) {
             throw new IllegalArgumentException("Invalid relation source parameters");
         }
-        return JsonNodeFactory.instance.objectNode().put("name", value.path("name").textValue())
+        ObjectNode source = JsonNodeFactory.instance.objectNode().put("name", value.path("name").textValue())
                 .put("type", value.path("type").textValue()).put("line", value.path("line").intValue())
                 .put("offset", value.path("offset").intValue());
+        if (hasVersion) {
+            if (source.path("line").intValue() == 0 && source.path("offset").intValue() == 0) {
+                throw new IllegalArgumentException("Source version is only needed for a continuation");
+            }
+            source.put("sourceVersion", value.path("sourceVersion").textValue());
+        }
+        return source;
     }
 
     static boolean sourcePosition(JsonNode line, JsonNode offset) {

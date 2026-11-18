@@ -192,6 +192,7 @@ class JdbcRelationOverviewTest {
         AtomicBoolean closed = new AtomicBoolean();
         AtomicInteger lastLine = new AtomicInteger();
         String full = String.join("", java.util.Collections.nCopies(6999, "测")) + "😀RETURN 1;";
+        java.util.concurrent.atomic.AtomicReference<String> definition = new java.util.concurrent.atomic.AtomicReference<>(full);
         DatabaseMetaData metadata = fixture(DatabaseMetaData.class, (proxy, method, args) -> {
             if ("getSearchStringEscape".equals(method.getName())) return "!";
             if ("getSchemas".equals(method.getName())) {
@@ -226,7 +227,7 @@ class JdbcRelationOverviewTest {
                                                 case "next": return index.incrementAndGet() == 0;
                                                 case "getInt": return 1;
                                                 case "getString": return (Integer) columns[0] == 2 ? "HR_LOCAL" : "F_CALC";
-                                                case "getObject": return full;
+                                                case "getObject": return definition.get();
                                                 case "close": return null;
                                                 default: throw new AssertionError(step.getName());
                                             }
@@ -251,10 +252,17 @@ class JdbcRelationOverviewTest {
         assertThat(first).containsEntry("schema", "HR_LOCAL").containsEntry("name", "F_CALC")
                 .containsEntry("type", "FUNCTION").containsEntry("nextLine", 1).containsEntry("nextOffset", 6999);
         assertThat(lastLine).hasValue(0);
-        java.util.Map<String, Object> second = reader.objectSource("F_CALC", "FUNCTION", 1, 6999, () -> true);
+        String sourceVersion = (String) first.get("sourceVersion");
+        assertThat(sourceVersion).matches("[0-9a-f]{64}");
+        java.util.Map<String, Object> second = reader.objectSource("F_CALC", "FUNCTION", 1, 6999, sourceVersion, () -> true);
         assertThat(second).containsEntry("nextLine", null).containsEntry("nextOffset", null);
         assertThat(first.get("text").toString() + second.get("text")).isEqualTo(full + "\n");
-        assertThat(lastLine).hasValue(1);
+        assertThat(lastLine).hasValue(0);
+        definition.set(full.replace("RETURN 1", "RETURN 2"));
+        assertThat(reader.objectSource("F_CALC", "FUNCTION", 1, 6999, sourceVersion, () -> true))
+                .containsEntry("changed", true).containsEntry("text", "").containsEntry("nextLine", null);
+        java.util.Map<String, Object> refreshed = reader.objectSource("F_CALC", "FUNCTION", 0, 0, () -> true);
+        assertThat(refreshed.get("sourceVersion")).isNotEqualTo(sourceVersion);
         assertThat(guarded).isFalse();
     }
 

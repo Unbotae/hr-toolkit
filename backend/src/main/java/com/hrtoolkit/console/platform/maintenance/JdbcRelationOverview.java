@@ -26,6 +26,8 @@ public final class JdbcRelationOverview {
     static final int SOURCE_PAGE_CHARS = 7000;
     static final int MAX_SOURCE_ROW_CHARS = 262144;
     private static final int SOURCE_PAGE_ROWS = 128;
+    private static final int SOURCE_SNAPSHOT_ROWS = 8192;
+    private static final int MAX_SOURCE_SNAPSHOT_CHARS = 524288;
     private static final String READ_OBJECT_SOURCE =
             "SELECT COALESCE(S.LINE,0),S.OWNER,S.NAME,S.TEXT FROM ALL_SOURCE S WHERE S.OWNER=? AND S.NAME=? AND COALESCE(S.LINE,0)>=?"
             + " AND EXISTS (SELECT 1 FROM ALL_OBJECTS O WHERE O.OWNER=S.OWNER AND O.OBJECT_NAME=S.NAME AND O.OBJECT_TYPE=?)"
@@ -147,13 +149,24 @@ public final class JdbcRelationOverview {
     /** Reads source for one exact routine in the registered schema, with a bounded line and character cursor. */
     public Map<String, Object> objectSource(String name, String type, int firstLine, int offset,
                                             BooleanSupplier eligible) throws SQLException {
+        return objectSource(name, type, firstLine, offset, null, eligible);
+    }
+
+    public Map<String, Object> objectSource(String name, String type, int firstLine, int offset,
+                                            String sourceVersion, BooleanSupplier eligible) throws SQLException {
         if (scope != Scope.DM_SCHEMA || !isSourceObject(name, type) || firstLine < 0
                 || offset < 0 || offset > MAX_SOURCE_ROW_CHARS) {
             throw new IllegalArgumentException("Invalid Dameng source object or position");
         }
         return read(eligible, (connection, current) -> {
             verifyDamengSchema(connection, current);
-            Map<String, Object> page = readSourcePage(connection, name, type, firstLine, offset, current);
+            SourceSnapshot snapshot = readSourceSnapshot(connection, name, type, current);
+            boolean changed = (firstLine != 0 || offset != 0) && !snapshot.version.equals(sourceVersion);
+            Map<String, Object> page = changed ? sourcePage(name, type, new StringBuilder(), null, null, false)
+                    : readSourcePage(snapshot, name, type, firstLine, offset);
+            requireEligible(current);
+            page.put("sourceVersion", snapshot.version);
+            page.put("changed", changed);
             page.put("line", firstLine);
             page.put("offset", offset);
             return page;
@@ -195,58 +208,99 @@ public final class JdbcRelationOverview {
         throw new SQLException("Configured Dameng schema is not visible");
     }
 
-    private Map<String, Object> readSourcePage(Connection connection, String name, String type,
-                                               int firstLine, int offset, BooleanSupplier eligible) throws SQLException {
+    private SourceSnapshot readSourceSnapshot(Connection connection, String name, String type,
+                                               BooleanSupplier eligible) throws SQLException {
         requireEligible(eligible);
-        StringBuilder text = new StringBuilder(SOURCE_PAGE_CHARS);
+        Map<Integer, String> source = new LinkedHashMap<>();
+        boolean limited = false;
+        int remaining = MAX_SOURCE_SNAPSHOT_CHARS;
         try (PreparedStatement statement = connection.prepareStatement(READ_OBJECT_SOURCE)) {
             statement.setString(1, schema);
             statement.setString(2, name);
-            statement.setInt(3, firstLine);
+            statement.setInt(3, 0);
             statement.setString(4, type);
             statement.setString(5, type);
             statement.setString(6, "TRIGGER".equals(type) ? "TRIG" : "PROC");
             statement.setString(7, type);
             statement.setQueryTimeout(5);
-            statement.setMaxRows(SOURCE_PAGE_ROWS + 1);
+            statement.setMaxRows(SOURCE_SNAPSHOT_ROWS + 1);
             requireEligible(eligible);
             try (ResultSet rows = statement.executeQuery()) {
                 int count = 0;
                 int previousLine = -1;
                 while (next(rows, eligible)) {
                     int line = rows.getInt(1);
-                    if (!schema.equals(rows.getString(2)) || !name.equals(rows.getString(3))
-                            || line < firstLine || line <= previousLine || (offset > 0 && line != firstLine)) {
-                        throw new SQLException("Source dictionary row does not match the requested object or position");
+                    if (!schema.equals(rows.getString(2)) || !name.equals(rows.getString(3)) || line <= previousLine) {
+                        throw new SQLException("Source dictionary row does not match the requested object");
                     }
-                    if (++count > SOURCE_PAGE_ROWS || text.length() == SOURCE_PAGE_CHARS) {
-                        return sourcePage(name, type, text, line, 0, false);
+                    if (++count > SOURCE_SNAPSHOT_ROWS || remaining == 0) {
+                        limited = true;
+                        break;
                     }
                     previousLine = line;
-                    int remaining = SOURCE_PAGE_CHARS - text.length();
-                    int lookahead = Math.min(offset + remaining + 1, MAX_SOURCE_ROW_CHARS + 1);
-                    String row = JdbcTextReader.read(rows, 4, lookahead);
+                    int limit = Math.min(remaining, MAX_SOURCE_ROW_CHARS);
+                    String row = JdbcTextReader.read(rows, 4, limit + 1);
                     requireEligible(eligible);
                     if (row == null || row.isEmpty()) continue;
-                    if (offset > row.length() || (offset < row.length() && Character.isLowSurrogate(row.charAt(offset)))) {
-                        throw new SQLException("Source dictionary position is no longer available");
+                    if (row.length() > limit) {
+                        if (Character.isHighSurrogate(row.charAt(limit - 1))) limit--;
+                        source.put(line, row.substring(0, limit));
+                        limited = true;
+                        break;
                     }
-                    int end = Math.min(Math.min(offset + remaining, row.length()), MAX_SOURCE_ROW_CHARS);
-                    if (end < row.length() && end > offset && Character.isHighSurrogate(row.charAt(end - 1))) end--;
-                    text.append(row, offset, end);
-                    if (row.length() > MAX_SOURCE_ROW_CHARS && end >= MAX_SOURCE_ROW_CHARS - 1) {
-                        return sourcePage(name, type, text, null, null, true);
-                    }
-                    if (end < row.length() || (!row.endsWith("\n") && text.length() == SOURCE_PAGE_CHARS)) {
-                        return sourcePage(name, type, text, line, end, false);
-                    }
-                    if (!row.endsWith("\n")) text.append('\n');
-                    offset = 0;
+                    source.put(line, row);
+                    remaining -= row.length();
                 }
-                if (offset > 0) throw new SQLException("Source dictionary position is no longer available");
             }
         }
-        return sourcePage(name, type, text, null, null, false);
+        return new SourceSnapshot(source, limited);
+    }
+
+    private Map<String, Object> readSourcePage(SourceSnapshot snapshot, String name, String type, int firstLine, int offset)
+            throws SQLException {
+        StringBuilder text = new StringBuilder(SOURCE_PAGE_CHARS);
+        int count = 0;
+        for (Map.Entry<Integer, String> entry : snapshot.source.entrySet()) {
+            int line = entry.getKey();
+            if (line < firstLine) continue;
+            if (offset > 0 && line != firstLine) throw new SQLException("Invalid source dictionary position");
+            if (++count > SOURCE_PAGE_ROWS || text.length() == SOURCE_PAGE_CHARS) {
+                return sourcePage(name, type, text, line, 0, false);
+            }
+            String row = entry.getValue();
+            if (offset > row.length() || (offset < row.length() && Character.isLowSurrogate(row.charAt(offset)))) {
+                throw new SQLException("Invalid source dictionary position");
+            }
+            int end = Math.min(offset + SOURCE_PAGE_CHARS - text.length(), row.length());
+            if (end < row.length() && end > offset && Character.isHighSurrogate(row.charAt(end - 1))) end--;
+            text.append(row, offset, end);
+            if (end < row.length() || (!row.endsWith("\n") && text.length() == SOURCE_PAGE_CHARS)) {
+                return sourcePage(name, type, text, line, end, false);
+            }
+            if (!row.endsWith("\n")) text.append('\n');
+            offset = 0;
+        }
+        if (offset > 0) throw new SQLException("Invalid source dictionary position");
+        return sourcePage(name, type, text, null, null, snapshot.limited);
+    }
+
+    private static final class SourceSnapshot {
+        final Map<Integer, String> source;
+        final boolean limited;
+        final String version;
+
+        SourceSnapshot(Map<Integer, String> source, boolean limited) {
+            this.source = source;
+            this.limited = limited;
+            StringBuilder canonical = new StringBuilder(limited ? "limited\n" : "complete\n");
+            source.forEach((line, text) -> canonical.append(line).append(':').append(text.length()).append(':').append(text));
+            try {
+                version = org.bouncycastle.util.encoders.Hex.toHexString(java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(canonical.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            } catch (java.security.NoSuchAlgorithmException impossible) {
+                throw new IllegalStateException("SHA-256 unavailable", impossible);
+            }
+        }
     }
 
     private Map<String, Object> sourcePage(String name, String type, StringBuilder text,

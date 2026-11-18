@@ -192,8 +192,8 @@ function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode:
     ? targets?.find(item => item.targetId === source.target.targetId && item.settingsRevision === source.target.settingsRevision)
     : targets?.find(item => item.targetId === selectedId) ?? targets?.[0];
   const page = target ? job?.result?.sourcePage : null;
-  const nextPage = page && page.nextLine !== null && page.nextOffset !== null
-    ? { line: page.nextLine, offset: page.nextOffset } : null;
+  const nextPage = page?.sourceVersion && page.nextLine !== null && page.nextOffset !== null
+    ? { line: page.nextLine, offset: page.nextOffset, sourceVersion: page.sourceVersion } : null;
   const live = !!job && isLive(job.result?.status);
   const pollTaskId = live && !statusIssue && !blocked && (!source || target) ? job.taskId : null;
   const pollTarget = pollTaskId ? job?.targetId : undefined;
@@ -381,7 +381,7 @@ function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode:
   const targetId = draft?.targetId ?? target?.targetId;
   const unknownForTarget = job?.result?.status === "UNKNOWN" && job.targetId === targetId;
   const actionText = pending === "submit" ? "提交中" : draft ? "确认提交结果"
-    : source ? (nextPage ? "读取下一段" : "读取源码")
+    : source ? (nextPage ? "读取下一段" : page?.changed ? "从头读取" : "读取源码")
     : mode === "analysis" ? "分析关系" : "读取表数量";
   const analysisQuery = draft?.query ?? query;
   const controlsLocked = !!draft || live || challenge || !!pending;
@@ -466,7 +466,8 @@ function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode:
       </div>
     </div>}
     {source && target && <>
-      {page && <>
+      {page?.changed && <p className="center-empty" role="status">源码定义已变更，请从头读取。</p>}
+      {page && !page.changed && <>
         <p className="maintenance-relations-source-position">
           {page.line === 0 ? "起始段" : `从字典第 ${page.line} 行读取`}
           {page.offset > 0 && `，该行偏移 ${page.offset}`}
@@ -474,10 +475,10 @@ function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode:
         {page.text ? <pre className="maintenance-relations-source-text" tabIndex={0} aria-label="源码内容">
           <code>{page.text}</code>
         </pre> : <p className="center-empty">未读取到该位置的对象源码</p>}
-        {page.limited && <p role="status">字典单行超过读取上限，当前源码不完整。</p>}
-        {nextPage && <p className="maintenance-relations-source-position">下一段会重新读取当前定义，单独展示。</p>}
+        {page.limited && <p role="status">源码超过读取上限，当前显示的源码不完整。</p>}
+        {page.nextLine !== null && !nextPage && <p role="status">当前执行节点无法校验源码版本，续读不可用。</p>}
       </>}
-      {!challenge && (!page || nextPage || draft) && <button ref={trigger} type="button" className="center-button center-button--primary"
+      {!challenge && (!page || page.changed || nextPage || draft) && <button ref={trigger} type="button" className="center-button center-button--primary"
         disabled={!!pending || live || unknownForTarget} onClick={start}>{actionText}</button>}
     </>}
     {challenge && <form className="maintenance-relations-challenge" onSubmit={unlock}>

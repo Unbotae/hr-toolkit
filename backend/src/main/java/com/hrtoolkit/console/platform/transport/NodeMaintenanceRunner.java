@@ -398,7 +398,8 @@ public final class NodeMaintenanceRunner implements AutoCloseable {
                     ObjectNode request = dispatch.getUpdate();
                     Map<String, Object> data = operation == Operation.RELATIONS_SOURCE
                             ? reader.objectSource(request.path("name").textValue(), request.path("type").textValue(),
-                                    request.path("line").intValue(), request.path("offset").intValue(), this::eligibleDuringRead)
+                                    request.path("line").intValue(), request.path("offset").intValue(),
+                                    request.path("sourceVersion").textValue(), this::eligibleDuringRead)
                             : reader.analyze(request.path("query").textValue(),
                             request.path("direction").textValue(), request.path("depth").intValue(),
                             request.path("candidates").booleanValue(), request.path("analysis").textValue(),
