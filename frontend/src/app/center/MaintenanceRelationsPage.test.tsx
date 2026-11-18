@@ -22,6 +22,45 @@ async function enterPassword() {
 }
 
 describe("maintenance database relations", () => {
+  it("submits a typed analysis through the entry and shows only the returned relationships", async () => {
+    const fetch = vi.spyOn(window, "fetch").mockImplementation(async url => {
+      switch (path(url)) {
+        case entry + "/relations-targets":
+        case entry + "/relations-analysis-targets": return json({ targets: [target] });
+        case "/api/security/unlock": return json({ unlocked: true, unlockToken: "proof" });
+        case entry + "/relations-analysis-jobs": return json({ taskId: jobId }, 202);
+        case entry + "/relations-analysis-jobs/" + jobId:
+          return json({ taskId: jobId, status: "SUCCEEDED", outcome: "SUCCEEDED", data: {
+            schema: "HR_LOCAL", databaseType: "DM", query: "EMP.ID", analysis: "references",
+            rootId: "column", truncated: true, nodes: [
+              { id: "column", name: "EMP.ID", type: "COLUMN" },
+              { id: "trigger", name: "TRG_EMP_SYNC", type: "TRIGGER" },
+            ], edges: [{ source: "trigger", target: "column", kind: "DEPENDENCY", evidence: "SYS.SYSDEPENDENCIES" }],
+            warnings: ["部分字典不可读"],
+          } });
+        default: throw new Error("Unexpected path " + path(url));
+      }
+    });
+    render(<MaintenanceRelationsPage nodeId="a" csrfToken="analysis-session" />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "关系分析" }));
+    await user.type(await screen.findByLabelText("对象或字段"), "EMP.ID");
+    await user.selectOptions(screen.getByLabelText("分析方式"), "references");
+    await user.click(screen.getByRole("button", { name: "分析关系" }));
+    await user.type(screen.getByLabelText("二级密码"), "personal-password");
+    await user.click(screen.getByRole("button", { name: "解锁并读取" }));
+    expect(await screen.findByRole("heading", { name: "对象引用结果" })).toBeInTheDocument();
+    expect(screen.getAllByText("TRG_EMP_SYNC").length).toBeGreaterThan(0);
+    expect(screen.getByText("SYS.SYSDEPENDENCIES")).toBeInTheDocument();
+    expect(screen.getByText("部分字典不可读")).toBeInTheDocument();
+    const request = fetch.mock.calls.find(([url]) => path(url) === entry + "/relations-analysis-jobs")?.[1];
+    expect(JSON.parse(String(request?.body))).toMatchObject({ ...target, query: {
+      query: "EMP.ID", analysis: "references", direction: "both", depth: 2, candidates: false,
+    } });
+    expect(new Headers(request?.headers).get("X-Unlock-Token")).toBe("proof");
+  });
+
+
   it("shows a scope refusal as an operation that never started and can be retried", async () => {
     vi.spyOn(window, "fetch").mockImplementation(async url => {
       switch (path(url)) {
