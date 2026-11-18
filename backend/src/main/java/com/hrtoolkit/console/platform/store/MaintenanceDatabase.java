@@ -1,7 +1,12 @@
 package com.hrtoolkit.console.platform.store;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -293,6 +298,49 @@ public final class MaintenanceDatabase {
                         + "CHECK (reason IS NULL OR (outcome='FAILED_SAFE' AND reason='SCOPE_MISMATCH')), "
                         + "FOREIGN KEY (task_id, operation_id) REFERENCES maintenance_tasks(task_id, operation_id))"
         ), c -> { }));
+        migrations.add(new SchemaMigration(26, "shared source package versions", Arrays.asList(
+                "CREATE TABLE IF NOT EXISTS maintenance_package_versions ("
+                        + "operation_id VARCHAR(64) NOT NULL CHECK(operation_id IN "
+                        + "('FRONTEND_PUBLISH','WAR_PUBLISH','INTERFACE_PUBLISH')), "
+                        + "sha256 VARCHAR(64) NOT NULL, display_name VARCHAR(255) NOT NULL, "
+                        + "size_bytes BIGINT NOT NULL CHECK(size_bytes>0), "
+                        + "uploaded_at TIMESTAMP WITH TIME ZONE, recorded_at TIMESTAMP WITH TIME ZONE NOT NULL, "
+                        + "PRIMARY KEY(operation_id, sha256))",
+                "CREATE INDEX IF NOT EXISTS maintenance_package_versions_recent "
+                        + "ON maintenance_package_versions(operation_id, uploaded_at DESC NULLS LAST, recorded_at DESC, sha256)"
+        ), MaintenanceDatabase::indexSubmittedPackages));
         return migrations;
+    }
+
+    private static void indexSubmittedPackages(Connection connection) throws SQLException {
+        String history = "SELECT m.operation_id,m.update_json,t.created_at FROM maintenance_tasks m "
+                + "JOIN tasks t ON t.id=m.task_id "
+                + "WHERE m.operation_id IN ('FRONTEND_PUBLISH','WAR_PUBLISH','INTERFACE_PUBLISH') "
+                + "ORDER BY t.created_at,m.task_id";
+        String insert = "INSERT INTO maintenance_package_versions "
+                + "(operation_id,sha256,display_name,size_bytes,recorded_at) SELECT ?,?,?,?,? "
+                + "WHERE NOT EXISTS (SELECT 1 FROM maintenance_package_versions WHERE operation_id=? AND sha256=?)";
+        ObjectMapper mapper = new ObjectMapper();
+        try (PreparedStatement query = connection.prepareStatement(history);
+             PreparedStatement record = connection.prepareStatement(insert);
+             ResultSet rows = query.executeQuery()) {
+            while (rows.next()) {
+                String operation = rows.getString(1);
+                JsonNode source = mapper.readTree(rows.getString(2));
+                String digest = source.path("sha256").asText();
+                long size = source.path("sizeBytes").asLong();
+                if (!digest.matches("[a-f0-9]{64}") || size < 1) continue;
+                record.setString(1, operation);
+                record.setString(2, digest);
+                record.setString(3, digest);
+                record.setLong(4, size);
+                record.setObject(5, rows.getObject(3, java.time.OffsetDateTime.class));
+                record.setString(6, operation);
+                record.setString(7, digest);
+                record.executeUpdate();
+            }
+        } catch (IOException failure) {
+            throw new SQLException("Unable to index submitted package versions", failure);
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.center;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.accounts.AccountService;
 import com.hrtoolkit.console.platform.accounts.JdbcAccountRepository;
@@ -50,6 +51,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             "/api/maintenance/nodes/(" + ID + ")/sql-observation-targets");
     private static final Pattern UPLOAD = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(frontend|war|interface|database-upgrade)-source");
+    private static final Pattern PACKAGE_VERSIONS = Pattern.compile(
+            "/api/maintenance/nodes/(" + ID + ")/(frontend|war|interface)-source-versions");
     private static final Pattern UPLOAD_TARGETS = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/frontend-source-targets");
     private static final Pattern SOURCE_HISTORY = Pattern.compile(
@@ -182,6 +185,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                 session, header(request, "X-Window-Id"), header(request, "X-Unlock-Token"), unlocks,
                 operation)
                 .orElseThrow(() -> failure(403, "UPLOAD_DENIED", "上传目标或解锁状态不可用"));
+        final String name = operation == Operation.DATABASE_UPGRADE ? null : packageName(request);
         if (!uploadSlots.tryAcquire()) throw failure(429, "UPLOAD_BUSY", "上传通道繁忙，请稍后重试");
         final MaintenancePackageStore.Upload receipt;
         try {
@@ -195,6 +199,13 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             @Override public void write(byte[] bytes) throws IOException { receipt.write(bytes, 0, bytes.length); }
             @Override public FullHttpResponse finish() throws IOException {
                 String digest = receipt.finish();
+                if (operation != Operation.DATABASE_UPGRADE) {
+                    try {
+                        views.recordPackageVersion(operation, digest, length, name == null ? digest : name);
+                    } catch (SQLException failed) {
+                        throw new IOException("Unable to record source version", failed);
+                    }
+                }
                 acceptedActivity.run();
                 return json(201, Collections.singletonMap("sha256", digest));
             }
@@ -204,6 +215,20 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
                 try { receipt.close(); } finally { uploadSlots.release(); }
             }
         };
+    }
+
+    private static String packageName(HttpRequest request) {
+        List<String> names = request.headers().getAll("X-Package-Name");
+        if (names.size() != 1 || names.get(0).length() > 3072) return null;
+        try {
+            String name = java.net.URLDecoder.decode(names.get(0), java.nio.charset.StandardCharsets.UTF_8.name()).trim();
+            return name.isEmpty() || name.length() > 255 || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0
+                    || name.chars().anyMatch(Character::isISOControl) ? null : name;
+        } catch (java.io.UnsupportedEncodingException impossible) {
+            throw new IllegalStateException(impossible);
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
     }
 
     private static String header(HttpRequest request, String name) {
@@ -248,7 +273,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
 
     @Override public String allowedMethod(String path) {
         if (OBSERVATION_TARGETS.matcher(path).matches()) return "GET";
-        if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || SOURCE_HISTORY.matcher(path).matches())) return "GET";
+        if (packages != null && (UPLOAD_TARGETS.matcher(path).matches() || SOURCE_HISTORY.matcher(path).matches()
+                || PACKAGE_VERSIONS.matcher(path).matches())) return "GET";
         Matcher match = ROUTE.matcher(path);
         if (!match.matches() || (downloads == null && "backup-artifact-download".equals(match.group(2)))
                 || (packages == null && operation(match.group(2)).usesSourcePackage())) return null;
@@ -263,6 +289,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
         if (request.uri().indexOf('?') >= 0) return error(400, "INVALID_QUERY", "该接口不接受查询参数");
         Matcher observation = OBSERVATION_TARGETS.matcher(path);
         if (observation.matches()) return observationTargets(observation.group(1), session);
+        Matcher versions = PACKAGE_VERSIONS.matcher(path);
+        if (versions.matches()) return packageVersions(versions.group(1), operation(versions.group(2) + "-publish"), session);
         Matcher history = SOURCE_HISTORY.matcher(path);
         boolean sourceHistory = history.matches();
         Matcher source = UPLOAD_TARGETS.matcher(path);
@@ -294,6 +322,22 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             return taskId == null ? denied(operation) : missingJob();
         } catch (SQLException | IllegalStateException unavailable) {
             return error(503, "MAINTENANCE_UNAVAILABLE", featureLabel(operation) + "任务暂不可用，请稍后重试");
+        }
+    }
+
+    private FullHttpResponse packageVersions(String node, Operation operation, CenterSessionService.Session session) {
+        if (!authorized(session, node, operation)) return denied(operation);
+        try {
+            ObjectNode result;
+            if (views.currentTargets(node, operation).path("targets").isEmpty()) {
+                result = JsonNodeFactory.instance.objectNode();
+                result.putArray("versions");
+            } else {
+                result = views.packageVersions(operation, packages);
+            }
+            return authorized(session, node, operation) ? json(200, result) : denied(operation);
+        } catch (SQLException | IOException | IllegalStateException unavailable) {
+            return error(503, "MAINTENANCE_UNAVAILABLE", "暂时无法读取主控安装包");
         }
     }
 

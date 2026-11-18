@@ -29,7 +29,7 @@ class MaintenanceDatabaseTest {
 
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(25);
+            assertThat(db.schemaVersion()).isEqualTo(26);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state FROM tasks t "
                     + "JOIN maintenance_task_outbox o ON o.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -59,7 +59,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(25);
+            assertThat(db.schemaVersion()).isEqualTo(26);
             try (ResultSet rows = s.executeQuery("SELECT resource_id,scope_fingerprint FROM maintenance_execution_targets")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("db-resource");
@@ -84,7 +84,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(25);
+            assertThat(db.schemaVersion()).isEqualTo(26);
             try (ResultSet rows = s.executeQuery("SELECT outcome,table_count,reason FROM maintenance_task_results")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("FAILED_SAFE");
@@ -109,7 +109,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(25);
+            assertThat(db.schemaVersion()).isEqualTo(26);
             try (ResultSet rows = s.executeQuery("SELECT t.update_json,r.reason FROM maintenance_tasks t "
                     + "JOIN maintenance_task_results r ON r.task_id=t.task_id")) {
                 assertThat(rows.next()).isTrue();
@@ -140,7 +140,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(25);
+            assertThat(db.schemaVersion()).isEqualTo(26);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state,d.dispatch_id,d.center_epoch FROM tasks t "
                     + "JOIN maintenance_task_dispatches d ON d.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -168,7 +168,7 @@ class MaintenanceDatabaseTest {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement();
              ResultSet rows = s.executeQuery("SELECT operation_id,outcome,reason FROM maintenance_backup_task_results")) {
-            assertThat(db.schemaVersion()).isEqualTo(25);
+            assertThat(db.schemaVersion()).isEqualTo(26);
             assertThat(rows.next()).isTrue();
             assertThat(rows.getString(1)).isEqualTo("BACKUP_HISTORY");
             assertThat(rows.getString(2)).isEqualTo("FAILED_SAFE");
@@ -192,7 +192,7 @@ class MaintenanceDatabaseTest {
              ResultSet rows = s.executeQuery("SELECT t.task_state,b.outcome,v.verified_outcome FROM tasks t "
                      + "JOIN maintenance_backup_task_results b ON b.task_id=t.id "
                      + "LEFT JOIN maintenance_backup_reconciliations v ON v.task_id=b.task_id WHERE t.id='legacy-task'")) {
-            assertThat(db.schemaVersion()).isEqualTo(25);
+            assertThat(db.schemaVersion()).isEqualTo(26);
             assertThat(rows.next()).isTrue();
             assertThat(rows.getString(1)).isEqualTo("UNKNOWN");
             assertThat(rows.getString(2)).isEqualTo("UNKNOWN");
@@ -215,11 +215,36 @@ class MaintenanceDatabaseTest {
                 + "VALUES ('legacy-task','00000000-0000-0000-0000-000000000001','old-epoch')");
     }
 
+    @Test void indexesPreviouslySubmittedPackagesWithoutInventingUploadMetadata() throws Exception {
+        try (ToolkitDatabase db = new ToolkitDatabase(directory, MaintenanceDatabase.migrations().subList(0, 25));
+             Connection c = db.openConnection(); Statement s = c.createStatement()) {
+            assertThat(db.schemaVersion()).isEqualTo(25);
+            insertLegacyTask(s, "WAR_PUBLISH", "package.war",
+                    "'{\"sha256\":\"" + String.join("", java.util.Collections.nCopies(64, "a")) + "\",\"sizeBytes\":42}'");
+        }
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
+             Connection c = db.openConnection(); Statement s = c.createStatement();
+             ResultSet rows = s.executeQuery("SELECT operation_id,sha256,display_name,size_bytes,uploaded_at "
+                     + "FROM maintenance_package_versions")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("WAR_PUBLISH");
+            assertThat(rows.getString(2)).matches("a{64}");
+            assertThat(rows.getString(3)).isEqualTo(rows.getString(2));
+            assertThat(rows.getLong(4)).isEqualTo(42);
+            assertThat(rows.getObject(5)).isNull();
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
     private static void insertLegacyTask(Statement s) throws SQLException {
         insertLegacyTask(s, "RELATIONS_OVERVIEW", "db.relations");
     }
 
     private static void insertLegacyTask(Statement s, String operation, String feature) throws SQLException {
+        insertLegacyTask(s, operation, feature, null);
+    }
+
+    private static void insertLegacyTask(Statement s, String operation, String feature, String update) throws SQLException {
         s.executeUpdate("INSERT INTO nodes(id,display_name) VALUES ('a','Legacy entry')");
         s.executeUpdate("INSERT INTO accounts(id,username) VALUES ('operator-id','operator')");
         s.executeUpdate("INSERT INTO node_settings (node_id,revision,settings_json,validated_at) "
@@ -230,8 +255,10 @@ class MaintenanceDatabaseTest {
         s.executeUpdate("INSERT INTO tasks (id,node_id,account_id,feature_id,task_state) "
                 + "VALUES ('legacy-task','a','operator-id','" + feature + "','QUEUED')");
         s.executeUpdate("INSERT INTO maintenance_tasks (task_id,account_id,node_id,settings_revision,"
-                + "target_id,operation_id,resource_id,request_key,request_hash,login_revision) "
+                + "target_id,operation_id,resource_id,request_key,request_hash,login_revision"
+                + (update == null ? "" : ",update_json") + ") "
                 + "VALUES ('legacy-task','operator-id','a',1,'db','" + operation + "','db-resource',"
-                + "'legacy-key',X'0000000000000000000000000000000000000000000000000000000000000000',1)");
+                + "'legacy-key',X'0000000000000000000000000000000000000000000000000000000000000000',1"
+                + (update == null ? "" : "," + update) + ")");
     }
 }

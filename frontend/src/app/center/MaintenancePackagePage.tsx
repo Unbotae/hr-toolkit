@@ -7,8 +7,9 @@ type Target = { targetId: string; settingsRevision: number };
 const packageLabels = { frontend: "前端包", war: "WAR 包", interface: "接口包" } as const;
 export type PublicationKind = keyof typeof packageLabels;
 type UpgradeOptions = { begin: string; end: string; dryRun: boolean };
+type SourceVersion = { sha256: string; name: string; sizeBytes: number; uploadedAt: string | null };
 type Receipt = Target & { name: string; digest: string; sizeBytes: number; requestKey: string;
-  upgrade?: UpgradeOptions; clearRedis: boolean };
+  upgrade?: UpgradeOptions; clearRedis: boolean; shared?: true };
 const jobLabels = {
   QUEUED: "等待节点领取",
   DISPATCHED: "节点正在处理",
@@ -81,6 +82,10 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
   const [retry, setRetry] = useState(0);
   const [targetError, setTargetError] = useState(false);
   const [file, setFile] = useState<File>();
+  const [versions, setVersions] = useState<SourceVersion[]>();
+  const [version, setVersion] = useState("");
+  const [versionsError, setVersionsError] = useState(false);
+  const [versionsRevision, setVersionsRevision] = useState(0);
   const [phase, setPhase] = useState<"unlock" | "upload" | "publish">();
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
@@ -94,6 +99,7 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
   const input = useRef<HTMLInputElement>(null);
   const pending = useRef<AbortController | null>(null);
   const target = targets?.find(candidate => candidate.targetId === selected) ?? targets?.[0];
+  const chosenVersion = versions?.find(candidate => candidate.sha256 === version) ?? versions?.[0];
   const access = maintenanceWindowSession(csrfToken);
   const jobActive = !!jobId && (!jobStatus || jobStatus === "QUEUED" || jobStatus === "DISPATCHED");
   const formLocked = !!phase || jobActive || (!!receipt && !!submitError);
@@ -113,6 +119,27 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
     }).catch(() => { if (!controller.signal.aborted) setTargetError(true); });
     return () => controller.abort();
   }, [targetsPath, retry]);
+
+  useEffect(() => {
+    if (databaseUpgrade) return;
+    const controller = new AbortController();
+    setVersionsError(false);
+    void request<{ versions: SourceVersion[] }>(`${base}-versions`, { signal: controller.signal }).then(result => {
+      if (!Array.isArray(result?.versions) || result.versions.some(item =>
+        !item || typeof item.sha256 !== "string" || !sha256.test(item.sha256) ||
+        typeof item.name !== "string" || !item.name || !Number.isSafeInteger(item.sizeBytes) || item.sizeBytes < 1 ||
+        (item.uploadedAt !== null && (typeof item.uploadedAt !== "string" || !Number.isFinite(Date.parse(item.uploadedAt)))))) {
+        throw new Error("Invalid package versions");
+      }
+      if (!controller.signal.aborted) setVersions(result.versions);
+    }).catch(() => {
+      if (!controller.signal.aborted) {
+        setVersions(undefined);
+        setVersionsError(true);
+      }
+    });
+    return () => controller.abort();
+  }, [base, databaseUpgrade, versionsRevision]);
 
   useEffect(() => {
     if (!jobActive || pollError) return;
@@ -184,6 +211,20 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
     }
   }
 
+  function reuseVersion() {
+    if (!target || !chosenVersion || formLocked) return;
+    setReceipt({ ...target, name: chosenVersion.name, digest: chosenVersion.sha256, sizeBytes: chosenVersion.sizeBytes,
+      shared: true, requestKey: maintenanceRequestId(), clearRedis: redisOption && clearRedis });
+    setUnlockRequired(!access.proof);
+    setJobId("");
+    setJobStatus(undefined);
+    setPollError(false);
+    setSubmitError("");
+    setMustReloadTargets(false);
+    setError("");
+    reset();
+  }
+
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file?.size || !target || !validRange || pending.current) return;
@@ -213,6 +254,10 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
         access.proof = proof;
         setReceipt({ ...target, name: file.name, digest, sizeBytes: file.size, requestKey: maintenanceRequestId(),
           upgrade, clearRedis: redisOption && clearRedis });
+        if (!databaseUpgrade) {
+          setVersion(digest);
+          setVersionsRevision(value => value + 1);
+        }
       }
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "上传失败，请重新选择文件");
@@ -252,6 +297,19 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
           setFile(event.target.files?.[0]); setReceipt(undefined); setError("");
         }} /></label>
       </div>
+      {!databaseUpgrade && (chosenVersion ? <div className="maintenance-relations-controls">
+        <label className="center-node-select">主控安装包
+          <select value={chosenVersion.sha256} disabled={formLocked} onChange={event => setVersion(event.target.value)}>
+            {versions?.map((item, index) => <option key={item.sha256} value={item.sha256}>
+              {index === 0 && item.uploadedAt ? "最新 · " : ""}{item.name}
+              {" · "}{item.uploadedAt ? new Date(item.uploadedAt).toLocaleString() : "上传时间未知"}
+            </option>)}
+          </select>
+        </label>
+        <button type="button" className="center-button" disabled={formLocked} onClick={reuseVersion}>使用此包</button>
+      </div> : versionsError ? <button type="button" className="center-button"
+        onClick={() => setVersionsRevision(value => value + 1)}>重试读取主控安装包</button>
+        : versions ? <p>主控暂无此类型安装包</p> : <p role="status">正在读取主控安装包</p>)}
       {databaseUpgrade && <div className="maintenance-relations-controls maintenance-upgrade-options">
         <label>起始日期<input type="date" required value={begin} disabled={formLocked}
           onChange={event => { setBegin(event.target.value); setReceipt(undefined); }} /></label>
@@ -267,13 +325,13 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
           发布后清理 Redis 缓存
         </label>
       </div>}
-      <div className="maintenance-relations-controls maintenance-relations-challenge">
+      {!receipt?.shared && <div className="maintenance-relations-controls maintenance-relations-challenge">
         <label>二级密码<input name="secondary" type="password" autoComplete="off" required disabled={formLocked} /></label>
         <button className="center-button center-button--primary" type="submit" disabled={!file?.size || !validRange || formLocked}>解锁并上传</button>
         {(phase === "unlock" || phase === "upload") && <button className="center-button" type="button" onClick={() => {
           pending.current?.abort(); reset(); setError("已取消，请重新选择文件上传");
         }}>取消上传</button>}
-      </div>
+      </div>}
     </form>}
     {phase === "unlock" && <p role="status">正在验证二级密码</p>}
     {phase === "upload" && <div role="status">
@@ -282,7 +340,7 @@ function PackagePublication({ nodeId, csrfToken, databaseUpgrade = false, canCle
     </div>}
     {error && <p className="center-error" role="alert">{error}</p>}
     {receipt && <div className="maintenance-relations-task">
-      <p>{receipt.name} 已上传到主控。</p>
+      <p>{receipt.name} {receipt.shared ? "已选用。" : "已上传到主控。"}</p>
       <p>{databaseUpgrade ? "升级目标" : "发布目标"} {receipt.targetId}</p>
       {redisOption && <p>Redis 缓存：{receipt.clearRedis ? "发布后清理" : "保留"}</p>}
       {receipt.upgrade && <p>{receipt.upgrade.dryRun ? "仅试跑" : "正式升级"} · {receipt.upgrade.begin} 至 {receipt.upgrade.end}</p>}
@@ -390,6 +448,7 @@ function sendFile(base: string, target: Target, file: File, csrf: string, window
     xhr.setRequestHeader("X-Window-Id", windowId);
     xhr.setRequestHeader("X-Target-Id", target.targetId);
     xhr.setRequestHeader("X-Settings-Revision", String(target.settingsRevision));
+    if (file.name.length <= 255) xhr.setRequestHeader("X-Package-Name", encodeURIComponent(file.name));
     signal.addEventListener("abort", abort, { once: true });
     xhr.send(file);
   });

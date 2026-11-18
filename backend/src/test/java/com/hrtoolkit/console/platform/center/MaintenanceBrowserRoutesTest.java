@@ -346,6 +346,7 @@ class MaintenanceBrowserRoutesTest {
                     + "\r\nCookie: " + CenterRoutes.SESSION_COOKIE + "=" + publisher.getToken()
                     + "\r\nX-CSRF-Token: " + publisher.getCsrfToken() + "\r\nX-Unlock-Token: " + proof
                     + "\r\nX-Target-Id: app\r\nX-Settings-Revision: 2\r\nX-Window-Id: upload-window"
+                    + "\r\nX-Package-Name: %E6%B5%8B%E8%AF%95-package.zip"
                     + "\r\nContent-Type: application/octet-stream\r\nContent-Length: 1100000\r\n"
                     + "Expect: 100-continue\r\n\r\n";
             try (java.net.Socket orderly = startUpload(port, headers, "100");
@@ -392,6 +393,23 @@ class MaintenanceBrowserRoutesTest {
             }
             assertThat(extension.allowedMethod(base + "/" + stem + "-publish-jobs")).isEqualTo("POST");
             String digest = uploadedDigest;
+            String catalogue = base + "/" + stem + "-source-versions";
+            FullHttpRequest versionsRequest = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, catalogue);
+            try {
+                FullHttpResponse versions = extension.handle(catalogue, versionsRequest, publisher, null, unlocks);
+                try {
+                    assertThat(versions.status().code()).isEqualTo(200);
+                    JsonNode rows = JSON.readTree(versions.content().toString(StandardCharsets.UTF_8)).path("versions");
+                    assertThat(rows.size()).isEqualTo(1);
+                    assertThat(rows.path(0).path("name").asText()).isEqualTo("测试-package.zip");
+                    assertThat(rows.path(0).path("sha256").asText()).isEqualTo(digest);
+                    assertThat(rows.path(0).path("sizeBytes").asLong()).isEqualTo(1_100_000);
+                    assertThat(Instant.parse(rows.path(0).path("uploadedAt").asText())).isBeforeOrEqualTo(Instant.now());
+                } finally { versions.release(); }
+                FullHttpResponse denied = extension.handle(catalogue, versionsRequest, owner, null, unlocks);
+                try { assertThat(denied.status().code()).isEqualTo(403); }
+                finally { denied.release(); }
+            } finally { versionsRequest.release(); }
             ObjectNode draft = JSON.createObjectNode().put("targetId", "app").put("settingsRevision", 2)
                     .put("requestKey", "publish-1").put("windowId", "upload-window");
             draft.putObject("source").put("sha256", digest).put("sizeBytes", 1_100_001);

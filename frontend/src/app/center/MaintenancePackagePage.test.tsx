@@ -194,3 +194,40 @@ it.each(["received", "canceled"])("sends the original file and reports the %s st
   expect(send).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledWith(file);
 });
+
+it("uses a shared WAR version on the selected target without uploading it again", async () => {
+  const upload = vi.fn();
+  const submissions: unknown[] = [];
+  const digest = "c".repeat(64);
+  vi.stubGlobal("XMLHttpRequest", upload);
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const reply = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+    if (url.endsWith("war-publish-targets")) return reply({
+      targets: [{ targetId: "hr2", settingsRevision: 2 }, { targetId: "hr3", settingsRevision: 3 }],
+    });
+    if (url.endsWith("war-source-versions")) return reply({ versions: [{
+      sha256: digest, name: "longshine-20261118.war", sizeBytes: 24, uploadedAt: "2026-11-18T02:00:00Z",
+    }] });
+    if (url.endsWith("war-publish-history")) return reply({ jobs: [] });
+    if (url.endsWith("war-publish-jobs")) {
+      submissions.push(JSON.parse(String(init?.body)));
+      return reply({ taskId: "shared-war" });
+    }
+    if (url.endsWith("/shared-war")) return reply({ taskId: "shared-war", status: "SUCCEEDED", outcome: "SUCCEEDED" });
+    return reply({ unlocked: true, unlockToken: "shared-proof" });
+  }));
+  const user = userEvent.setup();
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="shared-war-csrf" packageKinds={["war"]} />);
+  await user.selectOptions(await screen.findByLabelText("WAR 包发布目标"), "hr3");
+  await user.selectOptions(await screen.findByLabelText("主控安装包"), digest);
+  await user.click(screen.getByRole("button", { name: "使用此包" }));
+  expect(screen.getByText("发布目标 hr3")).toBeInTheDocument();
+  expect(screen.queryByLabelText("二级密码", { exact: true })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("发布二级密码"), { target: { value: "fixture" } });
+  await user.click(screen.getByRole("button", { name: "解锁并发布" }));
+  expect(await screen.findByText("WAR 包已发布，服务已就绪")).toBeInTheDocument();
+  expect(submissions).toEqual([expect.objectContaining({
+    targetId: "hr3", settingsRevision: 3, source: { sha256: digest, sizeBytes: 24 },
+  })]);
+  expect(upload).not.toHaveBeenCalled();
+});

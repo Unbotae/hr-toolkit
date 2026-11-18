@@ -136,6 +136,43 @@ public final class MaintenanceTaskViews {
         return findJob(entryNodeId, accountId, taskId, RELATIONS);
     }
 
+    public void recordPackageVersion(Operation operation, String digest, long size, String name) throws SQLException {
+        String sql = "MERGE INTO maintenance_package_versions "
+                + "(operation_id,sha256,display_name,size_bytes,uploaded_at,recorded_at) KEY(operation_id,sha256) "
+                + "VALUES (?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)";
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1, operation.name());
+            s.setString(2, digest);
+            s.setString(3, name);
+            s.setLong(4, size);
+            s.executeUpdate();
+        }
+    }
+
+    public ObjectNode packageVersions(Operation operation, MaintenancePackageStore packages)
+            throws SQLException, java.io.IOException {
+        ObjectNode response = JsonNodeFactory.instance.objectNode();
+        ArrayNode versions = response.putArray("versions");
+        String sql = "SELECT sha256,display_name,size_bytes,uploaded_at FROM maintenance_package_versions "
+                + "WHERE operation_id=? ORDER BY uploaded_at DESC NULLS LAST,recorded_at DESC,sha256";
+        try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1, operation.name());
+            try (ResultSet rows = s.executeQuery()) {
+                while (versions.size() < 30 && rows.next()) {
+                    String digest = rows.getString(1);
+                    long size = rows.getLong(3);
+                    if (!packages.contains(digest, size)) continue;
+                    ObjectNode version = versions.addObject().put("sha256", digest).put("name", rows.getString(2))
+                            .put("sizeBytes", size);
+                    java.time.OffsetDateTime uploadedAt = rows.getObject(4, java.time.OffsetDateTime.class);
+                    if (uploadedAt == null) version.putNull("uploadedAt");
+                    else version.put("uploadedAt", uploadedAt.toInstant().toString());
+                }
+            }
+        }
+        return response;
+    }
+
     public ObjectNode sourceHistory(String entryNodeId, String accountId, Operation operation) throws SQLException {
         if (!operation.usesSourcePackage()) throw new IllegalArgumentException("Expected a source operation");
         ObjectNode response = JsonNodeFactory.instance.objectNode();
