@@ -387,8 +387,10 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         String sql = "SELECT a.task_id,a.executor_revision,a.scope_fingerprint FROM maintenance_node_acceptance a "
                 + "JOIN maintenance_node_offer o ON o.task_id=a.task_id AND o.authorized_at IS NOT NULL "
                 + "JOIN maintenance_node_run r ON r.task_id=a.task_id AND r.started_at IS NOT NULL "
-                + "JOIN " + outcomes + " p ON p.task_id=a.task_id AND p.outcome='SUCCEEDED' "
-                + "WHERE a.executor_node_id=? AND a.operation_id=? AND a.executor_target_id=? "
+                + "JOIN (SELECT task_id FROM " + outcomes + " WHERE outcome='SUCCEEDED' "
+                + "UNION ALL SELECT task_id FROM maintenance_node_previous_rollback_result WHERE outcome='SUCCEEDED') p "
+                + "ON p.task_id=a.task_id "
+                + "WHERE a.executor_node_id=? AND a.operation_id IN (?,?) AND a.executor_target_id=? "
                 + "AND a.resource_id=? AND a.executor_revision<=? "
                 + (taskId == null ? "" : "AND a.task_id=? ")
                 + "ORDER BY r.started_at DESC,a.task_id";
@@ -396,10 +398,11 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
             s.setString(1, nodeId);
             s.setString(2, operation.name());
-            s.setString(3, MaintenanceTaskRequest.identifier(target));
-            s.setString(4, MaintenanceTaskRequest.identifier(resource));
-            s.setLong(5, latestRevision);
-            if (taskId != null) s.setString(6, taskId.toString());
+            s.setString(3, operation.rollbackForPublication().name());
+            s.setString(4, MaintenanceTaskRequest.identifier(target));
+            s.setString(5, MaintenanceTaskRequest.identifier(resource));
+            s.setLong(6, latestRevision);
+            if (taskId != null) s.setString(7, taskId.toString());
             java.util.Map<Long, String> fingerprints = new java.util.HashMap<>();
             try (ResultSet rows = s.executeQuery()) {
                 while (results.size() < limit && rows.next()) {

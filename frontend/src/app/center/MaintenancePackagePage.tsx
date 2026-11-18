@@ -1,5 +1,5 @@
 import { bufferedDownloadLimit, chooseBackupDestination, saveMaintenanceAttachment } from "../../api/maintenanceAttachment";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { request } from "../../api/client";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession } from "../../api/maintenanceRelations";
 import { AccessDialog } from "../../components/AccessDialog";
@@ -22,9 +22,9 @@ const jobLabels = {
 } as const;
 type JobStatus = keyof typeof jobLabels;
 type PreviousPackage = { retained: boolean; sizeBytes?: number };
-type DeletionJob = { taskId: string; status: JobStatus };
-type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256: string;
-  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true; previousPackage?: PreviousPackage; previousDeletion?: DeletionJob };
+type HistoryJob = { taskId: string; status: JobStatus };
+type HistoryEntry = { taskId: string; targetId: string; status: JobStatus; createdAt: string; sha256?: string; publicationTaskId?: string;
+  reviewed?: true; upgrade?: UpgradeOptions; clearRedis?: true; previousPackage?: PreviousPackage; previousDeletion?: HistoryJob };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 
@@ -387,6 +387,7 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
   const [rows, setRows] = useState<HistoryEntry[]>();
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const reloadHistory = useCallback(() => setRefresh(value => value + 1), []);
   const historyLabel = databaseUpgrade ? "升级记录" : "发布记录";
 
   useEffect(() => {
@@ -395,7 +396,10 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
       if (!Array.isArray(reply?.jobs) || reply.jobs.length > 30 || reply.jobs.some(row =>
         typeof row?.taskId !== "string" || !identifier.test(row.taskId)
           || typeof row.targetId !== "string" || !identifier.test(row.targetId)
-          || typeof row.sha256 !== "string" || !sha256.test(row.sha256)
+          || (row.publicationTaskId === undefined
+            ? typeof row.sha256 !== "string" || !sha256.test(row.sha256)
+            : databaseUpgrade || typeof row.publicationTaskId !== "string" || !identifier.test(row.publicationTaskId)
+              || row.sha256 !== undefined)
           || !Object.prototype.hasOwnProperty.call(jobLabels, row.status)
           || (databaseUpgrade && (typeof row.upgrade?.begin !== "string" || typeof row.upgrade.end !== "string"
             || typeof row.upgrade.dryRun !== "boolean"))
@@ -404,7 +408,7 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
           || (row.previousPackage !== undefined && (databaseUpgrade || row.status !== "SUCCEEDED"
             || !validPreviousPackage(row.previousPackage, kind)))
           || (row.previousDeletion !== undefined && (databaseUpgrade || row.status !== "SUCCEEDED"
-            || !validDeletionJob(row.previousDeletion)))
+            || !validHistoryJob(row.previousDeletion)))
           || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)))) {
         throw new Error("Invalid publication history");
       }
@@ -416,31 +420,38 @@ function PublicationHistory({ path, csrfToken, jobId, jobStatus, databaseUpgrade
   return <section className="maintenance-relations-task" aria-label={historyLabel}>
     <div className="maintenance-relations-controls">
       <h2>我的{historyLabel}</h2>
-      <button className="center-button" type="button" onClick={() => setRefresh(value => value + 1)}>刷新记录</button>
+      <button className="center-button" type="button" onClick={reloadHistory}>刷新记录</button>
     </div>
     {failed ? <p className="center-error" role="alert">{historyLabel}暂时无法读取</p>
       : !rows ? <p role="status">正在读取{historyLabel}</p>
       : !rows.length ? <p>暂无{historyLabel}</p>
       : <ul>{rows.map(row => <li key={row.taskId} style={{ overflowWrap: "anywhere" }}>
-        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用" : jobLabel(row.status, kind, row.upgrade)} · <time dateTime={row.createdAt}>
+        <p><strong>{row.targetId}</strong> · {row.reviewed ? "结果未知，已核查并解除占用"
+          : row.publicationTaskId ? rollbackLabels[row.status] : jobLabel(row.status, kind, row.upgrade)} · <time dateTime={row.createdAt}>
           {new Date(row.createdAt).toLocaleString("zh-CN", { hour12: false })}
         </time></p>
         {row.upgrade && <p>{row.upgrade.dryRun ? "仅试跑" : "正式升级"} · {row.upgrade.begin} 至 {row.upgrade.end}</p>}
         {row.clearRedis && <p>已请求清理 Redis 缓存</p>}
-        {row.previousPackage && <p>{row.previousPackage.retained ? "发布时已保留旧包" : "发布完成时未找到旧包"}
+        {row.previousPackage && <p>{row.publicationTaskId
+          ? (row.previousPackage.retained ? "回滚时已保留替换前版本" : "回滚完成时未找到替换前版本")
+          : (row.previousPackage.retained ? "发布时已保留旧包" : "发布完成时未找到旧包")}
           {row.previousPackage.sizeBytes === undefined ? "" : ` · ${row.previousPackage.sizeBytes.toLocaleString("zh-CN")} 字节`}
         </p>}
         {kind === "war" && row.status === "UNKNOWN" && !row.reviewed && <WarPublicationReviewHint />}
         {!databaseUpgrade && row.status === "SUCCEEDED" && <PreviousPackageCheck
           path={path.replace(/-history$/, "-previous")} taskId={row.taskId} csrfToken={csrfToken} kind={kind}
           hintSize={row.previousPackage?.sizeBytes} deletion={row.previousDeletion}
-          deletionTarget={targets?.find(target => target.targetId === row.targetId)} />}
-        <p>任务编号 <code>{row.taskId}</code> · SHA-256 <code>{row.sha256}</code></p>
+          rollback={rows.find(candidate => candidate.publicationTaskId === row.taskId)}
+          target={targets?.find(target => target.targetId === row.targetId)} onRolledBack={reloadHistory} />}
+        <p>任务编号 <code>{row.taskId}</code>
+          {row.sha256 && <> · SHA-256 <code>{row.sha256}</code></>}
+          {row.publicationTaskId && <> · 来源任务 <code>{row.publicationTaskId}</code></>}
+        </p>
       </li>)}</ul>}
   </section>;
 }
 
-function validDeletionJob(job: DeletionJob) {
+function validHistoryJob(job: HistoryJob) {
   return typeof job?.taskId === "string" && identifier.test(job.taskId)
     && Object.prototype.hasOwnProperty.call(jobLabels, job.status);
 }
@@ -454,9 +465,28 @@ const deletionLabels: Record<JobStatus, string> = {
   EXPIRED_BEFORE_DISPATCH: "删除任务已过期，未下发到节点",
 };
 
-function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize, deletion, deletionTarget }:
+const rollbackLabels: Record<JobStatus, string> = {
+  QUEUED: "等待节点领取回滚任务",
+  DISPATCHED: "节点正在回滚历史包",
+  SUCCEEDED: "历史包已回滚",
+  FAILED_SAFE: "节点未替换当前包",
+  UNKNOWN: "回滚结果待核查，请勿重试",
+  EXPIRED_BEFORE_DISPATCH: "回滚任务已过期，未下发到节点",
+};
+
+type HistoryAction = "delete" | "rollback";
+
+function historyActionPath(path: string, action: HistoryAction) {
+  return path.replace(/-publish-previous$/, "-previous-" + action + "-jobs");
+}
+
+function isRunning(status?: JobStatus) {
+  return status === "QUEUED" || status === "DISPATCHED";
+}
+
+function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize, deletion, rollback, target, onRolledBack }:
   { path: string; taskId: string; csrfToken: string; kind: PublicationKind; hintSize?: number;
-    deletion?: DeletionJob; deletionTarget?: Target }) {
+    deletion?: HistoryJob; rollback?: HistoryJob; target?: Target; onRolledBack: () => void }) {
   const running = useRef<AbortController>();
   const [working, setWorking] = useState<"check" | "download">();
   const [available, setAvailable] = useState<boolean>();
@@ -466,85 +496,87 @@ function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize, deletio
   const [large, setLarge] = useState(false);
   useEffect(() => () => running.current?.abort(), []);
 
-  const [deleteJob, setDeleteJob] = useState<DeletionJob>();
-  const [pollIssue, setPollIssue] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [jobs, setJobs] = useState<Partial<Record<HistoryAction, HistoryJob>>>({});
+  const [pollIssue, setPollIssue] = useState<HistoryAction>();
+  const [confirm, setConfirm] = useState<HistoryAction>();
   const [password, setPassword] = useState("");
-  const [deleteError, setDeleteError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const deleteKey = useRef<{ target: Target; key: string }>();
+  const requestKeys = useRef<Partial<Record<HistoryAction, { target: Target; key: string }>>>({});
   const dialogTitle = useId();
-  const cancelDelete = useRef<HTMLButtonElement>(null);
-  const deletePath = path.replace(/-publish-previous$/, "-previous-delete-jobs");
-  const job = deleteJob ?? deletion;
-  const deletionActive = job?.status === "QUEUED" || job?.status === "DISPATCHED";
-  const deletionLocked = deletionActive || job?.status === "UNKNOWN";
-  const removed = job?.status === "SUCCEEDED";
-  const unavailable = available === false || removed;
+  const cancelAction = useRef<HTMLButtonElement>(null);
+  const deleteJob = jobs.delete ?? deletion;
+  const rollbackJob = jobs.rollback ?? rollback;
+  const activeAction = isRunning(deleteJob?.status) ? "delete" : isRunning(rollbackJob?.status) ? "rollback" : undefined;
+  const activeId = (activeAction === "delete" ? deleteJob : rollbackJob)?.taskId;
+  const locked = !!activeAction || deleteJob?.status === "UNKNOWN" || rollbackJob?.status === "UNKNOWN";
+  const unavailable = available === false || deleteJob?.status === "SUCCEEDED";
+  const actionLabel = confirm === "rollback" ? "回滚" : "删除";
 
   useEffect(() => {
-    if (!job || !deletionActive || pollIssue) return;
+    if (!activeAction || !activeId || pollIssue) return;
     const controller = new AbortController();
-    const id = job.taskId;
+    const url = historyActionPath(path, activeAction) + "/" + encodeURIComponent(activeId);
     let timer: number | undefined;
     const poll = async () => {
       try {
-        const reply = await request<DeletionJob & { outcome: JobStatus | null }>(
-          `${deletePath}/${encodeURIComponent(id)}`, { signal: controller.signal });
-        const ongoing = reply.status === "QUEUED" || reply.status === "DISPATCHED";
+        const reply = await request<HistoryJob & { outcome: JobStatus | null }>(url, { signal: controller.signal });
+        const ongoing = isRunning(reply.status);
         const outcome = ongoing || reply.status === "EXPIRED_BEFORE_DISPATCH" ? null : reply.status;
-        if (!validDeletionJob(reply) || reply.taskId !== id || reply.outcome !== outcome) {
-          throw new Error("Invalid package deletion status");
+        if (!validHistoryJob(reply) || reply.taskId !== activeId || reply.outcome !== outcome) {
+          throw new Error("Invalid history action status");
         }
         if (controller.signal.aborted) return;
-        setDeleteJob({ taskId: id, status: reply.status });
+        setJobs(current => ({ ...current, [activeAction]: { taskId: activeId, status: reply.status } }));
         if (ongoing) timer = window.setTimeout(() => void poll(), 1500);
+        else if (activeAction === "rollback") onRolledBack();
       } catch {
-        if (!controller.signal.aborted) setPollIssue(true);
+        if (!controller.signal.aborted) setPollIssue(activeAction);
       }
     };
     void poll();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [deletePath, deletionActive, job?.taskId, pollIssue]);
+  }, [path, activeAction, activeId, pollIssue, onRolledBack]);
 
-  function openDeletion() {
+  function openAction(action: HistoryAction) {
     setPassword("");
-    setDeleteError("");
-    setConfirm(true);
+    setActionError("");
+    setConfirm(action);
   }
 
-  async function submitDeletion(event: FormEvent) {
+  async function submitAction(event: FormEvent) {
     event.preventDefault();
-    if (running.current || !deletionTarget) return;
+    if (running.current || !target || !confirm || locked || unavailable) return;
+    const action = confirm;
     const controller = new AbortController();
     running.current = controller;
     setSubmitting(true);
-    setDeleteError("");
+    setActionError("");
     const access = maintenanceWindowSession(csrfToken);
     try {
       if (password) access.proof = await maintenanceWindowApi.unlock(access.windowId, password, csrfToken, controller.signal);
       if (!access.proof) throw new Error("请输入二级密码");
-      if (!deleteKey.current) deleteKey.current = { target: deletionTarget, key: maintenanceRequestId() };
-      const { target, key } = deleteKey.current;
-      const reply = await request<{ taskId: string }>(deletePath, {
+      const submission = requestKeys.current[action] ?? { target, key: maintenanceRequestId() };
+      requestKeys.current[action] = submission;
+      const reply = await request<{ taskId: string }>(historyActionPath(path, action), {
         method: "POST", signal: controller.signal,
         headers: { "X-CSRF-Token": csrfToken, "X-Unlock-Token": access.proof },
-        body: JSON.stringify({ ...target, windowId: access.windowId, requestKey: key,
+        body: JSON.stringify({ ...submission.target, windowId: access.windowId, requestKey: submission.key,
           previous: { publicationTaskId: taskId } }),
       });
       if (typeof reply?.taskId !== "string" || !identifier.test(reply.taskId)) throw new Error("任务回执格式无效");
       if (controller.signal.aborted) return;
-      deleteKey.current = undefined;
+      delete requestKeys.current[action];
       setMessage("");
-      setDeleteJob({ taskId: reply.taskId, status: "QUEUED" });
-      setPollIssue(false);
-      setConfirm(false);
+      setJobs(current => ({ ...current, [action]: { taskId: reply.taskId, status: "QUEUED" } }));
+      setPollIssue(undefined);
+      setConfirm(undefined);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error && typeof error === "object" && "code" in error && error.code === "UNLOCK_DENIED") access.proof = null;
       if (error && typeof error === "object" && "status" in error && typeof error.status === "number"
-          && error.status >= 400 && error.status < 500) deleteKey.current = undefined;
-      setDeleteError(error instanceof Error ? error.message : "提交未确认，请重试同一删除请求");
+          && error.status >= 400 && error.status < 500) delete requestKeys.current[action];
+      setActionError(error instanceof Error ? error.message : "提交未确认，请重试同一" + actionLabel + "请求");
     } finally {
       running.current = undefined;
       if (!controller.signal.aborted) {
@@ -623,37 +655,41 @@ function PreviousPackageCheck({ path, taskId, csrfToken, kind, hintSize, deletio
     }
   }
 
-  const blocked = !!working || submitting || confirm;
+  const blocked = !!working || submitting || !!confirm;
   const unavailableHint = unavailable ? "原包已不存在" : undefined;
+  const mutationHint = unavailableHint ?? (!target ? "当前发布目标不可用" : undefined);
+  const mutationDisabled = blocked || unavailable || locked || !target;
   return <div>
     <div className="maintenance-relations-controls">
       <button type="button" className="center-button" disabled={blocked} onClick={() => void act("check")}>核对节点旧包</button>
-      <button type="button" className="center-button" disabled={blocked || unavailable || deletionLocked}
+      <button type="button" className="center-button" disabled={blocked || unavailable || locked}
         title={unavailableHint} onClick={() => void act("download")}>下载历史包</button>
-      <button type="button" className="center-button" disabled={blocked || unavailable || deletionLocked || !deletionTarget}
-        title={unavailableHint ?? (!deletionTarget ? "当前发布目标不可用" : undefined)}
-        onClick={openDeletion}>删除历史包</button>
+      <button type="button" className="center-button" disabled={mutationDisabled}
+        title={mutationHint} onClick={() => openAction("rollback")}>回滚历史包</button>
+      <button type="button" className="center-button" disabled={mutationDisabled}
+        title={mutationHint} onClick={() => openAction("delete")}>删除历史包</button>
     </div>
-    {job && <p role="status">{deletionLabels[job.status]} <code>{job.taskId}</code></p>}
-    {pollIssue && <p role="alert">删除状态暂时无法读取。 <button type="button" className="center-button"
-      onClick={() => setPollIssue(false)}>继续查询</button></p>}
-    <AccessDialog open={confirm} labelledBy={dialogTitle} initialFocus={cancelDelete}
-      className="center-revoke-dialog" onClose={() => { if (!submitting) setConfirm(false); }}>
-      <h2 id={dialogTitle}>删除历史包</h2>
-      <p>{deletionTarget?.targetId} · {packageLabels[kind]}</p>
-      <p>删除后无法下载或回滚，发布记录会保留。</p>
-      <form onSubmit={event => void submitDeletion(event)}>
-        {!maintenanceWindowSession(csrfToken).proof && <label>删除二级密码
+    {deleteJob && <p role="status">{deletionLabels[deleteJob.status]} <code>{deleteJob.taskId}</code></p>}
+    {rollbackJob && rollbackJob.status !== "SUCCEEDED" && <p role="status">{rollbackLabels[rollbackJob.status]} <code>{rollbackJob.taskId}</code></p>}
+    {pollIssue && <p role="alert">{pollIssue === "delete" ? "删除" : "回滚"}状态暂时无法读取。 <button type="button" className="center-button"
+      onClick={() => setPollIssue(undefined)}>继续查询</button></p>}
+    <AccessDialog open={!!confirm} labelledBy={dialogTitle} initialFocus={cancelAction}
+      className="center-revoke-dialog" onClose={() => { if (!submitting) setConfirm(undefined); }}>
+      <h2 id={dialogTitle}>{actionLabel}历史包</h2>
+      <p>{target?.targetId} · {packageLabels[kind]}</p>
+      <p>{confirm === "rollback" ? "用选中的历史包替换当前版本，并保留替换前的版本。" : "删除后无法下载或回滚，发布记录会保留。"}</p>
+      <form onSubmit={event => void submitAction(event)}>
+        {!maintenanceWindowSession(csrfToken).proof && <label>{actionLabel}二级密码
           <input type="password" autoComplete="off" value={password} disabled={submitting}
             onChange={event => setPassword(event.target.value)} />
         </label>}
-        {deleteError && <p role="alert" className="center-error">{deleteError}</p>}
+        {actionError && <p role="alert" className="center-error">{actionError}</p>}
         <div className="center-form-actions">
-          <button ref={cancelDelete} type="button" className="center-button" disabled={submitting}
-            onClick={() => setConfirm(false)}>取消</button>
+          <button ref={cancelAction} type="button" className="center-button" disabled={submitting}
+            onClick={() => setConfirm(undefined)}>取消</button>
           <button type="submit" className="center-button center-button--danger"
             disabled={submitting || (!password && !maintenanceWindowSession(csrfToken).proof)}>
-            {submitting ? "正在提交" : "确认删除"}
+            {submitting ? "正在提交" : "确认" + actionLabel}
           </button>
         </div>
       </form>

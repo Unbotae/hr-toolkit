@@ -146,17 +146,19 @@ public final class MaintenanceTaskStore {
                 "SELECT 1 FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id "
                 + "AND t.account_id=m.account_id AND t.node_id=m.node_id "
                 + "JOIN maintenance_task_bindings b ON b.task_id=m.task_id "
-                + "WHERE m.task_id=? AND m.account_id=? AND m.node_id=? AND m.target_id=? AND m.operation_id=? "
+                + "WHERE m.task_id=? AND m.account_id=? AND m.node_id=? AND m.target_id=? AND m.operation_id IN (?,?) "
                 + "AND t.task_state='SUCCEEDED' AND b.executor_node_id=? AND b.executor_target_id=? "
                 + "AND b.resource_id=?")) {
             s.setString(1, request.getUpdate().path("publicationTaskId").textValue());
             s.setString(2, accountId);
             s.setString(3, request.nodeId);
             s.setString(4, request.targetId);
-            s.setString(5, request.operation.publicationForHistoryMutation().name());
-            s.setString(6, binding.executorNodeId);
-            s.setString(7, binding.executorTargetId);
-            s.setString(8, binding.resourceId);
+            MaintenanceTaskRequest.Operation publication = request.operation.publicationForHistoryMutation();
+            s.setString(5, publication.name());
+            s.setString(6, publication.rollbackForPublication().name());
+            s.setString(7, binding.executorNodeId);
+            s.setString(8, binding.executorTargetId);
+            s.setString(9, binding.resourceId);
             try (ResultSet rows = s.executeQuery()) {
                 if (!rows.next()) throw new IllegalStateException("TARGET_UNAVAILABLE");
             }

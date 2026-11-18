@@ -121,7 +121,7 @@ public final class MaintenanceTaskViews {
                 + "JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id AND t.account_id=m.account_id "
                 + "JOIN maintenance_task_bindings h ON h.task_id=m.task_id "
                 + "WHERE m.task_id=? AND m.account_id=? AND m.node_id=b.node_id AND m.target_id=b.target_id "
-                + "AND t.task_state='SUCCEEDED' AND m.operation_id=b.operation_id "
+                + "AND t.task_state='SUCCEEDED' AND m.operation_id IN (b.operation_id,?) "
                 + "AND h.executor_node_id=b.executor_node_id AND h.executor_target_id=b.executor_target_id "
                 + "AND h.resource_id=b.resource_id)";
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
@@ -130,6 +130,7 @@ public final class MaintenanceTaskViews {
             s.setBoolean(3, false);
             s.setString(4, taskId);
             s.setString(5, account);
+            s.setString(6, operation.rollbackForPublication().name());
             try (ResultSet rows = s.executeQuery()) {
                 return rows.next() ? Optional.of(new ObservationTarget(rows)) : Optional.empty();
             }
@@ -204,36 +205,43 @@ public final class MaintenanceTaskViews {
         ObjectNode response = JsonNodeFactory.instance.objectNode();
         ArrayNode jobs = response.putArray("jobs");
         String sql = "SELECT m.task_id,m.target_id,m.update_json,t.task_state,t.created_at "
-                + ",COALESCE(r.task_id,u.task_id,p.task_id),COALESCE(fp.previous_package,bp.previous_package),"
+                + ",COALESCE(r.task_id,u.task_id,p.task_id),COALESCE(fp.previous_package,bp.previous_package,rb.previous_package),"
                 + "(SELECT j.task_id || ':' || COALESCE(jr.verified_outcome,jt.task_state) "
                 + "FROM maintenance_tasks j JOIN tasks jt ON jt.id=j.task_id "
                 + "LEFT JOIN maintenance_previous_delete_reconciliations jr ON jr.task_id=j.task_id "
                 + "WHERE j.node_id=m.node_id AND j.account_id=m.account_id AND j.target_id=m.target_id "
-                + "AND j.operation_id=REPLACE(m.operation_id,'_PUBLISH','_PREVIOUS_DELETE') AND j.task_id<>m.task_id "
+                + "AND j.operation_id=REPLACE(REPLACE(m.operation_id,'_PREVIOUS_ROLLBACK','_PUBLISH'),'_PUBLISH','_PREVIOUS_DELETE') AND j.task_id<>m.task_id "
                 + "AND CAST(j.update_json AS VARCHAR) = '{\"publicationTaskId\":\"' || m.task_id || '\"}' "
                 + "ORDER BY CASE COALESCE(jr.verified_outcome,jt.task_state) WHEN 'SUCCEEDED' THEN 0 WHEN 'UNKNOWN' THEN 1 ELSE 2 END,"
-                + "jt.created_at DESC,j.task_id DESC FETCH FIRST 1 ROW ONLY) "
+                + "jt.created_at DESC,j.task_id DESC FETCH FIRST 1 ROW ONLY),m.operation_id "
                 + "FROM maintenance_tasks m JOIN tasks t ON t.id=m.task_id AND t.node_id=m.node_id "
                 + "AND t.account_id=m.account_id LEFT JOIN maintenance_frontend_reconciliations r ON r.task_id=m.task_id "
                 + "LEFT JOIN maintenance_database_upgrade_reconciliations u ON u.task_id=m.task_id "
                 + "LEFT JOIN maintenance_backend_reconciliations p ON p.task_id=m.task_id "
                 + "LEFT JOIN maintenance_frontend_results fp ON fp.task_id=m.task_id AND fp.operation_id=m.operation_id "
                 + "LEFT JOIN maintenance_backend_results bp ON bp.task_id=m.task_id AND bp.operation_id=m.operation_id "
+                + "LEFT JOIN maintenance_previous_rollback_results rb ON rb.task_id=m.task_id AND rb.operation_id=m.operation_id "
                 + "WHERE m.node_id=? AND m.account_id=? "
-                + "AND m.operation_id=? AND t.feature_id=? "
+                + "AND m.operation_id IN (?,?) AND t.feature_id=? "
                 + "ORDER BY t.created_at DESC,m.task_id DESC FETCH FIRST 30 ROWS ONLY";
         try (Connection c = database.openConnection(); PreparedStatement s = c.prepareStatement(sql)) {
             s.setString(1, entryNodeId);
             s.setString(2, accountId);
             s.setString(3, operation.name());
-            s.setString(4, operation.getFeature());
+            s.setString(4, (operation.isPackagePublication() ? operation.rollbackForPublication() : operation).name());
+            s.setString(5, operation.getFeature());
             try (ResultSet r = s.executeQuery()) {
                 while (r.next()) {
-                    ObjectNode source = MaintenanceTaskRequest.canonicalUpdate(operation,
-                            JSON.readTree(r.getString(3)));
+                    Operation recordedOperation = Operation.valueOf(r.getString(9));
+                    ObjectNode source = MaintenanceTaskRequest.canonicalUpdate(recordedOperation, JSON.readTree(r.getString(3)));
                     ObjectNode row = jobs.addObject().put("taskId", r.getString(1)).put("targetId", r.getString(2))
-                            .put("sha256", source.path("sha256").textValue()).put("status", r.getString(4))
+                            .put("status", r.getString(4))
                             .put("createdAt", r.getObject(5, java.time.OffsetDateTime.class).toInstant().toString());
+                    if (recordedOperation.isPreviousPackageRollback()) {
+                        row.put("publicationTaskId", source.path("publicationTaskId").textValue());
+                    } else {
+                        row.put("sha256", source.path("sha256").textValue());
+                    }
                     if (r.getString(6) != null) row.put("reviewed", true);
                     String previous = r.getString(7);
                     if (previous != null) row.set("previousPackage",

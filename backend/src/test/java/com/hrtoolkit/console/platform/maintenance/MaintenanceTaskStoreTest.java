@@ -241,9 +241,19 @@ class MaintenanceTaskStoreTest {
             assertThat(endpoint.submit(f.nodeId, MaintenanceResultEndpoint.payload(rollbackResult), () -> true)).isTrue();
             assertThat(views.findJob(f.nodeId, account, restored.getTaskId(), Operation.WAR_PREVIOUS_ROLLBACK)
                     .path("previousPackage").path("sizeBytes").asInt()).isEqualTo(12);
+            assertThat(views.currentPreviousPackageTarget(f.nodeId, account, Operation.WAR_PUBLISH,
+                    restored.getTaskId())).isPresent();
+            assertThat(views.currentPreviousPackageTarget(f.nodeId, other, Operation.WAR_PUBLISH,
+                    restored.getTaskId())).isEmpty();
+            com.fasterxml.jackson.databind.JsonNode rollbackHistory = views.sourceHistory(f.nodeId, account,
+                    Operation.WAR_PUBLISH).path("jobs").path(0);
+            assertThat(rollbackHistory.path("taskId").asText()).isEqualTo(restored.getTaskId());
+            assertThat(rollbackHistory.path("publicationTaskId").asText()).isEqualTo(original);
+            assertThat(rollbackHistory.path("previousPackage").path("sizeBytes").asInt()).isEqualTo(12);
+            assertThat(rollbackHistory.has("sha256")).isFalse();
             assertThat(f.store.admit(owner, new MaintenanceTaskRequest(f.nodeId, "app", revision, "rollback-retire",
-                    Operation.WAR_PREVIOUS_ROLLBACK, rollback.getUpdate()), () -> true, security, () -> true, window)
-                    .isNewlyQueued()).isTrue();
+                    Operation.WAR_PREVIOUS_ROLLBACK, json.objectNode().put("publicationTaskId", restored.getTaskId())),
+                    () -> true, security, () -> true, window).isNewlyQueued()).isTrue();
             assertThat(new MaintenanceQueueRetirement(f.accounts, f.repository).retireCurrent(window)).isEqualTo(1);
             String finalDeletion = f.store.admit(owner, anotherDelete, () -> true, security, () -> true, window).getTaskId();
             com.fasterxml.jackson.databind.node.ObjectNode newReceiver = json.objectNode()

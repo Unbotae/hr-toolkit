@@ -54,6 +54,12 @@ class NodeMaintenanceJournalTest {
             assertThat(reopened.settleAbandonedRuns()).isEqualTo(1);
             assertThat(reopened.settleAbandonedRuns()).isZero();
             assertThat(reopened.pendingResults(2)).containsExactlyInAnyOrder(success, unknown);
+            assertThat(reopened.previousPackageTasks(Operation.WAR_PUBLISH, TARGET, RESOURCE, 1,
+                    revision -> FINGERPRINT, 5)).containsExactly(UUID.fromString(TASK));
+            assertThat(reopened.previousPackageTasks(Operation.INTERFACE_PUBLISH, TARGET, RESOURCE, 1,
+                    revision -> FINGERPRINT, 5)).isEmpty();
+            assertThat(reopened.previousPackageTasks(Operation.WAR_PUBLISH, TARGET, RESOURCE, 1,
+                    revision -> FINGERPRINT.replace('a','f'), 5)).isEmpty();
             assertThat(MaintenanceResultEndpoint.decode(MaintenanceResultEndpoint.payload(success))).isEqualTo(success);
             assertThat(reopened.recordOffer(interrupted, () -> true)).isEqualTo(DUPLICATE);
             assertThat(reopened.begin(interrupted.withContinuousLease(1), () -> true)).isFalse();

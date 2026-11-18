@@ -100,6 +100,9 @@ it("deletes only the selected retained package and keeps deletion visible after 
   render(page);
   expect(await screen.findByText("历史包已删除")).toBeVisible();
   expect(screen.getByRole("button", { name: "删除历史包" })).toBeDisabled();
+  const rollback = screen.getByRole("button", { name: "回滚历史包" });
+  expect(rollback).toBeDisabled();
+  expect(rollback).toHaveAttribute("title", "原包已不存在");
 });
 
 it("shows an unresolved deletion from history without submitting it again", async () => {
@@ -117,6 +120,46 @@ it("shows an unresolved deletion from history without submitting it again", asyn
   expect(screen.getByRole("button", { name: "删除历史包" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "下载历史包" })).toBeDisabled();
   expect(fetcher.mock.calls.some(([path]) => path.includes("-previous-delete-jobs"))).toBe(false);
+});
+
+it("rolls back an old package and lists the displaced version as a new history record", async () => {
+  const original = "a2345678-abcd-1234-9876-abcdef123456";
+  const rollback = "b2345678-abcd-1234-9876-abcdef123456";
+  let completed = false;
+  let submissions = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+    if (url.endsWith("/security/unlock")) return json({ unlocked: true, unlockToken: "rollback-proof" });
+    if (url.endsWith("-previous-rollback-jobs")) {
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        targetId: "war-a", settingsRevision: 2, previous: { publicationTaskId: original },
+      });
+      expect(init?.headers).toMatchObject({ "X-Unlock-Token": "rollback-proof" });
+      submissions++;
+      return json({ taskId: rollback });
+    }
+    if (url.endsWith("/" + rollback)) {
+      completed = true;
+      return json({ taskId: rollback, status: "SUCCEEDED", outcome: "SUCCEEDED" });
+    }
+    if (url.endsWith("-targets")) return json({ targets: [{ targetId: "war-a", settingsRevision: 2 }] });
+    if (url.endsWith("-history")) {
+      const originalRow = { taskId: original, targetId: "war-a", status: "SUCCEEDED",
+        createdAt: "2026-11-19T02:00:00Z", sha256: "a".repeat(64), previousPackage: { retained: true, sizeBytes: 42 } };
+      const result = { taskId: rollback, targetId: "war-a", status: "SUCCEEDED", publicationTaskId: original,
+        createdAt: "2026-11-19T02:01:00Z", previousPackage: { retained: true, sizeBytes: 55 } };
+      return json({ jobs: completed ? [result, originalRow] : [originalRow] });
+    }
+    return json({ versions: [] });
+  }));
+  const user = userEvent.setup();
+  render(<MaintenancePackagePage nodeId="node-a" csrfToken="rollback-csrf" packageKinds={["war"]} />);
+  await user.click(await screen.findByRole("button", { name: "回滚历史包" }));
+  await user.type(screen.getByLabelText("回滚二级密码"), "fixture");
+  await user.click(screen.getByRole("button", { name: "确认回滚" }));
+  expect(await screen.findByText("回滚时已保留替换前版本 · 55 字节")).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "回滚历史包" })).toHaveLength(2);
+  expect(submissions).toBe(1);
 });
 
 it.each([
