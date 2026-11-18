@@ -331,6 +331,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/RedisLogicalDatabase.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/PackageFileReplacement.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/FrontendPackagePublication.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/PreviousPackageSnapshot.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/FrontendPackageStaging.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/MaintenancePackageStore.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>

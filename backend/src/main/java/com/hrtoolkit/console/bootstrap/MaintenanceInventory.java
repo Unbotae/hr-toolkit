@@ -15,6 +15,8 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceTargets.ExecutionTa
 import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operation;
 import com.hrtoolkit.console.platform.maintenance.MaintenanceResultStore;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
+import com.hrtoolkit.console.platform.maintenance.PreviousPackageSnapshot;
+import java.util.Optional;
 import com.hrtoolkit.console.platform.store.MaintenanceDatabase;
 import com.hrtoolkit.console.platform.store.ToolkitDatabase;
 import com.hrtoolkit.console.platform.transport.NodeBackupMailbox;
@@ -60,7 +62,8 @@ final class MaintenanceInventory {
         boolean upgradeReview = "reconcile-database-upgrade-hold".equals(action);
         boolean inspectedHold = review || frontendReview || backendReview || upgradeReview;
         boolean packageHistory = "list-previous-packages".equals(action);
-        if (!packageHistory && options.containsKey(TASK) != (verify || recover || inspectedHold || upgradeVerify)) {
+        boolean verifyPackage = "verify-previous-package".equals(action);
+        if (!packageHistory && options.containsKey(TASK) != (verify || recover || inspectedHold || upgradeVerify || verifyPackage)) {
             throw new IllegalArgumentException("Unexpected or missing inventory task ID");
         }
         if ("export-execution".equals(action)) {
@@ -71,12 +74,12 @@ final class MaintenanceInventory {
             JsonNode manifest = readYaml(config, MANIFEST_LIMIT);
             boolean execution = "publish-execution".equals(action);
             System.out.println(publish(work, manifest, execution));
-        } else if (packageHistory) {
+        } else if (packageHistory || verifyPackage) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = options.get(TASK);
             UUID task = taskId == null ? null : UUID.fromString(taskId);
             if (task != null && !task.toString().equals(taskId)) throw new IllegalArgumentException("Invalid task ID");
-            System.out.println(previousPackages(work, config, task));
+            System.out.println(previousPackages(work, config, task, verifyPackage));
         } else if (verify || recover || inspectedHold || upgradeVerify) {
             Path work = application.resolve(Paths.get(requiredOption(options, WORK))).toAbsolutePath().normalize();
             String taskId = requiredOption(options, TASK);
@@ -93,7 +96,7 @@ final class MaintenanceInventory {
         return true;
     }
 
-    private static ObjectNode previousPackages(Path work, Path config, UUID taskId) throws Exception {
+    private static ObjectNode previousPackages(Path work, Path config, UUID taskId, boolean verifyPackage) throws Exception {
         Path journalPath = work.resolve("maintenance-journal");
         String missing = "Package history requires an existing maintenance node work directory";
         requireExistingState(work, journalPath, missing);
@@ -112,7 +115,23 @@ final class MaintenanceInventory {
                     ArrayNode versions = targets.addObject().put("targetId", target.getTargetId())
                             .put("operation", operation.name()).putArray("versions");
                     if (taskId != null) {
-                        node.previousPackageEvidence(journal, history, target, taskId).ifPresent(versions::add);
+                        if (verifyPackage) {
+                            Optional<PreviousPackageSnapshot> prepared = node.preparePreviousPackage(journal, history,
+                                    target, taskId, work.toRealPath(), () -> !Thread.currentThread().isInterrupted());
+                            if (prepared.isPresent()) {
+                                try (PreviousPackageSnapshot snapshot = prepared.get()) {
+                                    versions.addObject().put("taskId", taskId.toString()).put("available", true)
+                                            .put("sizeBytes", snapshot.sizeBytes()).put("sha256", snapshot.sha256());
+                                }
+                            } else {
+                                node.previousPackageEvidence(journal, history, target, taskId).ifPresent(version -> {
+                                    version.put("available", false).remove("sizeBytes");
+                                    versions.add(version);
+                                });
+                            }
+                        } else {
+                            node.previousPackageEvidence(journal, history, target, taskId).ifPresent(versions::add);
+                        }
                     } else {
                         for (UUID task : journal.previousPackageTasks(operation, target.getTargetId(), resource,
                                 scope.getRevision(), revision -> history.atRevision(target, revision), 30)) {

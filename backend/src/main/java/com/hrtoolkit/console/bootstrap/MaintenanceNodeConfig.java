@@ -11,6 +11,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.NodeMaintenanceJournal;
+import com.hrtoolkit.console.platform.maintenance.PreviousPackageSnapshot;
+import java.util.function.BooleanSupplier;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
@@ -129,21 +131,37 @@ public final class MaintenanceNodeConfig {
     Optional<ObjectNode> previousPackageEvidence(NodeMaintenanceJournal journal, PackageHistoryScopes history,
                                                           ExecutionTarget target, UUID task)
             throws SQLException, IOException {
+        return recordedPreviousPackage(journal, history, target, task)
+                ? Optional.of(previousPackageEvidence(target, task)) : Optional.empty();
+    }
+
+    Optional<PreviousPackageSnapshot> preparePreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
+            ExecutionTarget target, UUID task, Path staging, BooleanSupplier eligible) throws SQLException, IOException {
+        if (!recordedPreviousPackage(journal, history, target, task)) return Optional.empty();
+        Optional<Path> previous = previousPackagePath(target, task);
+        if (!previous.isPresent()) return Optional.empty();
+        return Optional.of(PreviousPackageSnapshot.prepare(previous.get(),
+                target.getOperation() == Operation.FRONTEND_PUBLISH, staging, eligible));
+    }
+
+    private boolean recordedPreviousPackage(NodeMaintenanceJournal journal, PackageHistoryScopes history,
+            ExecutionTarget target, UUID task) throws SQLException {
         Operation operation = target.getOperation();
-        if (!operation.isPackagePublication()
-                || !journal.hasPreviousPackageTask(operation, target.getTargetId(), target.getResourceId(),
-                        scope.getRevision(), revision -> history.atRevision(target, revision), task)) {
-            return Optional.empty();
-        }
-        return Optional.of(previousPackageEvidence(target, task));
+        return operation.isPackagePublication()
+                && journal.hasPreviousPackageTask(operation, target.getTargetId(), target.getResourceId(),
+                        scope.getRevision(), revision -> history.atRevision(target, revision), task);
+    }
+
+    private Optional<Path> previousPackagePath(ExecutionTarget target, UUID task) throws IOException {
+        Operation operation = target.getOperation();
+        String resource = target.getResourceId();
+        return operation == Operation.FRONTEND_PUBLISH ? frontendTargets.get(resource).previousPackage(task)
+                : backendPackages(operation).get(resource).previousPackage(task);
     }
 
     ObjectNode previousPackageEvidence(ExecutionTarget target, UUID task) throws IOException {
-        Operation operation = target.getOperation();
-        String resource = target.getResourceId();
-        boolean frontend = operation == Operation.FRONTEND_PUBLISH;
-        Optional<Path> previous = frontend ? frontendTargets.get(resource).previousPackage(task)
-                : backendPackages(operation).get(resource).previousPackage(task);
+        boolean frontend = target.getOperation() == Operation.FRONTEND_PUBLISH;
+        Optional<Path> previous = previousPackagePath(target, task);
         ObjectNode version = JsonNodeFactory.instance.objectNode()
                 .put("taskId", task.toString()).put("available", previous.isPresent());
         if (!frontend && previous.isPresent()) {
