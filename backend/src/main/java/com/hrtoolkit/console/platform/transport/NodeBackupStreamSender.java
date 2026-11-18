@@ -53,13 +53,24 @@ final class NodeBackupStreamSender implements AutoCloseable {
     boolean send(MaintenanceDispatch dispatch, LongSupplier remainingNanos, BackupProducer producer)
             throws java.sql.SQLException {
         NodeConnector.LeaseReceipt expected = connector.currentLeaseReceipt().orElse(null);
+        if (expected == null || dispatch.getOperation() != Operation.BACKUP_ARTIFACT_DOWNLOAD
+                || !nodeId.equals(dispatch.getExecutorNodeId()) || !expected.centerEpoch.equals(dispatch.getCenterEpoch())
+                || dispatch.getLeaseGeneration() != expected.lease.getGeneration()) return false;
+        return send(dispatch.getDispatchId(), dispatch.getUpdate().path("sizeBytes").longValue(),
+                BackupDownloadBroker.digest(dispatch), expected, remainingNanos, producer);
+    }
+
+    boolean sendPreviousPackage(String requestId, long size, byte[] sha256, NodeConnector.LeaseReceipt expected,
+                                LongSupplier remainingNanos, BackupProducer producer) throws java.sql.SQLException {
+        return send(requestId, size, BackupDownloadBroker.previousPackageDigest(requestId, sha256),
+                expected, remainingNanos, producer);
+    }
+
+    private boolean send(String requestId, long size, byte[] requestDigest, NodeConnector.LeaseReceipt expected,
+                         LongSupplier remainingNanos, BackupProducer producer) throws java.sql.SQLException {
         long budget = Math.min(TimeUnit.SECONDS.toNanos(90), remainingNanos.getAsLong());
         if (expected == null || expected.serverLeaseId == null || budget <= 0
-                || dispatch.getOperation() != Operation.BACKUP_ARTIFACT_DOWNLOAD
-                || !nodeId.equals(dispatch.getExecutorNodeId()) || !nodeId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-                || !expected.centerEpoch.equals(dispatch.getCenterEpoch())
-                || dispatch.getLeaseGeneration() != expected.lease.getGeneration()
-                || closed.get()) return false;
+                || !nodeId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}") || closed.get()) return false;
         long deadline = System.nanoTime() + budget;
         BooleanSupplier eligible = () -> !closed.get() && deadline - System.nanoTime() > 0 && remainingNanos.getAsLong() > 0
                 && connector.isContinuous(expected);
@@ -67,7 +78,7 @@ final class NodeBackupStreamSender implements AutoCloseable {
             if (!active.compareAndSet(null, socket)) return false;
             try {
                 if (!eligible.getAsBoolean()) return false;
-                return upload(socket, dispatch, expected, producer, eligible);
+                return upload(socket, requestId, size, requestDigest, expected, producer, eligible);
             } finally {
                 active.compareAndSet(socket, null);
             }
@@ -76,8 +87,9 @@ final class NodeBackupStreamSender implements AutoCloseable {
         }
     }
 
-    private boolean upload(SSLSocket socket, MaintenanceDispatch dispatch, NodeConnector.LeaseReceipt expected,
-                           BackupProducer producer, BooleanSupplier eligible) throws IOException, java.sql.SQLException {
+    private boolean upload(SSLSocket socket, String requestId, long size, byte[] requestDigest,
+                           NodeConnector.LeaseReceipt expected, BackupProducer producer, BooleanSupplier eligible)
+            throws IOException, java.sql.SQLException {
         java.util.concurrent.ScheduledFuture<?> watchdog = watchdogExecutor.scheduleWithFixedDelay(() -> {
             if (!eligible.getAsBoolean()) closeSocket(socket);
         }, 0, 100, TimeUnit.MILLISECONDS);
@@ -93,7 +105,7 @@ final class NodeBackupStreamSender implements AutoCloseable {
                     + origin.getAuthority() + "\r\nConnection: close\r\nTransfer-Encoding: chunked"
                     + "\r\nAuthorization: " + bearerToken + "\r\nX-HR-Node: " + nodeId
                     + "\r\nX-HR-Center-Epoch: " + expected.centerEpoch + "\r\nX-HR-Lease: " + expected.serverLeaseId
-                    + "\r\nX-HR-Dispatch: " + dispatch.getDispatchId() + "\r\n\r\n";
+                    + "\r\nX-HR-Dispatch: " + requestId + "\r\n\r\n";
             wire.write(headers.getBytes(StandardCharsets.US_ASCII));
             wire.flush();
             OutputStream chunks = new OutputStream() {
@@ -111,8 +123,7 @@ final class NodeBackupStreamSender implements AutoCloseable {
 
                 @Override public void flush() throws IOException { wire.flush(); }
             };
-            BackupDownloadFrames.Writer frames = new BackupDownloadFrames.Writer(chunks,
-                    dispatch.getUpdate().path("sizeBytes").longValue(), BackupDownloadBroker.digest(dispatch), eligible);
+            BackupDownloadFrames.Writer frames = new BackupDownloadFrames.Writer(chunks, size, requestDigest, eligible);
             if (!producer.writeTo(frames) || !eligible.getAsBoolean()) return false;
             frames.finish();
             wire.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));

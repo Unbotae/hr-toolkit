@@ -78,6 +78,44 @@ class BackupDownloadBrokerTest {
         }
     }
 
+    @Test void retainedPackageRequiresMatchingContentAndAContinuousLease() throws Exception {
+        byte[] expectedBody = new byte[70_000];
+        expectedBody[0] = 7;
+        byte[] sha256 = java.security.MessageDigest.getInstance("SHA-256").digest(expectedBody);
+        for (boolean intact : new boolean[]{false, true}) {
+            String id = UUID.randomUUID().toString();
+            byte[] body = expectedBody.clone();
+            if (!intact) body[0] = 6;
+            ByteArrayOutputStream wire = new ByteArrayOutputStream();
+            BackupDownloadFrames.Writer writer = new BackupDownloadFrames.Writer(wire, body.length,
+                    BackupDownloadBroker.previousPackageDigest(id, sha256), () -> true);
+            writer.write(body);
+            writer.finish();
+            ByteArrayOutputStream destination = new ByteArrayOutputStream();
+            try (BackupDownloadBroker broker = new BackupDownloadBroker();
+                 BackupDownloadBroker.Transfer transfer = broker.reservePreviousPackage(
+                         id, "node-a", body.length, sha256, destination, deadline(), () -> true)) {
+                assertThatThrownBy(() -> broker.receive("node-b", id, new ByteArrayInputStream(wire.toByteArray()),
+                        () -> true)).isInstanceOf(IOException.class);
+                assertThatThrownBy(() -> broker.receive("node-a", id, new ByteArrayInputStream(wire.toByteArray()),
+                        () -> false)).isInstanceOf(IOException.class);
+                assertThat(destination.size()).isZero();
+                if (intact) {
+                    broker.receive("node-a", id, new ByteArrayInputStream(wire.toByteArray()), () -> true);
+                    assertThat(destination.toByteArray()).isEqualTo(expectedBody);
+                } else {
+                    assertThatThrownBy(() -> broker.receive("node-a", id, new ByteArrayInputStream(wire.toByteArray()),
+                            () -> true)).isInstanceOf(IOException.class).hasMessageContaining("SHA-256");
+                    assertThat(destination.size()).isEqualTo(65_536);
+                }
+                assertThat(transfer.completion().get(1, TimeUnit.SECONDS)).isEqualTo(intact);
+                assertThatThrownBy(() -> broker.receive("node-a", id, new ByteArrayInputStream(wire.toByteArray()),
+                        () -> true)).isInstanceOf(IOException.class);
+            }
+        }
+    }
+
+
     private static byte[] wire(MaintenanceDispatch dispatch, boolean complete) throws IOException {
         ByteArrayOutputStream wire = new ByteArrayOutputStream();
         BackupDownloadFrames.Writer writer = new BackupDownloadFrames.Writer(wire, 3,

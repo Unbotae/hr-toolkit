@@ -15,6 +15,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
@@ -46,8 +47,8 @@ public final class BackupDownloadBroker implements AutoCloseable {
         WaitingDownload download = waiting.get(dispatch.getTaskId());
         if (download == null || !download.eligible()) return false;
         if (download.bound != null) {
-            return download.bound.dispatch.getDispatchId().equals(dispatch.getDispatchId())
-                    && MessageDigest.isEqual(digest(download.bound.dispatch), digest(dispatch));
+            return download.bound.id.equals(dispatch.getDispatchId())
+                    && MessageDigest.isEqual(download.bound.requestDigest, digest(dispatch));
         }
         if (pending.containsKey(dispatch.getDispatchId())) return false;
         Transfer transfer = new Transfer(dispatch, download.destination, download.deadline,
@@ -80,13 +81,41 @@ public final class BackupDownloadBroker implements AutoCloseable {
         return transfer;
     }
 
+    /** The caller must bind authorization to the current relationship and continuous node lease. */
+    public synchronized Transfer reservePreviousPackage(String requestId, String nodeId, long size, byte[] sha256,
+                                                         OutputStream destination, long deadline,
+                                                         BooleanSupplier authorized) throws IOException {
+        byte[] expectedSha256 = sha256.clone();
+        byte[] requestDigest = previousPackageDigest(requestId, expectedSha256);
+        if (nodeId == null || nodeId.isEmpty() || size <= 0) {
+            throw new IllegalArgumentException("Expected a node and positive retained package length");
+        }
+        if (closed || pending.size() + waiting.size() >= MAX_PENDING || pending.containsKey(requestId)
+                || deadline - System.nanoTime() <= 0) throw new IOException("Retained package download unavailable");
+        Transfer transfer = new Transfer(requestId, nodeId, size, requestDigest, expectedSha256,
+                destination, deadline, authorized, new CompletableFuture<>());
+        transfer.armed = true;
+        pending.put(requestId, transfer);
+        return transfer;
+    }
+
+    static byte[] previousPackageDigest(String requestId, byte[] sha256) {
+        if (!UUID.fromString(requestId).toString().equals(requestId) || sha256.length != 32) {
+            throw new IllegalArgumentException("Expected a retained package request ID and SHA-256");
+        }
+        MessageDigest digest = sha256();
+        digest.update("hr-toolkit-previous-package-v1\n".getBytes(StandardCharsets.UTF_8));
+        digest.update(requestId.getBytes(StandardCharsets.US_ASCII));
+        return digest.digest(sha256);
+    }
+
     public void receive(String authenticatedNodeId, String dispatchId, InputStream source, BooleanSupplier leaseActive)
             throws IOException {
         Transfer transfer;
         synchronized (this) {
             transfer = pending.get(dispatchId);
         }
-        if (transfer == null || !transfer.armed || !transfer.dispatch.getExecutorNodeId().equals(authenticatedNodeId)
+        if (transfer == null || !transfer.armed || !transfer.nodeId.equals(authenticatedNodeId)
                 || !leaseActive.getAsBoolean() || !transfer.eligible()
                 || !transfer.claimed.compareAndSet(false, true)) {
             throw new IOException("Backup download stream refused");
@@ -94,7 +123,7 @@ public final class BackupDownloadBroker implements AutoCloseable {
         boolean complete = false;
         try {
             BackupDownloadFrames.relay(source, transfer.destination,
-                    transfer.dispatch.getUpdate().path("sizeBytes").longValue(), digest(transfer.dispatch),
+                    transfer.size, transfer.requestDigest, transfer.expectedContentSha256,
                     () -> transfer.eligible() && leaseActive.getAsBoolean());
             complete = true;
         } finally {
@@ -108,8 +137,12 @@ public final class BackupDownloadBroker implements AutoCloseable {
                 dispatch.getExecutorNodeId(), Long.toString(dispatch.getExecutorRevision()), dispatch.getExecutorTargetId(),
                 dispatch.getResourceId(), dispatch.getCenterEpoch(), dispatch.getScopeFingerprint(),
                 dispatch.getUpdate().toString());
+        return sha256().digest(identity.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static MessageDigest sha256() {
         try {
-            return MessageDigest.getInstance("SHA-256").digest(identity.getBytes(StandardCharsets.UTF_8));
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException unavailable) {
             throw new IllegalStateException("SHA-256 unavailable", unavailable);
         }
@@ -167,8 +200,12 @@ public final class BackupDownloadBroker implements AutoCloseable {
         }
     }
 
-    final class Transfer implements AutoCloseable {
-        private final MaintenanceDispatch dispatch;
+    public final class Transfer implements AutoCloseable {
+        private final String id;
+        private final String nodeId;
+        private final long size;
+        private final byte[] requestDigest;
+        private final byte[] expectedContentSha256;
         private final OutputStream destination;
         private final long deadline;
         private final BooleanSupplier authorized;
@@ -179,14 +216,26 @@ public final class BackupDownloadBroker implements AutoCloseable {
 
         private Transfer(MaintenanceDispatch dispatch, OutputStream destination, long deadline,
                          BooleanSupplier authorized, CompletableFuture<Boolean> finished) {
-            this.dispatch = dispatch;
-            this.destination = destination;
+            this(dispatch.getDispatchId(), dispatch.getExecutorNodeId(),
+                    dispatch.getUpdate().path("sizeBytes").longValue(), digest(dispatch), null,
+                    destination, deadline, authorized, finished);
+        }
+
+        private Transfer(String id, String nodeId, long size, byte[] requestDigest, byte[] expectedContentSha256,
+                         OutputStream destination, long deadline, BooleanSupplier authorized,
+                         CompletableFuture<Boolean> finished) {
+            this.id = id;
+            this.nodeId = nodeId;
+            this.size = size;
+            this.requestDigest = requestDigest;
+            this.expectedContentSha256 = expectedContentSha256;
+            this.destination = Objects.requireNonNull(destination);
             this.deadline = deadline;
-            this.authorized = authorized;
+            this.authorized = Objects.requireNonNull(authorized);
             this.finished = finished;
         }
 
-        CompletableFuture<Boolean> completion() { return finished.thenApply(value -> value); }
+        public CompletableFuture<Boolean> completion() { return finished.thenApply(value -> value); }
 
         private boolean eligible() {
             return !cancelled.get() && deadline - System.nanoTime() > 0 && authorized.getAsBoolean();
@@ -199,7 +248,7 @@ public final class BackupDownloadBroker implements AutoCloseable {
 
         @Override public void close() {
             synchronized (BackupDownloadBroker.this) {
-                pending.remove(dispatch.getDispatchId(), this);
+                pending.remove(id, this);
             }
             cancel();
         }

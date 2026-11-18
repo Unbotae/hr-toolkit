@@ -1468,6 +1468,25 @@ class MachineControlServerTest {
                             else assertThat(output.size()).isLessThan(contents.length);
                         }
                     }
+                    for (boolean intact : new boolean[]{true, false}) {
+                        String requestId = UUID.randomUUID().toString();
+                        byte[] sha256 = java.security.MessageDigest.getInstance("SHA-256").digest(contents);
+                        byte[] upload = contents.clone();
+                        if (!intact) upload[0] ^= 1;
+                        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+                        try (BackupDownloadBroker.Transfer transfer = broker.reservePreviousPackage(requestId,
+                                node.getNodeId(), contents.length, sha256, output, System.nanoTime()
+                                + java.util.concurrent.TimeUnit.SECONDS.toNanos(8), () -> true)) {
+                            assertThat(sender.sendPreviousPackage(requestId, contents.length, sha256, lease,
+                                    () -> java.util.concurrent.TimeUnit.SECONDS.toNanos(8), stream -> {
+                                        stream.write(upload);
+                                        return true;
+                                    })).isEqualTo(intact);
+                            assertThat(transfer.completion().get(3, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(intact);
+                            if (intact) assertThat(output.toByteArray()).isEqualTo(contents);
+                            else assertThat(output.size()).isLessThan(contents.length);
+                        }
+                    }
                 }
             }
         }
