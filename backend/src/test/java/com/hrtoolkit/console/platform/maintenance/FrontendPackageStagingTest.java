@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,7 +30,7 @@ class FrontendPackageStagingTest {
         java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
         assertThatThrownBy(() -> FrontendPackageStaging.prepare(archive, directory, 20,
                 PosixFilePermissions.fromString("rwxr-xr-x"), PosixFilePermissions.fromString("rw-r--r--"),
-                () -> checks.incrementAndGet() < 3)).isInstanceOf(IOException.class).hasMessage("Publication eligibility expired");
+                () -> checks.incrementAndGet() < 5)).isInstanceOf(IOException.class).hasMessage("Publication eligibility expired");
         try (java.util.stream.Stream<Path> paths = Files.list(directory)) {
             assertThat(paths).containsExactly(archive);
         }
@@ -45,6 +46,17 @@ class FrontendPackageStagingTest {
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(stage.resolve("assets")))).isEqualTo("rwxr-x---");
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(stage.resolve("assets/file")))).isEqualTo("rw-r-----");
         assertThat(Files.exists(live.resolve("old"))).isTrue();
+    }
+
+    @Test void preservesChineseFilenamesFromBothUtf8AndWindowsArchives() throws Exception {
+        assumeTrue(Files.getFileAttributeView(directory, PosixFileAttributeView.class) != null);
+        String asset = "assets/登录.js";
+        for (Charset charset : java.util.Arrays.asList(StandardCharsets.UTF_8, Charset.forName("GBK"))) {
+            Path archive = zip(charset, "webapp/" + asset);
+            Path stage = FrontendPackageStaging.prepare(archive, directory, 20,
+                    PosixFilePermissions.fromString("rwxr-xr-x"), PosixFilePermissions.fromString("rw-r--r--"), () -> true);
+            assertThat(Files.readAllBytes(stage.resolve(asset))).containsExactly((byte) 1);
+        }
     }
 
     @Test void refusesTraversalAndExpandedLimitWithoutLeavingStaging() throws Exception {
@@ -63,8 +75,12 @@ class FrontendPackageStagingTest {
     }
 
     private Path zip(String... names) throws IOException {
+        return zip(StandardCharsets.UTF_8, names);
+    }
+
+    private Path zip(Charset charset, String... names) throws IOException {
         Path file = Files.createTempFile(directory, "package", ".zip");
-        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(file), StandardCharsets.UTF_8)) {
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(file), charset)) {
             for (String name : names) {
                 out.putNextEntry(new ZipEntry(name));
                 out.write(1);

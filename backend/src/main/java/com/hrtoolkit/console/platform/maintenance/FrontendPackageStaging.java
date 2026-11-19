@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.maintenance;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -18,6 +19,7 @@ import java.util.Enumeration;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 
 /** Prepares a front-end tree on the destination filesystem without changing the live directory. */
@@ -150,7 +152,8 @@ final class FrontendPackageStaging {
 
     private static void extract(Path archive, Path payload, long remaining, BooleanSupplier eligible) throws IOException {
         byte[] buffer = new byte[64 * 1024];
-        try (ZipFile zip = new ZipFile(archive.toFile(), StandardCharsets.UTF_8)) {
+        Charset charset = entryNameCharset(archive, eligible);
+        try (ZipFile zip = new ZipFile(archive.toFile(), charset)) {
             if (zip.size() < 1 || zip.size() > MAX_ENTRIES) throw new IOException("Invalid ZIP entry count");
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
@@ -181,6 +184,25 @@ final class FrontendPackageStaging {
                     }
                 }
             }
+        }
+    }
+
+    private static Charset entryNameCharset(Path archive, BooleanSupplier eligible) throws IOException {
+        try (ZipFile zip = new ZipFile(archive.toFile(), StandardCharsets.UTF_8)) {
+            if (zip.size() > MAX_ENTRIES) throw new IOException("Invalid ZIP entry count");
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                requireEligible(eligible);
+                try {
+                    entries.nextElement();
+                } catch (IllegalArgumentException malformedUtf8) {
+                    return Charset.forName("GBK");
+                }
+            }
+            return StandardCharsets.UTF_8;
+        } catch (ZipException malformedArchiveOrName) {
+            // Newer ZIP implementations can report a name decoding error when opening the archive.
+            return Charset.forName("GBK");
         }
     }
 
