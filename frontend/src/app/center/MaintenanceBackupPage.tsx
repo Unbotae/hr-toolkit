@@ -1,31 +1,37 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Check, Clock, LockKeyhole, RefreshCw, X } from "lucide-react";
 import {
-  backupFilename, chooseBackupDestination, downloadBackup, maintenanceBackupApi, sameDamengOptions, type BackupDownload, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
+  backupFilename, backupExportIdentifier, chooseBackupDestination, downloadBackup, maintenanceBackupApi, sameDamengOptions, type BackupDownload, type BackupArtifactAttempt, type BackupExportResult, type BackupHistory, type BackupIntent, type BackupJob,
   type BackupOperation, type BackupPlan, type BackupSubmission, type BackupTarget, type BackupUpdate,
 } from "../../api/maintenanceBackup";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession, type MaintenanceWindowSession } from "../../api/maintenanceRelations";
 import { AccessDialog } from "../../components/AccessDialog";
+import { MaintenanceExportForm } from "./MaintenanceExportForm";
 import "./maintenance-backup.css";
 
-type Props = { nodeId: string; csrfToken: string; canSchedule: boolean; canReadHistory: boolean; canDelete?: boolean; canDownload?: boolean };
+type Props = { nodeId: string; csrfToken: string; canSchedule: boolean; canReadHistory: boolean; canDelete?: boolean; canDownload?: boolean; canExport?: boolean };
 type TargetLists = Partial<Record<BackupOperation, BackupTarget[]>>;
 type DownloadDestination = Awaited<ReturnType<typeof chooseBackupDestination>>;
 type Work = { input: BackupSubmission; taskId?: string; job?: BackupJob };
 type ScopedResult<T> = { settingsRevision: number; value: T };
-type BackupSession = { access: MaintenanceWindowSession; byNode: Map<string, Map<string, Work>> };
+type BackupSession = { access: MaintenanceWindowSession; byNode: Map<string, Map<string, Work>>;
+  exports: Map<string, ScopedResult<BackupExportResult> & { awaiting: boolean }> };
 type DeletableAttempt = BackupArtifactAttempt & { artifactState: "AVAILABLE" | "DELETE_PENDING"; artifactToken: string };
 let backupSession: BackupSession | undefined;
 
 const codeOf = (error: unknown) => (error as { code?: string })?.code;
-const operationLabel = { "artifact-download": "下载备份文件", "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史", "artifact-delete": "删除备份文件" };
+const operationLabel = { "artifact-download": "下载备份文件", "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史",
+  "artifact-delete": "删除备份文件", "export-start": "开始一次性导出", "export-status": "查询导出结果" };
 const busyTarget = "此数据库仍有任务运行或等待节点回执，请稍后重试";
-const successLabel = { "plan-read": "计划已读取", "plan-update": "计划已保存", history: "历史已读取", "artifact-delete": "备份文件已删除" };
+const successLabel = { "plan-read": "计划已读取", "plan-update": "计划已保存", history: "历史已读取", "artifact-delete": "备份文件已删除",
+  "export-start": "已受理，等待导出结果", "export-status": "已查询导出结果" };
+const exportLabel = { ACCEPTED: "已受理，等待导出结果", EXPORTED: "已导出，可在执行历史中查看",
+  FAILED: "导出失败，可在执行历史中查看", UNCONFIRMED: "结果未确认，请稍后按原编号查询" };
 const live = (job: BackupJob | undefined) => !job || job.status === "QUEUED" || job.status === "DISPATCHED";
 
 function sessionFor(csrfToken: string): BackupSession {
   const access = maintenanceWindowSession(csrfToken);
-  if (backupSession?.access !== access) backupSession = { access, byNode: new Map() };
+  if (backupSession?.access !== access) backupSession = { access, byNode: new Map(), exports: new Map() };
   return backupSession;
 }
 
@@ -60,11 +66,12 @@ async function requestWithTimeout<T>(signal: AbortSignal, run: (requestSignal: A
 
 export function MaintenanceBackupPage(props: Props) {
   const canDelete = !!props.canDelete && props.canReadHistory;
-  return <BackupTargets key={JSON.stringify([props.nodeId, props.csrfToken, props.canSchedule, props.canReadHistory, canDelete, props.canDownload])}
-    {...props} canDelete={canDelete} />;
+  const canExport = !!props.canExport && props.canReadHistory;
+  return <BackupTargets key={JSON.stringify([props.nodeId, props.csrfToken, props.canSchedule, props.canReadHistory, canDelete, props.canDownload, canExport])}
+    {...props} canDelete={canDelete} canExport={canExport} />;
 }
 
-function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDelete = false, canDownload = false }: Props) {
+function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDelete = false, canDownload = false, canExport = false }: Props) {
   const [session] = useState(() => sessionFor(csrfToken));
   const { access } = session;
   const [workByTarget] = useState(() => {
@@ -78,7 +85,7 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDele
   const [blocked, setBlocked] = useState("");
   const [refresh, setRefresh] = useState(0);
   const allowed = (operation: BackupOperation) => operation === "history" ? canReadHistory
-    : operation === "artifact-delete" ? canDelete : canSchedule;
+    : operation === "artifact-delete" ? canDelete : operation.startsWith("export-") ? canExport : canSchedule;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -86,6 +93,7 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDele
     if (canSchedule) operations.push("plan-read", "plan-update");
     if (canReadHistory) operations.push("history");
     if (canDelete) operations.push("artifact-delete");
+    if (canExport) operations.push("export-start", "export-status");
     if (canDownload && canReadHistory) operations.push("artifact-download");
     void Promise.allSettled(operations.map(operation => requestWithTimeout(controller.signal, signal =>
       maintenanceBackupApi.targets(nodeId, operation, signal)))).then(results => {
@@ -106,7 +114,7 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDele
       if (failures.length) setTargetIssue(`读取数据库目标失败（${failures.join("、")}）`);
     });
     return () => controller.abort();
-  }, [nodeId, access, canSchedule, canReadHistory, canDelete, canDownload, refresh]);
+  }, [nodeId, access, canSchedule, canReadHistory, canDelete, canDownload, canExport, refresh]);
 
   const savedTargetIds = Array.from(workByTarget).filter(([, work]) => allowed(work.input.operation)).map(([id]) => id);
   const options = Array.from(new Set([
@@ -141,20 +149,28 @@ function BackupTargets({ nodeId, csrfToken, canSchedule, canReadHistory, canDele
       readTarget={targetFor("plan-read")} updateTarget={targetFor("plan-update")} historyTarget={targetFor("history")}
       canDelete={canDelete} deleteTarget={targetFor("artifact-delete")}
       canDownload={canDownload && canReadHistory} downloadTarget={targetFor("artifact-download")}
+      exportTarget={targetFor("export-start")} exportStatusTarget={targetFor("export-status")}
       allowSaved={!savedWork || allowed(savedWork.input.operation)} refreshTargets={refreshTargets} />}
   </div>;
 }
 
 function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTarget, updateTarget, historyTarget, canDelete, deleteTarget,
-  canDownload, downloadTarget, allowSaved, refreshTargets }: {
+  canDownload, downloadTarget, exportTarget, exportStatusTarget, allowSaved, refreshTargets }: {
   nodeId: string; targetId: string; access: MaintenanceWindowSession; workByTarget: Map<string, Work>;
   readTarget?: BackupTarget; updateTarget?: BackupTarget; historyTarget?: BackupTarget; canDelete: boolean; deleteTarget?: BackupTarget;
   canDownload: boolean; downloadTarget?: BackupTarget;
+  exportTarget?: BackupTarget; exportStatusTarget?: BackupTarget;
   allowSaved: boolean; refreshTargets: () => void;
 }) {
   const [work, setWork] = useState<Work | null>(() => allowSaved ? workByTarget.get(targetId) ?? null : null);
   const [planResult, setPlanResult] = useState<ScopedResult<BackupPlan> | null>(null);
   const [historyResult, setHistoryResult] = useState<ScopedResult<BackupHistory> | null>(null);
+  const exportKey = JSON.stringify([nodeId, targetId]);
+  const exports = sessionFor(access.csrfToken).exports;
+  const [exportResult, setExportResult] = useState(() => exports.get(exportKey));
+  const currentExport = exportResult?.settingsRevision === exportStatusTarget?.settingsRevision ? exportResult?.value : undefined;
+  const awaitingExport = !!currentExport && !!exportResult?.awaiting;
+  const [queryAttempt, setQueryAttempt] = useState(currentExport?.attemptId ?? "");
   const [deleteCandidate, setDeleteCandidate] = useState<DeletableAttempt | null>(null);
   const [challenge, setChallenge] = useState<BackupSubmission | BackupDownload | null>(null);
   const [downloadStatus, setDownloadStatus] = useState("");
@@ -192,13 +208,30 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number | undefined;
+    function rememberExport(value: BackupExportResult, settingsRevision: number) {
+      const previous = exports.get(exportKey);
+      const awaiting = value.exportState === "ACCEPTED" || (value.exportState === "UNCONFIRMED"
+        && previous?.settingsRevision === settingsRevision && previous.value.attemptId === value.attemptId && previous.awaiting);
+      const result = { settingsRevision, value, awaiting };
+      exports.set(exportKey, result);
+      setExportResult(result);
+      setQueryAttempt(value.attemptId);
+    }
     async function poll(taskId: string, input: BackupSubmission) {
       try {
         const job = await requestWithTimeout(signal, requestSignal => maintenanceBackupApi.job(nodeId, input.operation, taskId, requestSignal));
         if (signal.aborted) return;
         if (job.verifiedOutcome) {
-          if (input.operation === "artifact-delete") setHistoryResult(null);
+          if (input.operation === "export-start") rememberExport({ attemptId: taskId, exportState: "ACCEPTED" }, input.settingsRevision);
+          else if (input.operation === "artifact-delete") setHistoryResult(null);
           else setPlanResult(null);
+        } else if (job.data && "exportState" in job.data) {
+          if (input.operation === "export-status" && input.export.attemptId !== job.data.attemptId) {
+            setPollIssue("导出回执与执行编号不一致");
+            setRecheck(0);
+            return;
+          }
+          rememberExport(job.data, input.settingsRevision);
         } else if (job.data && "plan" in job.data) {
           const saved = job.data.plan;
           if (input.operation === "plan-update" && (saved.revision !== input.update.expectedRevision + 1
@@ -250,7 +283,7 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [nodeId, pollInput, recheck, access, targetId, taskId, workByTarget]);
+  }, [nodeId, pollInput, recheck, access, targetId, taskId, workByTarget, exportKey, exports]);
 
   async function submit(input: BackupSubmission | BackupDownload, password?: string) {
     if (action.current || blocked) return;
@@ -372,7 +405,8 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
     if (intent) {
       if (busy || (deleteCandidate && intent.operation !== "artifact-delete")) return;
       const target = intent.operation === "history" ? historyTarget : intent.operation === "plan-read" ? readTarget
-        : intent.operation === "artifact-delete" ? deleteTarget : updateTarget;
+        : intent.operation === "artifact-delete" ? deleteTarget : intent.operation === "export-start" ? exportTarget
+        : intent.operation === "export-status" ? exportStatusTarget : updateTarget;
       if (!target || (intent.operation === "plan-update" && (!scopeCompatible || plan?.revision !== intent.update.expectedRevision))) return;
       if (intent.operation === "artifact-delete" && (!deleteScopeCompatible || !deleteCandidate
           || intent.artifact.attemptId !== deleteCandidate.attemptId || intent.artifact.artifactToken !== deleteCandidate.artifactToken)) return;
@@ -434,17 +468,20 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
 
   if (blocked) return <p className="center-error" role="alert">{blocked}</p>;
   const rejectedZone = work?.job?.reason === "INVALID_ZONE" && work.input.operation === "plan-update" ? work.input.update.zone : undefined;
-  const staleResult = work?.job?.status === "SUCCEEDED" && work.input.operation !== "artifact-delete"
-    && (work.input.operation === "history" ? !history : !plan);
+  const staleResult = work?.job?.status === "SUCCEEDED"
+    && (work.input.operation === "history" ? !history : (work.input.operation === "plan-read" || work.input.operation === "plan-update") && !plan);
+  const hasExportNotice = !!currentExport && (work?.input.operation === "export-start" || work?.input.operation === "export-status")
+    && (work?.job?.status === "SUCCEEDED" || !!verifiedOutcome);
   const taskMessage = !allowSaved ? "当前数据库目标有未确认的任务"
     : work?.job?.reason === "REVISION_CONFLICT" ? "计划版本已变更，请重新读取备份计划"
     : work?.job?.reason === "SCOPE_MISMATCH" ? "数据库范围不一致，任务未执行"
     : rejectedZone ? "备份执行器无法使用所选时区，请更换时区后重试"
     : staleResult ? work.input.operation === "history" ? "数据库目标已变更，请重新读取备份历史" : "数据库目标已变更，请重新读取备份计划"
+    : hasExportNotice ? null
     : work?.job?.status === "SUCCEEDED" ? successLabel[work.input.operation]
     : verifiedOutcome ? work?.input.operation === "artifact-delete"
       ? "已核实文件已删除，请重新读取备份历史" : "已核实计划已保存，请重新读取备份计划"
-    : unknown ? work.input.operation === "artifact-delete" ? "删除结果未确认" : work.input.operation === "plan-update" ? "保存结果未确认" : "读取结果未确认"
+    : unknown ? work.input.operation === "export-start" ? "导出受理结果未确认，请按原任务核查" : work.input.operation === "artifact-delete" ? "删除结果未确认" : work.input.operation === "plan-update" ? "保存结果未确认" : "读取结果未确认"
     : work?.job?.reason === "ARTIFACT_UNAVAILABLE" ? "备份文件已变更或不可用，请重新读取备份历史"
     : work?.job?.reason === "ARTIFACT_BUSY" ? "备份文件正在使用，请稍后重试"
     : work?.job?.status === "FAILED_SAFE" ? "任务执行失败"
@@ -479,6 +516,24 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
       {plan && <PlanForm key={plan.revision} plan={plan} editable={scopeCompatible && plan.revision < Number.MAX_SAFE_INTEGER} busy={controlsDisabled}
         rejectedZone={rejectedZone} taskStatusId={taskStatusId} save={update => start({ operation: "plan-update", update })} />}
     </section>}
+    {exportTarget && exportStatusTarget && exportTarget.settingsRevision === exportStatusTarget.settingsRevision &&
+      <section className="maintenance-backup-section" aria-label="一次性导出">
+        <details className="maintenance-backup-advanced">
+          <summary>一次性导出高级选项</summary>
+          <MaintenanceExportForm busy={controlsDisabled}
+            awaitingResult={awaitingExport}
+            submit={options => start({ operation: "export-start", options })} />
+        </details>
+        {currentExport?.attemptId === queryAttempt &&
+          <p className="maintenance-backup-meta" role="status">{exportLabel[currentExport.exportState]}</p>}
+        <div className="maintenance-backup-heading maintenance-export-query">
+          <label className="center-node-select">导出执行编号
+            <input value={queryAttempt} maxLength={36} readOnly={awaitingExport} onChange={event => setQueryAttempt(event.target.value.trim())} />
+          </label>
+          <button type="button" className="center-button" disabled={controlsDisabled || !backupExportIdentifier.test(queryAttempt)}
+            onClick={() => start({ operation: "export-status", export: { attemptId: queryAttempt } })}>查询导出结果</button>
+        </div>
+      </section>}
     {historyTarget && <section className="maintenance-backup-section" aria-label="执行历史">
       <div className="maintenance-backup-heading"><h2>执行历史</h2>
         <button type="button" className="center-button" disabled={controlsDisabled} onClick={() => start({ operation: "history" })}>读取备份历史</button>
@@ -519,6 +574,7 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
           <button type="submit" className={`center-button ${challenge?.operation === "artifact-delete" ? "center-button--danger" : "center-button--primary"}`} disabled={!!pending}>
             {pending === "unlock" ? "解锁中" : draft ? "解锁并确认" : challenge?.operation === "artifact-delete" ? "解锁并删除"
               : challenge?.operation === "artifact-download" ? "解锁并下载"
+              : challenge?.operation === "export-start" ? "解锁并导出"
               : challenge?.operation === "plan-update" ? "解锁并保存" : "解锁并读取"}
           </button>
         </div>

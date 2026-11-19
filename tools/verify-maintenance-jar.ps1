@@ -36,7 +36,7 @@ if (!$allowed.Contains('com/hrtoolkit/console/bootstrap/MaintenanceApplication.c
 $inventory = @(Get-Content -Raw -LiteralPath (Join-Path $webRoot 'bundle-inventory.json') | ConvertFrom-Json)
 $modules = @($inventory | ForEach-Object { $_.modules } | Where-Object { $_ })
 foreach ($required in @('src/main-maintenance.tsx', 'src/app/center/MaintenanceRelationsPage.tsx',
-        'src/app/center/MaintenanceBackupPage.tsx', 'src/api/maintenanceBackup.ts', 'src/api/maintenanceAttachment.ts',
+        'src/app/center/MaintenanceBackupPage.tsx', 'src/app/center/MaintenanceExportForm.tsx', 'src/api/maintenanceBackup.ts', 'src/api/maintenanceAttachment.ts',
         'src/app/center/MaintenanceMiddlewarePage.tsx', 'src/app/center/MaintenancePackagePage.tsx', 'src/app/center/MaintenanceBatchPackagePage.tsx', 'src/app/center/MaintenanceSqlPage.tsx')) {
     if ($modules -cnotcontains $required) { throw "Maintenance web inventory lacks $required" }
 }

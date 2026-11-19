@@ -46,7 +46,7 @@ describe("CenterApp", () => {
     const operations = menu.getByRole("heading", { name: "运维操作" }).parentElement!;
     const modules = Array.from(operations.querySelectorAll("a, button"));
     expect(modules.map(module => module.textContent)).toEqual([
-      "数据库升级", "程序包升级", "数据库备份", "中间件控制", "SQL 调试", "数据库关系",
+      "数据库升级", "程序包升级", "服务器批量操作", "数据库备份", "中间件控制", "SQL 调试", "数据库关系",
     ]);
     expect(modules.filter(module => module.tagName === "BUTTON").every(button => (button as HTMLButtonElement).disabled)).toBe(true);
     expect(menu.queryByRole("button", { name: "应用日志清理" })).not.toBeInTheDocument();

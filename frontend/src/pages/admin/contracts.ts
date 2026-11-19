@@ -5,7 +5,8 @@ const READ_FEATURES = [
   { id: "logs.read", label: "日志查看" },
 ] as const;
 const BACKUP_ARTIFACT_FEATURES = (import.meta.env.MODE === "maintenance" || import.meta.env.MODE === "test")
-  ? [{ id: "db.backup.delete", label: "删除备份文件" }, { id: "db.backup.download", label: "下载备份文件" }] as const : [];
+  ? [{ id: "db.backup.delete", label: "删除备份文件" }, { id: "db.backup.download", label: "下载备份文件" },
+    { id: "db.backup.export", label: "一次性导出" }] as const : [];
 const MAINTENANCE_FEATURES = [
   ...((import.meta.env.MODE === "regular" || import.meta.env.MODE === "maintenance") ? [] : [
     { id: "logs.cleanup.app", label: "应用日志清理" },

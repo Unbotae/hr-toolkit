@@ -72,6 +72,7 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
   const canReadBackupHistory = !!MaintenanceBackupPage && !!account?.features.includes("db.backup.mode");
   const canDownloadBackup = canReadBackupHistory && !!account?.features.includes("db.backup.download");
   const canDeleteBackup = canReadBackupHistory && !!account?.features.includes("db.backup.delete");
+  const canExportBackup = canReadBackupHistory && !!account?.features.includes("db.backup.export");
   const middleware = maintenance && !!MaintenanceMiddlewarePage && !!account?.features.includes("tomcat.control");
   const packageKinds = (["frontend", "war", "interface"] as const)
     .filter(kind => account?.features.includes(`package.${kind}`));
@@ -128,7 +129,8 @@ export function CenterApp({ bootstrap, onRefresh, onLoggedOut }: {
           <OperatorWorkspace key={account.id} api={api} selectedNode={selectedNode} onSelectNode={selectNode}
             hasFeatures features={account.features} maintenanceView={{ title: "数据库备份", render: nodeId => <Suspense fallback={<p role="status">正在加载数据库备份</p>}>
               <MaintenanceBackupPage nodeId={nodeId} csrfToken={bootstrap.csrfToken ?? ""}
-                canSchedule={canScheduleBackup} canReadHistory={canReadBackupHistory} canDelete={canDeleteBackup} canDownload={canDownloadBackup} />
+                canSchedule={canScheduleBackup} canReadHistory={canReadBackupHistory} canDelete={canDeleteBackup}
+                canDownload={canDownloadBackup} canExport={canExportBackup} />
             </Suspense> }} />
         } />}
         {middleware && MaintenanceMiddlewarePage && <Route path="/operations/middleware" element={

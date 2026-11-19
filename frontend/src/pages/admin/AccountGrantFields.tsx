@@ -18,6 +18,9 @@ export function grantsError(grants: AccountGrants): string | null {
   if (grants.features.includes("db.backup.download") && !grants.features.includes("db.backup.mode")) {
     issues.push("下载备份文件需要数据库备份");
   }
+  if (grants.features.includes("db.backup.export") && !grants.features.includes("db.backup.mode")) {
+    issues.push("一次性导出需要数据库备份");
+  }
   return issues.length ? issues.join("；") : null;
 }
 

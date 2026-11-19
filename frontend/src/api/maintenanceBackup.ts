@@ -5,13 +5,26 @@ import type { RelationsJobStatus } from "./maintenanceRelations";
 
 export type BackupTarget = { targetId: string; settingsRevision: number };
 export type DamengScheduleOptions = { compress: boolean; lowLoad: boolean; fileVersion?: number; compressionLevel?: number };
+export type DamengExportOptions = {
+  dmOptions?: DamengScheduleOptions;
+  structureOnly?: boolean;
+  includeTables?: string[];
+  excludeTables?: string[];
+  rowFilter?: { column: string; operator: string; type?: "NUMBER" | "TEXT"; value?: string };
+  volumeSize?: string;
+  encryptionAlgorithm?: string;
+};
+export type BackupExportState = "ACCEPTED" | "EXPORTED" | "FAILED" | "UNCONFIRMED";
+export type BackupExportResult = { attemptId: string; exportState: BackupExportState };
 export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string; retentionCopies?: number; dmOptions?: DamengScheduleOptions };
 export type BackupUpdate = Omit<BackupPlan, "revision"> & { expectedRevision: number };
 type BackupType = { databaseType?: "MYSQL"; artifactFormat?: "ZIP" };
 type BackupArtifact = BackupType & { attemptId: string; artifactToken: string };
 export type BackupIntent = { operation: "plan-read" | "history" }
   | { operation: "plan-update"; update: BackupUpdate }
-  | { operation: "artifact-delete"; artifact: BackupArtifact };
+  | { operation: "artifact-delete"; artifact: BackupArtifact }
+  | { operation: "export-start"; options: DamengExportOptions }
+  | { operation: "export-status"; export: { attemptId: string } };
 export type BackupOperation = BackupIntent["operation"] | "artifact-download";
 export type BackupDownload = BackupTarget & { operation: "artifact-download"; requestKey: string; windowId: string;
   artifact: BackupArtifact & { sizeBytes: number } };
@@ -33,7 +46,7 @@ export type BackupAttempt = BackupArtifactAttempt | (AttemptIdentity & {
   state: "FAILED"; reason: LegacyFailure | MySqlFailure<LegacyFailure>; sizeBytes?: never; artifactState?: never; artifactToken?: never;
 });
 export type BackupHistory = { attempts: BackupAttempt[]; limit: 30 };
-type BackupResult = { plan: BackupPlan } | BackupHistory | { attemptId: string; removed: true };
+type BackupResult = { plan: BackupPlan } | BackupHistory | { attemptId: string; removed: true } | BackupExportResult;
 export type BackupJob = {
   taskId: string;
   status: RelationsJobStatus;
@@ -44,6 +57,7 @@ export type BackupJob = {
 };
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const backupExportIdentifier = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const instant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const minute = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const zoneId = /^[A-Za-z0-9_.+~:/-]{1,128}$/;
@@ -156,7 +170,7 @@ export const maintenanceBackupApi = {
     const response = await request<BackupJob>(`${base(nodeId, operation)}-jobs/${encodeURIComponent(taskId)}`, { signal });
     if (response?.taskId !== taskId) throw invalid();
     const { status, outcome, data, reason, verifiedOutcome } = response;
-    if (verifiedOutcome !== undefined && (status !== "UNKNOWN" || (operation !== "plan-update" && operation !== "artifact-delete")
+    if (verifiedOutcome !== undefined && (status !== "UNKNOWN" || (operation !== "plan-update" && operation !== "artifact-delete" && operation !== "export-start")
         || verifiedOutcome !== "SUCCEEDED")) throw invalid();
     const updateRefusal = operation === "plan-update" && (reason === "REVISION_CONFLICT" || reason === "INVALID_ZONE");
     const deleteRefusal = operation === "artifact-delete" && (reason === "ARTIFACT_UNAVAILABLE" || reason === "ARTIFACT_BUSY");
@@ -169,6 +183,11 @@ export const maintenanceBackupApi = {
           return { taskId, status, outcome, data: { plan: readPlan(data.plan) } };
         if (operation === "artifact-delete" && "removed" in data && data.removed === true && validId(data.attemptId))
           return { taskId, status, outcome, data: { attemptId: data.attemptId, removed: true } };
+        if ((operation === "export-start" || operation === "export-status") && "exportState" in data
+            && typeof data.attemptId === "string" && backupExportIdentifier.test(data.attemptId)
+            && (operation === "export-start" ? data.attemptId === taskId && data.exportState === "ACCEPTED"
+              : ["EXPORTED", "FAILED", "UNCONFIRMED"].includes(data.exportState)))
+          return { taskId, status, outcome, data: { attemptId: data.attemptId, exportState: data.exportState } };
         throw invalid();
       case "FAILED_SAFE":
       case "UNKNOWN":

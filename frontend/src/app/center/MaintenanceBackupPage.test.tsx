@@ -49,6 +49,38 @@ async function unlockFor(action: string, confirmation: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("maintenance backup workspace", () => {
+  it("submits structured export options and queries the same attempt after acceptance", async () => {
+    const attemptId = "a2345678-abcd-1234-9876-abcdef123456";
+    const start = entry + "/backup-export-start-jobs";
+    const status = entry + "/backup-export-status-jobs";
+    let verified = false;
+    const requests = fixture(route => {
+      if (route === start) return json({ taskId: attemptId }, 202);
+      if (route === start + "/" + attemptId) return success(attemptId, { attemptId, exportState: "ACCEPTED" });
+      if (route === status) return json({ taskId: "export-status-1" }, 202);
+      if (route === status + "/export-status-1") return success("export-status-1", { attemptId, exportState: verified ? "EXPORTED" : "UNCONFIRMED" });
+    });
+    render(<MaintenanceBackupPage nodeId="a" csrfToken="oneshot-fixture" canSchedule={false} canReadHistory canExport />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByText("一次性导出高级选项"));
+    await user.selectOptions(screen.getByLabelText("表范围"), "include");
+    await user.type(screen.getByLabelText("表名"), "markers");
+    await user.selectOptions(screen.getByLabelText("分卷大小"), "128M");
+    await user.click(screen.getByRole("button", { name: "开始一次性导出" }));
+    await user.type(screen.getByLabelText("二级密码"), "personal-password");
+    await user.click(screen.getByRole("button", { name: "解锁并导出" }));
+    expect(await screen.findByText("已受理，等待导出结果")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "查询导出结果" }));
+    expect(await screen.findByText("结果未确认，请稍后按原编号查询")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "开始一次性导出" })).toBeDisabled();
+    verified = true;
+    await user.click(screen.getByRole("button", { name: "查询导出结果" }));
+    expect(await screen.findByText("已导出，可在执行历史中查看")).toBeInTheDocument();
+    const payload = (url: string) => JSON.parse(String(requests.mock.calls.find(([request]) => path(request) === url)?.[1]?.body));
+    expect(payload(start).options).toEqual({ includeTables: ["MARKERS"], volumeSize: "128M" });
+    expect(payload(status).export).toEqual({ attemptId });
+  });
+
   it.each([undefined, "MYSQL"] as const)("reports a truncated download for %s without saving it", async databaseType => {
     const row = databaseType ? { ...artifact, databaseType, reason: "MYSQLDUMP_EXIT_ZERO" } : artifact;
     const fetch = fixture(route => {
