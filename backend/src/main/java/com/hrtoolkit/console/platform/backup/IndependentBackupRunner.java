@@ -82,11 +82,14 @@ final class IndependentBackupRunner {
         BackupFiles.requireEffectiveOwner(pending.getParent());
         requireExecutable(plan.executable);
         JsonNode credential = IndependentBackupPlan.object(
-                BackupFiles.readPrivateFile(plan.credential, owner), Arrays.asList("username", "password"));
+                BackupFiles.readPrivateFile(plan.credential, owner), plan.encryptionAlgorithm == null
+                        ? Arrays.asList("username", "password") : Arrays.asList("username", "password", "encryptionPassword"));
         String username = IndependentBackupPlan.text(credential, "username");
         String password = IndependentBackupPlan.text(credential, "password");
         String config = plan.mysql() ? mysqlConnectionConfig(username, password, plan.port)
                 : connectionConfig(username, password, plan.port);
+
+        String parameters = dmPrivateParameters(plan, credential);
 
         Path tasks = BackupFiles.ensureDirectory(plan.backupRoot.resolve("tasks"), owner);
         Path task = BackupFiles.ensureDirectory(tasks.resolve(plan.taskId), owner);
@@ -114,6 +117,7 @@ final class IndependentBackupRunner {
         if (plan.lowLoad) status.put("lowLoad", true);
         if (plan.partial()) status.put("partial", true);
         if (plan.filterCondition != null) status.put("filtered", true);
+        if (plan.encryptionAlgorithm != null) status.put("encryptionAlgorithm", plan.encryptionAlgorithm);
         status.put("startedAt", clock.instant().toString());
         status.put("state", "PENDING");
         ObjectNode pendingStatus = status.deepCopy().put("attemptDirectory", attempt.toString());
@@ -139,8 +143,7 @@ final class IndependentBackupRunner {
         Path configFile = attempt.resolve(plan.mysql() ? MYSQL_CONFIG : NATIVE_CONFIG);
         try {
             BackupFiles.createPrivateFile(configFile, config.getBytes(StandardCharsets.UTF_8));
-            if (plan.filterCondition != null) {
-                String parameters = "QUERY=" + plan.includeTables.get(0) + ":\"" + plan.filterCondition + "\"\n";
+            if (!parameters.isEmpty()) {
                 BackupFiles.createPrivateFile(attempt.resolve(NATIVE_PARAMETERS), parameters.getBytes(StandardCharsets.UTF_8));
             }
         } catch (IOException setupFailure) {
@@ -195,7 +198,7 @@ final class IndependentBackupRunner {
         Outcome outcome = publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED,
                 plan.nativeReason("EXIT_ZERO"));
         try {
-            if (!plan.partial()) BackupCatalogue.prune(plan, unverified.getFileName().toString(), retention.copies());
+            if (!plan.oneTimeExport()) BackupCatalogue.prune(plan, unverified.getFileName().toString(), retention.copies());
         } catch (IOException failure) {
             // Retention can be retried on a later export. The new backup is already durable.
             System.err.println("Backup published; automatic retention could not finish.");
@@ -203,8 +206,28 @@ final class IndependentBackupRunner {
         return outcome;
     }
 
+    private static String dmPrivateParameters(IndependentBackupPlan plan, JsonNode credential) {
+        StringBuilder parameters = new StringBuilder();
+        if (plan.filterCondition != null) {
+            parameters.append("QUERY=").append(plan.includeTables.get(0)).append(":\"")
+                    .append(plan.filterCondition).append("\"\n");
+        }
+        if (plan.encryptionAlgorithm != null) {
+            String password = IndependentBackupPlan.text(credential, "encryptionPassword");
+            if (!password.matches("(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z0-9_-]{8,48}")) {
+                throw new IllegalArgumentException("Invalid backup encryption password");
+            }
+            parameters.append("ENCRYPT_PASSWORD=").append(password).append('\n');
+        }
+        return parameters.toString();
+    }
+
+    private static boolean needsNativeParameters(IndependentBackupPlan plan) {
+        return plan.filterCondition != null || plan.encryptionAlgorithm != null;
+    }
+
     private static void removeNativeParameters(IndependentBackupPlan plan, Path attempt) throws IOException {
-        if (plan.filterCondition != null) Files.deleteIfExists(attempt.resolve(NATIVE_PARAMETERS));
+        if (needsNativeParameters(plan)) Files.deleteIfExists(attempt.resolve(NATIVE_PARAMETERS));
     }
 
     private static NativeExit awaitExit(Process process, int maxRuntimeSeconds) {
@@ -293,7 +316,11 @@ final class IndependentBackupRunner {
         List<String> args = dmArguments(plan.executable, attempt, scope, plan.fileVersion);
         if (!plan.excludeTables.isEmpty()) args.add("EXCLUDE=TABLES:" + String.join(",", plan.excludeTables));
         if (plan.structureOnly) args.add("ROWS=N");
-        if (plan.filterCondition != null) args.add("PARFILE=" + attempt.resolve(NATIVE_PARAMETERS));
+        if (plan.encryptionAlgorithm != null) {
+            args.add("ENCRYPT=Y");
+            args.add("ENCRYPT_NAME=" + plan.encryptionAlgorithm);
+        }
+        if (needsNativeParameters(plan)) args.add("PARFILE=" + attempt.resolve(NATIVE_PARAMETERS));
         if (plan.compress) args.add("COMPRESS=Y");
         if (plan.compressionLevel != null) args.add("COMPRESS_LEVEL=" + plan.compressionLevel);
         if (plan.lowLoad) args.add("TABLE_POOL=1");

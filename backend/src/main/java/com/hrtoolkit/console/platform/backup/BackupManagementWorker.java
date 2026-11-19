@@ -158,7 +158,7 @@ final class BackupManagementWorker {
                 case UPDATE_PLAN:
                     BackupCommand.Update update = request.update;
                     if (update == null) return reply(request, "INVALID_ZONE");
-                    if (update.enabled && plan.partial()) return reply(request, "UNAVAILABLE");
+                    if (update.enabled && plan.oneTimeExport()) return reply(request, "UNAVAILABLE");
                     response.set("plan", scheduleView(schedule.replace(request.id, update,
                             () -> request.expiresAt.isAfter(clock.instant())), plan.retentionCopies));
                     break;

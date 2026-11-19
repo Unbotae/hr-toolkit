@@ -127,6 +127,23 @@ class IndependentBackupRunnerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void bindsDamengEncryptionToOneAdHocPlan() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode settings = (com.fasterxml.jackson.databind.node.ObjectNode)
+                IndependentBackupPlan.JSON.readTree(planJson("JS"));
+        Path source = directory.resolve("plan.json");
+        IndependentBackupPlan encrypted = IndependentBackupPlan.parse(
+                settings.put("encryptionAlgorithm", "AES256_CBC").toString(), source);
+        assertThat(encrypted.publicationTarget()).isNotEqualTo(encrypted.targetName());
+        assertThat(IndependentBackupRunner.dmCommand(encrypted, directory.resolve("attempt")))
+                .contains("ENCRYPT=Y", "ENCRYPT_NAME=AES256_CBC", "COMPRESS=Y")
+                .anyMatch(argument -> argument.startsWith("PARFILE="))
+                .noneMatch(argument -> argument.contains("ENCRYPT_PASSWORD"));
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(
+                settings.put("encryptionAlgorithm", "arbitrary").toString(), source)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(
+                mysqlPlanJson().put("encryptionAlgorithm", "AES128_CBC").toString(), source)).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void rejectsInvalidRetentionCopies() throws Exception {
         Path source = directory.resolve("plan.json");
         for (String copies : Arrays.asList("0", "366", "1.5", "\"2\"", "null")) {

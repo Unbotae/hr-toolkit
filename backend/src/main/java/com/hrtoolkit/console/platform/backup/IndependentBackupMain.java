@@ -34,13 +34,13 @@ public final class IndependentBackupMain {
                 case SHOW: return showSchedule(schedule.read(), plan.retentionCopies);
                 case SET:
                     BackupCommand.Update update = BackupCommand.readUpdate(System.in);
-                    if (update.enabled && plan.partial()) throw new IllegalArgumentException("A scheduled backup must be complete");
+                    if (update.enabled && plan.oneTimeExport()) throw new IllegalArgumentException("A scheduled backup cannot use one-time options");
                     return showSchedule(schedule.replace(null, update, () -> true), plan.retentionCopies);
                 case MANAGEMENT:
                     pollManagement(command, schedule, plan, clock);
                     return 0;
                 case TICK:
-                    if (plan.partial()) throw new IllegalArgumentException("A scheduled backup must be complete");
+                    if (plan.oneTimeExport()) throw new IllegalArgumentException("A scheduled backup cannot use one-time options");
                     if (!schedule.isDue()) return 0;
                     break;
                 case RUN: break;
