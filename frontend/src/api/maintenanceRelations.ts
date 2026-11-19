@@ -22,7 +22,7 @@ export type RelationsQuery = {
 };
 export type RelationsResult = {
   schema: string;
-  databaseType: "DM";
+  databaseType: "DM" | "MYSQL";
   query: string;
   analysis: RelationsQuery["analysis"];
   rootId: string | null;
@@ -84,7 +84,7 @@ export const maintenanceWindowApi = {
 };
 
 function validGraph(data: RelationsResult | null | undefined): data is RelationsResult {
-  return !!data && data.databaseType === "DM" && typeof data.schema === "string" && typeof data.query === "string"
+  return !!data && (data.databaseType === "DM" || data.databaseType === "MYSQL") && typeof data.schema === "string" && typeof data.query === "string"
     && (data.analysis === "update" || data.analysis === "references")
     && (data.rootId === null || typeof data.rootId === "string") && typeof data.truncated === "boolean"
     && Array.isArray(data.nodes) && data.nodes.every(node =>

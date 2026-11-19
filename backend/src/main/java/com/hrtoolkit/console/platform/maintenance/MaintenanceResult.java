@@ -199,7 +199,8 @@ public final class MaintenanceResult {
     static ObjectNode relationGraph(JsonNode data) {
         if (data == null || !data.isObject() || data.size() != (data.has("startOperation") ? 13 : 12)
                 || !data.path("schema").isTextual() || data.path("schema").textValue().isEmpty()
-                || data.path("schema").textValue().length() > 128 || !"DM".equals(data.path("databaseType").textValue())
+                || data.path("schema").textValue().length() > 128 || !("DM".equals(data.path("databaseType").textValue())
+                    || "MYSQL".equals(data.path("databaseType").textValue()))
                 || !com.hrtoolkit.console.features.database.relations.RelationAnalysis.isObjectQuery(data.path("query").textValue())
                 || !("update".equals(data.path("analysis").textValue()) || "references".equals(data.path("analysis").textValue()))
                 || !data.path("truncated").isBoolean() || !data.path("cached").isBoolean()

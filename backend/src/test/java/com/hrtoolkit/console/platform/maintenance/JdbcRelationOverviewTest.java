@@ -22,6 +22,65 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcRelationOverviewTest {
+    @Test void mysqlGraphsKeepIdentifierCaseAndUseOnlyRegisteredSchema() throws Exception {
+        String schema = "Hr_Case";
+        AtomicBoolean closed = new AtomicBoolean();
+        Connection connection = fixture(Connection.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "setReadOnly": assertThat(args[0]).isEqualTo(true); return null;
+                case "getCatalog": return schema;
+                case "close": closed.set(true); return null;
+                case "prepareStatement":
+                    String query = (String) args[0];
+                    String[][] data;
+                    if (query.contains("INFORMATION_SCHEMA.TABLES")) {
+                        data = new String[][] {{"Parent", "BASE TABLE"}, {"Child", "BASE TABLE"}, {"V_Parent", "VIEW"}};
+                    } else if (query.contains("INFORMATION_SCHEMA.COLUMNS")) {
+                        data = new String[][] {{"Parent", "Id"}, {"Child", "ParentId"}, {"Parent", "A"}, {"Parent", "B"}, {"Child", "CA"}, {"Child", "CB"}};
+                    } else if (query.contains("INFORMATION_SCHEMA.KEY_COLUMN_USAGE")) {
+                        data = new String[][] {{"Child", "ParentId", "Parent", "Id", "CASCADE", "fk_cascade"},
+                                {"Child", "CA", "Parent", "A", "SET NULL", "fk_composite"},
+                                {"Child", "CB", "Parent", "B", "SET NULL", "fk_composite"}};
+                    } else if (query.contains("INFORMATION_SCHEMA.VIEW_TABLE_USAGE")) {
+                        data = new String[][] {{"V_Parent", "Parent"}};
+                    } else if (query.contains("INFORMATION_SCHEMA.TRIGGERS")) {
+                        data = new String[0][];
+                    } else {
+                        throw new AssertionError(query);
+                    }
+                    return fixture(PreparedStatement.class, (statement, action, values) -> {
+                        switch (action.getName()) {
+                            case "setString": assertThat(values[1]).isEqualTo(schema); return null;
+                            case "setQueryTimeout": case "setMaxRows": case "close": return null;
+                            case "executeQuery":
+                                AtomicInteger row = new AtomicInteger(-1);
+                                return fixture(ResultSet.class, (result, get, column) -> {
+                                    switch (get.getName()) {
+                                        case "next": return row.incrementAndGet() < data.length;
+                                        case "getString": return data[row.get()][(Integer) column[0] - 1];
+                                        case "close": return null;
+                                        default: throw new AssertionError(get.getName());
+                                    }
+                                });
+                            default: throw new AssertionError(action.getName());
+                        }
+                    });
+                default: throw new AssertionError(method.getName());
+            }
+        });
+        JdbcRelationOverview reader = JdbcRelationOverview.forMysql(eligible -> connection, schema);
+        assertThat(reader.analyze("V_Parent", "both", 1, false, "references", () -> true))
+                .containsEntry("databaseType", "MYSQL")
+                .hasEntrySatisfying("edges", edges -> assertThat(edges.toString()).contains("VIEW_REFERENCE"));
+        assertThat(reader.analyze("Parent.Id", "both", 1, false, "update", () -> true))
+                .hasEntrySatisfying("edges", edges -> assertThat(edges.toString()).contains("CASCADE"));
+        assertThat(reader.analyze("Parent.a", "both", 1, false, "update", () -> true))
+                .hasEntrySatisfying("nodes", nodes -> assertThat(nodes.toString()).contains("Child.CA", "Child.CB"));
+        assertThat(reader.analyze("parent.Id", "both", 1, false, "update", () -> true)).containsEntry("rootId", null);
+        assertThat(reader.analyze("Other.Parent.Id", "both", 1, false, "update", () -> true)).containsEntry("rootId", null);
+        assertThat(closed).isTrue();
+    }
+
     @Test void lockFailureIsConfirmedBeforeOpeningDamengJdbc() {
         JdbcRelationOverview reader = JdbcRelationOverview.forDameng(eligible -> {
             throw new AssertionError("JDBC opened without a lease");

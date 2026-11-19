@@ -503,7 +503,9 @@ public final class MaintenanceNodeConfig {
                     readers.put(resourceId, reader);
                 }
                 Set<Operation> relationOperations = "DM".equals(driver)
-                        ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS, RELATIONS_SOURCE) : EnumSet.of(RELATIONS_OVERVIEW);
+                        ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS, RELATIONS_SOURCE)
+                        : "MYSQL".equals(driver) ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS)
+                        : EnumSet.of(RELATIONS_OVERVIEW);
                 for (Operation operation : relationOperations) {
                     String fingerprint = null;
                     if (scopeKey != null) {

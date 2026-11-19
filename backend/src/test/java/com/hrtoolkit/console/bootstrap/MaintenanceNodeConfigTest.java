@@ -382,7 +382,7 @@ class MaintenanceNodeConfigTest {
         }
     }
 
-    @Test void registersDetailedAnalysisOnlyForDamengAndPinsItsOwnScope() throws Exception {
+    @Test void registersNativeAnalysisAndRestrictsSourceToDameng() throws Exception {
         String dameng = networkTarget("DM", "db.example.test", "5236", "Fixture_1", "fixture-credentials.yml");
         String mysql = networkTarget("MYSQL", "127.0.0.1", "3306", "Fixture_1", "fixture-credentials.yml")
                 .replace("network-relations", "mysql-relations").replace("network-db", "mysql-db");
@@ -397,7 +397,14 @@ class MaintenanceNodeConfigTest {
                 .findFirst().orElseThrow(AssertionError::new).getScopeFingerprint();
         assertThat(detailed.getScopeFingerprint()).matches("[a-f0-9]{64}").isNotEqualTo(overview);
         assertThat(config.getScope().getTargets()).filteredOn(value -> value.getOperation() == Operation.RELATIONS_ANALYSIS)
-                .hasSize(1);
+                .extracting(value -> value.getResourceId()).containsExactlyInAnyOrder("network-db", "mysql-db");
+        assertThat(config.getScope().getTargets()).filteredOn(value -> value.getOperation() == Operation.RELATIONS_SOURCE)
+                .extracting(value -> value.getResourceId()).containsExactly("network-db");
+        long mysqlFingerprints = config.getScope().getTargets().stream()
+                .filter(value -> value.getResourceId().equals("mysql-db"))
+                .map(value -> value.getScopeFingerprint()).distinct().count();
+        assertThat(mysqlFingerprints).isEqualTo(2);
+
     }
 
     @Test void interruptsTheBundledDamengDriverWhenTheServerStallsBeforeAuthentication() throws Exception {

@@ -22,7 +22,9 @@ async function enterPassword() {
 }
 
 describe("maintenance database relations", () => {
-  it("submits a typed analysis through the entry and shows only the returned relationships", async () => {
+  it.each(["DM", "MYSQL"] as const)("shows %s analysis returned through the entry", async (databaseType) => {
+    const evidence = databaseType === "DM" ? "SYS.SYSDEPENDENCIES" : "VIEW_TABLE_USAGE";
+    const kind = databaseType === "DM" ? "DEPENDENCY" : "VIEW_REFERENCE";
     const fetch = vi.spyOn(window, "fetch").mockImplementation(async url => {
       switch (path(url)) {
         case entry + "/relations-targets":
@@ -31,17 +33,17 @@ describe("maintenance database relations", () => {
         case entry + "/relations-analysis-jobs": return json({ taskId: jobId }, 202);
         case entry + "/relations-analysis-jobs/" + jobId:
           return json({ taskId: jobId, status: "SUCCEEDED", outcome: "SUCCEEDED", data: {
-            schema: "HR_LOCAL", databaseType: "DM", query: "EMP.ID", analysis: "references",
+            schema: "HR_LOCAL", databaseType, query: "EMP.ID", analysis: "references",
             rootId: "column", truncated: true, nodes: [
               { id: "column", name: "EMP.ID", type: "COLUMN" },
               { id: "trigger", name: "TRG_EMP_SYNC", type: "TRIGGER" },
-            ], edges: [{ source: "trigger", target: "column", kind: "DEPENDENCY", evidence: "SYS.SYSDEPENDENCIES" }],
+            ], edges: [{ source: "trigger", target: "column", kind, evidence }],
             warnings: ["部分字典不可读"],
           } });
         default: throw new Error("Unexpected path " + path(url));
       }
     });
-    render(<MaintenanceRelationsPage nodeId="a" csrfToken="analysis-session" />);
+    render(<MaintenanceRelationsPage nodeId="a" csrfToken={"analysis-session-" + databaseType} />);
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "关系分析" }));
     await user.type(await screen.findByLabelText("对象或字段"), "EMP.ID");
@@ -51,7 +53,10 @@ describe("maintenance database relations", () => {
     await user.click(screen.getByRole("button", { name: "解锁并读取" }));
     expect(await screen.findByRole("heading", { name: "对象引用结果" })).toBeInTheDocument();
     expect(screen.getAllByText("TRG_EMP_SYNC").length).toBeGreaterThan(0);
-    expect(screen.getByText("SYS.SYSDEPENDENCIES")).toBeInTheDocument();
+    expect(screen.getByText(evidence)).toBeInTheDocument();
+    const source = screen.queryByRole("button", { name: "查看源码 TRG_EMP_SYNC" });
+    if (databaseType === "MYSQL") expect(source).not.toBeInTheDocument();
+    else expect(source).toBeInTheDocument();
     expect(screen.getByText("部分字典不可读")).toBeInTheDocument();
     const request = fetch.mock.calls.find(([url]) => path(url) === entry + "/relations-analysis-jobs")?.[1];
     expect(JSON.parse(String(request?.body))).toMatchObject({ ...target, query: {

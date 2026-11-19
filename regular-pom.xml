@@ -340,6 +340,7 @@
                 <include>com/hrtoolkit/console/platform/maintenance/JdbcRelationOverview.java</include>
                 <include>com/hrtoolkit/console/features/database/relations/RelationAnalysis.java</include>
                 <include>com/hrtoolkit/console/features/database/relations/RelationMetadata.java</include>
+                <include>com/hrtoolkit/console/features/database/relations/MysqlRelationMetadata.java</include>
                 <include>com/hrtoolkit/console/features/database/relations/RelationGraph.java</include>
                 <include>com/hrtoolkit/console/features/database/relations/ChangeImpactGraph.java</include>
                 <include>com/hrtoolkit/console/features/database/relations/ImpactStatements.java</include>

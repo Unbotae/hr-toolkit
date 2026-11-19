@@ -54,6 +54,13 @@ const labels: Record<RelationsJobStatus, string> = {
   UNKNOWN: "结果未确认", EXPIRED_BEFORE_DISPATCH: "派发前已过期",
 };
 
+const relationKinds: Record<string, string> = {
+  DEPENDENCY: "依赖",
+  FOREIGN_KEY: "外键",
+  FOREIGN_KEY_UPDATE: "外键更新影响",
+  VIEW_REFERENCE: "视图引用",
+  TRIGGER_ATTACHMENT: "触发器挂接",
+};
 const objectTypes: Record<string, string> = {
   TABLE: "表", COLUMN: "字段", VIEW: "视图", PROCEDURE: "存储过程", FUNCTION: "函数", TRIGGER: "触发器",
 };
@@ -71,11 +78,14 @@ function AnalysisResult({ result, target, nodeId, csrfToken }: Props & { result:
     <p><strong>{root ?? result.query}</strong><span className="maintenance-relations-schema">{result.schema}</span></p>
     {!result.nodes.length && <p className="center-empty">本次读取未找到匹配对象</p>}
     {!root && result.nodes.length > 0 && <p>匹配到多个对象，请用表名和字段名缩小范围。</p>}
+    {result.databaseType === "MYSQL" && <p>
+      {result.analysis === "update" ? "MySQL 字段影响按 1 层外键更新关系展示。" : "MySQL 对象引用依据可见的数据库字典。"}
+    </p>}
     {result.truncated && <p role="status">结果仅覆盖本次读取到的范围。</p>}
     {result.nodes.length > 0 && <ul className="maintenance-relations-objects" aria-label="相关对象">
       {result.nodes.map(node => <li key={node.id}>
         <span>{objectTypes[node.type] ?? node.type}</span><code>{node.name}</code>
-        {isSourceObject(node) && <button type="button" className="center-button maintenance-relations-source-link"
+        {result.databaseType === "DM" && isSourceObject(node) && <button type="button" className="center-button maintenance-relations-source-link"
           aria-label={`查看源码 ${node.name}`} aria-controls={object ? sourcePanelId : undefined}
           aria-expanded={object?.name === node.name && object.type === node.type} onClick={event => {
             sourceTrigger.current = event.currentTarget;
@@ -89,7 +99,7 @@ function AnalysisResult({ result, target, nodeId, csrfToken }: Props & { result:
         <tbody>{result.edges.map((edge, index) => <tr key={index}>
           <td><code>{byId.get(edge.source)?.name ?? edge.source}</code></td>
           <td><code>{byId.get(edge.target)?.name ?? edge.target}</code></td>
-          <td>{edge.kind === "DEPENDENCY" ? "依赖" : edge.kind}</td><td>{edge.evidence}</td>
+          <td>{relationKinds[edge.kind] ?? edge.kind}</td><td>{edge.evidence}</td>
         </tr>)}</tbody>
       </table>
     </div>}

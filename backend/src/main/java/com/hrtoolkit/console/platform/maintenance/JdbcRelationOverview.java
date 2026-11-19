@@ -136,11 +136,21 @@ public final class JdbcRelationOverview {
 
     public Map<String, Object> analyze(String query, String direction, int depth, boolean candidates, String analysis,
             BooleanSupplier eligible) throws SQLException {
-        if (scope != Scope.DM_SCHEMA) throw new IllegalArgumentException("Detailed relations require a Dameng schema");
+        if (scope == Scope.H2_SCHEMA) throw new IllegalArgumentException("Detailed relations require a native database");
         return read(eligible, (connection, current) -> {
-            verifyDamengSchema(connection, current);
-            Map<String, Object> result = RelationAnalysis.inspectDameng(connection, schema, query, direction,
-                    depth, candidates, analysis, current);
+            boolean mysql = scope == Scope.MYSQL_CATALOG;
+            if (mysql) {
+                requireEligible(current);
+                if (!schema.equals(connection.getCatalog())) throw new SQLException("MySQL catalog differs from registered target");
+                requireEligible(current);
+                connection.setReadOnly(true);
+                requireEligible(current);
+            } else {
+                verifyDamengSchema(connection, current);
+            }
+            Map<String, Object> result = mysql
+                    ? RelationAnalysis.inspectMysql(connection, schema, query, direction, depth, candidates, analysis, current)
+                    : RelationAnalysis.inspectDameng(connection, schema, query, direction, depth, candidates, analysis, current);
             requireEligible(current);
             return result;
         });
