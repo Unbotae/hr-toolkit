@@ -13,6 +13,7 @@ import java.time.DateTimeException;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Arrays;
+import java.util.UUID;
 
 final class BackupCommand {
     enum Action { RUN, EXPORT_ONCE, TICK, SHOW, SET, MANAGEMENT }
@@ -20,6 +21,7 @@ final class BackupCommand {
     private static final String PLAN = "--plan=";
     private static final String REGISTRY = "--database-lock-dir=";
     private static final String MANAGEMENT = "--management-dir=";
+    private static final String REQUEST_ID = "--request-id=";
     private static final Path DEFAULT_REGISTRY = Paths.get("/var/lib/hr-toolkit/db-locks");
     private static final int MAX_UPDATE_BYTES = 8192;
 
@@ -27,18 +29,21 @@ final class BackupCommand {
     final Path plan;
     final Path registry;
     final Path management;
+    final UUID requestId;
 
-    private BackupCommand(Action action, Path plan, Path registry, Path management) {
+    private BackupCommand(Action action, Path plan, Path registry, Path management, UUID requestId) {
         this.action = action;
         this.plan = plan;
         this.registry = registry;
         this.management = management;
+        this.requestId = requestId;
     }
 
     static BackupCommand parse(String... args) {
         Path plan = null;
         Path registry = null;
         Path management = null;
+        UUID requestId = null;
         Action action = Action.RUN;
         for (String option : args) {
             if (option.startsWith(PLAN) && plan == null) {
@@ -47,6 +52,10 @@ final class BackupCommand {
                 registry = IndependentBackupPlan.absolute(option.substring(REGISTRY.length()));
             } else if (option.startsWith(MANAGEMENT) && management == null) {
                 management = IndependentBackupPlan.absolute(option.substring(MANAGEMENT.length()));
+            } else if (option.startsWith(REQUEST_ID) && requestId == null) {
+                String id = option.substring(REQUEST_ID.length());
+                requestId = UUID.fromString(id);
+                if (!requestId.toString().equals(id)) throw new IllegalArgumentException("Invalid backup request ID");
             } else if (action == Action.RUN) {
                 switch (option) {
                     case "--schedule-tick": action = Action.TICK; break;
@@ -62,10 +71,11 @@ final class BackupCommand {
         }
         if (plan == null || (registry != null && action != Action.RUN && action != Action.EXPORT_ONCE && action != Action.TICK)
                 || (management != null && action != Action.MANAGEMENT)
+                || (requestId != null && action != Action.EXPORT_ONCE)
                 || (action == Action.MANAGEMENT && management == null)) {
             throw new IllegalArgumentException("Invalid backup command");
         }
-        return new BackupCommand(action, plan, registry == null ? DEFAULT_REGISTRY : registry, management);
+        return new BackupCommand(action, plan, registry == null ? DEFAULT_REGISTRY : registry, management, requestId);
     }
 
     static Update readUpdate(InputStream input) throws IOException {

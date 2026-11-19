@@ -61,6 +61,19 @@ final class IndependentBackupRunner {
     }
 
     Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit, Retention retention, ObjectNode dmOptions) throws IOException {
+        return run(plan, registry, permit, retention, dmOptions, UUID.randomUUID(), null);
+    }
+
+    Outcome runRequested(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit, UUID requestId,
+                         String requestDigest) throws IOException {
+        if (!plan.managedOneTime || requestId == null || requestDigest == null || !requestDigest.matches("[a-f0-9]{64}")) {
+            throw new IllegalArgumentException("Expected an identified one-time export");
+        }
+        return run(plan, registry, permit, () -> null, null, requestId, requestDigest);
+    }
+
+    private Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit, Retention retention,
+                        ObjectNode dmOptions, UUID attemptId, String requestDigest) throws IOException {
         Optional<LocalDatabaseLock.Lease> acquired = registry.tryAcquire(plan.engine, plan.port, plan.schema);
         if (!acquired.isPresent()) return Outcome.BUSY;
         try (LocalDatabaseLock.Lease lease = acquired.get()) {
@@ -68,15 +81,16 @@ final class IndependentBackupRunner {
             if (lease.hasPending() || !Files.notExists(oldPending, LinkOption.NOFOLLOW_LINKS)) {
                 return Outcome.RECOVERY_REQUIRED;
             }
-            return runLocked(plan, lease.pendingMarker(), permit, retention, dmOptions);
+            return runLocked(plan, lease.pendingMarker(), permit, retention, dmOptions, attemptId.toString(), requestDigest);
         }
     }
 
     Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit) throws IOException {
-        return runLocked(plan, pending, permit, () -> plan.retentionCopies, null);
+        return runLocked(plan, pending, permit, () -> plan.retentionCopies, null, UUID.randomUUID().toString(), null);
     }
 
-    private Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit, Retention retention, ObjectNode dmOptions) throws IOException {
+    private Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit, Retention retention,
+                              ObjectNode dmOptions, String attemptId, String requestDigest) throws IOException {
         UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
         BackupFiles.requireEffectiveOwner(plan.backupRoot);
         BackupFiles.requireEffectiveOwner(pending.getParent());
@@ -96,8 +110,12 @@ final class IndependentBackupRunner {
         bindTaskToTarget(task, owner, plan.publicationTarget());
         Path unverified = BackupFiles.ensureDirectory(task.resolve("unverified"), owner);
         Path failed = BackupFiles.ensureDirectory(task.resolve("failed"), owner);
-        String attemptId = UUID.randomUUID().toString();
         Path attempt = task.resolve(".attempt-" + attemptId);
+        if (requestDigest != null) {
+            if (!Files.notExists(attempt, LinkOption.NOFOLLOW_LINKS)) return Outcome.RECOVERY_REQUIRED;
+            Outcome recorded = BackupCatalogue.requestedOutcome(plan, owner, attemptId, unverified, failed, requestDigest);
+            if (recorded != null) return recorded;
+        }
         ObjectNode options = dmOptions == null ? plan.dmDefaults() : dmOptions;
         List<String> command = plan.mysql() ? mysqlCommand(plan, attempt) : dmCommand(plan, attempt, options);
         BackupFiles.ensureDirectory(attempt, owner);
@@ -120,6 +138,7 @@ final class IndependentBackupRunner {
         }
         if (plan.partial()) status.put("partial", true);
         if (plan.managedOneTime) status.put("oneTimeExport", true);
+        if (requestDigest != null) status.put("requestSha256", requestDigest);
         if (plan.filterCondition != null) status.put("filtered", true);
         if (plan.encryptionAlgorithm != null) status.put("encryptionAlgorithm", plan.encryptionAlgorithm);
         status.put("startedAt", clock.instant().toString());

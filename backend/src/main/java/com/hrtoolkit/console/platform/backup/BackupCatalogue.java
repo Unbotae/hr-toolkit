@@ -103,6 +103,24 @@ final class BackupCatalogue {
         return ATTEMPT_ID.matcher(attemptId).matches();
     }
 
+    static IndependentBackupRunner.Outcome requestedOutcome(IndependentBackupPlan plan, UserPrincipal owner,
+                                                              String attemptId, Path unverified, Path failed,
+                                                              String digest) throws IOException {
+        Path success = unverified.resolve(attemptId);
+        Path failure = failed.resolve(attemptId);
+        boolean hasSuccess = !Files.notExists(success, LinkOption.NOFOLLOW_LINKS);
+        boolean hasFailure = !Files.notExists(failure, LinkOption.NOFOLLOW_LINKS);
+        if (!hasSuccess && !hasFailure) return null;
+        if (hasSuccess && hasFailure) return IndependentBackupRunner.Outcome.RECOVERY_REQUIRED;
+        Path attempt = hasSuccess ? success : failure;
+        Bucket bucket = hasSuccess ? Bucket.UNVERIFIED : Bucket.FAILED;
+        BackupFiles.requireDirectory(attempt, owner);
+        Entry entry = readStatus(plan, owner, bucket, attempt, attemptId);
+        if (entry == null || !entry.oneTimeExport) return IndependentBackupRunner.Outcome.RECOVERY_REQUIRED;
+        if (!digest.equals(entry.requestDigest)) throw new IllegalArgumentException("Backup request ID was already used");
+        return bucket.state;
+    }
+
     static UserPrincipal requireOwner(IndependentBackupPlan plan) throws IOException {
         UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
         BackupFiles.requireEffectiveOwner(plan.backupRoot);
@@ -184,6 +202,8 @@ final class BackupCatalogue {
         boolean oneTime = status.has("oneTimeExport");
         if (oneTime && (!status.path("oneTimeExport").isBoolean() || !status.path("oneTimeExport").booleanValue()
                 || (!plan.supportsScheduleOptions() && !plan.managedOneTime))) return null;
+        String requestDigest = status.has("requestSha256") ? IndependentBackupPlan.text(status, "requestSha256") : null;
+        if (requestDigest != null && (!oneTime || !requestDigest.matches("[a-f0-9]{64}"))) return null;
         String reason = IndependentBackupPlan.text(status, "reason");
         Instant started = Instant.parse(IndependentBackupPlan.text(status, "startedAt"));
         Instant finished = Instant.parse(IndependentBackupPlan.text(status, "finishedAt"));
@@ -213,7 +233,7 @@ final class BackupCatalogue {
         } else if (!knownFailure(plan, reason) || status.has("artifact") || status.has("sizeBytes")) {
             return null;
         }
-        return new Entry(finished, summary, identity.version, artifactIdentity, artifactName, oneTime);
+        return new Entry(finished, summary, identity.version, artifactIdentity, artifactName, oneTime, requestDigest);
     }
 
     private static boolean knownFailure(IndependentBackupPlan plan, String reason) {
@@ -246,15 +266,17 @@ final class BackupCatalogue {
         final BackupFiles.PublishedIdentity artifactIdentity;
         final String artifactName;
         final boolean oneTimeExport;
+        final String requestDigest;
 
         Entry(Instant finished, ObjectNode summary, String statusVersion, BackupFiles.PublishedIdentity artifactIdentity,
-              String artifactName, boolean oneTimeExport) {
+              String artifactName, boolean oneTimeExport, String requestDigest) {
             this.finished = finished;
             this.summary = summary;
             this.statusVersion = statusVersion;
             this.artifactIdentity = artifactIdentity;
             this.artifactName = artifactName;
             this.oneTimeExport = oneTimeExport;
+            this.requestDigest = requestDigest;
         }
     }
 }

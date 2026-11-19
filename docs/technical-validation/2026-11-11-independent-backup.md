@@ -43,6 +43,8 @@ printf '%s\n' '{"includeTables":["EMPLOYEE"],"structureOnly":true}' |
   java -jar /opt/hr-toolkit-backup.jar --plan=/private/backup/plan.json --export-once
 ```
 
+需要在调用端按任务重试时，为 `--export-once` 附加 `--request-id=<小写 UUID>`，并在重试时沿用原选项及顺序。经核对的终态按原执行编号返回。修改选项后复用编号会被拒绝。编号对应的暂存目录存在或同库待核查标记未清除时，返回 `RECOVERY_REQUIRED`。产物手动删除后，重复提交仍沿用原记录，不会重建文件。
+
 ```bash
 umask 077
 /opt/jdk8/bin/java -jar /opt/hr-toolkit-backup.jar --plan=/var/lib/hr-toolkit-backup/plan.json

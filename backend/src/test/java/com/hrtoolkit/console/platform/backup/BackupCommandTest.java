@@ -40,6 +40,16 @@ class BackupCommandTest {
         assertThatThrownBy(() -> BackupCommand.parse(input, input)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void oneTimeRequestIdentityIsOptionalAndOnlyAcceptedForOneTimeExports() {
+        String input = "--plan=" + plan;
+        String id = "b1911b59-b121-44fb-9cc6-003936bfd940";
+        assertThat(BackupCommand.parse(input, "--export-once").requestId).isNull();
+        assertThat(BackupCommand.parse(input, "--request-id=" + id, "--export-once").requestId.toString()).isEqualTo(id);
+        assertThatThrownBy(() -> BackupCommand.parse(input, "--request-id=" + id)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupCommand.parse(input, "--export-once", "--request-id=1-1-1-1-1"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void managementMailboxIsLocalDeploymentConfigurationForTickCommands() {
         String input = "--plan=" + plan;
         String directory = "--management-dir=" + locks;

@@ -1,9 +1,11 @@
 package com.hrtoolkit.console.platform.backup;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.hrtoolkit.console.platform.backupbridge.BackupMailbox;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Clock;
 
@@ -27,8 +29,10 @@ public final class IndependentBackupMain {
             long backupUid = BackupExecutablePolicy.ownerUid(source);
             if (backupUid == 0) throw new IOException("Backup requires a non-root identity");
             String installed = BackupFiles.readPrivateFile(source, null);
-            IndependentBackupPlan plan = command.action == BackupCommand.Action.EXPORT_ONCE
-                    ? IndependentBackupPlan.forOneTimeExport(installed, source, BackupCommand.readOptions(System.in))
+            boolean oneTime = command.action == BackupCommand.Action.EXPORT_ONCE;
+            JsonNode exportOptions = oneTime ? BackupCommand.readOptions(System.in) : null;
+            IndependentBackupPlan plan = oneTime
+                    ? IndependentBackupPlan.forOneTimeExport(installed, source, exportOptions)
                     : IndependentBackupPlan.parse(installed, source);
             Clock clock = Clock.systemUTC();
             ScheduledBackupStore schedule = new ScheduledBackupStore(
@@ -56,9 +60,13 @@ public final class IndependentBackupMain {
             BackupExecutablePolicy.verify(plan.executable, plan.executableOwnerUid, backupUid);
             ScheduledBackupStore.Snapshot scheduled = command.action == BackupCommand.Action.TICK ? schedule.read() : null;
             IndependentBackupRunner.Permit permit = scheduled == null ? () -> true : () -> schedule.claimDue(scheduled.revision);
-            IndependentBackupRunner.Outcome outcome = new IndependentBackupRunner(clock, ProcessBuilder::start)
-                    .run(plan, new LocalDatabaseLock(command.registry), permit, () -> schedule.retentionCopiesOr(plan.retentionCopies),
-                            scheduled != null && !plan.mysql() ? scheduled.dmOptions : null);
+            IndependentBackupRunner runner = new IndependentBackupRunner(clock, ProcessBuilder::start);
+            LocalDatabaseLock registry = new LocalDatabaseLock(command.registry);
+            IndependentBackupRunner.Outcome outcome = command.requestId == null
+                    ? runner.run(plan, registry, permit, () -> schedule.retentionCopiesOr(plan.retentionCopies),
+                            scheduled != null && !plan.mysql() ? scheduled.dmOptions : null)
+                    : runner.runRequested(plan, registry, permit, command.requestId,
+                            BackupFiles.sha256(exportOptions.toString().getBytes(StandardCharsets.UTF_8)));
             if (outcome == IndependentBackupRunner.Outcome.NOT_DUE) return 0;
             System.out.println(outcome.name());
             switch (outcome) {
