@@ -5,17 +5,14 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.backupbridge.DamengExportScope;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.LinkedHashSet;
-import java.util.Set;
 import java.util.Iterator;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -80,25 +77,17 @@ final class IndependentBackupPlan {
         if (credential.equals(source)) throw new IllegalArgumentException("Credential must be separate");
         this.backupRoot = absolute(text(data, "backupRoot"));
         this.fileVersion = data.has("fileVersion") ? integer(data, "fileVersion", 1, Integer.MAX_VALUE) : null;
-        this.encryptionAlgorithm = data.has("encryptionAlgorithm") ? text(data, "encryptionAlgorithm") : null;
-        if (encryptionAlgorithm != null && !Arrays.asList("AES128_CBC", "AES256_CBC").contains(encryptionAlgorithm)) {
-            throw new IllegalArgumentException("Unsupported Dameng encryption algorithm");
-        }
-        this.volumeSize = data.has("volumeSize") ? text(data, "volumeSize") : null;
-        if (volumeSize != null && !Arrays.asList("128M", "256M", "512M", "1G", "2G").contains(volumeSize)) {
-            throw new IllegalArgumentException("Unsupported Dameng volume size");
-        }
+        DamengExportScope scope = DamengExportScope.fromLocalPlan(data);
+        this.encryptionAlgorithm = scope.encryptionAlgorithm();
+        this.volumeSize = scope.volumeSize();
         this.compress = optionalFlag(data, "compress") || encryptionAlgorithm != null;
         this.compressionLevel = data.has("compressionLevel") ? integer(data, "compressionLevel", 0, 9) : null;
         if (compressionLevel != null && !compress) throw new IllegalArgumentException("Compression level requires compression");
         this.lowLoad = optionalFlag(data, "lowLoad");
-        this.structureOnly = optionalFlag(data, "structureOnly");
-        this.includeTables = tables(data, "includeTables");
-        this.excludeTables = tables(data, "excludeTables");
-        if (!includeTables.isEmpty() && !excludeTables.isEmpty()) {
-            throw new IllegalArgumentException("Choose one Dameng table scope");
-        }
-        this.filterCondition = data.has("rowFilter") ? filterCondition(data.get("rowFilter")) : null;
+        this.structureOnly = scope.structureOnly();
+        this.includeTables = scope.includeTables();
+        this.excludeTables = scope.excludeTables();
+        this.filterCondition = scope.filterCondition();
         this.retentionCopies = data.has("retentionCopies") ? integer(data, "retentionCopies", 1, 365) : null;
         this.maxRuntimeSeconds = data.has("maxRuntimeSeconds")
                 ? integer(data, "maxRuntimeSeconds", 1, 86400) : DEFAULT_RUNTIME_SECONDS;
@@ -192,67 +181,6 @@ final class IndependentBackupPlan {
             throw new IllegalArgumentException("Expected normalized absolute path");
         }
         return path;
-    }
-
-    private String filterCondition(JsonNode filter) {
-        if (includeTables.size() != 1 || structureOnly) {
-            throw new IllegalArgumentException("A row filter requires one selected table with rows");
-        }
-        validateObject(filter, Arrays.asList("column", "operator", "type", "value"));
-        String column = text(filter, "column");
-        if (!tableIdentifier(column)) throw new IllegalArgumentException("Invalid row filter column");
-        String operator = text(filter, "operator");
-        String left = "WHERE " + column;
-        switch (operator) {
-            case "IS_NULL":
-            case "NOT_NULL":
-                if (filter.has("type") || filter.has("value")) throw new IllegalArgumentException("Unexpected filter value");
-                return left + ("IS_NULL".equals(operator) ? " IS NULL" : " IS NOT NULL");
-            default:
-                String sql = filterOperator(operator);
-                String value = text(filter, "value");
-                String type = text(filter, "type");
-                if ("NUMBER".equals(type) && value.length() <= 64 && value.matches("-?[0-9]+(?:\\.[0-9]+)?")) {
-                    return left + " " + sql + " " + value;
-                }
-                if ("TEXT".equals(type) && ("EQ".equals(operator) || "NE".equals(operator))
-                        && value.matches("[\\p{L}\\p{N} _-]{1,128}")) {
-                    return left + " " + sql + " '" + value + "'";
-                }
-                throw new IllegalArgumentException("Invalid row filter value");
-        }
-    }
-
-    private static String filterOperator(String operator) {
-        switch (operator) {
-            case "EQ": return "=";
-            case "NE": return "<>";
-            case "GT": return ">";
-            case "GE": return ">=";
-            case "LT": return "<";
-            case "LE": return "<=";
-            default: throw new IllegalArgumentException("Invalid row filter operator");
-        }
-    }
-
-    private static boolean tableIdentifier(String name) {
-        return name.matches("[A-Z_][A-Z0-9_$#]{0,127}");
-    }
-
-    private static List<String> tables(JsonNode data, String key) {
-        JsonNode value = data.get(key);
-        if (value == null) return Collections.emptyList();
-        if (!value.isArray() || value.size() < 1 || value.size() > 100) {
-            throw new IllegalArgumentException("Expected 1 to 100 Dameng table names");
-        }
-        Set<String> unique = new LinkedHashSet<>();
-        for (JsonNode table : value) {
-            if (!table.isTextual() || !tableIdentifier(table.textValue())
-                    || !unique.add(table.textValue())) {
-                throw new IllegalArgumentException("Invalid or duplicate Dameng table name");
-            }
-        }
-        return Collections.unmodifiableList(new ArrayList<>(unique));
     }
 
     private static boolean optionalFlag(JsonNode data, String name) {
