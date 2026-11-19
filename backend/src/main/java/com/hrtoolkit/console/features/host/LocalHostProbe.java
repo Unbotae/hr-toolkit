@@ -90,6 +90,15 @@ public final class LocalHostProbe implements HostProbe {
 
     private static String hostname() {
         try {
+            // The kernel name is available even on an isolated host without DNS or an /etc/hosts entry.
+            String kernelName = readIfPresent(Paths.get("/proc/sys/kernel/hostname")).trim();
+            if (!kernelName.isEmpty()) {
+                return kernelName;
+            }
+        } catch (IOException ignored) {
+            // Continue with platform lookup when procfs is unavailable.
+        }
+        try {
             return InetAddress.getLocalHost().getHostName();
         } catch (Exception exception) {
             String environment = System.getenv("HOSTNAME");
