@@ -22,6 +22,8 @@
 
 ## 后台运行说明
 
+- [主控与节点实验版离线部署](technical-validation/2026-11-19-experiment-offline-install.md)
+
 - [2026-10-31 江苏中心 HR1 更新与初始化](implementation/2026-10-31-hr1-js-release.md)
 
 - [2026-10-31 字段变更影响链路与大画布验收](implementation/2026-10-31-field-change-impact.md)
