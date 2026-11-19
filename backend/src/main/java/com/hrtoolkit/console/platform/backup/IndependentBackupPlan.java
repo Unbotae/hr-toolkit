@@ -26,7 +26,7 @@ final class IndependentBackupPlan {
     private static final List<String> FIELDS = Arrays.asList("version", "taskId", "schema", "port", "dexpPath",
             "credentialFile", "backupRoot", "fileVersion", "maxRuntimeSeconds", "dexpOwnerUid",
             "databaseType", "mysqldumpPath", "mysqldumpOwnerUid", "retentionCopies", "compress", "compressionLevel", "lowLoad",
-            "structureOnly", "includeTables", "excludeTables");
+            "structureOnly", "includeTables", "excludeTables", "rowFilter");
     private static final int DEFAULT_RUNTIME_SECONDS = 12 * 60 * 60;
     private static final Pattern DM_IDENTIFIER = Pattern.compile("[A-Z][A-Z0-9_]{0,127}");
     private static final Pattern TASK_ID = Pattern.compile("[a-z][a-z0-9-]{0,63}");
@@ -45,6 +45,7 @@ final class IndependentBackupPlan {
     final boolean structureOnly;
     final List<String> includeTables;
     final List<String> excludeTables;
+    final String filterCondition;
     final int maxRuntimeSeconds;
     final Integer retentionCopies;
     final long executableOwnerUid;
@@ -62,7 +63,7 @@ final class IndependentBackupPlan {
         targetName();
         if (mysql() ? data.has("dexpPath") || data.has("dexpOwnerUid") || data.has("fileVersion")
                 || data.has("compress") || data.has("compressionLevel") || data.has("lowLoad")
-                || data.has("structureOnly") || data.has("includeTables") || data.has("excludeTables")
+                || data.has("structureOnly") || data.has("includeTables") || data.has("excludeTables") || data.has("rowFilter")
                 : data.has("mysqldumpPath") || data.has("mysqldumpOwnerUid")) {
             throw new IllegalArgumentException("Backup options must match the database type");
         }
@@ -85,6 +86,7 @@ final class IndependentBackupPlan {
         if (!includeTables.isEmpty() && !excludeTables.isEmpty()) {
             throw new IllegalArgumentException("Choose one Dameng table scope");
         }
+        this.filterCondition = data.has("rowFilter") ? filterCondition(data.get("rowFilter")) : null;
         this.retentionCopies = data.has("retentionCopies") ? integer(data, "retentionCopies", 1, 365) : null;
         this.maxRuntimeSeconds = data.has("maxRuntimeSeconds")
                 ? integer(data, "maxRuntimeSeconds", 1, 86400) : DEFAULT_RUNTIME_SECONDS;
@@ -121,6 +123,7 @@ final class IndependentBackupPlan {
     String publicationTarget() {
         if (!partial()) return targetName();
         String scope = structureOnly + "|" + String.join(",", includeTables) + "|" + String.join(",", excludeTables);
+        if (filterCondition != null) scope += "|" + filterCondition;
         return targetName() + ":partial:" + BackupFiles.sha256(scope.getBytes(StandardCharsets.UTF_8));
     }
 
@@ -161,6 +164,51 @@ final class IndependentBackupPlan {
         return path;
     }
 
+    private String filterCondition(JsonNode filter) {
+        if (includeTables.size() != 1 || structureOnly) {
+            throw new IllegalArgumentException("A row filter requires one selected table with rows");
+        }
+        validateObject(filter, Arrays.asList("column", "operator", "type", "value"));
+        String column = text(filter, "column");
+        if (!tableIdentifier(column)) throw new IllegalArgumentException("Invalid row filter column");
+        String operator = text(filter, "operator");
+        String left = "WHERE " + column;
+        switch (operator) {
+            case "IS_NULL":
+            case "NOT_NULL":
+                if (filter.has("type") || filter.has("value")) throw new IllegalArgumentException("Unexpected filter value");
+                return left + ("IS_NULL".equals(operator) ? " IS NULL" : " IS NOT NULL");
+            default:
+                String sql = filterOperator(operator);
+                String value = text(filter, "value");
+                String type = text(filter, "type");
+                if ("NUMBER".equals(type) && value.length() <= 64 && value.matches("-?[0-9]+(?:\\.[0-9]+)?")) {
+                    return left + " " + sql + " " + value;
+                }
+                if ("TEXT".equals(type) && ("EQ".equals(operator) || "NE".equals(operator))
+                        && value.matches("[\\p{L}\\p{N} _-]{1,128}")) {
+                    return left + " " + sql + " '" + value + "'";
+                }
+                throw new IllegalArgumentException("Invalid row filter value");
+        }
+    }
+
+    private static String filterOperator(String operator) {
+        switch (operator) {
+            case "EQ": return "=";
+            case "NE": return "<>";
+            case "GT": return ">";
+            case "GE": return ">=";
+            case "LT": return "<";
+            case "LE": return "<=";
+            default: throw new IllegalArgumentException("Invalid row filter operator");
+        }
+    }
+
+    private static boolean tableIdentifier(String name) {
+        return name.matches("[A-Z_][A-Z0-9_$#]{0,127}");
+    }
+
     private static List<String> tables(JsonNode data, String key) {
         JsonNode value = data.get(key);
         if (value == null) return Collections.emptyList();
@@ -169,7 +217,7 @@ final class IndependentBackupPlan {
         }
         Set<String> unique = new LinkedHashSet<>();
         for (JsonNode table : value) {
-            if (!table.isTextual() || !table.textValue().matches("[A-Z_][A-Z0-9_$#]{0,127}")
+            if (!table.isTextual() || !tableIdentifier(table.textValue())
                     || !unique.add(table.textValue())) {
                 throw new IllegalArgumentException("Invalid or duplicate Dameng table name");
             }

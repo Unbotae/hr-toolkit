@@ -46,6 +46,7 @@ final class IndependentBackupRunner {
     }
 
     private static final String NATIVE_CONFIG = "dexp.conf";
+    private static final String NATIVE_PARAMETERS = "dexp.par";
     private static final String MYSQL_CONFIG = "mysqldump.cnf";
     private static final String NATIVE_LOG = "dexp.log";
     private static final String PROCESS_LOG = "process.log";
@@ -112,6 +113,7 @@ final class IndependentBackupRunner {
         if (plan.compressionLevel != null) status.put("compressionLevel", plan.compressionLevel);
         if (plan.lowLoad) status.put("lowLoad", true);
         if (plan.partial()) status.put("partial", true);
+        if (plan.filterCondition != null) status.put("filtered", true);
         status.put("startedAt", clock.instant().toString());
         status.put("state", "PENDING");
         ObjectNode pendingStatus = status.deepCopy().put("attemptDirectory", attempt.toString());
@@ -137,7 +139,12 @@ final class IndependentBackupRunner {
         Path configFile = attempt.resolve(plan.mysql() ? MYSQL_CONFIG : NATIVE_CONFIG);
         try {
             BackupFiles.createPrivateFile(configFile, config.getBytes(StandardCharsets.UTF_8));
+            if (plan.filterCondition != null) {
+                String parameters = "QUERY=" + plan.includeTables.get(0) + ":\"" + plan.filterCondition + "\"\n";
+                BackupFiles.createPrivateFile(attempt.resolve(NATIVE_PARAMETERS), parameters.getBytes(StandardCharsets.UTF_8));
+            }
         } catch (IOException setupFailure) {
+            removeNativeParameters(plan, attempt);
             Files.deleteIfExists(configFile);
             return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, plan.nativeReason("SETUP_FAILED"));
         }
@@ -145,6 +152,7 @@ final class IndependentBackupRunner {
         try {
             process = launcher.start(processBuilder(command, plan, attempt));
         } catch (IOException startupFailure) {
+            removeNativeParameters(plan, attempt);
             Files.delete(configFile);
             return publish(status, pending, attempt, failed.resolve(attemptId), Outcome.FAILED, plan.nativeReason("START_FAILED"));
         }
@@ -168,6 +176,7 @@ final class IndependentBackupRunner {
 
     private Outcome finish(IndependentBackupPlan plan, ObjectNode status, Path pending, Path attempt, Path failed, Path unverified,
                            UserPrincipal owner, int exitCode, NativeExit nativeExit, Retention retention) throws IOException {
+        removeNativeParameters(plan, attempt);
         Files.delete(attempt.resolve(plan.mysql() ? MYSQL_CONFIG : NATIVE_CONFIG));
         status.put("nativeExitCode", exitCode);
         protectLogs(attempt, owner);
@@ -192,6 +201,10 @@ final class IndependentBackupRunner {
             System.err.println("Backup published; automatic retention could not finish.");
         }
         return outcome;
+    }
+
+    private static void removeNativeParameters(IndependentBackupPlan plan, Path attempt) throws IOException {
+        if (plan.filterCondition != null) Files.deleteIfExists(attempt.resolve(NATIVE_PARAMETERS));
     }
 
     private static NativeExit awaitExit(Process process, int maxRuntimeSeconds) {
@@ -280,6 +293,7 @@ final class IndependentBackupRunner {
         List<String> args = dmArguments(plan.executable, attempt, scope, plan.fileVersion);
         if (!plan.excludeTables.isEmpty()) args.add("EXCLUDE=TABLES:" + String.join(",", plan.excludeTables));
         if (plan.structureOnly) args.add("ROWS=N");
+        if (plan.filterCondition != null) args.add("PARFILE=" + attempt.resolve(NATIVE_PARAMETERS));
         if (plan.compress) args.add("COMPRESS=Y");
         if (plan.compressionLevel != null) args.add("COMPRESS_LEVEL=" + plan.compressionLevel);
         if (plan.lowLoad) args.add("TABLE_POOL=1");

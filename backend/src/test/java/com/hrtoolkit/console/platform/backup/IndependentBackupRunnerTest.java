@@ -105,6 +105,28 @@ class IndependentBackupRunnerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void acceptsOnlyStructuredDamengRowFiltersBoundToOneTable() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode settings = (com.fasterxml.jackson.databind.node.ObjectNode)
+                IndependentBackupPlan.JSON.readTree(planJson("JS"));
+        Path source = directory.resolve("plan.json");
+        settings.putArray("includeTables").add("MARKERS");
+        com.fasterxml.jackson.databind.node.ObjectNode filter = settings.putObject("rowFilter").put("column", "ID")
+                .put("operator", "GE").put("type", "NUMBER").put("value", "-2.5");
+        IndependentBackupPlan parsed = IndependentBackupPlan.parse(settings.toString(), source);
+        assertThat(parsed.partial()).isTrue();
+        assertThat(IndependentBackupRunner.dmCommand(parsed, directory.resolve("attempt")))
+                .anyMatch(arg -> arg.startsWith("PARFILE=")).noneMatch(arg -> arg.contains("-2.5"));
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(
+                settings.deepCopy().put("structureOnly", true).toString(), source)).isInstanceOf(IllegalArgumentException.class);
+        filter.put("value", "2 OR 1=1");
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(settings.toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+        filter.put("value", "-2.5");
+        settings.withArray("includeTables").add("AUXILIARY");
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(settings.toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void rejectsInvalidRetentionCopies() throws Exception {
         Path source = directory.resolve("plan.json");
         for (String copies : Arrays.asList("0", "366", "1.5", "\"2\"", "null")) {
