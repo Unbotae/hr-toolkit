@@ -127,7 +127,7 @@ final class IndependentBackupPlan {
         return path;
     }
 
-    private static int integer(JsonNode data, String field, int minimum, int maximum) {
+    static int integer(JsonNode data, String field, int minimum, int maximum) {
         return (int) number(data, field, minimum, maximum);
     }
 

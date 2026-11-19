@@ -42,10 +42,10 @@ final class ScheduledBackupStore {
     private static final String MANAGEMENT_REQUEST_ID = "lastManagementRequestId";
     private static final List<String> FIELDS = Arrays.asList(
             "version", "planIdentity", "revision", "enabled", "zone", "time", "lastClaimedDate", "lastClaimedAt",
-            MANAGEMENT_REQUEST_ID);
+            MANAGEMENT_REQUEST_ID, "retentionCopies");
     private static final DateTimeFormatter MINUTE = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
             .withResolverStyle(ResolverStyle.STRICT);
-    private static final State DISABLED = new State(new Snapshot(0, false, ZoneId.of("UTC"), LocalTime.MIDNIGHT),
+    private static final State DISABLED = new State(new Snapshot(0, false, ZoneId.of("UTC"), LocalTime.MIDNIGHT, null),
             null, null, null);
 
     private final Path directory;
@@ -82,8 +82,14 @@ final class ScheduledBackupStore {
         return withLock(state -> state.settings);
     }
 
+    Integer retentionCopiesOr(Integer fallback) throws IOException {
+        if (isMissing(directory)) return fallback;
+        Integer retention = read().retentionCopies;
+        return retention == null ? fallback : retention;
+    }
+
     Snapshot replace(long expectedRevision, boolean enabled, ZoneId zone, LocalTime time) throws IOException {
-        return replace(null, expectedRevision, enabled, zone, time, () -> true);
+        return replace(null, expectedRevision, enabled, zone, time, null, () -> true);
     }
 
     Snapshot replaceForRequest(UUID requestId, long expectedRevision, boolean enabled, ZoneId zone, LocalTime time)
@@ -93,11 +99,17 @@ final class ScheduledBackupStore {
 
     Snapshot replaceForRequest(UUID requestId, long expectedRevision, boolean enabled, ZoneId zone, LocalTime time,
                                BooleanSupplier eligible) throws IOException {
-        return replace(Objects.requireNonNull(requestId, "requestId"), expectedRevision, enabled, zone, time,
+        return replace(Objects.requireNonNull(requestId, "requestId"), expectedRevision, enabled, zone, time, null,
                 Objects.requireNonNull(eligible, "eligible"));
     }
 
+    Snapshot replace(UUID requestId, BackupCommand.Update update, BooleanSupplier eligible) throws IOException {
+        return replace(requestId, update.expectedRevision, update.enabled, update.zone, update.time,
+                update.retentionCopies, eligible);
+    }
+
     private Snapshot replace(UUID requestId, long expectedRevision, boolean enabled, ZoneId zone, LocalTime time,
+                             Integer retentionCopies,
                              BooleanSupplier eligible) throws IOException {
         if (expectedRevision < 0 || zone == null || time == null || time.getSecond() != 0 || time.getNano() != 0) {
             throw new IllegalArgumentException("Expected a revision, time zone and minute of day");
@@ -108,14 +120,16 @@ final class ScheduledBackupStore {
             long actual = current.revision;
             if (requestId != null && requestId.equals(state.lastManagementRequestId)) {
                 if (expectedRevision == actual - 1 && enabled == current.enabled
-                        && zone.equals(current.zone) && time.equals(current.time)) {
+                        && zone.equals(current.zone) && time.equals(current.time)
+                        && (retentionCopies == null || retentionCopies.equals(current.retentionCopies))) {
                     return current;
                 }
                 throw new RevisionConflictException(expectedRevision, actual);
             }
             if (expectedRevision != actual) throw new RevisionConflictException(expectedRevision, actual);
             if (actual == Long.MAX_VALUE) throw new IOException("Schedule revision exhausted");
-            Snapshot replacement = new Snapshot(actual + 1, enabled, zone, time);
+            Snapshot replacement = new Snapshot(actual + 1, enabled, zone, time,
+                    retentionCopies == null ? current.retentionCopies : retentionCopies);
             writeState(new State(replacement, state.lastClaimedDate, state.lastClaimedAt, requestId), eligible);
             return replacement;
         });
@@ -216,7 +230,8 @@ final class ScheduledBackupStore {
             }
             ZoneId zone = ZoneId.of(IndependentBackupPlan.text(data, "zone"));
             LocalTime time = LocalTime.parse(IndependentBackupPlan.text(data, "time"), MINUTE);
-            Snapshot snapshot = new Snapshot(revision.longValue(), enabled.booleanValue(), zone, time);
+            Snapshot snapshot = new Snapshot(revision.longValue(), enabled.booleanValue(), zone, time,
+                    data.has("retentionCopies") ? IndependentBackupPlan.integer(data, "retentionCopies", 0, 365) : null);
             LocalDate lastClaimedDate = date.isNull() ? null : LocalDate.parse(IndependentBackupPlan.text(data,
                     "lastClaimedDate"));
             Instant lastClaimedAt = instant.isNull() ? null : Instant.parse(IndependentBackupPlan.text(data,
@@ -247,6 +262,7 @@ final class ScheduledBackupStore {
         data.put("enabled", state.settings.enabled);
         data.put("zone", state.settings.zone.getId());
         data.put("time", MINUTE.format(state.settings.time));
+        if (state.settings.retentionCopies != null) data.put("retentionCopies", state.settings.retentionCopies);
         data.put("lastClaimedDate", Objects.toString(state.lastClaimedDate, null));
         data.put("lastClaimedAt", Objects.toString(state.lastClaimedAt, null));
         if (state.lastManagementRequestId != null) {
@@ -274,11 +290,14 @@ final class ScheduledBackupStore {
         final ZoneId zone;
         final LocalTime time;
 
-        private Snapshot(long revision, boolean enabled, ZoneId zone, LocalTime time) {
+        final Integer retentionCopies;
+
+        private Snapshot(long revision, boolean enabled, ZoneId zone, LocalTime time, Integer retentionCopies) {
             this.revision = revision;
             this.enabled = enabled;
             this.zone = zone;
             this.time = time;
+            this.retentionCopies = retentionCopies;
         }
     }
 

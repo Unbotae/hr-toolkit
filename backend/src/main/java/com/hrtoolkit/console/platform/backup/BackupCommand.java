@@ -86,7 +86,7 @@ final class BackupCommand {
     }
 
     private static Update parseUpdate(JsonNode update, boolean requireCanonicalZone) {
-        IndependentBackupPlan.validateObject(update, Arrays.asList("expectedRevision", "enabled", "zone", "time"));
+        IndependentBackupPlan.validateObject(update, Arrays.asList("expectedRevision", "enabled", "zone", "time", "retentionCopies"));
         JsonNode revision = update.path("expectedRevision");
         JsonNode enabled = update.path("enabled");
         String time = IndependentBackupPlan.text(update, "time");
@@ -103,7 +103,9 @@ final class BackupCommand {
             throw new InvalidZoneException(invalid);
         }
         if (requireCanonicalZone && !zone.getId().equals(zoneText)) throw new InvalidZoneException(null);
-        return new Update(revision.longValue(), enabled.booleanValue(), zone, LocalTime.parse(time));
+        Integer retention = update.has("retentionCopies")
+                ? IndependentBackupPlan.integer(update, "retentionCopies", 0, 365) : null;
+        return new Update(revision.longValue(), enabled.booleanValue(), zone, LocalTime.parse(time), retention);
     }
 
     static final class InvalidZoneException extends IllegalArgumentException {
@@ -117,12 +119,14 @@ final class BackupCommand {
         final boolean enabled;
         final ZoneId zone;
         final LocalTime time;
+        final Integer retentionCopies;
 
-        private Update(long expectedRevision, boolean enabled, ZoneId zone, LocalTime time) {
+        private Update(long expectedRevision, boolean enabled, ZoneId zone, LocalTime time, Integer retentionCopies) {
             this.expectedRevision = expectedRevision;
             this.enabled = enabled;
             this.zone = zone;
             this.time = time;
+            this.retentionCopies = retentionCopies;
         }
     }
 }

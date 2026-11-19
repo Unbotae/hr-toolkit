@@ -201,7 +201,8 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
         } else if (job.data && "plan" in job.data) {
           const saved = job.data.plan;
           if (input.operation === "plan-update" && (saved.revision !== input.update.expectedRevision + 1
-              || saved.enabled !== input.update.enabled || saved.zone !== input.update.zone || saved.time !== input.update.time)) {
+              || saved.enabled !== input.update.enabled || saved.zone !== input.update.zone || saved.time !== input.update.time
+              || (input.update.retentionCopies !== undefined && saved.retentionCopies !== input.update.retentionCopies))) {
             setPollIssue("保存回执与提交内容不一致");
             setRecheck(0);
             return;
@@ -535,11 +536,15 @@ function PlanForm({ plan, editable, busy, rejectedZone, taskStatusId, save }: {
   const [enabled, setEnabled] = useState(plan.enabled);
   const [zone, setZone] = useState(plan.zone);
   const [time, setTime] = useState(plan.time);
-  const changed = enabled !== plan.enabled || zone !== plan.zone || time !== plan.time;
+  const savedRetention = plan.retentionCopies ?? 0;
+  const [retentionCopies, setRetentionCopies] = useState(savedRetention);
+  const retentionChanged = retentionCopies !== savedRetention;
+  const changed = enabled !== plan.enabled || zone !== plan.zone || time !== plan.time || retentionChanged;
   const valid = zone !== rejectedZone && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
   return <form onSubmit={event => {
     event.preventDefault();
-    if (editable && !busy && changed && valid) save({ expectedRevision: plan.revision, enabled, zone, time });
+    if (editable && !busy && changed && valid) save({ expectedRevision: plan.revision, enabled, zone, time,
+      ...(retentionChanged ? { retentionCopies } : {}) });
   }}>
     <fieldset className="maintenance-backup-plan" disabled={busy || !editable} aria-label="备份计划设置">
       <label className="maintenance-backup-toggle"><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} />启用自动备份</label>
@@ -549,6 +554,11 @@ function PlanForm({ plan, editable, busy, rejectedZone, taskStatusId, save }: {
         {commonZones.map(([id, label]) => <option key={id} value={id}>{label}（{id}）</option>)}
       </select></label>
       <label className="center-node-select">每日执行时间<input type="time" required value={time} onChange={event => setTime(event.target.value)} /></label>
+      <label className="center-node-select">备份保留份数<select value={retentionCopies}
+        onChange={event => setRetentionCopies(Number(event.target.value))}>
+        <option value={0}>不自动清理</option>
+        {Array.from({ length: 365 }, (_, index) => index + 1).map(copies => <option value={copies} key={copies}>{copies} 份</option>)}
+      </select></label>
       {editable && <button type="submit" className="center-button center-button--primary" disabled={!changed || !valid}>保存计划</button>}
     </fieldset>
     <p className="maintenance-backup-meta">当前版本 {plan.revision}{!editable && " · 当前数据库目标无法修改计划"}</p>

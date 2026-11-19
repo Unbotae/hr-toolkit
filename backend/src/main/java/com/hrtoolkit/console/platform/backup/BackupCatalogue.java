@@ -43,15 +43,15 @@ final class BackupCatalogue {
         return result;
     }
 
-    static void prune(IndependentBackupPlan plan, String publishedAttempt) throws IOException {
-        if (plan.retentionCopies == null) return;
+    static void prune(IndependentBackupPlan plan, String publishedAttempt, Integer retentionCopies) throws IOException {
+        if (retentionCopies == null || retentionCopies == 0) return;
         List<Entry> available = entries(plan)
                 .filter(entry -> "AVAILABLE".equals(entry.summary.path("artifactState").asText()))
                 .collect(Collectors.toList());
         if (available.stream().noneMatch(entry -> publishedAttempt.equals(entry.summary.path("attemptId").asText()))) {
             throw new IOException("New backup is unavailable for retention");
         }
-        int keep = plan.retentionCopies - 1;
+        int keep = retentionCopies - 1;
         for (Entry entry : available) {
             ObjectNode summary = entry.summary;
             String id = summary.path("attemptId").asText();

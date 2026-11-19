@@ -40,6 +40,11 @@ final class IndependentBackupRunner {
         boolean claim() throws IOException;
     }
 
+    @FunctionalInterface
+    interface Retention {
+        Integer copies() throws IOException;
+    }
+
     private static final String NATIVE_CONFIG = "dexp.conf";
     private static final String MYSQL_CONFIG = "mysqldump.cnf";
     private static final String NATIVE_LOG = "dexp.log";
@@ -54,7 +59,7 @@ final class IndependentBackupRunner {
         this.launcher = launcher;
     }
 
-    Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit) throws IOException {
+    Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit, Retention retention) throws IOException {
         Optional<LocalDatabaseLock.Lease> acquired = registry.tryAcquire(plan.engine, plan.port, plan.schema);
         if (!acquired.isPresent()) return Outcome.BUSY;
         try (LocalDatabaseLock.Lease lease = acquired.get()) {
@@ -62,11 +67,15 @@ final class IndependentBackupRunner {
             if (lease.hasPending() || !Files.notExists(oldPending, LinkOption.NOFOLLOW_LINKS)) {
                 return Outcome.RECOVERY_REQUIRED;
             }
-            return runLocked(plan, lease.pendingMarker(), permit);
+            return runLocked(plan, lease.pendingMarker(), permit, retention);
         }
     }
 
     Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit) throws IOException {
+        return runLocked(plan, pending, permit, () -> plan.retentionCopies);
+    }
+
+    private Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit, Retention retention) throws IOException {
         UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
         BackupFiles.requireEffectiveOwner(plan.backupRoot);
         BackupFiles.requireEffectiveOwner(pending.getParent());
@@ -143,7 +152,7 @@ final class IndependentBackupRunner {
                 return Outcome.RECOVERY_REQUIRED;
             }
             return finish(plan, status, pending, attempt, failed.resolve(attemptId), unverified.resolve(attemptId),
-                    owner, process.exitValue(), nativeExit);
+                    owner, process.exitValue(), nativeExit, retention);
         } catch (IOException cleanupFailure) {
             // The pending marker remains when cleanup or publication could not be confirmed.
             return Outcome.RECOVERY_REQUIRED;
@@ -155,7 +164,7 @@ final class IndependentBackupRunner {
     }
 
     private Outcome finish(IndependentBackupPlan plan, ObjectNode status, Path pending, Path attempt, Path failed, Path unverified,
-                           UserPrincipal owner, int exitCode, NativeExit nativeExit) throws IOException {
+                           UserPrincipal owner, int exitCode, NativeExit nativeExit, Retention retention) throws IOException {
         Files.delete(attempt.resolve(plan.mysql() ? MYSQL_CONFIG : NATIVE_CONFIG));
         status.put("nativeExitCode", exitCode);
         protectLogs(attempt, owner);
@@ -174,7 +183,7 @@ final class IndependentBackupRunner {
         Outcome outcome = publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED,
                 plan.nativeReason("EXIT_ZERO"));
         try {
-            BackupCatalogue.prune(plan, unverified.getFileName().toString());
+            BackupCatalogue.prune(plan, unverified.getFileName().toString(), retention.copies());
         } catch (IOException failure) {
             // Retention can be retried on a later export. The new backup is already durable.
             System.err.println("Backup published; automatic retention could not finish.");

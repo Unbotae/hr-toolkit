@@ -153,13 +153,13 @@ final class BackupManagementWorker {
         try {
             switch (request.operation) {
                 case READ_PLAN:
-                    response.set("plan", scheduleView(schedule.read()));
+                    response.set("plan", scheduleView(schedule.read(), plan.retentionCopies));
                     break;
                 case UPDATE_PLAN:
                     BackupCommand.Update update = request.update;
                     if (update == null) return reply(request, "INVALID_ZONE");
-                    response.set("plan", scheduleView(schedule.replaceForRequest(request.id, update.expectedRevision,
-                            update.enabled, update.zone, update.time, () -> request.expiresAt.isAfter(clock.instant()))));
+                    response.set("plan", scheduleView(schedule.replace(request.id, update,
+                            () -> request.expiresAt.isAfter(clock.instant())), plan.retentionCopies));
                     break;
                 case LIST_HISTORY:
                     response.set("attempts", BackupCatalogue.list(plan));
@@ -181,9 +181,12 @@ final class BackupManagementWorker {
         }
     }
 
-    static ObjectNode scheduleView(ScheduledBackupStore.Snapshot schedule) {
-        return IndependentBackupPlan.JSON.createObjectNode().put("revision", schedule.revision)
+    static ObjectNode scheduleView(ScheduledBackupStore.Snapshot schedule, Integer defaultRetention) {
+        ObjectNode result = IndependentBackupPlan.JSON.createObjectNode().put("revision", schedule.revision)
                 .put("enabled", schedule.enabled).put("zone", schedule.zone.getId()).put("time", schedule.time.toString());
+        Integer retention = schedule.retentionCopies == null ? defaultRetention : schedule.retentionCopies;
+        if (retention != null) result.put("retentionCopies", retention);
+        return result;
     }
 
     static ObjectNode reply(Request request, String status) {

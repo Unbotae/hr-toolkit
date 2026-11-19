@@ -4,7 +4,7 @@ import { request } from "./client";
 import type { RelationsJobStatus } from "./maintenanceRelations";
 
 export type BackupTarget = { targetId: string; settingsRevision: number };
-export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string };
+export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string; retentionCopies?: number };
 export type BackupUpdate = Omit<BackupPlan, "revision"> & { expectedRevision: number };
 type BackupType = { databaseType?: "MYSQL" };
 type BackupArtifact = BackupType & { attemptId: string; artifactToken: string };
@@ -54,11 +54,13 @@ const validId = (value: unknown) => typeof value === "string" && identifier.test
 
 function readPlan(plan: BackupPlan | undefined): BackupPlan {
   if (!plan || !Number.isSafeInteger(plan.revision) || plan.revision < 0 || typeof plan.enabled !== "boolean"
-      || typeof plan.zone !== "string" || !zoneId.test(plan.zone) || typeof plan.time !== "string" || !minute.test(plan.time)) {
+      || typeof plan.zone !== "string" || !zoneId.test(plan.zone) || typeof plan.time !== "string" || !minute.test(plan.time)
+      || (plan.retentionCopies !== undefined && (!Number.isInteger(plan.retentionCopies)
+        || plan.retentionCopies < 0 || plan.retentionCopies > 365))) {
     throw invalid();
   }
-  const { revision, enabled, zone, time } = plan;
-  return { revision, enabled, zone, time };
+  const { revision, enabled, zone, time, retentionCopies } = plan;
+  return { revision, enabled, zone, time, ...(retentionCopies === undefined ? {} : { retentionCopies }) };
 }
 
 function readAttempt(attempt: BackupAttempt): BackupAttempt {

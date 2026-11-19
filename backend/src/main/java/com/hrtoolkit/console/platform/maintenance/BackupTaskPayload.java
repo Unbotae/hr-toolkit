@@ -103,15 +103,19 @@ public final class BackupTaskPayload {
     }
 
     private static ObjectNode schedule(JsonNode value, String revision, long maximum) {
-        exact(value, revision, "enabled", "zone", "time");
+        boolean retention = value != null && value.has("retentionCopies");
+        if (retention) exact(value, revision, "enabled", "zone", "time", "retentionCopies");
+        else exact(value, revision, "enabled", "zone", "time");
         String zone = text(value, "zone");
         String time = text(value, "time");
         if (!value.path("enabled").isBoolean() || !time.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
                 || !wireZone(zone)) {
             throw invalid();
         }
-        return JSON.objectNode().put(revision, number(value, revision, 0, maximum))
+        ObjectNode normalized = JSON.objectNode().put(revision, number(value, revision, 0, maximum))
                 .put("enabled", value.path("enabled").booleanValue()).put("zone", zone).put("time", time);
+        if (retention) normalized.put("retentionCopies", (int) number(value, "retentionCopies", 0, 365));
+        return normalized;
     }
 
     private static boolean wireZone(String zone) {

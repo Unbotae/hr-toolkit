@@ -39,6 +39,19 @@ class BackupTaskContractTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void backupScheduleWireAcceptsRetentionAndBindsItToTheUpdate() {
+        ObjectNode update = object().put("expectedRevision", 1).put("enabled", true)
+                .put("zone", "UTC").put("time", "02:30");
+        byte[] inherited = update(update).digest();
+        assertThat(update(update.put("retentionCopies", 0)).digest()).isNotEqualTo(inherited);
+        assertThat(BackupTaskPayload.update(update.put("retentionCopies", 365)).path("retentionCopies").intValue())
+                .isEqualTo(365);
+        assertThatThrownBy(() -> BackupTaskPayload.update(update.put("retentionCopies", 366)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupTaskPayload.update(update.putNull("retentionCopies")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void validatesScopedTypedBackupResultsAndPreservesLegacyWire() {
         ObjectNode body = object().set("plan", object().put("revision", 1).put("enabled", true)
                 .put("zone", "UTC").put("time", "03:45"));

@@ -31,10 +31,10 @@ public final class IndependentBackupMain {
             ScheduledBackupStore schedule = new ScheduledBackupStore(
                     source.resolveSibling(source.getFileName() + ".schedule"), clock, plan.bindingIdentity());
             switch (command.action) {
-                case SHOW: return showSchedule(schedule.read());
+                case SHOW: return showSchedule(schedule.read(), plan.retentionCopies);
                 case SET:
                     BackupCommand.Update update = BackupCommand.readUpdate(System.in);
-                    return showSchedule(schedule.replace(update.expectedRevision, update.enabled, update.zone, update.time));
+                    return showSchedule(schedule.replace(null, update, () -> true), plan.retentionCopies);
                 case MANAGEMENT:
                     pollManagement(command, schedule, plan, clock);
                     return 0;
@@ -50,7 +50,7 @@ public final class IndependentBackupMain {
             IndependentBackupRunner.Permit permit = command.action == BackupCommand.Action.TICK
                     ? schedule::claimDue : () -> true;
             IndependentBackupRunner.Outcome outcome = new IndependentBackupRunner(clock, ProcessBuilder::start)
-                    .run(plan, new LocalDatabaseLock(command.registry), permit);
+                    .run(plan, new LocalDatabaseLock(command.registry), permit, () -> schedule.retentionCopiesOr(plan.retentionCopies));
             if (outcome == IndependentBackupRunner.Outcome.NOT_DUE) return 0;
             System.out.println(outcome.name());
             switch (outcome) {
@@ -76,8 +76,8 @@ public final class IndependentBackupMain {
         BackupManagementWorker.poll(new BackupMailbox(command.management, BackupMailbox.Side.BACKUP), schedule, plan, clock);
     }
 
-    private static int showSchedule(ScheduledBackupStore.Snapshot schedule) {
-        System.out.println(BackupManagementWorker.scheduleView(schedule));
+    private static int showSchedule(ScheduledBackupStore.Snapshot schedule, Integer defaultRetention) {
+        System.out.println(BackupManagementWorker.scheduleView(schedule, defaultRetention));
         return 0;
     }
 }
