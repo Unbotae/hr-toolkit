@@ -94,8 +94,7 @@ final class IndependentBackupRunner {
         Path failed = BackupFiles.ensureDirectory(task.resolve("failed"), owner);
         String attemptId = UUID.randomUUID().toString();
         Path attempt = task.resolve(".attempt-" + attemptId);
-        List<String> command = plan.mysql() ? mysqlCommand(plan, attempt)
-                : command(plan.executable, attempt, plan.schema, plan.fileVersion);
+        List<String> command = plan.mysql() ? mysqlCommand(plan, attempt) : dmCommand(plan, attempt);
         BackupFiles.ensureDirectory(attempt, owner);
         BackupFiles.createPrivateFile(attempt.resolve(PROCESS_LOG), new byte[0]);
         BackupFiles.syncDirectory(attempt);
@@ -109,6 +108,9 @@ final class IndependentBackupRunner {
         if (plan.mysql()) status.put("databaseType", plan.engine.name());
         status.put("maxRuntimeSeconds", plan.maxRuntimeSeconds);
         if (plan.fileVersion != null) status.put("fileVersion", plan.fileVersion);
+        if (plan.compress) status.put("compress", true);
+        if (plan.compressionLevel != null) status.put("compressionLevel", plan.compressionLevel);
+        if (plan.lowLoad) status.put("lowLoad", true);
         status.put("startedAt", clock.instant().toString());
         status.put("state", "PENDING");
         ObjectNode pendingStatus = status.deepCopy().put("attemptDirectory", attempt.toString());
@@ -265,6 +267,14 @@ final class IndependentBackupRunner {
                 || mode.contains(PosixFilePermission.OTHERS_WRITE)) {
             throw new IOException("Expected a trusted native export executable");
         }
+    }
+
+    static List<String> dmCommand(IndependentBackupPlan plan, Path attempt) {
+        List<String> args = command(plan.executable, attempt, plan.schema, plan.fileVersion);
+        if (plan.compress) args.add("COMPRESS=Y");
+        if (plan.compressionLevel != null) args.add("COMPRESS_LEVEL=" + plan.compressionLevel);
+        if (plan.lowLoad) args.add("TABLE_POOL=1");
+        return args;
     }
 
     static List<String> command(Path executable, Path attempt, String schema, Integer fileVersion) {

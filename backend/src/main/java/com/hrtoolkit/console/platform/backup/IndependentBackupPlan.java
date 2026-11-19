@@ -20,7 +20,7 @@ final class IndependentBackupPlan {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final List<String> FIELDS = Arrays.asList("version", "taskId", "schema", "port", "dexpPath",
             "credentialFile", "backupRoot", "fileVersion", "maxRuntimeSeconds", "dexpOwnerUid",
-            "databaseType", "mysqldumpPath", "mysqldumpOwnerUid", "retentionCopies");
+            "databaseType", "mysqldumpPath", "mysqldumpOwnerUid", "retentionCopies", "compress", "compressionLevel", "lowLoad");
     private static final int DEFAULT_RUNTIME_SECONDS = 12 * 60 * 60;
     private static final Pattern DM_IDENTIFIER = Pattern.compile("[A-Z][A-Z0-9_]{0,127}");
     private static final Pattern TASK_ID = Pattern.compile("[a-z][a-z0-9-]{0,63}");
@@ -33,6 +33,9 @@ final class IndependentBackupPlan {
     final Path credential;
     final Path backupRoot;
     final Integer fileVersion;
+    final boolean compress;
+    final Integer compressionLevel;
+    final boolean lowLoad;
     final int maxRuntimeSeconds;
     final Integer retentionCopies;
     final long executableOwnerUid;
@@ -49,6 +52,7 @@ final class IndependentBackupPlan {
         this.port = integer(data, "port", 1, 65535);
         targetName();
         if (mysql() ? data.has("dexpPath") || data.has("dexpOwnerUid") || data.has("fileVersion")
+                || data.has("compress") || data.has("compressionLevel") || data.has("lowLoad")
                 : data.has("mysqldumpPath") || data.has("mysqldumpOwnerUid")) {
             throw new IllegalArgumentException("Backup options must match the database type");
         }
@@ -61,6 +65,10 @@ final class IndependentBackupPlan {
         if (credential.equals(source)) throw new IllegalArgumentException("Credential must be separate");
         this.backupRoot = absolute(text(data, "backupRoot"));
         this.fileVersion = data.has("fileVersion") ? integer(data, "fileVersion", 1, Integer.MAX_VALUE) : null;
+        this.compress = optionalFlag(data, "compress");
+        this.compressionLevel = data.has("compressionLevel") ? integer(data, "compressionLevel", 0, 9) : null;
+        if (compressionLevel != null && !compress) throw new IllegalArgumentException("Compression level requires compression");
+        this.lowLoad = optionalFlag(data, "lowLoad");
         this.retentionCopies = data.has("retentionCopies") ? integer(data, "retentionCopies", 1, 365) : null;
         this.maxRuntimeSeconds = data.has("maxRuntimeSeconds")
                 ? integer(data, "maxRuntimeSeconds", 1, 86400) : DEFAULT_RUNTIME_SECONDS;
@@ -125,6 +133,13 @@ final class IndependentBackupPlan {
             throw new IllegalArgumentException("Expected normalized absolute path");
         }
         return path;
+    }
+
+    private static boolean optionalFlag(JsonNode data, String name) {
+        JsonNode flag = data.get(name);
+        if (flag == null) return false;
+        if (!flag.isBoolean()) throw new IllegalArgumentException("Expected a boolean backup option");
+        return flag.booleanValue();
     }
 
     static int integer(JsonNode data, String field, int minimum, int maximum) {

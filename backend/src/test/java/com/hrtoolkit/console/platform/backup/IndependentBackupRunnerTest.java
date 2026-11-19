@@ -65,6 +65,24 @@ class IndependentBackupRunnerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void buildsScopedDamengCompressionAndLowLoadArguments() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode settings = (com.fasterxml.jackson.databind.node.ObjectNode)
+                IndependentBackupPlan.JSON.readTree(planJson("JS"));
+        Path source = directory.resolve("plan.json");
+        settings.put("fileVersion", 9).put("compress", true).put("compressionLevel", 6).put("lowLoad", true);
+        IndependentBackupPlan plan = IndependentBackupPlan.parse(settings.toString(), source);
+        assertThat(IndependentBackupRunner.dmCommand(plan, directory.resolve("attempt")))
+                .contains("SCHEMAS=JS", "FILE_VERSION=9", "COMPRESS=Y", "COMPRESS_LEVEL=6",
+                        "PARALLEL=1", "TABLE_PARALLEL=1", "TABLE_POOL=1");
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(settings.put("compress", false).toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(
+                settings.put("compress", true).put("compressionLevel", 10).toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(mysqlPlanJson().put("lowLoad", true).toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void rejectsInvalidRetentionCopies() throws Exception {
         Path source = directory.resolve("plan.json");
         for (String copies : Arrays.asList("0", "366", "1.5", "\"2\"", "null")) {
