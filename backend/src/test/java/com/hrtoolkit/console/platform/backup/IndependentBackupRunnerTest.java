@@ -65,6 +65,46 @@ class IndependentBackupRunnerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void rejectsInvalidRetentionCopies() throws Exception {
+        Path source = directory.resolve("plan.json");
+        for (String copies : Arrays.asList("0", "366", "1.5", "\"2\"", "null")) {
+            String json = planJson("JS").replace("\"version\":1", "\"version\":1,\"retentionCopies\":" + copies);
+            assertThatThrownBy(() -> IndependentBackupPlan.parse(json, source))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(IndependentBackupPlan.parse(
+                planJson("JS").replace("\"version\":1", "\"version\":1,\"retentionCopies\":2"), source)).isNotNull();
+    }
+
+    @Test @EnabledOnOs(OS.LINUX)
+    void retentionProtectsAReadingArtifactAndRetriesItAfterAnotherSuccessfulBackup() throws Exception {
+        IndependentBackupPlan withoutRetention = linuxPlan();
+        IndependentBackupPlan withRetention = IndependentBackupPlan.parse(
+                planJson("JS").replace("\"version\":1", "\"version\":1,\"retentionCopies\":1"),
+                withoutRetention.source);
+        IndependentBackupRunner runner = new IndependentBackupRunner(CLOCK, builder -> {
+            Files.write(builder.directory().toPath().resolve("backup.dmp"), new byte[]{1, 2, 3});
+            return exited(0);
+        });
+        Path marker = pending();
+        assertThat(runner.runLocked(withoutRetention, marker, () -> true)).isEqualTo(IndependentBackupRunner.Outcome.ARTIFACT_UNVERIFIED);
+        com.fasterxml.jackson.databind.JsonNode first = BackupCatalogue.list(withoutRetention).get(0);
+        BackupArtifact.Reference reference = BackupArtifact.Reference.parse(IndependentBackupPlan.JSON.createObjectNode()
+                .put("attemptId", first.path("attemptId").asText()).put("artifactToken", first.path("artifactToken").asText()));
+        try (BackupArtifact.Download stream = BackupArtifact.openDownload(withRetention, reference, () -> true)) {
+            assertThat(runner.runLocked(withRetention, marker, () -> true)).isEqualTo(IndependentBackupRunner.Outcome.ARTIFACT_UNVERIFIED);
+            assertThat(BackupCatalogue.list(withRetention)).allMatch(row -> "AVAILABLE".equals(row.path("artifactState").asText()));
+            ByteArrayOutputStream copy = new ByteArrayOutputStream();
+            stream.transferTo(copy);
+            assertThat(copy.toByteArray()).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        }
+        assertThat(runner.runLocked(withRetention, marker, () -> true)).isEqualTo(IndependentBackupRunner.Outcome.ARTIFACT_UNVERIFIED);
+        com.fasterxml.jackson.databind.node.ArrayNode history = BackupCatalogue.list(withRetention);
+        assertThat(history).hasSize(3);
+        assertThat(history).filteredOn(row -> "AVAILABLE".equals(row.path("artifactState").asText())).hasSize(1);
+        assertThat(history).filteredOn(row -> "REMOVED".equals(row.path("artifactState").asText())).hasSize(2);
+    }
+
     @Test @EnabledOnOs(OS.LINUX)
     void publishesMysqlDumpAndRemovesTemporaryCredentialsOnConfirmedExit() throws Exception {
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));

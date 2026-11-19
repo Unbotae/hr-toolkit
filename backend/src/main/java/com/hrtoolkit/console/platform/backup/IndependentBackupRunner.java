@@ -171,7 +171,15 @@ final class IndependentBackupRunner {
         }
         status.put("artifact", plan.artifactName());
         status.put("sizeBytes", identity.size).set("artifactIdentity", identity.published.json());
-        return publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED, plan.nativeReason("EXIT_ZERO"));
+        Outcome outcome = publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED,
+                plan.nativeReason("EXIT_ZERO"));
+        try {
+            BackupCatalogue.prune(plan, unverified.getFileName().toString());
+        } catch (IOException failure) {
+            // Retention can be retried on a later export. The new backup is already durable.
+            System.err.println("Backup published; automatic retention could not finish.");
+        }
+        return outcome;
     }
 
     private static NativeExit awaitExit(Process process, int maxRuntimeSeconds) {

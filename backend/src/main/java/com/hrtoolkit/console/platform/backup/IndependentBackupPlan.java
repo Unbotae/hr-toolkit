@@ -20,7 +20,7 @@ final class IndependentBackupPlan {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final List<String> FIELDS = Arrays.asList("version", "taskId", "schema", "port", "dexpPath",
             "credentialFile", "backupRoot", "fileVersion", "maxRuntimeSeconds", "dexpOwnerUid",
-            "databaseType", "mysqldumpPath", "mysqldumpOwnerUid");
+            "databaseType", "mysqldumpPath", "mysqldumpOwnerUid", "retentionCopies");
     private static final int DEFAULT_RUNTIME_SECONDS = 12 * 60 * 60;
     private static final Pattern DM_IDENTIFIER = Pattern.compile("[A-Z][A-Z0-9_]{0,127}");
     private static final Pattern TASK_ID = Pattern.compile("[a-z][a-z0-9-]{0,63}");
@@ -34,6 +34,7 @@ final class IndependentBackupPlan {
     final Path backupRoot;
     final Integer fileVersion;
     final int maxRuntimeSeconds;
+    final Integer retentionCopies;
     final long executableOwnerUid;
     final LocalDatabaseLock.Engine engine;
 
@@ -60,6 +61,7 @@ final class IndependentBackupPlan {
         if (credential.equals(source)) throw new IllegalArgumentException("Credential must be separate");
         this.backupRoot = absolute(text(data, "backupRoot"));
         this.fileVersion = data.has("fileVersion") ? integer(data, "fileVersion", 1, Integer.MAX_VALUE) : null;
+        this.retentionCopies = data.has("retentionCopies") ? integer(data, "retentionCopies", 1, 365) : null;
         this.maxRuntimeSeconds = data.has("maxRuntimeSeconds")
                 ? integer(data, "maxRuntimeSeconds", 1, 86400) : DEFAULT_RUNTIME_SECONDS;
     }

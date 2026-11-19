@@ -18,10 +18,13 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 final class BackupCatalogue {
     private static final int RESULT_LIMIT = 30;
@@ -36,10 +39,39 @@ final class BackupCatalogue {
 
     static ArrayNode list(IndependentBackupPlan plan) throws IOException {
         ArrayNode result = IndependentBackupPlan.JSON.createArrayNode();
+        entries(plan).limit(RESULT_LIMIT).forEach(entry -> result.add(entry.summary));
+        return result;
+    }
+
+    static void prune(IndependentBackupPlan plan, String publishedAttempt) throws IOException {
+        if (plan.retentionCopies == null) return;
+        List<Entry> available = entries(plan)
+                .filter(entry -> "AVAILABLE".equals(entry.summary.path("artifactState").asText()))
+                .collect(Collectors.toList());
+        if (available.stream().noneMatch(entry -> publishedAttempt.equals(entry.summary.path("attemptId").asText()))) {
+            throw new IOException("New backup is unavailable for retention");
+        }
+        int keep = plan.retentionCopies - 1;
+        for (Entry entry : available) {
+            ObjectNode summary = entry.summary;
+            String id = summary.path("attemptId").asText();
+            if (id.equals(publishedAttempt)) continue;
+            if (keep > 0) {
+                keep--;
+                continue;
+            }
+            ObjectNode reference = IndependentBackupPlan.JSON.createObjectNode().put("attemptId", id)
+                    .put("artifactToken", summary.path("artifactToken").asText());
+            if (plan.mysql()) reference.put("databaseType", "MYSQL");
+            BackupArtifact.delete(plan, BackupArtifact.Reference.parse(reference), () -> true);
+        }
+    }
+
+    private static Stream<Entry> entries(IndependentBackupPlan plan) throws IOException {
         UserPrincipal owner = requireOwner(plan);
         Path tasks = plan.backupRoot.resolve("tasks");
         Path task = tasks.resolve(plan.taskId);
-        if (!directoryIfPresent(tasks, owner) || !directoryIfPresent(task, owner)) return result;
+        if (!directoryIfPresent(tasks, owner) || !directoryIfPresent(task, owner)) return Stream.empty();
 
         Map<String, Entry> entries = new HashMap<>();
         int scanned = 0;
@@ -61,11 +93,9 @@ final class BackupCatalogue {
                 throw new IOException("Backup catalogue scan failed", failure.getCause());
             }
         }
-        entries.values().stream().filter(Objects::nonNull)
+        return entries.values().stream().filter(Objects::nonNull)
                 .sorted(Comparator.comparing((Entry entry) -> entry.finished).reversed()
-                        .thenComparing(entry -> entry.summary.get("attemptId").textValue()))
-                .limit(RESULT_LIMIT).forEach(entry -> result.add(entry.summary));
-        return result;
+                        .thenComparing(entry -> entry.summary.get("attemptId").textValue()));
     }
 
     static boolean isAttemptId(String attemptId) {
