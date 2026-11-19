@@ -73,6 +73,51 @@ describe("maintenance backup workspace", () => {
     expect(download).toBeEnabled();
   });
 
+  it("explains the brief target hold after a download and lets the operator retry history", async () => {
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = vi.fn(() => "blob:backup-receipt");
+      static revokeObjectURL = vi.fn();
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    let historyRequests = 0;
+    try {
+      fixture(route => {
+        if (route === entry + jobs.history) {
+          historyRequests++;
+          if (historyRequests === 2) {
+            return json({ error: { code: "TARGET_BUSY", message: "目标已有任务，请稍后重试" } }, 409);
+          }
+          return json({ taskId: "history-" + historyRequests }, 202);
+        }
+        if (route.startsWith(entry + jobs.history + "/")) {
+          return success(route.split("/").pop()!, { limit: 30, attempts: [artifact] });
+        }
+        if (route === entry + "/backup-artifact-download-jobs") {
+          return new Response(new Uint8Array(artifact.sizeBytes), { headers: {
+            "Content-Type": "application/octet-stream", "Content-Length": String(artifact.sizeBytes),
+          } });
+        }
+      });
+      render(<MaintenanceBackupPage nodeId="a" csrfToken="backup-download-receipt" canSchedule={false} canReadHistory canDownload />);
+      const user = await unlockFor("读取备份历史", "解锁并读取");
+      await user.click(await screen.findByRole("button", { name: "下载备份文件 " + artifact.attemptId }));
+      await screen.findByText("已交给浏览器保存");
+      const history = screen.getByRole("button", { name: "读取备份历史" });
+      await user.click(history);
+      expect(await screen.findByRole("alert")).toHaveTextContent("此数据库仍有任务运行或等待节点回执，请稍后重试");
+      expect(screen.getByText("已交给浏览器保存")).toBeInTheDocument();
+      expect(history).toBeEnabled();
+      expect(historyRequests).toBe(2);
+      expect(screen.getByRole("row", { name: new RegExp(artifact.attemptId) })).toBeInTheDocument();
+      await user.click(history);
+      await screen.findByText("历史已读取");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(historyRequests).toBe(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("saves a completed MySQL artifact with the SQL extension", async () => {
     vi.stubGlobal("URL", class extends URL {
       static createObjectURL = vi.fn(() => "blob:sql-backup");

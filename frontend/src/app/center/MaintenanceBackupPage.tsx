@@ -19,6 +19,7 @@ let backupSession: BackupSession | undefined;
 
 const codeOf = (error: unknown) => (error as { code?: string })?.code;
 const operationLabel = { "artifact-download": "下载备份文件", "plan-read": "读取备份计划", "plan-update": "保存计划", history: "读取备份历史", "artifact-delete": "删除备份文件" };
+const busyTarget = "此数据库仍有任务运行或等待节点回执，请稍后重试";
 const successLabel = { "plan-read": "计划已读取", "plan-update": "计划已保存", history: "历史已读取", "artifact-delete": "备份文件已删除" };
 const live = (job: BackupJob | undefined) => !job || job.status === "QUEUED" || job.status === "DISPATCHED";
 
@@ -287,12 +288,12 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
         return;
       }
       if (input.operation === "plan-read") setPlanResult(null);
-      if (input.operation === "history") setHistoryResult(null);
       const draft = { input };
       workByTarget.set(targetId, draft);
       setWork(draft);
       const taskId = await requestWithTimeout(signal, requestSignal => maintenanceBackupApi.submit(nodeId, input, access.csrfToken, proof, requestSignal));
       if (signal.aborted) return;
+      if (input.operation === "history") setHistoryResult(null);
       const next = { input, taskId };
       workByTarget.set(targetId, next);
       setPollIssue("");
@@ -310,21 +311,23 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
         setChallenge(input);
       } else if (input.operation === "artifact-download") {
         setDownloadStatus("");
-        setActionIssue(error instanceof Error && code ? error.message : "下载未完成，请重新发起");
+        setActionIssue(code === "TARGET_BUSY" ? busyTarget
+          : error instanceof Error && code ? error.message : "下载未完成，请重新发起");
       } else if (replaying && (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE")) {
+        if (input.operation === "history") setHistoryResult(null);
         setActionIssue(code === "ACCESS_DENIED" ? "提交结果未确认，授权恢复后请继续确认" : "提交结果未确认，数据库目标恢复后请继续确认");
       } else if (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE" || code === "TARGET_BUSY"
           || code === "IDEMPOTENCY_CONFLICT" || code === "INVALID_MAINTENANCE_REQUEST") {
         workByTarget.delete(targetId);
         setWork(null);
         if (code === "ACCESS_DENIED" || code === "TARGET_UNAVAILABLE" || code === "IDEMPOTENCY_CONFLICT") {
-          if (input.operation === "artifact-delete") setHistoryResult(null);
+          if (input.operation === "artifact-delete" || input.operation === "history") setHistoryResult(null);
           else setPlanResult(null);
         }
         if (code === "TARGET_UNAVAILABLE") setTargetStale(true);
         setActionIssue(code === "ACCESS_DENIED" ? "当前操作未获授权"
           : code === "TARGET_UNAVAILABLE" ? "数据库目标已变更，请刷新数据库目标"
-          : code === "TARGET_BUSY" ? "数据库目标已有任务，请稍后重试"
+          : code === "TARGET_BUSY" ? busyTarget
           : code === "IDEMPOTENCY_CONFLICT" ? "请求标识已用于其他任务，请重新读取当前状态" : "请求参数无效");
       } else setActionIssue("提交结果未确认，请使用原请求确认");
     } finally {
