@@ -118,11 +118,11 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
             // Starting precedes handoff, so a previous process may have begun an unfinished backup mutation.
             try (PreparedStatement s = c.prepareStatement(
                     "INSERT INTO maintenance_node_backup_result (task_id, outcome) "
-                            + "SELECT a.task_id, CASE WHEN a.operation_id IN ('BACKUP_PLAN_UPDATE', 'BACKUP_ARTIFACT_DELETE') "
+                            + "SELECT a.task_id, CASE WHEN a.operation_id IN ('BACKUP_PLAN_UPDATE', 'BACKUP_ARTIFACT_DELETE', 'BACKUP_EXPORT_START') "
                             + "AND r.started_at IS NOT NULL THEN 'UNKNOWN' ELSE 'FAILED_SAFE' END "
                             + "FROM maintenance_node_run r JOIN maintenance_node_acceptance a ON r.task_id = a.task_id "
                             + "WHERE r.owner_id <> ? AND a.operation_id IN ('BACKUP_PLAN_READ', 'BACKUP_PLAN_UPDATE', "
-                            + "'BACKUP_HISTORY', 'BACKUP_ARTIFACT_DELETE', 'BACKUP_ARTIFACT_DOWNLOAD') "
+                            + "'BACKUP_HISTORY', 'BACKUP_ARTIFACT_DELETE', 'BACKUP_ARTIFACT_DOWNLOAD', 'BACKUP_EXPORT_START', 'BACKUP_EXPORT_STATUS') "
                             + "AND (r.started_at IS NOT NULL OR NOT EXISTS "
                             + "(SELECT 1 FROM maintenance_node_offer o WHERE o.task_id = a.task_id)) "
                             + "AND NOT EXISTS (SELECT 1 FROM maintenance_node_backup_result b WHERE b.task_id = a.task_id)")) {
@@ -469,6 +469,8 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
         }
         if (dispatch.getOperation() == Operation.BACKUP_ARTIFACT_DOWNLOAD && result.getOutcome() == Outcome.SUCCEEDED
                 && !BackupTaskPayload.matchesDownload(dispatch.getUpdate(), result.getData())) return false;
+        if (dispatch.getOperation().isBackupExport() && result.getOutcome() == Outcome.SUCCEEDED
+                && !BackupTaskPayload.matchesExport(dispatch.getOperation(), dispatch.getTaskId(), dispatch.getUpdate(), result.getData())) return false;
         return database.transaction(c -> {
             lockNode(c);
             Run run = readOwnedRun(c, dispatch);
@@ -567,7 +569,7 @@ public final class NodeMaintenanceJournal implements AutoCloseable {
                         + " b ON b.task_id=a.task_id AND b.outcome='UNKNOWN' "
                         + "WHERE a.task_id=? AND a.executor_node_id=? "
                         + (upgrade ? "AND a.operation_id='DATABASE_UPGRADE'"
-                        : "AND a.operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE')"))) {
+                        : "AND a.operation_id IN ('BACKUP_PLAN_UPDATE','BACKUP_ARTIFACT_DELETE','BACKUP_EXPORT_START')"))) {
             s.setString(1, taskId);
             s.setString(2, nodeId);
             try (ResultSet row = s.executeQuery()) {

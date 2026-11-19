@@ -258,6 +258,7 @@ public final class MaintenanceResultStore {
         if (!evidence.path("requestSha256").textValue().equals(
                 BackupRecoveryEvidence.digest(request.toString().getBytes(StandardCharsets.UTF_8)))) return false;
         String attemptId = result.getOperation() == Operation.BACKUP_ARTIFACT_DELETE ? parameters.path("attemptId").textValue() : null;
+        if (result.getOperation() == Operation.BACKUP_EXPORT_START) attemptId = result.getTaskId();
         if (attemptId != null) {
             if (!attemptId.equals(result.getData().path("attemptId").textValue())) return false;
         } else if (!matchesAdmittedUpdate(original.updateJson, result.getData().path("plan"))) return false;
@@ -330,6 +331,13 @@ public final class MaintenanceResultStore {
                 if (!BackupTaskPayload.matchesDownload(JSON.readTree(dispatch.updateJson), data)) return false;
             } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException invalid) {
                 throw new SQLException("Invalid stored backup download parameters", invalid);
+            }
+        }
+        if (result.getOperation().isBackupExport() && result.getOutcome() == Outcome.SUCCEEDED) {
+            try {
+                if (!BackupTaskPayload.matchesExport(result.getOperation(), result.getTaskId(), JSON.readTree(dispatch.updateJson), data)) return false;
+            } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException invalid) {
+                throw new SQLException("Invalid stored export parameters", invalid);
             }
         }
         if (result.getOperation().isRelationDetail() && result.getOutcome() == Outcome.SUCCEEDED) {

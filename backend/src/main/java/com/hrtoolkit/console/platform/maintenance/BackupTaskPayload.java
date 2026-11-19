@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.hrtoolkit.console.platform.backupbridge.DamengExportScope;
 import com.hrtoolkit.console.platform.backupbridge.DamengScheduleOptions;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -9,6 +10,7 @@ import com.hrtoolkit.console.platform.maintenance.MaintenanceTaskRequest.Operati
 
 import java.time.DateTimeException;
 import java.time.Instant;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
@@ -32,6 +34,22 @@ public final class BackupTaskPayload {
 
     public static ObjectNode update(JsonNode value) {
         return schedule(value, "expectedRevision", MAX_BROWSER_INTEGER - 1);
+    }
+
+    static ObjectNode exportOptions(JsonNode value) {
+        ObjectNode options = DamengExportScope.normalizeOptions(value);
+        if (options.toString().getBytes(StandardCharsets.UTF_8).length > 7000) throw invalid();
+        return options;
+    }
+
+    static ObjectNode exportStatusQuery(JsonNode value) {
+        exact(value, "attemptId");
+        return JSON.objectNode().put("attemptId", MaintenanceDispatch.canonicalUuid(value.path("attemptId").textValue(), "export attempt"));
+    }
+
+    public static boolean matchesExport(Operation operation, String taskId, JsonNode parameters, JsonNode result) {
+        String expected = operation == Operation.BACKUP_EXPORT_START ? taskId : parameters.path("attemptId").textValue();
+        return expected != null && expected.equals(result.path("attemptId").textValue());
     }
 
     public static ObjectNode artifact(JsonNode value) {
@@ -60,17 +78,29 @@ public final class BackupTaskPayload {
             case BACKUP_PLAN_UPDATE: action = "UPDATE_PLAN"; break;
             case BACKUP_HISTORY: action = "LIST_HISTORY"; break;
             case BACKUP_ARTIFACT_DELETE: action = "DELETE_ARTIFACT"; break;
+            case BACKUP_EXPORT_START: action = "START_EXPORT"; break;
+            case BACKUP_EXPORT_STATUS: action = "READ_EXPORT"; break;
             default: throw invalid();
         }
         ObjectNode request = JSON.objectNode().put("version", 1).put("requestId", taskId)
                 .put("expiresAt", expiresAt.toString()).put("operation", action);
-        if (parameters != null) request.set(operation == Operation.BACKUP_ARTIFACT_DELETE ? "artifact" : "update", parameters);
+        if (operation == Operation.BACKUP_EXPORT_STATUS) request.set("attemptId", parameters.get("attemptId"));
+        else if (operation == Operation.BACKUP_EXPORT_START) request.set("options", parameters);
+        else if (parameters != null) request.set(operation == Operation.BACKUP_ARTIFACT_DELETE ? "artifact" : "update", parameters);
         return request;
     }
 
     public static ObjectNode success(Operation operation, JsonNode value) {
         ObjectNode normalized = JSON.objectNode();
         switch (operation) {
+            case BACKUP_EXPORT_START:
+            case BACKUP_EXPORT_STATUS:
+                exact(value, "attemptId", "exportState");
+                String state = text(value, "exportState");
+                if (operation == Operation.BACKUP_EXPORT_START ? !"ACCEPTED".equals(state)
+                        : !Arrays.asList("EXPORTED", "FAILED", "UNCONFIRMED").contains(state)) throw invalid();
+                return normalized.put("attemptId", MaintenanceDispatch.canonicalUuid(value.path("attemptId").textValue(), "export attempt"))
+                        .put("exportState", state);
             case BACKUP_PLAN_READ:
             case BACKUP_PLAN_UPDATE:
                 exact(value, "plan");

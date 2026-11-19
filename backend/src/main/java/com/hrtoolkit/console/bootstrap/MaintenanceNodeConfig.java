@@ -602,7 +602,12 @@ public final class MaintenanceNodeConfig {
         Set<Path> directories = new HashSet<>();
         Set<String> bindings = new HashSet<>();
         for (JsonNode target : targets) {
-            requireFields(target, "targetId", "resourceId", "mailboxDirectory", "mailboxBinding");
+            if (target.has("oneTimeExport")) {
+                requireFields(target, "targetId", "resourceId", "mailboxDirectory", "mailboxBinding", "oneTimeExport");
+                if (!target.path("oneTimeExport").isBoolean()) throw new IOException("Invalid local backup export option");
+            } else {
+                requireFields(target, "targetId", "resourceId", "mailboxDirectory", "mailboxBinding");
+            }
             String targetId = requiredText(target.get("targetId"), 128);
             String resourceId = requiredText(target.get("resourceId"), 128);
             String directory = requiredText(target.get("mailboxDirectory"), 4096);
@@ -618,7 +623,13 @@ public final class MaintenanceNodeConfig {
                 throw new IOException("Duplicate local backup target, resource or mailbox");
             }
             mailboxes.put(resourceId, new NodeBackupMailbox(mailbox, binding));
-            for (Operation operation : BACKUP_OPERATIONS) {
+            List<Operation> operations = new ArrayList<>(BACKUP_OPERATIONS);
+            if (target.path("oneTimeExport").asBoolean()) {
+                operations.add(Operation.BACKUP_EXPORT_START);
+                operations.add(Operation.BACKUP_EXPORT_STATUS);
+            }
+            if (executionTargets.size() + operations.size() > MAX_TARGETS) throw new IOException("Too many local backup operations");
+            for (Operation operation : operations) {
                 String fingerprint = scopeFingerprint(scopeKey, Arrays.asList(nodeId, Long.toString(revision),
                         targetId, resourceId, operation.name(), directory, binding));
                 executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));

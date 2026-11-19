@@ -29,7 +29,7 @@ class MaintenanceDatabaseTest {
 
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state FROM tasks t "
                     + "JOIN maintenance_task_outbox o ON o.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -59,7 +59,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             try (ResultSet rows = s.executeQuery("SELECT resource_id,scope_fingerprint FROM maintenance_execution_targets")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("db-resource");
@@ -84,7 +84,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             try (ResultSet rows = s.executeQuery("SELECT outcome,table_count,reason FROM maintenance_task_results")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("FAILED_SAFE");
@@ -109,7 +109,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             try (ResultSet rows = s.executeQuery("SELECT t.update_json,r.reason FROM maintenance_tasks t "
                     + "JOIN maintenance_task_results r ON r.task_id=t.task_id")) {
                 assertThat(rows.next()).isTrue();
@@ -140,7 +140,7 @@ class MaintenanceDatabaseTest {
         }
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement()) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             try (ResultSet rows = s.executeQuery("SELECT t.task_state,d.dispatch_id,d.center_epoch FROM tasks t "
                     + "JOIN maintenance_task_dispatches d ON d.task_id=t.id "
                     + "JOIN maintenance_resource_locks l ON l.task_id=t.id "
@@ -168,7 +168,7 @@ class MaintenanceDatabaseTest {
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);
              Connection c = db.openConnection(); Statement s = c.createStatement();
              ResultSet rows = s.executeQuery("SELECT operation_id,outcome,reason FROM maintenance_backup_task_results")) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             assertThat(rows.next()).isTrue();
             assertThat(rows.getString(1)).isEqualTo("BACKUP_HISTORY");
             assertThat(rows.getString(2)).isEqualTo("FAILED_SAFE");
@@ -192,7 +192,7 @@ class MaintenanceDatabaseTest {
              ResultSet rows = s.executeQuery("SELECT t.task_state,b.outcome,v.verified_outcome FROM tasks t "
                      + "JOIN maintenance_backup_task_results b ON b.task_id=t.id "
                      + "LEFT JOIN maintenance_backup_reconciliations v ON v.task_id=b.task_id WHERE t.id='legacy-task'")) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             assertThat(rows.next()).isTrue();
             assertThat(rows.getString(1)).isEqualTo("UNKNOWN");
             assertThat(rows.getString(2)).isEqualTo("UNKNOWN");
@@ -253,7 +253,7 @@ class MaintenanceDatabaseTest {
                     + "JOIN maintenance_execution_targets e ON e.node_id=b.executor_node_id AND e.revision=b.executor_revision "
                     + "AND e.target_id=b.executor_target_id AND e.operation_id=b.operation_id AND e.resource_id=b.resource_id "
                     + "ORDER BY b.operation_id")) {
-            assertThat(db.schemaVersion()).isEqualTo(34);
+            assertThat(db.schemaVersion()).isEqualTo(35);
             for (String operation : java.util.Arrays.asList("WAR_PREVIOUS_DELETE", "WAR_PREVIOUS_ROLLBACK", "WAR_PUBLISH")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo(operation);

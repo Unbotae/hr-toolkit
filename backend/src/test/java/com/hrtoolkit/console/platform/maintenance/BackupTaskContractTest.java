@@ -19,6 +19,24 @@ class BackupTaskContractTest {
     private static final String TASK = "383339ee-71ca-4ea0-b46b-33918507b034";
     private static final String DISPATCH = "495136bb-4113-46d4-bd0d-e2c6944f2d12";
 
+    @Test void oneTimeExportCannotSupplyConnectionConfigurationAndDoesNotReportAcceptanceAsExported() {
+        ObjectNode options = object().put("volumeSize", "128M");
+        MaintenanceTaskRequest start = new MaintenanceTaskRequest("entry", "plan", 2, "request",
+                Operation.BACKUP_EXPORT_START, options);
+        assertThat(Operation.BACKUP_EXPORT_START.isMutation()).isTrue();
+        assertThat(Operation.BACKUP_EXPORT_STATUS.isMutation()).isFalse();
+        assertThat(BackupTaskPayload.mailboxRequest(Operation.BACKUP_EXPORT_START, TASK, java.time.Instant.EPOCH,
+                start.getUpdate()).path("operation").asText()).isEqualTo("START_EXPORT");
+        assertThatThrownBy(() -> new MaintenanceTaskRequest("entry", "plan", 2, "request",
+                Operation.BACKUP_EXPORT_START, options.put("credentialFile", "/elsewhere")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupTaskPayload.success(Operation.BACKUP_EXPORT_START,
+                object().put("attemptId", TASK).put("exportState", "EXPORTED"))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(BackupTaskPayload.success(Operation.BACKUP_EXPORT_STATUS,
+                object().put("attemptId", TASK).put("exportState", "EXPORTED")).path("exportState").asText())
+                .isEqualTo("EXPORTED");
+    }
+
     @Test void backupUpdateDigestCoversAllNormalizedFields() {
         ObjectNode first = object().put("time", "02:30").put("zone", "Asia/Shanghai")
                 .put("enabled", true).put("expectedRevision", 1);

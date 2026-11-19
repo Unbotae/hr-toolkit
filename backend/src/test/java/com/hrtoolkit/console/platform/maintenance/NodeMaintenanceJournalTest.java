@@ -826,7 +826,7 @@ class NodeMaintenanceJournalTest {
             s.executeUpdate("DROP TABLE maintenance_node_middleware_result");
             s.executeUpdate("DROP TABLE maintenance_node_offer");
             s.executeUpdate("DROP TABLE maintenance_node_backup_result");
-            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_previous_rollback_parameters");
+            s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_export_parameters");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP COLUMN update_json");
             s.executeUpdate("DROP TABLE maintenance_node_refusal");
             s.executeUpdate("ALTER TABLE maintenance_node_acceptance DROP CONSTRAINT maintenance_node_scope_fingerprint");

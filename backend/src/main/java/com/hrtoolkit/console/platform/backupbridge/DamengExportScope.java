@@ -41,6 +41,19 @@ public final class DamengExportScope {
         return new DamengExportScope(options);
     }
 
+    public static ObjectNode normalizeOptions(JsonNode options) {
+        if (options == null || !options.isObject()) throw new IllegalArgumentException("Expected export options");
+        ObjectNode checked = ((ObjectNode) options).deepCopy();
+        JsonNode basic = checked.remove("dmOptions");
+        parse(checked);
+        ObjectNode normalized = JsonNodeFactory.instance.objectNode();
+        for (String field : FIELDS) {
+            if (checked.has(field)) normalized.set(field, checked.get(field));
+        }
+        if (basic != null) normalized.set("dmOptions", DamengScheduleOptions.normalize(basic));
+        return normalized;
+    }
+
     public static DamengExportScope fromLocalPlan(JsonNode plan) {
         ObjectNode options = JsonNodeFactory.instance.objectNode();
         for (String field : FIELDS) {

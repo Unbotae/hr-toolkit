@@ -32,6 +32,8 @@ public final class MaintenanceTaskRequest {
         BACKUP_HISTORY("db.backup.mode"),
         BACKUP_ARTIFACT_DELETE("db.backup.delete"),
         BACKUP_ARTIFACT_DOWNLOAD("db.backup.download"),
+        BACKUP_EXPORT_START("db.backup.export"),
+        BACKUP_EXPORT_STATUS("db.backup.export"),
         MIDDLEWARE_START("tomcat.control"),
         MIDDLEWARE_STOP("tomcat.control"),
         MIDDLEWARE_RESTART("tomcat.control"),
@@ -51,8 +53,9 @@ public final class MaintenanceTaskRequest {
         public String getFeature() { return feature; }
         public boolean isBackup() {
             return this == BACKUP_PLAN_READ || this == BACKUP_PLAN_UPDATE || this == BACKUP_HISTORY
-                    || this == BACKUP_ARTIFACT_DELETE || this == BACKUP_ARTIFACT_DOWNLOAD;
+                    || this == BACKUP_ARTIFACT_DELETE || this == BACKUP_ARTIFACT_DOWNLOAD || isBackupExport();
         }
+        public boolean isBackupExport() { return this == BACKUP_EXPORT_START || this == BACKUP_EXPORT_STATUS; }
         public boolean isMiddleware() {
             return this == MIDDLEWARE_START || this == MIDDLEWARE_STOP || this == MIDDLEWARE_RESTART;
         }
@@ -110,9 +113,9 @@ public final class MaintenanceTaskRequest {
             return isBackup() || isMiddleware() || usesSourcePackage() || this == SQL_OBSERVATION || isRelationDetail()
                     || isPreviousPackageMutation();
         }
-        public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE; }
+        public boolean isMutation() { return this == BACKUP_PLAN_UPDATE || this == BACKUP_ARTIFACT_DELETE || this == BACKUP_EXPORT_START; }
         public boolean hasParameters() {
-            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || usesSourcePackage() || isRelationDetail()
+            return isMutation() || this == BACKUP_ARTIFACT_DOWNLOAD || this == BACKUP_EXPORT_STATUS || usesSourcePackage() || isRelationDetail()
                     || isPreviousPackageMutation();
         }
     }
@@ -157,6 +160,8 @@ public final class MaintenanceTaskRequest {
         if (operation == Operation.BACKUP_PLAN_UPDATE) return BackupTaskPayload.update(value);
         if (operation == Operation.BACKUP_ARTIFACT_DELETE) return BackupTaskPayload.artifact(value);
         if (operation == Operation.BACKUP_ARTIFACT_DOWNLOAD) return BackupTaskPayload.download(value);
+        if (operation == Operation.BACKUP_EXPORT_START) return BackupTaskPayload.exportOptions(value);
+        if (operation == Operation.BACKUP_EXPORT_STATUS) return BackupTaskPayload.exportStatusQuery(value);
         if (operation == Operation.FRONTEND_PUBLISH || operation.isBackendPublication()) {
             boolean cleanup = operation == Operation.WAR_PUBLISH && value != null && value.has("clearRedis");
             if (value == null || !value.isObject() || value.size() != (cleanup ? 3 : 2)

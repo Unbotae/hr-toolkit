@@ -44,6 +44,43 @@ class BackupMaintenanceStoreTest {
 
     @TempDir Path directory;
 
+    @Test void oneTimeExportUsesAuthorizedDispatchAndPersistsDistinctAcceptanceAndOutcome() throws Exception {
+        Operation start = Operation.BACKUP_EXPORT_START;
+        Operation status = Operation.BACKUP_EXPORT_STATUS;
+        try (ToolkitDatabase db = MaintenanceDatabase.open(directory)) {
+            Fixture fixture = new Fixture(db, start, status);
+            MaintenanceClaimStore claims = new MaintenanceClaimStore(db);
+            MaintenanceOfferEndpoint endpoint = new MaintenanceOfferEndpoint(claims, () -> true);
+            String epoch = UUID.randomUUID().toString();
+            String lease = UUID.randomUUID().toString();
+            ObjectNode poll = object().put("receiverId", UUID.randomUUID().toString());
+            String attempt = fixture.admit("start", start, object().put("volumeSize", "128M"));
+            assertThat(claims.claim(fixture.executor, epoch, () -> true)).isEmpty();
+            JsonNode offer = endpoint.poll(fixture.executor, epoch, lease, poll, () -> true);
+            assertThat(offer.path("taskId").asText()).isEqualTo(attempt);
+            String dispatch = offer.path("dispatchId").asText();
+            assertThat(endpoint.poll(fixture.executor, epoch, lease,
+                    poll.deepCopy().put("taskId", attempt).put("dispatchId", dispatch), () -> true).booleanValue()).isTrue();
+            ObjectNode accepted = object().put("attemptId", attempt).put("exportState", "ACCEPTED");
+            assertThat(fixture.results.accept(fixture.executor, MaintenanceResult.backup(
+                    attempt, dispatch, start, Outcome.SUCCEEDED, accepted.deepCopy().put("attemptId", dispatch), null))).isFalse();
+            assertThat(fixture.results.accept(fixture.executor, MaintenanceResult.backup(
+                    attempt, dispatch, start, Outcome.SUCCEEDED, accepted, null))).isTrue();
+            assertCount(db, "maintenance_resource_locks", 0);
+            String query = fixture.admit("query", status, object().put("attemptId", attempt));
+            JsonNode queryOffer = endpoint.poll(fixture.executor, epoch, lease, poll, () -> true);
+            String queryDispatch = queryOffer.path("dispatchId").asText();
+            assertThat(endpoint.poll(fixture.executor, epoch, lease,
+                    poll.deepCopy().put("taskId", query).put("dispatchId", queryDispatch), () -> true).booleanValue()).isTrue();
+            ObjectNode exported = accepted.deepCopy().put("exportState", "EXPORTED");
+            assertThat(fixture.results.accept(fixture.executor, MaintenanceResult.backup(
+                    query, queryDispatch, status, Outcome.SUCCEEDED, exported, null))).isTrue();
+            MaintenanceTaskViews views = new MaintenanceTaskViews(db);
+            assertThat(views.findJob(fixture.entry, fixture.login.getAccountId(), attempt, start).path("data")).isEqualTo(accepted);
+            assertThat(views.findJob(fixture.entry, fixture.login.getAccountId(), query, status).path("data")).isEqualTo(exported);
+        }
+    }
+
     @Test void downloadCannotBeOfferedOrAuthorizedWithoutAWaitingDestination() throws Exception {
         Operation op = Operation.BACKUP_ARTIFACT_DOWNLOAD;
         try (ToolkitDatabase db = MaintenanceDatabase.open(directory);

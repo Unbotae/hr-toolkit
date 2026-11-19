@@ -29,6 +29,39 @@ class NodeBackupMailboxTest {
     private static final String EPOCH = "c2345678-abcd-1234-9876-abcdef123456";
     private static final String FINGERPRINT = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    @Test void oneTimeExportBindsAcceptanceAndOutcomeToTheCorrectAttempt() {
+        Channel accepted = new Channel() {
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                JsonNode sent = JSON.readTree(request);
+                assertThat(sent.path("operation").asText()).isEqualTo("START_EXPORT");
+                assertThat(sent.path("options").path("volumeSize").asText()).isEqualTo("128M");
+                return Optional.of(JSON.writeValueAsBytes(response(request, "ACCEPTED").put("attemptId", TASK)));
+            }
+        };
+        MaintenanceResult result = mailbox(accepted).exchange(dispatch(Operation.BACKUP_EXPORT_START),
+                () -> true, () -> true, () -> Long.MAX_VALUE);
+        assertThat(result.getOutcome()).isEqualTo(Outcome.SUCCEEDED);
+        assertThat(result.getData().path("exportState").asText()).isEqualTo("ACCEPTED");
+        Channel forgedAttempt = new Channel() {
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                return Optional.of(JSON.writeValueAsBytes(response(request, "ACCEPTED").put("attemptId", DISPATCH)));
+            }
+        };
+        assertThat(mailbox(forgedAttempt).exchange(dispatch(Operation.BACKUP_EXPORT_START), () -> true, () -> true,
+                () -> Long.MAX_VALUE).getOutcome()).isEqualTo(Outcome.UNKNOWN);
+        Channel terminal = new Channel() {
+            @Override public Optional<byte[]> readResponse() throws IOException {
+                JsonNode sent = JSON.readTree(request);
+                assertThat(sent.path("operation").asText()).isEqualTo("READ_EXPORT");
+                assertThat(sent.path("attemptId").asText()).isEqualTo(EPOCH);
+                return Optional.of(JSON.writeValueAsBytes(response(request, "EXPORTED").put("attemptId", EPOCH)));
+            }
+        };
+        MaintenanceResult observed = mailbox(terminal).exchange(dispatch(Operation.BACKUP_EXPORT_STATUS),
+                () -> true, () -> true, () -> Long.MAX_VALUE);
+        assertThat(observed.getData().path("exportState").asText()).isEqualTo("EXPORTED");
+    }
+
     @Test void downloadBindsTheListenerBeforePostingAndRejectsHandoffAfterRevocation() throws Exception {
         AtomicBoolean eligible = new AtomicBoolean(true);
         AtomicBoolean listening = new AtomicBoolean();
@@ -265,6 +298,8 @@ class NodeBackupMailboxTest {
     private static MaintenanceDispatch dispatch(Operation operation) {
         ObjectNode update = operation == Operation.BACKUP_PLAN_UPDATE ? JSON.createObjectNode()
                 .put("expectedRevision", 0).put("enabled", true).put("zone", "UTC").put("time", "01:00") : null;
+        if (operation == Operation.BACKUP_EXPORT_START) update = JSON.createObjectNode().put("volumeSize", "128M");
+        if (operation == Operation.BACKUP_EXPORT_STATUS) update = JSON.createObjectNode().put("attemptId", EPOCH);
         return new MaintenanceDispatch(TASK, DISPATCH, "executor", 1, "backup", "resource", operation,
                 EPOCH, 1, FINGERPRINT, update);
     }

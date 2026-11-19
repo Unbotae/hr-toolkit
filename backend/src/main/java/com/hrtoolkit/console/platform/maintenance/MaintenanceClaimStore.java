@@ -52,7 +52,8 @@ public final class MaintenanceClaimStore {
             + "WHEN 'FRONTEND_PREVIOUS_DELETE' THEN ? WHEN 'WAR_PREVIOUS_DELETE' THEN ? "
             + "WHEN 'INTERFACE_PREVIOUS_DELETE' THEN ? "
             + "WHEN 'FRONTEND_PREVIOUS_ROLLBACK' THEN ? WHEN 'WAR_PREVIOUS_ROLLBACK' THEN ? "
-            + "WHEN 'INTERFACE_PREVIOUS_ROLLBACK' THEN ? END "
+            + "WHEN 'INTERFACE_PREVIOUS_ROLLBACK' THEN ? "
+            + "WHEN 'BACKUP_EXPORT_START' THEN ? WHEN 'BACKUP_EXPORT_STATUS' THEN ? END "
             + "AND (b.operation_id='RELATIONS_OVERVIEW' OR e.scope_fingerprint IS NOT NULL) "
             + "AND m.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=m.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
@@ -63,6 +64,7 @@ public final class MaintenanceClaimStore {
             + "AND b.operation_id NOT LIKE 'MIDDLEWARE_%' "
             + "AND b.operation_id NOT IN ('FRONTEND_PREVIOUS_ROLLBACK','WAR_PREVIOUS_ROLLBACK','INTERFACE_PREVIOUS_ROLLBACK') "
             + "AND b.operation_id NOT IN ('FRONTEND_PREVIOUS_DELETE','WAR_PREVIOUS_DELETE','INTERFACE_PREVIOUS_DELETE') "
+            + "AND b.operation_id NOT IN ('BACKUP_EXPORT_START','BACKUP_EXPORT_STATUS') "
             + "AND b.operation_id NOT IN ('FRONTEND_PUBLISH','DATABASE_UPGRADE','WAR_PUBLISH','INTERFACE_PUBLISH','RELATIONS_ANALYSIS','RELATIONS_SOURCE')";
     private static final String ACTIVE_OFFER = "f.center_epoch=? AND f.lease_id=? AND f.receiver_id=? AND f.expires_at>?";
     private static final String OFFERABLE = " AND " + QUEUED + " AND (f.task_id IS NULL OR (" + ACTIVE_OFFER + "))";
@@ -313,7 +315,9 @@ public final class MaintenanceClaimStore {
             s.setString(20, Operation.FRONTEND_PREVIOUS_ROLLBACK.getFeature());
             s.setString(21, Operation.WAR_PREVIOUS_ROLLBACK.getFeature());
             s.setString(22, Operation.INTERFACE_PREVIOUS_ROLLBACK.getFeature());
-            int parameter = 23;
+            s.setString(23, Operation.BACKUP_EXPORT_START.getFeature());
+            s.setString(24, Operation.BACKUP_EXPORT_STATUS.getFeature());
+            int parameter = 25;
             if (windowId != null) s.setString(parameter++, windowId);
             for (Object value : parameters) s.setObject(parameter++, value);
             try (ResultSet r = s.executeQuery()) {

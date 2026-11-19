@@ -7,7 +7,7 @@ public enum RuntimeEdition {
     REGULAR("host.read", "metrics.read", "logs.read"),
     MAINTENANCE("host.read", "metrics.read", "logs.read", "db.debug", "db.relations", "db.update",
             "package.frontend", "package.war", "package.interface", "package.inject", "db.backup.mode",
-            "db.backup.schedule", "db.backup.table", "db.backup.delete", "db.backup.download", "db.restore.table", "tomcat.control", "redis.flushdb");
+            "db.backup.schedule", "db.backup.table", "db.backup.delete", "db.backup.download", "db.backup.export", "db.restore.table", "tomcat.control", "redis.flushdb");
 
     private final Set<String> features;
     RuntimeEdition(String... features) {

@@ -6,7 +6,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.backupbridge.DamengExportScope;
-import com.hrtoolkit.console.platform.backupbridge.DamengScheduleOptions;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 
 import java.io.IOException;
@@ -105,7 +104,7 @@ final class IndependentBackupPlan {
         if (!new IndependentBackupPlan(installed, source, false).supportsScheduleOptions()) {
             throw new IllegalArgumentException("A full Dameng backup plan is required");
         }
-        ObjectNode scope = checkedOneTimeOptions(options);
+        ObjectNode scope = DamengExportScope.normalizeOptions(options);
         JsonNode basic = scope.remove("dmOptions");
         installed.setAll(scope);
         if (basic != null) {
@@ -115,14 +114,6 @@ final class IndependentBackupPlan {
         return new IndependentBackupPlan(installed, source, true);
     }
 
-    static ObjectNode checkedOneTimeOptions(JsonNode options) {
-        if (options == null || !options.isObject()) throw new IllegalArgumentException("Expected export options");
-        ObjectNode checked = ((ObjectNode) options).deepCopy();
-        JsonNode basic = checked.remove("dmOptions");
-        DamengExportScope.parse(checked);
-        if (basic != null) checked.set("dmOptions", DamengScheduleOptions.normalize(basic));
-        return checked;
-    }
 
     static JsonNode object(String json, List<String> fields) throws IOException {
         return validateObject(JSON.readTree(json), fields);

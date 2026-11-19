@@ -45,7 +45,11 @@ printf '%s\n' '{"includeTables":["EMPLOYEE"],"structureOnly":true}' |
 
 需要在调用端按任务重试时，为 `--export-once` 附加 `--request-id=<小写 UUID>`，并在重试时沿用原选项及顺序。经核对的终态按原执行编号返回。修改选项后复用编号会被拒绝。编号对应的暂存目录存在或同库待核查标记未清除时，返回 `RECOVERY_REQUIRED`。产物手动删除后，重复提交仍沿用原记录，不会重建文件。
 
-备份执行器的 `--management-tick` 只有在显式指定已配置的 `--database-lock-dir`，且本机计划为完整达梦备份时才接受一次性执行请求。受控邮箱的 `START_EXPORT` 只携带 `options`，请求 UUID 即执行编号。执行器先取得同库锁并持久化本次待处理记录，确认请求仍有效后返回 `ACCEPTED`，再启动原生导出。`ACCEPTED` 代表接收执行，后续使用 `READ_EXPORT` 通过原执行编号读取 `EXPORTED`、`FAILED` 或 `UNCONFIRMED`。待处理、断线或回执缺失期间只按原编号读取，不自动提交新的执行请求。此邮箱协议仍需接入维护主控和网页。
+备份执行器的 `--management-tick` 只有在显式指定已配置的 `--database-lock-dir`，且本机计划为完整达梦备份时才接受一次性执行请求。受控邮箱的 `START_EXPORT` 只携带 `options`，请求 UUID 即执行编号。执行器先取得同库锁并持久化本次待处理记录，确认请求仍有效后返回 `ACCEPTED`，再启动原生导出。`ACCEPTED` 代表接收执行，后续使用 `READ_EXPORT` 通过原执行编号读取 `EXPORTED`、`FAILED` 或 `UNCONFIRMED`。待处理、断线或回执缺失期间只按原编号读取，不自动提交新的执行请求。
+
+维护节点在相应 `backupTargets` 条目中设置 `oneTimeExport: true` 后，该目标才会导出 `BACKUP_EXPORT_START` 和 `BACKUP_EXPORT_STATUS` 两项动作。重新发布执行清单和应用入口关联后，再给实施账号授予备份历史及 `db.backup.export`。主控请求分别使用 `backup-export-start` 和 `backup-export-status`，后者按原执行编号读回结果。主控的启动任务成功只代表受理回执已经入账，页面依据独立状态查询确认产物。
+
+断线导致受理结果未知时，主控保留占用。如果原邮箱仍保有已过期请求及匹配的已受理回执，可沿用停机的 `verify-backup-hold` 和 `reconcile-backup-hold` 流程核查和解除主控占用，再查询原编号的导出结果。邮箱证据缺失时继续保留待核查。
 
 ```bash
 umask 077

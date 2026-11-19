@@ -47,7 +47,7 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
     private static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
     private static final Pattern ROUTE = Pattern.compile(
             "/api/maintenance/nodes/(" + ID + ")/(relations|relations-analysis|relations-source|backup-plan-read|backup-plan-update|backup-history"
-                    + "|backup-artifact-delete|backup-artifact-download|middleware-start|middleware-stop|middleware-restart"
+                    + "|backup-artifact-delete|backup-artifact-download|backup-export-start|backup-export-status|middleware-start|middleware-stop|middleware-restart"
                     + "|frontend-publish|war-publish|interface-publish|database-upgrade"
                     + "|frontend-previous-delete|war-previous-delete|interface-previous-delete"
                     + "|frontend-previous-rollback|war-previous-rollback|interface-previous-rollback)"
@@ -522,6 +522,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             String parameterField = operation.usesSourcePackage() ? "source"
                     : operation.isPreviousPackageMutation() ? "previous"
                     : operation == Operation.BACKUP_PLAN_UPDATE ? "update"
+                    : operation == Operation.BACKUP_EXPORT_START ? "options"
+                    : operation == Operation.BACKUP_EXPORT_STATUS ? "export"
                     : operation == Operation.RELATIONS_ANALYSIS ? "query"
                     : operation == Operation.RELATIONS_SOURCE ? "object" : "artifact";
             fields(body, "targetId", "settingsRevision", "requestKey", "windowId", parameterField);
@@ -612,6 +614,8 @@ public final class MaintenanceBrowserRoutes implements CenterRoutes.BrowserExten
             case "backup-history": return Operation.BACKUP_HISTORY;
             case "backup-artifact-delete": return Operation.BACKUP_ARTIFACT_DELETE;
             case "backup-artifact-download": return Operation.BACKUP_ARTIFACT_DOWNLOAD;
+            case "backup-export-start": return Operation.BACKUP_EXPORT_START;
+            case "backup-export-status": return Operation.BACKUP_EXPORT_STATUS;
             case "middleware-start": return Operation.MIDDLEWARE_START;
             case "middleware-stop": return Operation.MIDDLEWARE_STOP;
             case "middleware-restart": return Operation.MIDDLEWARE_RESTART;

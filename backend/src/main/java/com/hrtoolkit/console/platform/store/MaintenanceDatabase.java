@@ -380,6 +380,19 @@ public final class MaintenanceDatabase {
                         + "resource_id VARCHAR(128) NOT NULL, task_id VARCHAR(128) UNIQUE REFERENCES maintenance_tasks(task_id), "
                         + "PRIMARY KEY (batch_id,step_index), UNIQUE (batch_id,resource_id))"
         ), c -> { }));
+        String exportParameters = rollbackParameters.substring(0, rollbackParameters.length() - 1)
+                + ",'BACKUP_EXPORT_START','BACKUP_EXPORT_STATUS')";
+        migrations.add(new SchemaMigration(35, "one-time backup export admission and receipts", Arrays.asList(
+                "ALTER TABLE maintenance_tasks ADD CONSTRAINT IF NOT EXISTS maintenance_task_export_parameters "
+                        + "CHECK ((operation_id IN " + exportParameters + " AND update_json IS NOT NULL "
+                        + "AND update_json IS JSON OBJECT WITH UNIQUE KEYS) OR (operation_id NOT IN "
+                        + exportParameters + " AND update_json IS NULL))",
+                "ALTER TABLE maintenance_backup_task_results ADD CONSTRAINT IF NOT EXISTS maintenance_backup_result_exports "
+                        + "CHECK (operation_id IN ('BACKUP_PLAN_READ','BACKUP_PLAN_UPDATE','BACKUP_HISTORY',"
+                        + "'BACKUP_ARTIFACT_DELETE','BACKUP_ARTIFACT_DOWNLOAD','BACKUP_EXPORT_START','BACKUP_EXPORT_STATUS'))",
+                "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_previous_rollback_parameters",
+                "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_download"
+        ), c -> { }));
         return migrations;
     }
 

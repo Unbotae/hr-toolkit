@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.backup;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.backupbridge.BackupMailbox;
+import com.hrtoolkit.console.platform.backupbridge.DamengExportScope;
 import com.hrtoolkit.console.platform.backupbridge.LocalBackupStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -202,7 +203,7 @@ final class BackupManagementWorker {
             }
         }
         BackupArtifact.Reference artifact = usesArtifact ? BackupArtifact.Reference.parse(data.get("artifact")) : null;
-        ObjectNode options = starting ? IndependentBackupPlan.checkedOneTimeOptions(data.get("options")) : null;
+        ObjectNode options = starting ? DamengExportScope.normalizeOptions(data.get("options")) : null;
         return new Request(id, expiry, operation, update, artifact, BackupFiles.sha256(payload), options,
                 readingExport ? canonicalId(data, "attemptId") : null);
     }

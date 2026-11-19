@@ -211,6 +211,7 @@ public final class NodeBackupMailbox {
             return unavailable(dispatch, true);
         }
         String status = reply.path("status").textValue();
+        if (operation.isBackupExport()) return exportResult(dispatch, reply, status);
         if ("INVALID_ZONE".equals(status) && operation == Operation.BACKUP_PLAN_UPDATE && reply.size() == 4) {
             return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
                     Outcome.FAILED_SAFE, null, Reason.INVALID_ZONE);
@@ -246,6 +247,20 @@ public final class NodeBackupMailbox {
         }
         return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
                 Outcome.SUCCEEDED, data, null);
+    }
+
+    private static MaintenanceResult exportResult(MaintenanceDispatch dispatch, JsonNode reply, String status) {
+        Operation operation = dispatch.getOperation();
+        ObjectNode data = JSON.createObjectNode().put("exportState", status);
+        data.set("attemptId", reply.path("attemptId"));
+        if (reply.size() != 5 || !BackupTaskPayload.matchesExport(operation, dispatch.getTaskId(), dispatch.getUpdate(), data)) {
+            return unavailable(dispatch, true);
+        }
+        if (operation == Operation.BACKUP_EXPORT_START && ("TARGET_BUSY".equals(status) || "UNAVAILABLE".equals(status))) {
+            return unavailable(dispatch, false);
+        }
+        return MaintenanceResult.backup(dispatch.getTaskId(), dispatch.getDispatchId(), operation,
+                Outcome.SUCCEEDED, BackupTaskPayload.success(operation, data), null);
     }
 
     static MaintenanceResult unavailable(MaintenanceDispatch dispatch, boolean mayHaveWritten) {
