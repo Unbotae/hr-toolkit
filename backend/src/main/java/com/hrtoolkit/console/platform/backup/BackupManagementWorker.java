@@ -20,16 +20,22 @@ import java.util.function.BooleanSupplier;
 
 /** Applies a bounded local management request using the backup identity. */
 final class BackupManagementWorker {
-    enum Operation { READ_PLAN, UPDATE_PLAN, LIST_HISTORY, DELETE_ARTIFACT, DOWNLOAD_ARTIFACT }
+    enum Operation { READ_PLAN, UPDATE_PLAN, LIST_HISTORY, DELETE_ARTIFACT, DOWNLOAD_ARTIFACT, START_EXPORT, READ_EXPORT }
+
+    @FunctionalInterface
+    interface ExportExecutor {
+        IndependentBackupRunner.Outcome run(Request request, IndependentBackupRunner.Permit permit) throws IOException;
+    }
 
     private BackupManagementWorker() { }
 
-    static void poll(BackupMailbox mailbox, ScheduledBackupStore schedule, IndependentBackupPlan plan, Clock clock)
+    static void poll(BackupMailbox mailbox, ScheduledBackupStore schedule, IndependentBackupPlan plan, Clock clock,
+                     ExportExecutor exporter)
             throws IOException {
         mailbox.verifyBinding(BackupFiles.sha256(plan.mailboxIdentity().getBytes(StandardCharsets.UTF_8)));
         Optional<BackupMailbox.WorkerLease> available = mailbox.tryAcquireWorker();
         if (!available.isPresent()) return;
-        try (BackupMailbox.WorkerLease ignored = available.get()) {
+        try (BackupMailbox.WorkerLease worker = available.get()) {
             Optional<byte[]> raw = mailbox.readRequest();
             if (!raw.isPresent()) return;
             Request request;
@@ -41,6 +47,8 @@ final class BackupManagementWorker {
             }
             if (request.operation == Operation.DOWNLOAD_ARTIFACT) {
                 download(mailbox, request, raw.get(), plan, clock);
+            } else if (request.operation == Operation.START_EXPORT) {
+                startExport(mailbox, worker, request, raw.get(), clock, exporter);
             } else if (request.operation == Operation.DELETE_ARTIFACT) {
                 try (BackupMailbox.WorkerResponseLease response = mailbox.tryAcquireWorkerResponse().orElse(null)) {
                     if (response == null) return;
@@ -52,6 +60,54 @@ final class BackupManagementWorker {
                 if (reply != null) mailbox.postResponse(reply);
             }
         }
+    }
+
+    private static void startExport(BackupMailbox mailbox, BackupMailbox.WorkerLease worker, Request request,
+                                    byte[] payload, Clock clock, ExportExecutor exporter) throws IOException {
+        Optional<byte[]> previous = mailbox.readResponse();
+        if (previous.isPresent() && isCompletedReply(previous.get(), request)) return;
+        boolean[] accepted = {false};
+        String status;
+        try {
+            if (exporter == null) {
+                status = "UNAVAILABLE";
+            } else {
+                IndependentBackupRunner.Outcome outcome = exporter.run(request, () -> {
+                    if (!stillRequested(mailbox, request, payload, clock)) return false;
+                    try (BackupMailbox.WorkerResponseLease response = mailbox.tryAcquireWorkerResponse().orElse(null)) {
+                        if (response == null || !stillRequested(mailbox, request, payload, clock)) return false;
+                        response.post(exportReply(request, "ACCEPTED", request.id));
+                        accepted[0] = true;
+                    }
+                    worker.close();
+                    return true;
+                });
+                switch (outcome) {
+                    case ARTIFACT_UNVERIFIED:
+                    case FAILED: status = "ACCEPTED"; break;
+                    case BUSY: status = "TARGET_BUSY"; break;
+                    case RECOVERY_REQUIRED: status = "UNCONFIRMED"; break;
+                    default: status = "UNAVAILABLE";
+                }
+            }
+        } catch (IllegalArgumentException invalid) {
+            status = "UNAVAILABLE";
+        } catch (IOException uncertain) {
+            status = "UNCONFIRMED";
+        }
+        if (!accepted[0] && stillRequested(mailbox, request, payload, clock)) {
+            mailbox.postResponse(exportReply(request, status, request.id));
+        }
+    }
+
+    private static boolean stillRequested(BackupMailbox mailbox, Request request, byte[] payload, Clock clock)
+            throws IOException {
+        return request.expiresAt.isAfter(clock.instant())
+                && mailbox.readRequest().filter(current -> Arrays.equals(payload, current)).isPresent();
+    }
+
+    private static byte[] exportReply(Request request, String status, UUID attemptId) throws IOException {
+        return IndependentBackupPlan.JSON.writeValueAsBytes(reply(request, status).put("attemptId", attemptId.toString()));
     }
 
     private static void download(BackupMailbox mailbox, Request request, byte[] payload,
@@ -112,14 +168,12 @@ final class BackupManagementWorker {
         if (payload.length == 0 || payload.length > 8192) throw new IllegalArgumentException("Invalid request size");
         String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(payload)).toString();
         JsonNode data = IndependentBackupPlan.object(json, Arrays.asList(
-                "version", "requestId", "expiresAt", "operation", "update", "artifact"));
+                "version", "requestId", "expiresAt", "operation", "update", "artifact", "options", "attemptId"));
         JsonNode version = data.path("version");
         if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() != 1) {
             throw new IllegalArgumentException("Invalid management protocol version");
         }
-        String idText = IndependentBackupPlan.text(data, "requestId");
-        UUID id = UUID.fromString(idText);
-        if (!id.toString().equals(idText)) throw new IllegalArgumentException("Noncanonical management request ID");
+        UUID id = canonicalId(data, "requestId");
         String expiryText = IndependentBackupPlan.text(data, "expiresAt");
         Instant expiry;
         try {
@@ -133,7 +187,10 @@ final class BackupManagementWorker {
         Operation operation = Operation.valueOf(IndependentBackupPlan.text(data, "operation"));
         boolean updating = operation == Operation.UPDATE_PLAN;
         boolean usesArtifact = operation == Operation.DELETE_ARTIFACT || operation == Operation.DOWNLOAD_ARTIFACT;
-        if (data.has("update") != updating || data.has("artifact") != usesArtifact) {
+        boolean starting = operation == Operation.START_EXPORT;
+        boolean readingExport = operation == Operation.READ_EXPORT;
+        if (data.has("update") != updating || data.has("artifact") != usesArtifact
+                || data.has("options") != starting || data.has("attemptId") != readingExport) {
             throw new IllegalArgumentException("Unexpected management request payload");
         }
         BackupCommand.Update update = null;
@@ -145,7 +202,16 @@ final class BackupManagementWorker {
             }
         }
         BackupArtifact.Reference artifact = usesArtifact ? BackupArtifact.Reference.parse(data.get("artifact")) : null;
-        return new Request(id, expiry, operation, update, artifact, BackupFiles.sha256(payload));
+        ObjectNode options = starting ? IndependentBackupPlan.checkedOneTimeOptions(data.get("options")) : null;
+        return new Request(id, expiry, operation, update, artifact, BackupFiles.sha256(payload), options,
+                readingExport ? canonicalId(data, "attemptId") : null);
+    }
+
+    private static UUID canonicalId(JsonNode request, String field) {
+        String text = IndependentBackupPlan.text(request, field);
+        UUID id = UUID.fromString(text);
+        if (!id.toString().equals(text)) throw new IllegalArgumentException("Noncanonical management request ID");
+        return id;
     }
 
     static ObjectNode respond(Request request, ScheduledBackupStore schedule, IndependentBackupPlan plan, Clock clock) {
@@ -168,6 +234,9 @@ final class BackupManagementWorker {
                     response.set("attempts", BackupCatalogue.list(plan));
                     response.put("limit", 30);
                     break;
+                case READ_EXPORT:
+                    String attemptId = request.exportAttempt.toString();
+                    return reply(request, BackupCatalogue.exportStatus(plan, attemptId)).put("attemptId", attemptId);
                 case DELETE_ARTIFACT:
                     BackupArtifact.Deletion deletion = BackupArtifact.delete(plan, request.artifact,
                             () -> request.expiresAt.isAfter(clock.instant()));
@@ -217,6 +286,13 @@ final class BackupManagementWorker {
                 return reply.size() == 4 && ("ARTIFACT_UNAVAILABLE".equals(status) || "ARTIFACT_BUSY".equals(status)
                         || "UNAVAILABLE".equals(status));
             }
+            if (request.operation == Operation.START_EXPORT || request.operation == Operation.READ_EXPORT) {
+                boolean start = request.operation == Operation.START_EXPORT;
+                UUID expected = start ? request.id : request.exportAttempt;
+                return reply.size() == 5 && expected.toString().equals(reply.path("attemptId").textValue())
+                        && (start ? Arrays.asList("ACCEPTED", "TARGET_BUSY", "UNCONFIRMED", "UNAVAILABLE").contains(status)
+                                  : Arrays.asList("EXPORTED", "FAILED").contains(status));
+            }
             return "OK".equals(status) || (request.operation == Operation.UPDATE_PLAN
                     && ("REVISION_CONFLICT".equals(status) || ("INVALID_ZONE".equals(status) && reply.size() == 4)));
         } catch (IOException malformed) {
@@ -231,15 +307,19 @@ final class BackupManagementWorker {
         final BackupCommand.Update update;
         final BackupArtifact.Reference artifact;
         final String digest;
+        final ObjectNode exportOptions;
+        final UUID exportAttempt;
 
         private Request(UUID id, Instant expiresAt, Operation operation, BackupCommand.Update update,
-                        BackupArtifact.Reference artifact, String digest) {
+                        BackupArtifact.Reference artifact, String digest, ObjectNode exportOptions, UUID exportAttempt) {
             this.id = id;
             this.expiresAt = expiresAt;
             this.operation = operation;
             this.update = update;
             this.artifact = artifact;
             this.digest = digest;
+            this.exportOptions = exportOptions;
+            this.exportAttempt = exportAttempt;
         }
     }
 }

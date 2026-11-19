@@ -105,16 +105,23 @@ final class IndependentBackupPlan {
         if (!new IndependentBackupPlan(installed, source, false).supportsScheduleOptions()) {
             throw new IllegalArgumentException("A full Dameng backup plan is required");
         }
-        if (options == null || !options.isObject()) throw new IllegalArgumentException("Expected export options");
-        ObjectNode scope = ((ObjectNode) options).deepCopy();
+        ObjectNode scope = checkedOneTimeOptions(options);
         JsonNode basic = scope.remove("dmOptions");
-        DamengExportScope.parse(scope);
         installed.setAll(scope);
         if (basic != null) {
             installed.remove(Arrays.asList("compress", "lowLoad", "fileVersion", "compressionLevel"));
-            installed.setAll(DamengScheduleOptions.normalize(basic));
+            installed.setAll((ObjectNode) basic);
         }
         return new IndependentBackupPlan(installed, source, true);
+    }
+
+    static ObjectNode checkedOneTimeOptions(JsonNode options) {
+        if (options == null || !options.isObject()) throw new IllegalArgumentException("Expected export options");
+        ObjectNode checked = ((ObjectNode) options).deepCopy();
+        JsonNode basic = checked.remove("dmOptions");
+        DamengExportScope.parse(checked);
+        if (basic != null) checked.set("dmOptions", DamengScheduleOptions.normalize(basic));
+        return checked;
     }
 
     static JsonNode object(String json, List<String> fields) throws IOException {

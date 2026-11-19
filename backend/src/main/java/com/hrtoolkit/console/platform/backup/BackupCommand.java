@@ -30,13 +30,16 @@ final class BackupCommand {
     final Path registry;
     final Path management;
     final UUID requestId;
+    final boolean managedExportEnabled;
 
-    private BackupCommand(Action action, Path plan, Path registry, Path management, UUID requestId) {
+    private BackupCommand(Action action, Path plan, Path registry, Path management, UUID requestId,
+                          boolean managedExportEnabled) {
         this.action = action;
         this.plan = plan;
         this.registry = registry;
         this.management = management;
         this.requestId = requestId;
+        this.managedExportEnabled = managedExportEnabled;
     }
 
     static BackupCommand parse(String... args) {
@@ -69,13 +72,15 @@ final class BackupCommand {
                 throw new IllegalArgumentException("Duplicate or unknown backup option");
             }
         }
-        if (plan == null || (registry != null && action != Action.RUN && action != Action.EXPORT_ONCE && action != Action.TICK)
+        if (plan == null || (registry != null && action != Action.RUN && action != Action.EXPORT_ONCE
+                && action != Action.TICK && action != Action.MANAGEMENT)
                 || (management != null && action != Action.MANAGEMENT)
                 || (requestId != null && action != Action.EXPORT_ONCE)
                 || (action == Action.MANAGEMENT && management == null)) {
             throw new IllegalArgumentException("Invalid backup command");
         }
-        return new BackupCommand(action, plan, registry == null ? DEFAULT_REGISTRY : registry, management, requestId);
+        return new BackupCommand(action, plan, registry == null ? DEFAULT_REGISTRY : registry, management, requestId,
+                registry != null && action == Action.MANAGEMENT);
     }
 
     static Update readUpdate(InputStream input) throws IOException {

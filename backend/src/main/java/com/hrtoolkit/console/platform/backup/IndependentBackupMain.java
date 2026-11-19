@@ -45,7 +45,7 @@ public final class IndependentBackupMain {
                     if (update.dmOptions != null && !plan.supportsScheduleOptions()) throw new IllegalArgumentException("Dameng schedule required");
                     return showSchedule(schedule.replace(null, update, () -> true), plan);
                 case MANAGEMENT:
-                    pollManagement(command, schedule, plan, clock);
+                    pollManagement(command, schedule, plan, installed, clock, backupUid);
                     return 0;
                 case TICK:
                     if (plan.oneTimeExport()) throw new IllegalArgumentException("A scheduled backup cannot use one-time options");
@@ -55,9 +55,7 @@ public final class IndependentBackupMain {
                 case RUN: break;
                 default: throw new AssertionError(command.action);
             }
-            UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
-            BackupFiles.requirePrivateFile(source, owner);
-            BackupExecutablePolicy.verify(plan.executable, plan.executableOwnerUid, backupUid);
+            verifyInstall(plan, backupUid);
             ScheduledBackupStore.Snapshot scheduled = command.action == BackupCommand.Action.TICK ? schedule.read() : null;
             IndependentBackupRunner.Permit permit = scheduled == null ? () -> true : () -> schedule.claimDue(scheduled.revision);
             IndependentBackupRunner runner = new IndependentBackupRunner(clock, ProcessBuilder::start);
@@ -88,8 +86,23 @@ public final class IndependentBackupMain {
     }
 
     private static void pollManagement(BackupCommand command, ScheduledBackupStore schedule, IndependentBackupPlan plan,
-                                       Clock clock) throws IOException {
-        BackupManagementWorker.poll(new BackupMailbox(command.management, BackupMailbox.Side.BACKUP), schedule, plan, clock);
+                                       String installed, Clock clock, long backupUid) throws IOException {
+        BackupManagementWorker.ExportExecutor exporter = command.managedExportEnabled && plan.supportsScheduleOptions()
+                ? (request, permit) -> {
+                    IndependentBackupPlan export = IndependentBackupPlan.forOneTimeExport(installed, plan.source, request.exportOptions);
+                    verifyInstall(export, backupUid);
+                    return new IndependentBackupRunner(clock, ProcessBuilder::start).runRequested(export,
+                            new LocalDatabaseLock(command.registry), permit, request.id,
+                            BackupFiles.sha256(request.exportOptions.toString().getBytes(StandardCharsets.UTF_8)));
+                } : null;
+        BackupManagementWorker.poll(new BackupMailbox(command.management, BackupMailbox.Side.BACKUP),
+                schedule, plan, clock, exporter);
+    }
+
+    private static void verifyInstall(IndependentBackupPlan plan, long backupUid) throws IOException {
+        UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
+        BackupFiles.requirePrivateFile(plan.source, owner);
+        BackupExecutablePolicy.verify(plan.executable, plan.executableOwnerUid, backupUid);
     }
 
     private static int showSchedule(ScheduledBackupStore.Snapshot schedule, IndependentBackupPlan plan) {

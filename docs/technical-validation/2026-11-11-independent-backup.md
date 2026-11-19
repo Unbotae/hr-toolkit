@@ -45,6 +45,8 @@ printf '%s\n' '{"includeTables":["EMPLOYEE"],"structureOnly":true}' |
 
 需要在调用端按任务重试时，为 `--export-once` 附加 `--request-id=<小写 UUID>`，并在重试时沿用原选项及顺序。经核对的终态按原执行编号返回。修改选项后复用编号会被拒绝。编号对应的暂存目录存在或同库待核查标记未清除时，返回 `RECOVERY_REQUIRED`。产物手动删除后，重复提交仍沿用原记录，不会重建文件。
 
+备份执行器的 `--management-tick` 只有在显式指定已配置的 `--database-lock-dir`，且本机计划为完整达梦备份时才接受一次性执行请求。受控邮箱的 `START_EXPORT` 只携带 `options`，请求 UUID 即执行编号。执行器先取得同库锁并持久化本次待处理记录，确认请求仍有效后返回 `ACCEPTED`，再启动原生导出。`ACCEPTED` 代表接收执行，后续使用 `READ_EXPORT` 通过原执行编号读取 `EXPORTED`、`FAILED` 或 `UNCONFIRMED`。待处理、断线或回执缺失期间只按原编号读取，不自动提交新的执行请求。此邮箱协议仍需接入维护主控和网页。
+
 ```bash
 umask 077
 /opt/jdk8/bin/java -jar /opt/hr-toolkit-backup.jar --plan=/var/lib/hr-toolkit-backup/plan.json

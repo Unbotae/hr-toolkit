@@ -121,6 +121,25 @@ final class BackupCatalogue {
         return bucket.state;
     }
 
+    static String exportStatus(IndependentBackupPlan plan, String attemptId) throws IOException {
+        UserPrincipal owner = requireOwner(plan);
+        Path tasks = plan.backupRoot.resolve("tasks");
+        Path task = tasks.resolve(plan.taskId);
+        if (!plan.supportsScheduleOptions() || !isAttemptId(attemptId)
+                || !directoryIfPresent(tasks, owner) || !directoryIfPresent(task, owner)) return "UNCONFIRMED";
+        Entry found = null;
+        for (Bucket bucket : Bucket.values()) {
+            Path directory = task.resolve(bucket.directory);
+            Path attempt = directory.resolve(attemptId);
+            if (!directoryIfPresent(directory, owner) || !directoryIfPresent(attempt, owner)) continue;
+            if (found != null) return "UNCONFIRMED";
+            found = readStatus(plan, owner, bucket, attempt, attemptId);
+            if (found == null || !found.oneTimeExport || found.requestDigest == null) return "UNCONFIRMED";
+        }
+        if (found == null) return "UNCONFIRMED";
+        return "ARTIFACT_UNVERIFIED".equals(found.summary.path("state").asText()) ? "EXPORTED" : "FAILED";
+    }
+
     static UserPrincipal requireOwner(IndependentBackupPlan plan) throws IOException {
         UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
         BackupFiles.requireEffectiveOwner(plan.backupRoot);

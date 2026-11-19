@@ -54,6 +54,19 @@ class BackupManagementWorkerTest {
         assertThat(BackupManagementWorker.isCompletedReply(bytes("{bad"), first)).isFalse();
     }
 
+    @Test void oneTimeExportAcceptsOptionsAndStatusQueriesByCanonicalAttemptId() throws Exception {
+        BackupManagementWorker.Request start = parse("START_EXPORT", ",\"options\":{\"volumeSize\":\"128M\"}");
+        assertThat(start.operation.name()).isEqualTo("START_EXPORT");
+        assertThat(start.exportOptions.path("volumeSize").asText()).isEqualTo("128M");
+        assertThatThrownBy(() -> parse("START_EXPORT", ",\"options\":{\"dexpPath\":\"/any\"}"))
+                .isInstanceOf(IllegalArgumentException.class);
+        BackupManagementWorker.Request read = parse("READ_EXPORT", ",\"attemptId\":\"" + ID + "\"");
+        assertThat(read.exportAttempt.toString()).isEqualTo(ID);
+        assertThatThrownBy(() -> parse("READ_EXPORT", ",\"attemptId\":\"1-1-1-1-1\""))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse("READ_HISTORY", ",\"options\":{}")).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void deletionRequiresExactlyOneCanonicalArtifactReference() throws Exception {
         String artifact = ",\"artifact\":{\"attemptId\":\"" + ID + "\",\"artifactToken\":\"" + token() + "\"}";
         BackupManagementWorker.Request request = parse("DELETE_ARTIFACT", artifact);

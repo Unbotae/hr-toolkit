@@ -56,6 +56,9 @@ class BackupCommandTest {
         BackupCommand worker = BackupCommand.parse(input, "--management-tick", directory);
         assertThat(worker.action).isEqualTo(BackupCommand.Action.MANAGEMENT);
         assertThat(worker.management).isEqualTo(locks);
+        assertThat(worker.managedExportEnabled).isFalse();
+        assertThat(BackupCommand.parse(input, "--management-tick", directory,
+                "--database-lock-dir=" + locks).managedExportEnabled).isTrue();
         assertThatThrownBy(() -> BackupCommand.parse(input, "--schedule-tick", directory))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> BackupCommand.parse(input, "--management-tick"))
