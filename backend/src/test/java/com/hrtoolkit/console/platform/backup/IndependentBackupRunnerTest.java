@@ -83,6 +83,28 @@ class IndependentBackupRunnerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void limitsPartialDamengExportsToTheRegisteredSchema() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode settings = (com.fasterxml.jackson.databind.node.ObjectNode)
+                IndependentBackupPlan.JSON.readTree(planJson("JS"));
+        Path source = directory.resolve("plan.json");
+        Path attempt = directory.resolve("attempt");
+        settings.put("structureOnly", true).putArray("includeTables").add("EMPLOYEE").add("DEPARTMENT");
+        IndependentBackupPlan selected = IndependentBackupPlan.parse(settings.toString(), source);
+        assertThat(IndependentBackupRunner.dmCommand(selected, attempt)).contains(
+                "TABLES=JS.EMPLOYEE,JS.DEPARTMENT", "ROWS=N").doesNotContain("SCHEMAS=JS");
+        settings.putArray("excludeTables").add("EMPLOYEE");
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(settings.toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+        settings.remove("includeTables");
+        assertThat(IndependentBackupRunner.dmCommand(IndependentBackupPlan.parse(settings.toString(), source), attempt))
+                .contains("SCHEMAS=JS", "EXCLUDE=TABLES:EMPLOYEE");
+        settings.putArray("excludeTables").add("OTHER.SECRET");
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(settings.toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(mysqlPlanJson().put("structureOnly", true).toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void rejectsInvalidRetentionCopies() throws Exception {
         Path source = directory.resolve("plan.json");
         for (String copies : Arrays.asList("0", "366", "1.5", "\"2\"", "null")) {

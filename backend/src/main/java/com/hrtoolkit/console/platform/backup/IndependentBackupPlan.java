@@ -7,9 +7,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Iterator;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -20,7 +25,8 @@ final class IndependentBackupPlan {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final List<String> FIELDS = Arrays.asList("version", "taskId", "schema", "port", "dexpPath",
             "credentialFile", "backupRoot", "fileVersion", "maxRuntimeSeconds", "dexpOwnerUid",
-            "databaseType", "mysqldumpPath", "mysqldumpOwnerUid", "retentionCopies", "compress", "compressionLevel", "lowLoad");
+            "databaseType", "mysqldumpPath", "mysqldumpOwnerUid", "retentionCopies", "compress", "compressionLevel", "lowLoad",
+            "structureOnly", "includeTables", "excludeTables");
     private static final int DEFAULT_RUNTIME_SECONDS = 12 * 60 * 60;
     private static final Pattern DM_IDENTIFIER = Pattern.compile("[A-Z][A-Z0-9_]{0,127}");
     private static final Pattern TASK_ID = Pattern.compile("[a-z][a-z0-9-]{0,63}");
@@ -36,6 +42,9 @@ final class IndependentBackupPlan {
     final boolean compress;
     final Integer compressionLevel;
     final boolean lowLoad;
+    final boolean structureOnly;
+    final List<String> includeTables;
+    final List<String> excludeTables;
     final int maxRuntimeSeconds;
     final Integer retentionCopies;
     final long executableOwnerUid;
@@ -53,6 +62,7 @@ final class IndependentBackupPlan {
         targetName();
         if (mysql() ? data.has("dexpPath") || data.has("dexpOwnerUid") || data.has("fileVersion")
                 || data.has("compress") || data.has("compressionLevel") || data.has("lowLoad")
+                || data.has("structureOnly") || data.has("includeTables") || data.has("excludeTables")
                 : data.has("mysqldumpPath") || data.has("mysqldumpOwnerUid")) {
             throw new IllegalArgumentException("Backup options must match the database type");
         }
@@ -69,6 +79,12 @@ final class IndependentBackupPlan {
         this.compressionLevel = data.has("compressionLevel") ? integer(data, "compressionLevel", 0, 9) : null;
         if (compressionLevel != null && !compress) throw new IllegalArgumentException("Compression level requires compression");
         this.lowLoad = optionalFlag(data, "lowLoad");
+        this.structureOnly = optionalFlag(data, "structureOnly");
+        this.includeTables = tables(data, "includeTables");
+        this.excludeTables = tables(data, "excludeTables");
+        if (!includeTables.isEmpty() && !excludeTables.isEmpty()) {
+            throw new IllegalArgumentException("Choose one Dameng table scope");
+        }
         this.retentionCopies = data.has("retentionCopies") ? integer(data, "retentionCopies", 1, 365) : null;
         this.maxRuntimeSeconds = data.has("maxRuntimeSeconds")
                 ? integer(data, "maxRuntimeSeconds", 1, 86400) : DEFAULT_RUNTIME_SECONDS;
@@ -96,6 +112,16 @@ final class IndependentBackupPlan {
 
     String targetName() {
         return LocalDatabaseLock.targetName(engine, port, schema);
+    }
+
+    boolean partial() {
+        return structureOnly || !includeTables.isEmpty() || !excludeTables.isEmpty();
+    }
+
+    String publicationTarget() {
+        if (!partial()) return targetName();
+        String scope = structureOnly + "|" + String.join(",", includeTables) + "|" + String.join(",", excludeTables);
+        return targetName() + ":partial:" + BackupFiles.sha256(scope.getBytes(StandardCharsets.UTF_8));
     }
 
     String artifactName() {
@@ -133,6 +159,22 @@ final class IndependentBackupPlan {
             throw new IllegalArgumentException("Expected normalized absolute path");
         }
         return path;
+    }
+
+    private static List<String> tables(JsonNode data, String key) {
+        JsonNode value = data.get(key);
+        if (value == null) return Collections.emptyList();
+        if (!value.isArray() || value.size() < 1 || value.size() > 100) {
+            throw new IllegalArgumentException("Expected 1 to 100 Dameng table names");
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (JsonNode table : value) {
+            if (!table.isTextual() || !table.textValue().matches("[A-Z_][A-Z0-9_$#]{0,127}")
+                    || !unique.add(table.textValue())) {
+                throw new IllegalArgumentException("Invalid or duplicate Dameng table name");
+            }
+        }
+        return Collections.unmodifiableList(new ArrayList<>(unique));
     }
 
     private static boolean optionalFlag(JsonNode data, String name) {

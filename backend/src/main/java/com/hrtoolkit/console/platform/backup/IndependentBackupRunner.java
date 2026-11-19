@@ -89,7 +89,7 @@ final class IndependentBackupRunner {
 
         Path tasks = BackupFiles.ensureDirectory(plan.backupRoot.resolve("tasks"), owner);
         Path task = BackupFiles.ensureDirectory(tasks.resolve(plan.taskId), owner);
-        bindTaskToTarget(task, owner, plan.targetName());
+        bindTaskToTarget(task, owner, plan.publicationTarget());
         Path unverified = BackupFiles.ensureDirectory(task.resolve("unverified"), owner);
         Path failed = BackupFiles.ensureDirectory(task.resolve("failed"), owner);
         String attemptId = UUID.randomUUID().toString();
@@ -111,6 +111,7 @@ final class IndependentBackupRunner {
         if (plan.compress) status.put("compress", true);
         if (plan.compressionLevel != null) status.put("compressionLevel", plan.compressionLevel);
         if (plan.lowLoad) status.put("lowLoad", true);
+        if (plan.partial()) status.put("partial", true);
         status.put("startedAt", clock.instant().toString());
         status.put("state", "PENDING");
         ObjectNode pendingStatus = status.deepCopy().put("attemptDirectory", attempt.toString());
@@ -185,7 +186,7 @@ final class IndependentBackupRunner {
         Outcome outcome = publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED,
                 plan.nativeReason("EXIT_ZERO"));
         try {
-            BackupCatalogue.prune(plan, unverified.getFileName().toString(), retention.copies());
+            if (!plan.partial()) BackupCatalogue.prune(plan, unverified.getFileName().toString(), retention.copies());
         } catch (IOException failure) {
             // Retention can be retried on a later export. The new backup is already durable.
             System.err.println("Backup published; automatic retention could not finish.");
@@ -270,7 +271,15 @@ final class IndependentBackupRunner {
     }
 
     static List<String> dmCommand(IndependentBackupPlan plan, Path attempt) {
-        List<String> args = command(plan.executable, attempt, plan.schema, plan.fileVersion);
+        String scope = "SCHEMAS=" + plan.schema;
+        if (!plan.includeTables.isEmpty()) {
+            List<String> qualified = new ArrayList<>();
+            for (String table : plan.includeTables) qualified.add(plan.schema + "." + table);
+            scope = "TABLES=" + String.join(",", qualified);
+        }
+        List<String> args = dmArguments(plan.executable, attempt, scope, plan.fileVersion);
+        if (!plan.excludeTables.isEmpty()) args.add("EXCLUDE=TABLES:" + String.join(",", plan.excludeTables));
+        if (plan.structureOnly) args.add("ROWS=N");
         if (plan.compress) args.add("COMPRESS=Y");
         if (plan.compressionLevel != null) args.add("COMPRESS_LEVEL=" + plan.compressionLevel);
         if (plan.lowLoad) args.add("TABLE_POOL=1");
@@ -278,13 +287,17 @@ final class IndependentBackupRunner {
     }
 
     static List<String> command(Path executable, Path attempt, String schema, Integer fileVersion) {
+        return dmArguments(executable, attempt, "SCHEMAS=" + IndependentBackupPlan.identifier(schema), fileVersion);
+    }
+
+    private static List<String> dmArguments(Path executable, Path attempt, String scope, Integer fileVersion) {
         String configPath = attempt.resolve(NATIVE_CONFIG).toString();
         if (configPath.getBytes(StandardCharsets.UTF_8).length > 256) {
             throw new IllegalArgumentException("Native export path exceeds dexp length limit");
         }
         List<String> args = new ArrayList<>(Arrays.asList(executable.toString(), "CONFIG_FILE=" + configPath,
                 "FILE=" + ARTIFACT, "DIRECTORY=" + attempt, "LOG=" + NATIVE_LOG,
-                "SCHEMAS=" + IndependentBackupPlan.identifier(schema), "DUMMY=N", "PARALLEL=1", "TABLE_PARALLEL=1"));
+                scope, "DUMMY=N", "PARALLEL=1", "TABLE_PARALLEL=1"));
         if (fileVersion != null) args.add("FILE_VERSION=" + fileVersion);
         return args;
     }
