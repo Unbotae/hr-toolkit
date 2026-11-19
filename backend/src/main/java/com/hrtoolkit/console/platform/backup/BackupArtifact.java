@@ -52,11 +52,12 @@ final class BackupArtifact {
         BackupFiles.FileIdentity log = BackupFiles.privateFileIfPresent(attempt.resolve(PROCESS_LOG), owner);
         String publication = sha256("hr-toolkit-backup-publication-v1\0" + plan.mailboxIdentity() + "\0"
                 + attempt.getFileName() + "\0" + entry.statusVersion + "\0" + (log == null ? "" : log.version));
-        BackupFiles.FileIdentity dump = BackupFiles.privateFileIfPresent(attempt.resolve(plan.artifactName()), owner);
+        BackupFiles.FileIdentity dump = BackupFiles.privateFileIfPresent(attempt.resolve(entry.artifactName), owner);
         Marker marker = readMarker(attempt.resolve(MARKER), owner, publication);
         if (marker == null) {
             requirePublished(entry, dump);
-            return new Snapshot(State.AVAILABLE, publication, artifactToken(publication, dump), null, dump, null, false);
+            return new Snapshot(State.AVAILABLE, publication, artifactToken(publication, dump), null, dump, null, false,
+                    entry.artifactName);
         }
 
         Path quarantine = attempt.resolve(marker.quarantine);
@@ -64,7 +65,7 @@ final class BackupArtifact {
         String ready = null;
         if (!Files.notExists(quarantine, LinkOption.NOFOLLOW_LINKS)) {
             BackupFiles.requireDirectory(quarantine, owner);
-            staged = BackupFiles.privateFileIfPresent(quarantine.resolve(plan.artifactName()), owner);
+            staged = BackupFiles.privateFileIfPresent(quarantine.resolve(entry.artifactName), owner);
             ready = readReady(quarantine.resolve(READY), owner, marker.token);
         }
         if (dump != null) {
@@ -81,7 +82,7 @@ final class BackupArtifact {
             throw new IOException("Missing durable proof of backup artifact removal");
         }
         State state = dump == null && staged == null ? State.REMOVED : State.DELETE_PENDING;
-        return new Snapshot(state, publication, marker.token, marker, dump, staged, ready != null);
+        return new Snapshot(state, publication, marker.token, marker, dump, staged, ready != null, entry.artifactName);
     }
 
     private static void requirePublished(BackupCatalogue.Entry entry, BackupFiles.FileIdentity file) throws IOException {
@@ -103,7 +104,6 @@ final class BackupArtifact {
     static Download openDownload(IndependentBackupPlan plan, Reference reference, BooleanSupplier eligible)
             throws IOException {
         requireDownloadEligibility(eligible);
-        if (reference.zip != (plan.volumeSize != null)) throw new IOException("Backup artifact format differs");
         UserPrincipal owner = BackupCatalogue.requireOwner(plan);
         Path attempt = BackupCatalogue.requireUnverifiedAttempt(plan, owner, reference.attemptId);
         AttemptLock lock = tryLock(attempt, owner);
@@ -113,7 +113,7 @@ final class BackupArtifact {
             if (current.state != State.AVAILABLE || !reference.token.equals(current.token)) {
                 throw new IOException("Backup artifact is unavailable");
             }
-            Path name = lock.name(plan.artifactName());
+            Path name = lock.name(current.artifactName);
             requireEntry(lock.directory, name, current.dump);
             LinuxBackupFile input = LinuxBackupFile.open(lock.directory, name, owner, current.dump);
             try {
@@ -198,7 +198,7 @@ final class BackupArtifact {
     }
 
     static Deletion delete(IndependentBackupPlan plan, Reference reference, BooleanSupplier eligible) throws IOException {
-        if ((reference.mysql && !plan.mysql()) || reference.zip != (plan.volumeSize != null)) {
+        if (reference.mysql && !plan.mysql()) {
             return Deletion.ARTIFACT_UNAVAILABLE;
         }
         UserPrincipal owner;
@@ -247,7 +247,7 @@ final class BackupArtifact {
     private static void removeQuarantined(IndependentBackupPlan plan, Reference reference, UserPrincipal owner,
                                           AttemptLock lock, Staging stage, Snapshot current, BooleanSupplier eligible)
             throws IOException {
-        Path dumpName = lock.name(plan.artifactName());
+        Path dumpName = lock.name(current.artifactName);
         if (current.dump != null) {
             lock.verifyDirectory();
             stage.verifyDirectory();
@@ -297,6 +297,7 @@ final class BackupArtifact {
         Path attempt = BackupCatalogue.requireUnverifiedAttempt(plan, owner, reference.attemptId);
         lock.verifyDirectory();
         BackupCatalogue.Entry entry = BackupCatalogue.requireUnverifiedStatus(plan, owner, attempt);
+        if (reference.zip != entry.summary.has("artifactFormat")) throw new IOException("Backup artifact format differs");
         Snapshot snapshot = inspect(plan, owner, attempt, entry);
         lock.verifyDirectory();
         return snapshot;
@@ -573,9 +574,10 @@ final class BackupArtifact {
         final BackupFiles.FileIdentity dump;
         final BackupFiles.FileIdentity staged;
         final boolean ready;
+        final String artifactName;
 
         Snapshot(State state, String publication, String token, Marker marker, BackupFiles.FileIdentity dump,
-                 BackupFiles.FileIdentity staged, boolean ready) {
+                 BackupFiles.FileIdentity staged, boolean ready, String artifactName) {
             this.state = state;
             this.publication = publication;
             this.token = token;
@@ -583,6 +585,7 @@ final class BackupArtifact {
             this.dump = dump;
             this.staged = staged;
             this.ready = ready;
+            this.artifactName = artifactName;
         }
 
         void addTo(ObjectNode summary) {

@@ -15,7 +15,7 @@ import java.time.ZoneId;
 import java.util.Arrays;
 
 final class BackupCommand {
-    enum Action { RUN, TICK, SHOW, SET, MANAGEMENT }
+    enum Action { RUN, EXPORT_ONCE, TICK, SHOW, SET, MANAGEMENT }
 
     private static final String PLAN = "--plan=";
     private static final String REGISTRY = "--database-lock-dir=";
@@ -53,13 +53,14 @@ final class BackupCommand {
                     case "--schedule-show": action = Action.SHOW; break;
                     case "--schedule-set": action = Action.SET; break;
                     case "--management-tick": action = Action.MANAGEMENT; break;
+                    case "--export-once": action = Action.EXPORT_ONCE; break;
                     default: throw new IllegalArgumentException("Unknown backup option");
                 }
             } else {
                 throw new IllegalArgumentException("Duplicate or unknown backup option");
             }
         }
-        if (plan == null || (registry != null && action != Action.RUN && action != Action.TICK)
+        if (plan == null || (registry != null && action != Action.RUN && action != Action.EXPORT_ONCE && action != Action.TICK)
                 || (management != null && action != Action.MANAGEMENT)
                 || (action == Action.MANAGEMENT && management == null)) {
             throw new IllegalArgumentException("Invalid backup command");
@@ -68,15 +69,19 @@ final class BackupCommand {
     }
 
     static Update readUpdate(InputStream input) throws IOException {
+        return parseUpdate(readOptions(input));
+    }
+
+    static JsonNode readOptions(InputStream input) throws IOException {
         ByteArrayOutputStream data = new ByteArrayOutputStream();
         byte[] chunk = new byte[1024];
         int bytes;
         while ((bytes = input.read(chunk)) != -1) {
-            if (data.size() + bytes > MAX_UPDATE_BYTES) throw new IOException("Schedule update is too large");
+            if (data.size() + bytes > MAX_UPDATE_BYTES) throw new IOException("Backup input is too large");
             data.write(chunk, 0, bytes);
         }
         String json = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(data.toByteArray())).toString();
-        return parseUpdate(IndependentBackupPlan.JSON.readTree(json));
+        return IndependentBackupPlan.JSON.readTree(json);
     }
 
     static Update parseUpdate(JsonNode update) {

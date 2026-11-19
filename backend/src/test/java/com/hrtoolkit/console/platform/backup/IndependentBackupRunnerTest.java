@@ -159,6 +159,26 @@ class IndependentBackupRunnerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void oneTimeExportUsesInstalledTargetAndSharesTheFullPlanCatalogue() throws Exception {
+        Path source = directory.resolve("plan.json");
+        String installed = planJson("JS");
+        IndependentBackupPlan scheduled = IndependentBackupPlan.parse(installed, source);
+        com.fasterxml.jackson.databind.node.ObjectNode options = IndependentBackupPlan.JSON.createObjectNode();
+        options.putArray("includeTables").add("EMPLOYEE");
+        options.put("volumeSize", "128M");
+        IndependentBackupPlan oneTime = IndependentBackupPlan.forOneTimeExport(installed, source, options);
+        assertThat(oneTime.oneTimeExport()).isTrue();
+        assertThat(oneTime.taskId).isEqualTo(scheduled.taskId);
+        assertThat(oneTime.mailboxIdentity()).isEqualTo(scheduled.mailboxIdentity());
+        assertThat(oneTime.publicationTarget()).isEqualTo(scheduled.publicationTarget());
+        assertThat(IndependentBackupRunner.dmCommand(oneTime, directory.resolve("attempt")))
+                .contains("TABLES=JS.EMPLOYEE", "FILESIZE=128M");
+        assertThatThrownBy(() -> IndependentBackupPlan.forOneTimeExport(installed, source, options.put("schema", "OTHER")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IndependentBackupPlan.forOneTimeExport(mysqlPlanJson().toString(), source,
+                IndependentBackupPlan.JSON.createObjectNode())).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void rejectsInvalidRetentionCopies() throws Exception {
         Path source = directory.resolve("plan.json");
         for (String copies : Arrays.asList("0", "366", "1.5", "\"2\"", "null")) {

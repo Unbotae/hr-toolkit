@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.backupbridge.DamengExportScope;
+import com.hrtoolkit.console.platform.backupbridge.DamengScheduleOptions;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 
 import java.io.IOException;
@@ -50,10 +51,12 @@ final class IndependentBackupPlan {
     final Integer retentionCopies;
     final long executableOwnerUid;
     final LocalDatabaseLock.Engine engine;
+    final boolean managedOneTime;
 
-    private IndependentBackupPlan(JsonNode data, Path source) {
+    private IndependentBackupPlan(JsonNode data, Path source, boolean managedOneTime) {
         integer(data, "version", 1, 1);
         this.source = source;
+        this.managedOneTime = managedOneTime;
         this.taskId = text(data, "taskId");
         if (!TASK_ID.matcher(taskId).matches()) throw new IllegalArgumentException("Invalid task ID");
         this.engine = data.has("databaseType")
@@ -94,7 +97,24 @@ final class IndependentBackupPlan {
     }
 
     static IndependentBackupPlan parse(String json, Path source) throws IOException {
-        return new IndependentBackupPlan(object(json, FIELDS), source);
+        return new IndependentBackupPlan(object(json, FIELDS), source, false);
+    }
+
+    static IndependentBackupPlan forOneTimeExport(String json, Path source, JsonNode options) throws IOException {
+        ObjectNode installed = (ObjectNode) object(json, FIELDS);
+        if (!new IndependentBackupPlan(installed, source, false).supportsScheduleOptions()) {
+            throw new IllegalArgumentException("A full Dameng backup plan is required");
+        }
+        if (options == null || !options.isObject()) throw new IllegalArgumentException("Expected export options");
+        ObjectNode scope = ((ObjectNode) options).deepCopy();
+        JsonNode basic = scope.remove("dmOptions");
+        DamengExportScope.parse(scope);
+        installed.setAll(scope);
+        if (basic != null) {
+            installed.remove(Arrays.asList("compress", "lowLoad", "fileVersion", "compressionLevel"));
+            installed.setAll(DamengScheduleOptions.normalize(basic));
+        }
+        return new IndependentBackupPlan(installed, source, true);
     }
 
     static JsonNode object(String json, List<String> fields) throws IOException {
@@ -133,11 +153,11 @@ final class IndependentBackupPlan {
     }
 
     boolean oneTimeExport() {
-        return partial() || encryptionAlgorithm != null || volumeSize != null;
+        return managedOneTime || partial() || encryptionAlgorithm != null || volumeSize != null;
     }
 
     String publicationTarget() {
-        if (!oneTimeExport()) return targetName();
+        if (managedOneTime || !oneTimeExport()) return targetName();
         String scope = structureOnly + "|" + String.join(",", includeTables) + "|" + String.join(",", excludeTables);
         if (filterCondition != null) scope += "|" + filterCondition;
         if (encryptionAlgorithm != null) scope += "|encrypt=" + encryptionAlgorithm;

@@ -82,7 +82,7 @@ final class IndependentBackupRunner {
         BackupFiles.requireEffectiveOwner(pending.getParent());
         requireExecutable(plan.executable);
         JsonNode credential = IndependentBackupPlan.object(
-                BackupFiles.readPrivateFile(plan.credential, owner), plan.encryptionAlgorithm == null
+                BackupFiles.readPrivateFile(plan.credential, owner), plan.mysql()
                         ? Arrays.asList("username", "password") : Arrays.asList("username", "password", "encryptionPassword"));
         String username = IndependentBackupPlan.text(credential, "username");
         String password = IndependentBackupPlan.text(credential, "password");
@@ -119,6 +119,7 @@ final class IndependentBackupRunner {
             if (options.path("lowLoad").asBoolean()) status.put("lowLoad", true);
         }
         if (plan.partial()) status.put("partial", true);
+        if (plan.managedOneTime) status.put("oneTimeExport", true);
         if (plan.filterCondition != null) status.put("filtered", true);
         if (plan.encryptionAlgorithm != null) status.put("encryptionAlgorithm", plan.encryptionAlgorithm);
         status.put("startedAt", clock.instant().toString());

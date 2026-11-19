@@ -26,7 +26,10 @@ public final class IndependentBackupMain {
             BackupFiles.requireEffectiveOwner(source);
             long backupUid = BackupExecutablePolicy.ownerUid(source);
             if (backupUid == 0) throw new IOException("Backup requires a non-root identity");
-            IndependentBackupPlan plan = IndependentBackupPlan.parse(BackupFiles.readPrivateFile(source, null), source);
+            String installed = BackupFiles.readPrivateFile(source, null);
+            IndependentBackupPlan plan = command.action == BackupCommand.Action.EXPORT_ONCE
+                    ? IndependentBackupPlan.forOneTimeExport(installed, source, BackupCommand.readOptions(System.in))
+                    : IndependentBackupPlan.parse(installed, source);
             Clock clock = Clock.systemUTC();
             ScheduledBackupStore schedule = new ScheduledBackupStore(
                     source.resolveSibling(source.getFileName() + ".schedule"), clock, plan.bindingIdentity());
@@ -44,6 +47,7 @@ public final class IndependentBackupMain {
                     if (plan.oneTimeExport()) throw new IllegalArgumentException("A scheduled backup cannot use one-time options");
                     if (!schedule.isDue()) return 0;
                     break;
+                case EXPORT_ONCE:
                 case RUN: break;
                 default: throw new AssertionError(command.action);
             }

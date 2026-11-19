@@ -46,6 +46,7 @@ final class BackupCatalogue {
     static void prune(IndependentBackupPlan plan, String publishedAttempt, Integer retentionCopies) throws IOException {
         if (retentionCopies == null || retentionCopies == 0) return;
         List<Entry> available = entries(plan)
+                .filter(entry -> !entry.oneTimeExport)
                 .filter(entry -> "AVAILABLE".equals(entry.summary.path("artifactState").asText()))
                 .collect(Collectors.toList());
         if (available.stream().noneMatch(entry -> publishedAttempt.equals(entry.summary.path("attemptId").asText()))) {
@@ -153,7 +154,7 @@ final class BackupCatalogue {
             if (entry != null && bucket == Bucket.UNVERIFIED) {
                 if (entry.artifactIdentity == null) {
                     // Older publications remain visible without granting a reference to an unbound file.
-                    BackupFiles.FileIdentity legacy = BackupFiles.privateFileIdentity(attempt.resolve(plan.artifactName()), owner);
+                    BackupFiles.FileIdentity legacy = BackupFiles.privateFileIdentity(attempt.resolve(entry.artifactName), owner);
                     if (legacy.size != entry.summary.path("sizeBytes").longValue()) return null;
                 } else {
                     BackupArtifact.inspect(plan, owner, attempt, entry).addTo(entry.summary);
@@ -180,6 +181,9 @@ final class BackupCatalogue {
                 || !attemptId.equals(IndependentBackupPlan.text(status, "attemptId"))
                 || !bucket.state.name().equals(IndependentBackupPlan.text(status, "state"))) return null;
 
+        boolean oneTime = status.has("oneTimeExport");
+        if (oneTime && (!status.path("oneTimeExport").isBoolean() || !status.path("oneTimeExport").booleanValue()
+                || (!plan.supportsScheduleOptions() && !plan.managedOneTime))) return null;
         String reason = IndependentBackupPlan.text(status, "reason");
         Instant started = Instant.parse(IndependentBackupPlan.text(status, "startedAt"));
         Instant finished = Instant.parse(IndependentBackupPlan.text(status, "finishedAt"));
@@ -188,26 +192,28 @@ final class BackupCatalogue {
                 .put("state", bucket.state.name()).put("startedAt", started.toString())
                 .put("finishedAt", finished.toString()).put("reason", reason);
         if (plan.mysql()) summary.put("databaseType", plan.engine.name());
-        if (bucket == Bucket.UNVERIFIED && plan.volumeSize != null) {
+        boolean zip = oneTime ? status.has("artifactFormat") : plan.volumeSize != null;
+        String artifactName = oneTime ? (zip ? "backup.zip" : "backup.dmp") : plan.artifactName();
+        if (bucket == Bucket.UNVERIFIED && zip) {
             if (!"ZIP".equals(status.path("artifactFormat").asText())) return null;
             summary.put("artifactFormat", "ZIP");
         }
         BackupFiles.PublishedIdentity artifactIdentity = null;
         if (bucket == Bucket.UNVERIFIED) {
             if (!plan.nativeReason("EXIT_ZERO").equals(reason) || !integerEquals(status, "nativeExitCode", 0)
-                    || !plan.artifactName().equals(IndependentBackupPlan.text(status, "artifact"))) return null;
+                    || !artifactName.equals(IndependentBackupPlan.text(status, "artifact"))) return null;
             JsonNode size = status.path("sizeBytes");
             if (!size.isIntegralNumber() || !size.canConvertToLong() || size.longValue() <= 0) return null;
             summary.put("sizeBytes", size.longValue());
             if (status.has("artifactIdentity")) {
                 artifactIdentity = BackupFiles.PublishedIdentity.parse(status.get("artifactIdentity"), size.longValue());
-            } else if (plan.mysql()) {
+            } else if (plan.mysql() || oneTime) {
                 return null;
             }
         } else if (!knownFailure(plan, reason) || status.has("artifact") || status.has("sizeBytes")) {
             return null;
         }
-        return new Entry(finished, summary, identity.version, artifactIdentity);
+        return new Entry(finished, summary, identity.version, artifactIdentity, artifactName, oneTime);
     }
 
     private static boolean knownFailure(IndependentBackupPlan plan, String reason) {
@@ -238,12 +244,17 @@ final class BackupCatalogue {
         final ObjectNode summary;
         final String statusVersion;
         final BackupFiles.PublishedIdentity artifactIdentity;
+        final String artifactName;
+        final boolean oneTimeExport;
 
-        Entry(Instant finished, ObjectNode summary, String statusVersion, BackupFiles.PublishedIdentity artifactIdentity) {
+        Entry(Instant finished, ObjectNode summary, String statusVersion, BackupFiles.PublishedIdentity artifactIdentity,
+              String artifactName, boolean oneTimeExport) {
             this.finished = finished;
             this.summary = summary;
             this.statusVersion = statusVersion;
             this.artifactIdentity = artifactIdentity;
+            this.artifactName = artifactName;
+            this.oneTimeExport = oneTimeExport;
         }
     }
 }
