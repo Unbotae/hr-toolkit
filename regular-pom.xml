@@ -329,6 +329,7 @@
                 <include>com/hrtoolkit/console/platform/center/MaintenanceDownloadResponse.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/BackupTaskPayload.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/BackendPackagePublication.java</include>
+                <include>com/hrtoolkit/console/platform/maintenance/BesWarDeployment.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/BackendApplicationProbe.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/RedisLogicalDatabase.java</include>
                 <include>com/hrtoolkit/console/platform/maintenance/PackageFileReplacement.java</include>

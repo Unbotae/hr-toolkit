@@ -39,6 +39,7 @@ public final class BackendPackagePublication {
     private final int startupPort;
     private final long startupNanos;
     private final RedisLogicalDatabase redis;
+    private final BesWarDeployment bes;
 
     public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service) throws IOException {
         this(target, historyDirectory, service, 0, Duration.ZERO);
@@ -51,6 +52,12 @@ public final class BackendPackagePublication {
 
     public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service,
                                      int startupPort, Duration startupTimeout, RedisLogicalDatabase redis) throws IOException {
+        this(target, historyDirectory, service, startupPort, startupTimeout, redis, null);
+    }
+
+    public BackendPackagePublication(Path target, Path historyDirectory, SystemdMiddlewareControl service,
+                                     int startupPort, Duration startupTimeout, RedisLogicalDatabase redis,
+                                     BesWarDeployment bes) throws IOException {
         requireRegisteredPaths(target, historyDirectory);
         if (startupPort < 0 || startupPort > 65535 || startupTimeout.isNegative()
                 || startupTimeout.compareTo(Duration.ofHours(1)) > 0
@@ -58,8 +65,12 @@ public final class BackendPackagePublication {
             throw new IllegalArgumentException("Invalid backend startup probe");
         }
         this.target = target;
-        this.warExpansion = expandedWarDirectory(target);
-        if (redis != null && warExpansion == null) throw new IllegalArgumentException("Redis cleanup requires a WAR target");
+        if (bes != null && (startupPort == 0 || !bes.usesArchive(target) || !bes.allowsHistory(historyDirectory))) {
+            throw new IOException("Invalid archive, history or startup binding for BES");
+        }
+        this.bes = bes;
+        this.warExpansion = bes == null ? expandedWarDirectory(target) : null;
+        if (redis != null && warExpansion == null && bes == null) throw new IllegalArgumentException("Redis cleanup requires a WAR target");
         this.redis = redis;
         if (warExpansion != null && historyDirectory.startsWith(warExpansion)) {
             throw new IOException("Package history must be outside the expanded WAR directory");
@@ -133,7 +144,8 @@ public final class BackendPackagePublication {
     private boolean awaitStartup(Operation operation) {
         long started = System.nanoTime();
         do {
-            boolean ready = service.ownsListener(startupPort) && (operation != Operation.WAR_PUBLISH
+            boolean ready = bes != null ? besReady()
+                    : service.ownsListener(startupPort) && (operation != Operation.WAR_PUBLISH
                     || (BackendApplicationProbe.tomcatReady(startupPort) && service.ownsListener(startupPort)));
             if (ready) return true;
             long left = startupNanos - (System.nanoTime() - started);
@@ -147,6 +159,14 @@ public final class BackendPackagePublication {
         } while (System.nanoTime() - started < startupNanos);
         return false;
     }
+    private boolean besReady() {
+        try {
+            return bes.verified() && BackendApplicationProbe.tomcatReady(startupPort) && bes.verified();
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
     /** Restore a retained package using the same service control and startup check as publication. */
     public Outcome rollback(UUID previousTask, UUID task, Operation publication, BooleanSupplier eligible,
                             Runnable enteringStop) {
@@ -175,6 +195,7 @@ public final class BackendPackagePublication {
 
     private Outcome publish(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordStopIntent,
                             BooleanSupplier applicationReady, boolean cleanup) {
+        if (bes != null) return publishBes(source, task, eligible, recordStopIntent, applicationReady, cleanup);
         boolean stopMayHaveRun = false;
         try {
             if (!eligible.getAsBoolean() || target.equals(source)
@@ -213,6 +234,45 @@ public final class BackendPackagePublication {
             }
         } catch (IOException | RuntimeException failure) {
             return stopMayHaveRun ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
+        }
+    }
+
+    private Outcome publishBes(Path source, UUID task, BooleanSupplier eligible, RecordStopIntent recordIntent,
+                               BooleanSupplier applicationReady, boolean cleanup) {
+        Path staged = historyDirectory.resolve(task.toString()).resolve("incoming.war");
+        boolean attempted = false;
+        boolean confirmed = false;
+        boolean stagedHere = false;
+        try {
+            if (!eligible.getAsBoolean() || target.equals(source)
+                    || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) || !bes.verified()) return Outcome.FAILED_SAFE;
+            requireRegisteredPaths(target, historyDirectory);
+            retainBaseline(task);
+            try (PackageFileReplacement candidate = PackageFileReplacement.prepare(source, staged, task)) {
+                candidate.publish();
+                stagedHere = true;
+            }
+            if (!bes.verified() || !bes.archiveMatches(staged.resolveSibling("previous"))
+                    || Thread.currentThread().isInterrupted() || !eligible.getAsBoolean()) return Outcome.FAILED_SAFE;
+            recordIntent.persist();
+            attempted = true;
+            if (!bes.redeploy(staged) || !applicationReady.getAsBoolean() || !bes.archiveMatches(staged)) {
+                return Outcome.UNKNOWN;
+            }
+            if (cleanup) redis.flush();
+            confirmed = true;
+            return Outcome.SUCCEEDED;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return attempted ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
+        } catch (IOException | RuntimeException failure) {
+            return attempted ? Outcome.UNKNOWN : Outcome.FAILED_SAFE;
+        } finally {
+            if (stagedHere && (confirmed || !attempted)) {
+                try {
+                    Files.deleteIfExists(staged);
+                } catch (IOException ignored) { /* the task directory remains private */ }
+            }
         }
     }
 

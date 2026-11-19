@@ -180,3 +180,26 @@ Java 8 七套定向回归 83 项全过，快照 `20261111-121226-f7863f53`。其
 维护节点可在私有目标清单增加 `sqlObservationTargets`。每项只包含 `targetId`、`host`、`port`、`observedUsername` 和 `credentialFile`。凭据文件与清单同目录，只包含 `username` 和 `password`，权限要求沿用维护目标清单。采集账号必须与被观察账号分开，由 DBA 按监控视图所需权限配置。节点使用内置达梦驱动和 JDBC 只读连接。数据库账号自身的授权仍需在真实达梦实例上验收。
 
 此配置要求节点清单配置私有 scopeKey。离线导出只包含目标 ID、SQL_OBSERVATION 操作、资源 ID 和范围指纹。地址、被观察账号或采集账号变化会改变范围指纹，单独轮换密码不改变指纹。主控可离线登记此目标，现有持久任务队列拒绝 SQL_OBSERVATION，浏览器调用与观察会话仍待接入。采集账号及凭据留在节点。
+
+### BES 9.5.5.7266 单实例 WAR 登记
+
+在执行节点的 middlewareTargets 条目下，WAR 配置示例如下。替换为现场已核对的本机路径和端口。
+
+~~~json
+{
+  "path": "/opt/bes/deployments/__internal/longshine.war",
+  "historyDirectory": "/var/lib/hr-toolkit/packages/bes-longshine",
+  "startupPort": 8080,
+  "startupTimeoutSeconds": 90,
+  "bes": {
+    "javaHome": "/opt/jdk8",
+    "passwordFile": "/opt/bes/conf/.passwordfile",
+    "username": "admin",
+    "adminPort": 1900
+  }
+}
+~~~
+
+登记已有的 BES systemd 单元。节点与 BES Java 使用同一个非 root 运行账号和网络命名空间。管理和应用探针走本机回环。密码文件保留在 BES 私有配置目录并限制读取权限。path 指向 BES 为当前应用保留的 WAR，文件名去掉后缀后应与 server.config 中的应用名一致，应用上下文为 /longshine。历史目录放在 deployments 之外。通过节点重新导出和发布执行清单后使用原 WAR 发布页面。
+
+发布和回退只重部署登记应用，记录厂商当前归档作为旧包。检查原生归档和 HR 启动探针。结果待核查时按原任务号检查 BES 日志、部署归档、应用入口和对应中间件进程。核查原生命令已收尾后再处理任务占用。

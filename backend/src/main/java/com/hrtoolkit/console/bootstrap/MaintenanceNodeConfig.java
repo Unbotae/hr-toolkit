@@ -18,6 +18,7 @@ import java.util.function.BooleanSupplier;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.hrtoolkit.console.platform.maintenance.BackendPackagePublication;
+import com.hrtoolkit.console.platform.maintenance.BesWarDeployment;
 import com.hrtoolkit.console.platform.maintenance.RedisLogicalDatabase;
 import com.hrtoolkit.console.platform.maintenance.FrontendPackagePublication;
 import com.hrtoolkit.console.platform.maintenance.UpdTabNodeRuntime;
@@ -708,6 +709,7 @@ public final class MaintenanceNodeConfig {
         List<String> fields = new ArrayList<>(Arrays.asList("path", "historyDirectory"));
         if (probeConfigured) fields.addAll(Arrays.asList("startupPort", "startupTimeoutSeconds"));
         if (operation == Operation.WAR_PUBLISH && packageConfig.has("redis")) fields.add("redis");
+        if (operation == Operation.WAR_PUBLISH && packageConfig.has("bes")) fields.add("bes");
         requireFields(packageConfig, fields.toArray(new String[0]));
         String file = requiredText(packageConfig.get("path"), 4096);
         String archive = requiredText(packageConfig.get("historyDirectory"), 4096);
@@ -749,8 +751,24 @@ public final class MaintenanceNodeConfig {
             redis = new RedisLogicalDatabase("127.0.0.1", port.intValue(), database.intValue(), password.textValue());
             scope.addAll(Arrays.asList("redis", "127.0.0.1", port.asText(), database.asText()));
         }
+        BesWarDeployment bes = null;
+        if (packageConfig.has("bes")) {
+            JsonNode binding = packageConfig.get("bes");
+            requireFields(binding, "javaHome", "passwordFile", "username", "adminPort");
+            String javaHome = requiredText(binding.get("javaHome"), 4096);
+            String passwordFile = requiredText(binding.get("passwordFile"), 4096);
+            String username = requiredText(binding.get("username"), 127);
+            JsonNode adminPort = binding.get("adminPort");
+            if (!adminPort.isIntegralNumber() || !adminPort.canConvertToInt()) {
+                throw new IOException("Invalid local BES management port");
+            }
+            bes = new BesWarDeployment(path, Paths.get(javaHome), Paths.get(passwordFile), username,
+                    adminPort.intValue(), startupPort, Duration.ofSeconds(Long.parseLong(serviceScope.get(serviceScope.size() - 1))),
+                    control);
+            scope.addAll(Arrays.asList("bes-standalone", javaHome, passwordFile, username, adminPort.asText()));
+        }
         BackendPackagePublication publication = new BackendPackagePublication(path, history, control, startupPort,
-                Duration.ofSeconds(startupTimeout), redis);
+                Duration.ofSeconds(startupTimeout), redis, bes);
         ExecutionTarget target = new ExecutionTarget(targetId, operation, resourceId, scopeFingerprint(scopeKey, scope));
         executionTargets.add(target);
         if (historyScopes != null) historyScopes.fields.put(target, scope);

@@ -34,6 +34,56 @@ class BackendPackagePublicationTest {
     }
 
     @Test
+    void besRedeploysRegisteredApplicationAndRetainsManagedWar() throws Exception {
+        Path home = Files.createDirectory(directory.resolve("bes"));
+        Path conf = Files.createDirectory(home.resolve("conf"));
+        Path config = conf.resolve("server.config");
+        Files.write(config, ("<server><applications><web-module name='hr' "
+                + "location='${com.bes.installRoot}/deployments/hr' context-root='/longshine'/>"
+                + "</applications></server>").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Path password = Files.write(conf.resolve(".passwordfile"), new byte[]{1});
+        Path app = Files.createDirectories(home.resolve("deployments/__internal")).resolve("hr.war");
+        Files.write(app, new byte[]{7});
+        SystemdMiddlewareControl control = new SystemdMiddlewareControl(directory.resolve("systemctl"),
+                "hr.service", Duration.ofSeconds(5), (command, timeout) -> {
+                    throw new AssertionError("BES application redeploy must not stop the service");
+                });
+        AtomicBoolean intent = new AtomicBoolean();
+        AtomicBoolean nativeFailure = new AtomicBoolean();
+        BesWarDeployment bes = new BesWarDeployment(app, directory, password, "manager", 1900, 8080,
+                Duration.ofSeconds(10), control, () -> true, (command, timeout) -> {
+                    assertThat(intent.get()).isTrue();
+                    assertThat(command).containsSubsequence("--host", "127.0.0.1", "--port", "1900",
+                            "--user", "manager", "--passwordfile", password.toString(), "deploy",
+                            "--name", "hr", "--contextroot", "/longshine", "--redeploy", "true");
+                    if (nativeFailure.get()) return 1;
+                    Files.write(app, Files.readAllBytes(java.nio.file.Paths.get(command.get(command.size() - 1))));
+                    return 0;
+                });
+        BackendPackagePublication publication = new BackendPackagePublication(app, history, control, 8080,
+                Duration.ofSeconds(2), null, bes);
+        assertThat(publication.publish(source, task, () -> true, () -> intent.set(true), () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.SUCCEEDED);
+        assertThat(Files.readAllBytes(app)).containsExactly(2);
+        assertThat(Files.readAllBytes(publication.previousPackage(task).get())).containsExactly(7);
+        assertThat(history.resolve(task.toString()).resolve("incoming.war")).doesNotExist();
+
+        UUID uncertain = UUID.randomUUID();
+        nativeFailure.set(true);
+        assertThat(publication.publish(source, uncertain, () -> true, () -> intent.set(true), () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.UNKNOWN);
+        assertThat(history.resolve(uncertain.toString()).resolve("incoming.war")).exists();
+        assertThat(Files.readAllBytes(publication.previousPackage(uncertain).get())).containsExactly(2);
+
+        Files.write(config, "<server/>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        intent.set(false);
+        assertThat(publication.publish(source, UUID.randomUUID(), () -> true, () -> intent.set(true), () -> true))
+                .isEqualTo(MaintenanceResult.Outcome.FAILED_SAFE);
+        assertThat(intent.get()).isFalse();
+    }
+
+
+    @Test
     void requiresMatchingJournalBeforeChangingServiceAndRecordsTypedResult() throws Exception {
         String node = "local-node";
         String scope = String.join("", java.util.Collections.nCopies(64, "a"));

@@ -94,6 +94,47 @@ public final class SystemdMiddlewareControl {
         }
     }
 
+    boolean ownsBesListeners(Path pidFile, int adminPort, int applicationPort) {
+        try {
+            int pid = readBesPid(pidFile);
+            if (pid == 0) return false;
+            Path process = Paths.get("/proc", Integer.toString(pid));
+            long uid = Integer.toUnsignedLong((Integer) Files.getAttribute(process, "unix:uid"));
+            String user = queryProperty("User", 256).trim();
+            String cgroup = queryProperty("ControlGroup", 4096).trim();
+            long nodeUid = Integer.toUnsignedLong((Integer) Files.getAttribute(Paths.get("/proc/self"), "unix:uid"));
+            if (uid == 0 || nodeUid != uid || user.isEmpty() || !(user.equals(Long.toString(uid))
+                    || user.equals(Files.getOwner(process).getName())) || !cgroup.startsWith("/")
+                    || !cgroup.endsWith("/" + unit)
+                    || !Files.isSameFile(process.resolve("ns/net"), Paths.get("/proc/self/ns/net"))) return false;
+            LinuxProcessSockets.ProcessCheck stillBound = () -> readBesPid(pidFile) == pid
+                    && queryProperty("ControlGroup", 4096).trim().equals(cgroup)
+                    && Files.readAllLines(process.resolve("cgroup"), StandardCharsets.US_ASCII).stream()
+                        .anyMatch(line -> {
+                            String[] fields = line.split(":", 3);
+                            return fields.length == 3 && ("".equals(fields[1]) || "name=systemd".equals(fields[1]))
+                                    && cgroup.equals(fields[2]);
+                        })
+                    && Files.readAllLines(process.resolve("status"), StandardCharsets.US_ASCII).stream()
+                        .anyMatch(line -> hasOnlyExpectedUid(line, uid));
+            return stillBound.stillMatches()
+                    && LinuxProcessSockets.ownsListener(process, adminPort, path -> Files.readSymbolicLink(path).toString(), stillBound)
+                    && LinuxProcessSockets.ownsListener(process, applicationPort, path -> Files.readSymbolicLink(path).toString(), stillBound);
+        } catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
+            return false;
+        }
+    }
+
+    private static int readBesPid(Path file) throws IOException {
+        if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) || !file.equals(file.toRealPath())) return 0;
+        try (InputStream input = Files.newInputStream(file)) {
+            byte[] value = new byte[32];
+            int length = input.read(value);
+            return length > 0 && length < value.length
+                    ? parseMainPid(new String(value, 0, length, StandardCharsets.US_ASCII)) : 0;
+        }
+    }
+
     boolean canRunPublishedCodeWithoutRoot() {
         return publicationIdentity.getAsBoolean();
     }
