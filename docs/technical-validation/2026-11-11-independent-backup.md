@@ -166,10 +166,13 @@ printf '%s\0%s\0%s' 'hr-toolkit-backup-mailbox-v1' \
 
 MySQL 示例将中间字段写为 `mysql:hr2-backup:3306:hr_demo:/var/lib/hr-toolkit-backup/exports`，其余字段保持上述格式。端口、库名、任务名和路径均取实际计划值。
 
-备份账号可用单独的原生定时器触发以下入口，即使计划停用或另一个任务正在执行导出，仍能处理管理请求。
+备份账号可用单独的原生定时器触发以下入口。计划停用时仍可读取计划和历史。同库导出中可读取已登记历史，新的导出须等待同库锁可用。
 
 ```bash
-/opt/jdk8/bin/java -jar /opt/hr-toolkit-backup.jar --plan=/var/lib/hr-toolkit-backup/plan.json --management-tick --management-dir=/var/lib/hr-toolkit/backup-management/hr2-backup
+/opt/jdk8/bin/java -jar /opt/hr-toolkit-backup.jar \
+  --plan=/var/lib/hr-toolkit-backup/plan.json --management-tick \
+  --management-dir=/var/lib/hr-toolkit/backup-management/hr2-backup \
+  --database-lock-dir=/var/lib/hr-toolkit/db-locks
 ```
 
 分别注册管理与导出触发器。导出触发器调用 `--schedule-tick`，管理触发器调用 `--management-tick`。两者配置同一数据库的共享锁目录。管理请求使用固定动作和有效期，覆盖计划读取和修改、历史、已登记产物下载与删除，以及显式启用的一次性导出和状态查询。消息文件使用长度、SHA-256 和非阻塞文件锁。半写入、摘要错误或占用中的请求等后续触发处理。计划更新需要当前版本，最近一次已生效的修改可在丢失回执后用原请求重发。计划修改、最后管理请求和调度领取状态保存在同一版本化私有文件。每个通道一次承载一项请求，发送端按计划串行提交并核对回执的请求编号和摘要。 [Linux 文件租约](https://man7.org/linux/man-pages/man2/F_SETLEASE.2const.html)
