@@ -73,7 +73,11 @@ describe("maintenance database relations", () => {
   });
 
 
-  it.each([false, true])("checks the definition version on source continuation (changed=%s)", async (changed) => {
+  it.each([
+    { databaseType: "DM", changed: false },
+    { databaseType: "DM", changed: true },
+    { databaseType: "MYSQL", changed: false },
+  ])("checks $databaseType source continuation (changed=$changed)", async ({ databaseType, changed }) => {
     const sourceVersion = "a".repeat(64);
     let sourceSubmissions = 0;
     const fetch = vi.spyOn(window, "fetch").mockImplementation(async url => {
@@ -85,9 +89,10 @@ describe("maintenance database relations", () => {
         case entry + "/relations-analysis-jobs": return json({ taskId: jobId }, 202);
         case entry + "/relations-analysis-jobs/" + jobId:
           return json({ taskId: jobId, status: "SUCCEEDED", outcome: "SUCCEEDED", data: {
-            schema: "HR_LOCAL", databaseType: "DM", query: "P_EMP", analysis: "references",
+            schema: "HR_LOCAL", databaseType, query: "P_EMP", analysis: "references",
             rootId: "procedure", truncated: false,
-            nodes: [{ id: "procedure", name: "P_EMP", type: "PROCEDURE" }], edges: [], warnings: [],
+            nodes: [{ id: "procedure", name: "P_EMP", type: "PROCEDURE", sourceAvailable: databaseType === "MYSQL" }],
+            edges: [], warnings: [],
           } });
         case entry + "/relations-source-jobs": return json({ taskId: "source-" + ++sourceSubmissions }, 202);
         case entry + "/relations-source-jobs/source-1":
@@ -108,7 +113,7 @@ describe("maintenance database relations", () => {
         default: throw new Error("Unexpected path " + path(url));
       }
     });
-    render(<MaintenanceRelationsPage nodeId="a" csrfToken={"object-source-" + changed} />);
+    render(<MaintenanceRelationsPage nodeId="a" csrfToken={"object-source-" + databaseType + changed} />);
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "关系分析" }));
     await user.type(await screen.findByLabelText("对象或字段"), "P_EMP");

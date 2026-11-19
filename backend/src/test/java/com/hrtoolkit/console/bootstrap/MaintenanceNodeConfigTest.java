@@ -459,6 +459,18 @@ class MaintenanceNodeConfigTest {
         }
     }
 
+    @Test void mysqlSourceCapabilityIsOptInAndRejectsArbitrarySql() throws Exception {
+        String mysql = networkTarget("MYSQL", "db.example", "3306", "Fixture_1", "fixture-credentials.yml");
+        writePrivate(configuration, inventory(mysql));
+        assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets())
+                .noneMatch(item -> item.getOperation().name().equals("RELATIONS_SOURCE"));
+        writePrivate(configuration, inventory(mysql + "    mysqlSourceCatalog: Tool_Meta\n"));
+        assertThat(MaintenanceNodeConfig.load(configuration).getScope().getTargets())
+                .anyMatch(item -> item.getOperation().name().equals("RELATIONS_SOURCE") && item.getScopeFingerprint() != null);
+        reject(inventory(mysql + "    mysqlSourceCatalog: 'Tool_Meta.read_other()'\n"));
+        reject(inventory(mysql.replace("driver: MYSQL", "driver: DM") + "    mysqlSourceCatalog: Tool_Meta\n"));
+    }
+
     @Test void rejectsNetworkTargetsThatTryToSupplyUrlSyntaxOrCredentialPaths() throws Exception {
         String valid = networkTarget("MYSQL", "db.example", "3306", "Fixture_1", "fixture-credentials.yml");
         reject(inventory(valid + "    jdbcUrl: 'jdbc:mysql://other.example/data'\n"));

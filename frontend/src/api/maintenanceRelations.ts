@@ -27,7 +27,7 @@ export type RelationsResult = {
   analysis: RelationsQuery["analysis"];
   rootId: string | null;
   truncated: boolean;
-  nodes: { id: string; name: string; type: string }[];
+  nodes: { id: string; name: string; type: string; sourceAvailable?: boolean }[];
   edges: { source: string; target: string; kind: string; evidence: string }[];
   warnings: string[];
 };

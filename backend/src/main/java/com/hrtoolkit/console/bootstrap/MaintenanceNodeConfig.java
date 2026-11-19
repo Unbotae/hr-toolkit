@@ -453,6 +453,17 @@ public final class MaintenanceNodeConfig {
                 String driver = requiredText(target.get("driver"), 32);
                 boolean upgrade = target.has("databaseUpgrade");
                 boolean fixture = "H2".equals(driver);
+                String mysqlSourceCatalog = null;
+                if (target.has("mysqlSourceCatalog")) {
+                    mysqlSourceCatalog = requiredText(target.get("mysqlSourceCatalog"), 64);
+                    if (!"MYSQL".equals(driver) || !mysqlSourceCatalog.matches("[A-Za-z_][A-Za-z0-9_]{0,63}")) {
+                        throw new IOException("Invalid MySQL source interface catalog");
+                    }
+                    // The optional catalog is checked separately from the required connection fields.
+                    ObjectNode connection = target.deepCopy();
+                    connection.remove("mysqlSourceCatalog");
+                    target = connection;
+                }
                 if (fixture) {
                     requireFields(target, "targetId", "resourceId", "driver", "jdbcUrl", "catalog", "schema", "credentialFile");
                 } else {
@@ -489,7 +500,7 @@ public final class MaintenanceNodeConfig {
                 } else {
                     endpoint = networkEndpoint(target, driver, schema, networkDatabases);
                     JdbcRelationOverview reader = MaintenanceRelationDrivers.reader(driver, endpoint, schema, username,
-                            requiredText(credential.get("password"), 1024));
+                            requiredText(credential.get("password"), 1024), mysqlSourceCatalog);
                     guarded = "DM".equals(driver) && guardedDamengHost(target.get("host").textValue(), databaseLock != null);
                     if (guarded) {
                         int port = target.get("port").intValue();
@@ -502,7 +513,7 @@ public final class MaintenanceNodeConfig {
                     }
                     readers.put(resourceId, reader);
                 }
-                Set<Operation> relationOperations = "DM".equals(driver)
+                Set<Operation> relationOperations = ("DM".equals(driver) || mysqlSourceCatalog != null)
                         ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS, RELATIONS_SOURCE)
                         : "MYSQL".equals(driver) ? EnumSet.of(RELATIONS_OVERVIEW, RELATIONS_ANALYSIS)
                         : EnumSet.of(RELATIONS_OVERVIEW);
@@ -513,6 +524,7 @@ public final class MaintenanceNodeConfig {
                                 targetId, resourceId, operation.name(), driver, endpoint,
                                 catalog == null ? "" : catalog, schema, username));
                         if (guarded) fields.add(lockDirectory.toString());
+                        if (mysqlSourceCatalog != null && operation.isRelationDetail()) fields.add(mysqlSourceCatalog);
                         fingerprint = scopeFingerprint(scopeKey, fields);
                     }
                     executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint,

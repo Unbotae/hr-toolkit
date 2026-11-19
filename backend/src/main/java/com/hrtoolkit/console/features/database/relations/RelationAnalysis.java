@@ -19,11 +19,12 @@ public final class RelationAnalysis {
     }
 
     public static Map<String, Object> inspectMysql(Connection connection, String schema, String query,
-            String direction, int depth, boolean candidates, String analysis, BooleanSupplier eligible) throws SQLException {
+            String direction, int depth, boolean candidates, String analysis, BooleanSupplier eligible,
+            MysqlRelationSource source) throws SQLException {
         validateDepth(analysis, depth);
         try {
             return inspect("MYSQL", schema, query, direction(direction), depth, candidates, analysis,
-                    () -> MysqlRelationMetadata.read(connection, schema, "update".equals(analysis), eligible), () -> false, true);
+                    () -> MysqlRelationMetadata.read(connection, schema, "update".equals(analysis), eligible, source), () -> false, true);
         } catch (MysqlRelationMetadata.MetadataReadInterrupted interrupted) {
             throw (SQLException) interrupted.getCause();
         }

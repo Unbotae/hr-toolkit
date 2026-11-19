@@ -67,6 +67,22 @@ const objectTypes: Record<string, string> = {
 
 function AnalysisResult({ result, target, nodeId, csrfToken }: Props & { result: RelationsResult; target: RelationsTarget }) {
   const [object, setObject] = useState<RelationObject | null>(null);
+  const [mysqlSourceTarget, setMysqlSourceTarget] = useState<string | null>(null);
+  const sourceScope = result.databaseType === "MYSQL" && result.analysis === "references"
+    && result.nodes.some(node => node.sourceAvailable === true && isSourceObject(node)) ? JSON.stringify([nodeId, target.targetId, target.settingsRevision]) : null;
+  useEffect(() => {
+    if (!sourceScope) return;
+    const controller = new AbortController();
+    void maintenanceRelationsApi.targets(nodeId, controller.signal, "source").then(targets => {
+      if (!controller.signal.aborted) {
+        setMysqlSourceTarget(targets.some(item => item.targetId === target.targetId
+          && item.settingsRevision === target.settingsRevision) ? sourceScope : null);
+      }
+    }, () => { if (!controller.signal.aborted) setMysqlSourceTarget(null); });
+    return () => controller.abort();
+  }, [nodeId, sourceScope, target.targetId, target.settingsRevision]);
+  const mysqlSourceAllowed = sourceScope !== null && mysqlSourceTarget === sourceScope;
+
   const sourcePanelId = useId();
   const sourceHeading = useRef<HTMLHeadingElement>(null);
   const sourceTrigger = useRef<HTMLButtonElement | null>(null);
@@ -85,7 +101,8 @@ function AnalysisResult({ result, target, nodeId, csrfToken }: Props & { result:
     {result.nodes.length > 0 && <ul className="maintenance-relations-objects" aria-label="相关对象">
       {result.nodes.map(node => <li key={node.id}>
         <span>{objectTypes[node.type] ?? node.type}</span><code>{node.name}</code>
-        {result.databaseType === "DM" && isSourceObject(node) && <button type="button" className="center-button maintenance-relations-source-link"
+        {(result.databaseType === "DM" || (mysqlSourceAllowed && node.sourceAvailable === true))
+          && isSourceObject(node) && <button type="button" className="center-button maintenance-relations-source-link"
           aria-label={`查看源码 ${node.name}`} aria-controls={object ? sourcePanelId : undefined}
           aria-expanded={object?.name === node.name && object.type === node.type} onClick={event => {
             sourceTrigger.current = event.currentTarget;

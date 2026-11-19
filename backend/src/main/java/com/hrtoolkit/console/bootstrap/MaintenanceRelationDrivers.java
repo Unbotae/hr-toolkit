@@ -59,7 +59,8 @@ final class MaintenanceRelationDrivers {
 
     private MaintenanceRelationDrivers() {}
 
-    static JdbcRelationOverview reader(String name, String endpoint, String schema, String username, String password) {
+    static JdbcRelationOverview reader(String name, String endpoint, String schema, String username, String password,
+                                       String mysqlSourceCatalog) {
         BundledDriver driver = BundledDriver.valueOf(name);
         if (driver == BundledDriver.DM) {
             String url = "jdbc:dm://" + endpoint;
@@ -69,7 +70,7 @@ final class MaintenanceRelationDrivers {
         String url = "jdbc:mysql://" + endpoint + "/" + schema;
         boolean loopback = endpoint.startsWith("127.0.0.1:");
         return JdbcRelationOverview.forMysql(eligible -> connect(driver, url, username, password, loopback, eligible),
-                schema);
+                schema, mysqlSourceCatalog);
     }
 
     static Connection openDamengObservation(String endpoint, String username, String password,

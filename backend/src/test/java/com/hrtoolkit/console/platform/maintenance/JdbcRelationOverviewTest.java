@@ -246,6 +246,66 @@ class JdbcRelationOverviewTest {
         assertThat(leased).isFalse();
     }
 
+    @Test void mysqlSourceOnlyReturnsTheExactRegisteredDatabaseAndObject() throws SQLException {
+        String schema = "HR_Registered";
+        java.util.concurrent.atomic.AtomicReference<String> returnedSchema = new java.util.concurrent.atomic.AtomicReference<>(schema);
+        java.util.concurrent.atomic.AtomicReference<String> returnedName = new java.util.concurrent.atomic.AtomicReference<>("MixedCase");
+        AtomicBoolean readOnly = new AtomicBoolean();
+        AtomicBoolean closed = new AtomicBoolean();
+        JdbcRelationOverview reader = JdbcRelationOverview.forMysql(eligible -> fixture(Connection.class,
+                (connection, method, args) -> {
+                    switch (method.getName()) {
+                        case "getCatalog": return schema;
+                        case "setReadOnly":
+                            assertThat(args).containsExactly(true);
+                            readOnly.set(true);
+                            return null;
+                        case "setAutoCommit": assertThat(args).containsExactly(false); return null;
+                        case "close": closed.set(true); return null;
+                        case "prepareStatement":
+                            assertThat(readOnly).isTrue();
+                            assertThat(args).containsExactly("CALL `Tool_Meta`.hr_toolkit_read_object(?,?)");
+                            return fixture(PreparedStatement.class, (statement, action, values) -> {
+                                switch (action.getName()) {
+                                    case "setString":
+                                        assertThat(values[1]).isEqualTo((Integer) values[0] == 1 ? "MixedCase" : "FUNCTION");
+                                        return null;
+                                    case "setMaxRows": assertThat(values).containsExactly(2); return null;
+                                    case "setQueryTimeout": assertThat(values).containsExactly(5); return null;
+                                    case "close": return null;
+                                    case "executeQuery":
+                                        AtomicInteger index = new AtomicInteger();
+                                        return fixture(ResultSet.class, (result, step, columns) -> {
+                                            switch (step.getName()) {
+                                                case "next": return index.getAndIncrement() == 0;
+                                                case "getString":
+                                                    return new String[]{returnedSchema.get(), returnedName.get(), "FUNCTION"}[(Integer) columns[0] - 1];
+                                                case "getObject":
+                                                    assertThat(columns).containsExactly(7);
+                                                    return "RETURN 1";
+                                                case "close": return null;
+                                                default: throw new AssertionError(step.getName());
+                                            }
+                                        });
+                                    default: throw new AssertionError(action.getName());
+                                }
+                            });
+                        default: throw new AssertionError(method.getName());
+                    }
+                }), schema, "Tool_Meta");
+        assertThat(reader.objectSource("MixedCase", "FUNCTION", 0, 0, () -> true))
+                .containsEntry("text", "RETURN 1\n");
+        closed.set(false);
+        returnedSchema.set("OtherDatabase");
+        assertThatThrownBy(() -> reader.objectSource("MixedCase", "FUNCTION", 0, 0, () -> true))
+                .isInstanceOf(JdbcRelationOverview.ConfirmedReadFailure.class);
+        assertThat(closed).isTrue();
+        returnedSchema.set(schema);
+        returnedName.set("mixedcase");
+        assertThatThrownBy(() -> reader.objectSource("MixedCase", "FUNCTION", 0, 0, () -> true))
+                .isInstanceOf(JdbcRelationOverview.ConfirmedReadFailure.class);
+    }
+
     @Test void objectSourceReadsOnlyTheExactObjectAndResumesInsideALongDictionaryRow() throws SQLException {
         AtomicBoolean guarded = new AtomicBoolean();
         AtomicBoolean closed = new AtomicBoolean();

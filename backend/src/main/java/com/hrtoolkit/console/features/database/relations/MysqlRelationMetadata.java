@@ -53,11 +53,11 @@ final class MysqlRelationMetadata {
         this.eligible = eligible;
     }
 
-    static RelationMetadata read(Connection connection, String schema, boolean impact, BooleanSupplier eligible) {
-        return new MysqlRelationMetadata(connection, schema, eligible).read(impact);
+    static RelationMetadata read(Connection connection, String schema, boolean impact, BooleanSupplier eligible, MysqlRelationSource source) {
+        return new MysqlRelationMetadata(connection, schema, eligible).read(impact, source);
     }
 
-    private RelationMetadata read(boolean impact) {
+    private RelationMetadata read(boolean impact, MysqlRelationSource source) {
         load(TABLES, 1, RelationMetadata.OBJECT_LIMIT, "表和视图", row -> {
             String name = row.getString(1);
             String type = "VIEW".equals(row.getString(2)) ? "VIEW" : "TABLE";
@@ -98,6 +98,7 @@ final class MysqlRelationMetadata {
             load(TRIGGERS, 2, RelationMetadata.ROW_LIMIT, "触发器挂接", row ->
                     addRelation(addObject(row.getString(1), "TRIGGER"), tables.get(row.getString(2)),
                             "TRIGGER_ATTACHMENT", row.getString(4) + " " + row.getString(3)));
+            if (source != null) loadSourceObjects(source);
         }
         checkEligibility();
         data.sourceComplete = false;
@@ -108,6 +109,36 @@ final class MysqlRelationMetadata {
         return data;
     }
 
+    private void loadSourceObjects(MysqlRelationSource source) {
+        checkEligibility();
+        if (System.nanoTime() >= deadline) {
+            data.partial("MySQL 源码对象清单达到读取时间上限。");
+            return;
+        }
+        List<String[]> found = new ArrayList<>();
+        try {
+            if (!source.list(connection, RelationMetadata.OBJECT_LIMIT, deadline, eligible,
+                    (name, type, table, event, timing) -> found.add(new String[]{name, type, table, event, timing}))) {
+                data.partial("MySQL 源码对象清单达到时间或条目上限。");
+            }
+        } catch (SQLException failure) {
+            if (failure instanceof SQLTimeoutException || failure instanceof SQLRecoverableException
+                    || (failure.getSQLState() != null && failure.getSQLState().startsWith("08"))) {
+                throw new MetadataReadInterrupted(failure);
+            }
+            data.partial("MySQL 源码接口未返回对象清单，请检查 DBA 配置和读取权限。");
+            return;
+        }
+        for (String[] object : found) {
+            checkEligibility();
+            RelationMetadata.Node node = addObject(object[0], object[1]);
+            if (node == null) continue;
+            node.sourceAvailable = true;
+            if ("TRIGGER".equals(object[1])) {
+                addRelation(node, tables.get(object[2]), "TRIGGER_ATTACHMENT", object[4] + " " + object[3]);
+            }
+        }
+    }
     private void addSetNullEdges(Map<List<String>, List<FieldMapping>> constraints) {
         for (List<FieldMapping> constraint : constraints.values()) {
             // MySQL sets every column of a composite child key to NULL whenever a referenced key changes.
@@ -135,11 +166,14 @@ final class MysqlRelationMetadata {
     }
 
     private RelationMetadata.Node addObject(String name, String type) {
+        String id = type + ":" + name;
+        RelationMetadata.Node existing = data.objects.get(id);
+        if (existing != null) return existing;
         if (data.objects.size() >= RelationMetadata.OBJECT_LIMIT) {
             data.partial("MySQL 对象达到读取上限，结果覆盖不完整。");
             return null;
         }
-        RelationMetadata.Node node = new RelationMetadata.Node(type + ":" + name, name, type, null);
+        RelationMetadata.Node node = new RelationMetadata.Node(id, name, type, null);
         data.objects.put(node.id, node);
         return node;
     }

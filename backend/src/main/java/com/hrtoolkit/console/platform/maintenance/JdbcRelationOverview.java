@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.hrtoolkit.console.features.database.relations.RelationAnalysis;
+import com.hrtoolkit.console.features.database.relations.MysqlRelationSource;
 import com.hrtoolkit.console.platform.jdbc.JdbcTextReader;
 
 import java.io.Closeable;
@@ -77,9 +78,10 @@ public final class JdbcRelationOverview {
     private final String catalog;
     private final String schema;
     private final ReadGuard readGuard;
+    private final MysqlRelationSource mysqlSource;
 
     public JdbcRelationOverview(DataSource source, String catalog, String schema) {
-        this(fixtureSource(source), Scope.H2_SCHEMA, catalog, schema, null);
+        this(fixtureSource(source), Scope.H2_SCHEMA, catalog, schema, null, null);
     }
 
     private static ConnectionFactory fixtureSource(DataSource source) {
@@ -88,11 +90,16 @@ public final class JdbcRelationOverview {
     }
 
     public static JdbcRelationOverview forDameng(ConnectionFactory source, String schema) {
-        return new JdbcRelationOverview(source, Scope.DM_SCHEMA, null, schema, null);
+        return new JdbcRelationOverview(source, Scope.DM_SCHEMA, null, schema, null, null);
     }
 
     public static JdbcRelationOverview forMysql(ConnectionFactory source, String catalog) {
-        return new JdbcRelationOverview(source, Scope.MYSQL_CATALOG, catalog, catalog, null);
+        return forMysql(source, catalog, null);
+    }
+
+    public static JdbcRelationOverview forMysql(ConnectionFactory source, String catalog, String sourceCatalog) {
+        return new JdbcRelationOverview(source, Scope.MYSQL_CATALOG, catalog, catalog, null,
+                sourceCatalog == null ? null : new MysqlRelationSource(sourceCatalog, catalog));
     }
 
     public JdbcRelationOverview withDatabaseLock(LocalDatabaseLock lock, int port) {
@@ -115,10 +122,11 @@ public final class JdbcRelationOverview {
         if (scope != Scope.DM_SCHEMA || readGuard != null) {
             throw new IllegalStateException("A lock can only be attached to an unguarded Dameng reader");
         }
-        return new JdbcRelationOverview(source, scope, catalog, schema, Objects.requireNonNull(guard, "guard"));
+        return new JdbcRelationOverview(source, scope, catalog, schema, Objects.requireNonNull(guard, "guard"), null);
     }
 
-    private JdbcRelationOverview(ConnectionFactory source, Scope scope, String catalog, String schema, ReadGuard readGuard) {
+    private JdbcRelationOverview(ConnectionFactory source, Scope scope, String catalog, String schema,
+                                 ReadGuard readGuard, MysqlRelationSource mysqlSource) {
         this.source = Objects.requireNonNull(source, "source");
         if (schema == null || schema.trim().isEmpty() || schema.length() > 128
                 || (catalog != null && (catalog.trim().isEmpty() || catalog.length() > 128))) {
@@ -128,6 +136,7 @@ public final class JdbcRelationOverview {
         this.catalog = catalog;
         this.schema = schema;
         this.readGuard = readGuard;
+        this.mysqlSource = mysqlSource;
     }
 
     public int countTables(BooleanSupplier eligible) throws SQLException {
@@ -140,16 +149,12 @@ public final class JdbcRelationOverview {
         return read(eligible, (connection, current) -> {
             boolean mysql = scope == Scope.MYSQL_CATALOG;
             if (mysql) {
-                requireEligible(current);
-                if (!schema.equals(connection.getCatalog())) throw new SQLException("MySQL catalog differs from registered target");
-                requireEligible(current);
-                connection.setReadOnly(true);
-                requireEligible(current);
+                verifyMysqlCatalog(connection, current);
             } else {
                 verifyDamengSchema(connection, current);
             }
             Map<String, Object> result = mysql
-                    ? RelationAnalysis.inspectMysql(connection, schema, query, direction, depth, candidates, analysis, current)
+                    ? RelationAnalysis.inspectMysql(connection, schema, query, direction, depth, candidates, analysis, current, mysqlSource)
                     : RelationAnalysis.inspectDameng(connection, schema, query, direction, depth, candidates, analysis, current);
             requireEligible(current);
             return result;
@@ -164,13 +169,19 @@ public final class JdbcRelationOverview {
 
     public Map<String, Object> objectSource(String name, String type, int firstLine, int offset,
                                             String sourceVersion, BooleanSupplier eligible) throws SQLException {
-        if (scope != Scope.DM_SCHEMA || !isSourceObject(name, type) || firstLine < 0
+        if ((scope != Scope.DM_SCHEMA && mysqlSource == null) || !isSourceObject(name, type) || firstLine < 0
                 || offset < 0 || offset > MAX_SOURCE_ROW_CHARS) {
-            throw new IllegalArgumentException("Invalid Dameng source object or position");
+            throw new IllegalArgumentException("Invalid source object or position");
         }
         return read(eligible, (connection, current) -> {
-            verifyDamengSchema(connection, current);
-            SourceSnapshot snapshot = readSourceSnapshot(connection, name, type, current);
+            SourceSnapshot snapshot;
+            if (scope == Scope.MYSQL_CATALOG) {
+                verifyMysqlCatalog(connection, current);
+                snapshot = readMysqlSource(connection, name, type, current);
+            } else {
+                verifyDamengSchema(connection, current);
+                snapshot = readSourceSnapshot(connection, name, type, current);
+            }
             boolean changed = (firstLine != 0 || offset != 0) && !snapshot.version.equals(sourceVersion);
             Map<String, Object> page = changed ? sourcePage(name, type, new StringBuilder(), null, null, false)
                     : readSourcePage(snapshot, name, type, firstLine, offset);
@@ -189,6 +200,26 @@ public final class JdbcRelationOverview {
                 && ("TRIGGER".equals(type) || "PROCEDURE".equals(type) || "FUNCTION".equals(type));
     }
 
+    private void verifyMysqlCatalog(Connection connection, BooleanSupplier eligible) throws SQLException {
+        requireEligible(eligible);
+        if (!schema.equals(connection.getCatalog())) throw new SQLException("MySQL catalog differs from registered target");
+        requireEligible(eligible);
+        connection.setReadOnly(true);
+        if (mysqlSource != null) connection.setAutoCommit(false);
+        requireEligible(eligible);
+    }
+
+    private SourceSnapshot readMysqlSource(Connection connection, String name, String type,
+                                           BooleanSupplier eligible) throws SQLException {
+        String definition = mysqlSource.read(connection, name, type, MAX_SOURCE_ROW_CHARS + 1, eligible);
+        if (definition == null || definition.isEmpty()) {
+            return new SourceSnapshot(java.util.Collections.emptyMap(), false);
+        }
+        boolean limited = definition.length() > MAX_SOURCE_ROW_CHARS;
+        int end = limited ? MAX_SOURCE_ROW_CHARS : definition.length();
+        if (limited && Character.isHighSurrogate(definition.charAt(end - 1))) end--;
+        return new SourceSnapshot(java.util.Collections.singletonMap(1, definition.substring(0, end)), limited);
+    }
     private void verifyDamengSchema(Connection connection, BooleanSupplier eligible) throws SQLException {
         verifyCatalog(connection, eligible);
         DatabaseMetaData metadata = connection.getMetaData();

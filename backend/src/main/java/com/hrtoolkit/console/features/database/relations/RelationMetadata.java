@@ -290,11 +290,14 @@ final class RelationMetadata {
     static final class Node {
         final String id, name, type;
         final Node table;
+        boolean sourceAvailable;
         Node(String id, String name, String type, Node table) { this.id = id; this.name = name; this.type = type; this.table = table; }
         boolean table() { return "TABLE".equals(type) || "VIEW".equals(type); }
         Map<String, Object> view() {
             Map<String, Object> view = new LinkedHashMap<String, Object>();
-            view.put("id", id); view.put("name", name); view.put("type", type); return view;
+            view.put("id", id); view.put("name", name); view.put("type", type);
+            if (sourceAvailable) view.put("sourceAvailable", true);
+            return view;
         }
     }
 
