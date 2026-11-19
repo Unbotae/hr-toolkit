@@ -64,6 +64,7 @@
           <includes>
             <include>com/hrtoolkit/console/platform/backup/*.java</include>
             <include>com/hrtoolkit/console/platform/backupbridge/BackupMailbox.java</include>
+            <include>com/hrtoolkit/console/platform/backupbridge/DamengScheduleOptions.java</include>
             <include>com/hrtoolkit/console/platform/backupbridge/BackupDownloadFrames.java</include>
             <include>com/hrtoolkit/console/platform/backupbridge/LocalBackupStream.java</include>
             <include>com/hrtoolkit/console/platform/maintenance/LocalDatabaseLock.java</include>

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.maintenance.LocalDatabaseLock;
 
 import java.io.IOException;
@@ -129,6 +130,17 @@ final class IndependentBackupPlan {
 
     boolean partial() {
         return structureOnly || !includeTables.isEmpty() || !excludeTables.isEmpty();
+    }
+
+    ObjectNode dmDefaults() {
+        ObjectNode options = JSON.createObjectNode().put("compress", compress).put("lowLoad", lowLoad);
+        if (fileVersion != null) options.put("fileVersion", fileVersion);
+        if (compressionLevel != null) options.put("compressionLevel", compressionLevel);
+        return options;
+    }
+
+    boolean supportsScheduleOptions() {
+        return !mysql() && !oneTimeExport();
     }
 
     boolean oneTimeExport() {

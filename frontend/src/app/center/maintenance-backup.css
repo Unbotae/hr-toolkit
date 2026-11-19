@@ -74,6 +74,18 @@
   border: 0;
 }
 
+.maintenance-backup-advanced {
+  flex-basis: 100%;
+}
+
+.maintenance-backup-advanced summary {
+  cursor: pointer;
+  width: fit-content;
+  padding-block: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .maintenance-backup-plan .center-node-select {
   max-width: min(100%, 320px);
 }

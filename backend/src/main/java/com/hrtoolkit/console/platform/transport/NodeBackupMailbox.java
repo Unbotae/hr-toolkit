@@ -237,6 +237,7 @@ public final class NodeBackupMailbox {
             expected.put("revision", revision + 1);
             ObjectNode actual = ((ObjectNode) data.get("plan")).deepCopy();
             if (!expected.has("retentionCopies")) actual.remove("retentionCopies");
+            if (!expected.has("dmOptions")) actual.remove("dmOptions");
             if (!expected.equals(actual)) return unavailable(dispatch, true);
         }
         if (operation == Operation.BACKUP_ARTIFACT_DELETE

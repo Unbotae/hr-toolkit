@@ -66,6 +66,17 @@ class BackupTaskContractTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void preservesOnlyTypedDamengOptionsInTheScheduleWire() {
+        ObjectNode update = object().put("expectedRevision", 3).put("enabled", true).put("zone", "UTC").put("time", "04:30");
+        ObjectNode options = update.putObject("dmOptions").put("fileVersion", 9).put("compress", true)
+                .put("compressionLevel", 6).put("lowLoad", true);
+        assertThat(BackupTaskPayload.update(update).path("dmOptions")).isEqualTo(options);
+        assertThatThrownBy(() -> BackupTaskPayload.update(update.deepCopy().set("dmOptions",
+                options.deepCopy().put("compress", false)))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupTaskPayload.update(update.deepCopy().set("dmOptions",
+                options.deepCopy().put("schema", "OTHER")))).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void validatesScopedTypedBackupResultsAndPreservesLegacyWire() {
         ObjectNode body = object().set("plan", object().put("revision", 1).put("enabled", true)
                 .put("zone", "UTC").put("time", "03:45"));

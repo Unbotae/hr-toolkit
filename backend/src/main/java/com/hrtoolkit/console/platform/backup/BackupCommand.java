@@ -1,6 +1,8 @@
 package com.hrtoolkit.console.platform.backup;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.backupbridge.DamengScheduleOptions;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -86,7 +88,7 @@ final class BackupCommand {
     }
 
     private static Update parseUpdate(JsonNode update, boolean requireCanonicalZone) {
-        IndependentBackupPlan.validateObject(update, Arrays.asList("expectedRevision", "enabled", "zone", "time", "retentionCopies"));
+        IndependentBackupPlan.validateObject(update, Arrays.asList("expectedRevision", "enabled", "zone", "time", "retentionCopies", "dmOptions"));
         JsonNode revision = update.path("expectedRevision");
         JsonNode enabled = update.path("enabled");
         String time = IndependentBackupPlan.text(update, "time");
@@ -105,7 +107,8 @@ final class BackupCommand {
         if (requireCanonicalZone && !zone.getId().equals(zoneText)) throw new InvalidZoneException(null);
         Integer retention = update.has("retentionCopies")
                 ? IndependentBackupPlan.integer(update, "retentionCopies", 0, 365) : null;
-        return new Update(revision.longValue(), enabled.booleanValue(), zone, LocalTime.parse(time), retention);
+        ObjectNode options = update.has("dmOptions") ? DamengScheduleOptions.normalize(update.get("dmOptions")) : null;
+        return new Update(revision.longValue(), enabled.booleanValue(), zone, LocalTime.parse(time), retention, options);
     }
 
     static final class InvalidZoneException extends IllegalArgumentException {
@@ -120,13 +123,15 @@ final class BackupCommand {
         final ZoneId zone;
         final LocalTime time;
         final Integer retentionCopies;
+        final ObjectNode dmOptions;
 
-        private Update(long expectedRevision, boolean enabled, ZoneId zone, LocalTime time, Integer retentionCopies) {
+        private Update(long expectedRevision, boolean enabled, ZoneId zone, LocalTime time, Integer retentionCopies, ObjectNode dmOptions) {
             this.expectedRevision = expectedRevision;
             this.enabled = enabled;
             this.zone = zone;
             this.time = time;
             this.retentionCopies = retentionCopies;
+            this.dmOptions = dmOptions;
         }
     }
 }

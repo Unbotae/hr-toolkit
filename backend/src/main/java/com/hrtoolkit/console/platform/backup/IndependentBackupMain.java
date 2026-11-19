@@ -31,11 +31,12 @@ public final class IndependentBackupMain {
             ScheduledBackupStore schedule = new ScheduledBackupStore(
                     source.resolveSibling(source.getFileName() + ".schedule"), clock, plan.bindingIdentity());
             switch (command.action) {
-                case SHOW: return showSchedule(schedule.read(), plan.retentionCopies);
+                case SHOW: return showSchedule(schedule.read(), plan);
                 case SET:
                     BackupCommand.Update update = BackupCommand.readUpdate(System.in);
                     if (update.enabled && plan.oneTimeExport()) throw new IllegalArgumentException("A scheduled backup cannot use one-time options");
-                    return showSchedule(schedule.replace(null, update, () -> true), plan.retentionCopies);
+                    if (update.dmOptions != null && !plan.supportsScheduleOptions()) throw new IllegalArgumentException("Dameng schedule required");
+                    return showSchedule(schedule.replace(null, update, () -> true), plan);
                 case MANAGEMENT:
                     pollManagement(command, schedule, plan, clock);
                     return 0;
@@ -49,10 +50,11 @@ public final class IndependentBackupMain {
             UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
             BackupFiles.requirePrivateFile(source, owner);
             BackupExecutablePolicy.verify(plan.executable, plan.executableOwnerUid, backupUid);
-            IndependentBackupRunner.Permit permit = command.action == BackupCommand.Action.TICK
-                    ? schedule::claimDue : () -> true;
+            ScheduledBackupStore.Snapshot scheduled = command.action == BackupCommand.Action.TICK ? schedule.read() : null;
+            IndependentBackupRunner.Permit permit = scheduled == null ? () -> true : () -> schedule.claimDue(scheduled.revision);
             IndependentBackupRunner.Outcome outcome = new IndependentBackupRunner(clock, ProcessBuilder::start)
-                    .run(plan, new LocalDatabaseLock(command.registry), permit, () -> schedule.retentionCopiesOr(plan.retentionCopies));
+                    .run(plan, new LocalDatabaseLock(command.registry), permit, () -> schedule.retentionCopiesOr(plan.retentionCopies),
+                            scheduled != null && !plan.mysql() ? scheduled.dmOptions : null);
             if (outcome == IndependentBackupRunner.Outcome.NOT_DUE) return 0;
             System.out.println(outcome.name());
             switch (outcome) {
@@ -78,8 +80,8 @@ public final class IndependentBackupMain {
         BackupManagementWorker.poll(new BackupMailbox(command.management, BackupMailbox.Side.BACKUP), schedule, plan, clock);
     }
 
-    private static int showSchedule(ScheduledBackupStore.Snapshot schedule, Integer defaultRetention) {
-        System.out.println(BackupManagementWorker.scheduleView(schedule, defaultRetention));
+    private static int showSchedule(ScheduledBackupStore.Snapshot schedule, IndependentBackupPlan plan) {
+        System.out.println(BackupManagementWorker.scheduleView(schedule, plan));
         return 0;
     }
 }

@@ -18,7 +18,7 @@ try {
             throw "Invalid backup JAR entry: $name"
         }
         if ($name.EndsWith('/')) { continue }
-        if ($name -cmatch '^com/hrtoolkit/console/platform/(?:backup/[A-Za-z0-9_$]+|(?:maintenance/LocalDatabaseLock|backupbridge/(?:BackupMailbox|BackupDownloadFrames|LocalBackupStream))(?:\$[A-Za-z0-9_$]+)?)\.class$') {
+        if ($name -cmatch '^com/hrtoolkit/console/platform/(?:backup/[A-Za-z0-9_$]+|(?:maintenance/LocalDatabaseLock|backupbridge/(?:BackupMailbox|BackupDownloadFrames|LocalBackupStream|DamengScheduleOptions))(?:\$[A-Za-z0-9_$]+)?)\.class$') {
             $appClasses++
         } elseif ($name -cmatch '^com/sun/jna/(?:[A-Za-z0-9_$]+/)*[A-Za-z0-9_$]+\.class$' -or
                   $linuxJna -ccontains $name -or $name -cin @('META-INF/AL2.0', 'META-INF/LGPL2.1')) {

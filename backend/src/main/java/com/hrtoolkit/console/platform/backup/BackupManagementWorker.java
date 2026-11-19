@@ -153,14 +153,16 @@ final class BackupManagementWorker {
         try {
             switch (request.operation) {
                 case READ_PLAN:
-                    response.set("plan", scheduleView(schedule.read(), plan.retentionCopies));
+                    response.set("plan", scheduleView(schedule.read(), plan));
                     break;
                 case UPDATE_PLAN:
                     BackupCommand.Update update = request.update;
                     if (update == null) return reply(request, "INVALID_ZONE");
-                    if (update.enabled && plan.oneTimeExport()) return reply(request, "UNAVAILABLE");
+                    if ((update.enabled && plan.oneTimeExport()) || (update.dmOptions != null && !plan.supportsScheduleOptions())) {
+                        return reply(request, "UNAVAILABLE");
+                    }
                     response.set("plan", scheduleView(schedule.replace(request.id, update,
-                            () -> request.expiresAt.isAfter(clock.instant())), plan.retentionCopies));
+                            () -> request.expiresAt.isAfter(clock.instant())), plan));
                     break;
                 case LIST_HISTORY:
                     response.set("attempts", BackupCatalogue.list(plan));
@@ -182,10 +184,11 @@ final class BackupManagementWorker {
         }
     }
 
-    static ObjectNode scheduleView(ScheduledBackupStore.Snapshot schedule, Integer defaultRetention) {
+    static ObjectNode scheduleView(ScheduledBackupStore.Snapshot schedule, IndependentBackupPlan plan) {
         ObjectNode result = IndependentBackupPlan.JSON.createObjectNode().put("revision", schedule.revision)
                 .put("enabled", schedule.enabled).put("zone", schedule.zone.getId()).put("time", schedule.time.toString());
-        Integer retention = schedule.retentionCopies == null ? defaultRetention : schedule.retentionCopies;
+        Integer retention = schedule.retentionCopies == null ? plan.retentionCopies : schedule.retentionCopies;
+        if (plan.supportsScheduleOptions()) result.set("dmOptions", schedule.dmOptions == null ? plan.dmDefaults() : schedule.dmOptions);
         if (retention != null) result.put("retentionCopies", retention);
         return result;
     }

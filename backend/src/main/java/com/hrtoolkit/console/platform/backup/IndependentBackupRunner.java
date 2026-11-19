@@ -60,7 +60,7 @@ final class IndependentBackupRunner {
         this.launcher = launcher;
     }
 
-    Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit, Retention retention) throws IOException {
+    Outcome run(IndependentBackupPlan plan, LocalDatabaseLock registry, Permit permit, Retention retention, ObjectNode dmOptions) throws IOException {
         Optional<LocalDatabaseLock.Lease> acquired = registry.tryAcquire(plan.engine, plan.port, plan.schema);
         if (!acquired.isPresent()) return Outcome.BUSY;
         try (LocalDatabaseLock.Lease lease = acquired.get()) {
@@ -68,15 +68,15 @@ final class IndependentBackupRunner {
             if (lease.hasPending() || !Files.notExists(oldPending, LinkOption.NOFOLLOW_LINKS)) {
                 return Outcome.RECOVERY_REQUIRED;
             }
-            return runLocked(plan, lease.pendingMarker(), permit, retention);
+            return runLocked(plan, lease.pendingMarker(), permit, retention, dmOptions);
         }
     }
 
     Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit) throws IOException {
-        return runLocked(plan, pending, permit, () -> plan.retentionCopies);
+        return runLocked(plan, pending, permit, () -> plan.retentionCopies, null);
     }
 
-    private Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit, Retention retention) throws IOException {
+    private Outcome runLocked(IndependentBackupPlan plan, Path pending, Permit permit, Retention retention, ObjectNode dmOptions) throws IOException {
         UserPrincipal owner = BackupFiles.requireDirectory(plan.backupRoot, null);
         BackupFiles.requireEffectiveOwner(plan.backupRoot);
         BackupFiles.requireEffectiveOwner(pending.getParent());
@@ -98,7 +98,8 @@ final class IndependentBackupRunner {
         Path failed = BackupFiles.ensureDirectory(task.resolve("failed"), owner);
         String attemptId = UUID.randomUUID().toString();
         Path attempt = task.resolve(".attempt-" + attemptId);
-        List<String> command = plan.mysql() ? mysqlCommand(plan, attempt) : dmCommand(plan, attempt);
+        ObjectNode options = dmOptions == null ? plan.dmDefaults() : dmOptions;
+        List<String> command = plan.mysql() ? mysqlCommand(plan, attempt) : dmCommand(plan, attempt, options);
         BackupFiles.ensureDirectory(attempt, owner);
         BackupFiles.createPrivateFile(attempt.resolve(PROCESS_LOG), new byte[0]);
         BackupFiles.syncDirectory(attempt);
@@ -111,10 +112,12 @@ final class IndependentBackupRunner {
         status.put("port", plan.port);
         if (plan.mysql()) status.put("databaseType", plan.engine.name());
         status.put("maxRuntimeSeconds", plan.maxRuntimeSeconds);
-        if (plan.fileVersion != null) status.put("fileVersion", plan.fileVersion);
-        if (plan.compress) status.put("compress", true);
-        if (plan.compressionLevel != null) status.put("compressionLevel", plan.compressionLevel);
-        if (plan.lowLoad) status.put("lowLoad", true);
+        if (!plan.mysql()) {
+            if (options.has("fileVersion")) status.set("fileVersion", options.get("fileVersion"));
+            if (options.path("compress").asBoolean()) status.put("compress", true);
+            if (options.has("compressionLevel")) status.set("compressionLevel", options.get("compressionLevel"));
+            if (options.path("lowLoad").asBoolean()) status.put("lowLoad", true);
+        }
         if (plan.partial()) status.put("partial", true);
         if (plan.filterCondition != null) status.put("filtered", true);
         if (plan.encryptionAlgorithm != null) status.put("encryptionAlgorithm", plan.encryptionAlgorithm);
@@ -312,13 +315,18 @@ final class IndependentBackupRunner {
     }
 
     static List<String> dmCommand(IndependentBackupPlan plan, Path attempt) {
+        return dmCommand(plan, attempt, plan.dmDefaults());
+    }
+
+    private static List<String> dmCommand(IndependentBackupPlan plan, Path attempt, ObjectNode options) {
         String scope = "SCHEMAS=" + plan.schema;
         if (!plan.includeTables.isEmpty()) {
             List<String> qualified = new ArrayList<>();
             for (String table : plan.includeTables) qualified.add(plan.schema + "." + table);
             scope = "TABLES=" + String.join(",", qualified);
         }
-        List<String> args = dmArguments(plan.executable, attempt, scope, plan.fileVersion, plan.volumeSize != null);
+        List<String> args = dmArguments(plan.executable, attempt, scope, options.has("fileVersion") ? options.path("fileVersion").intValue() : null,
+                plan.volumeSize != null);
         if (plan.volumeSize != null) {
             args.add("FILESIZE=" + plan.volumeSize);
             args.add("FILENUM=99");
@@ -330,9 +338,9 @@ final class IndependentBackupRunner {
             args.add("ENCRYPT_NAME=" + plan.encryptionAlgorithm);
         }
         if (needsNativeParameters(plan)) args.add("PARFILE=" + attempt.resolve(NATIVE_PARAMETERS));
-        if (plan.compress) args.add("COMPRESS=Y");
-        if (plan.compressionLevel != null) args.add("COMPRESS_LEVEL=" + plan.compressionLevel);
-        if (plan.lowLoad) args.add("TABLE_POOL=1");
+        if (options.path("compress").asBoolean()) args.add("COMPRESS=Y");
+        if (options.has("compressionLevel")) args.add("COMPRESS_LEVEL=" + options.path("compressionLevel").intValue());
+        if (options.path("lowLoad").asBoolean()) args.add("TABLE_POOL=1");
         return args;
     }
 

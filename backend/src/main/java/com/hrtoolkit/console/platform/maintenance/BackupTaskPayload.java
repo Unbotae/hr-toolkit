@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.platform.maintenance;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.hrtoolkit.console.platform.backupbridge.DamengScheduleOptions;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -105,7 +106,10 @@ public final class BackupTaskPayload {
 
     private static ObjectNode schedule(JsonNode value, String revision, long maximum) {
         boolean retention = value != null && value.has("retentionCopies");
-        if (retention) exact(value, revision, "enabled", "zone", "time", "retentionCopies");
+        boolean advanced = value != null && value.has("dmOptions");
+        if (retention && advanced) exact(value, revision, "enabled", "zone", "time", "retentionCopies", "dmOptions");
+        else if (retention) exact(value, revision, "enabled", "zone", "time", "retentionCopies");
+        else if (advanced) exact(value, revision, "enabled", "zone", "time", "dmOptions");
         else exact(value, revision, "enabled", "zone", "time");
         String zone = text(value, "zone");
         String time = text(value, "time");
@@ -116,6 +120,7 @@ public final class BackupTaskPayload {
         ObjectNode normalized = JSON.objectNode().put(revision, number(value, revision, 0, maximum))
                 .put("enabled", value.path("enabled").booleanValue()).put("zone", zone).put("time", time);
         if (retention) normalized.put("retentionCopies", (int) number(value, "retentionCopies", 0, 365));
+        if (advanced) normalized.set("dmOptions", DamengScheduleOptions.normalize(value.get("dmOptions")));
         return normalized;
     }
 

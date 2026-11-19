@@ -4,7 +4,8 @@ import { request } from "./client";
 import type { RelationsJobStatus } from "./maintenanceRelations";
 
 export type BackupTarget = { targetId: string; settingsRevision: number };
-export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string; retentionCopies?: number };
+export type DamengScheduleOptions = { compress: boolean; lowLoad: boolean; fileVersion?: number; compressionLevel?: number };
+export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string; retentionCopies?: number; dmOptions?: DamengScheduleOptions };
 export type BackupUpdate = Omit<BackupPlan, "revision"> & { expectedRevision: number };
 type BackupType = { databaseType?: "MYSQL"; artifactFormat?: "ZIP" };
 type BackupArtifact = BackupType & { attemptId: string; artifactToken: string };
@@ -59,8 +60,21 @@ function readPlan(plan: BackupPlan | undefined): BackupPlan {
         || plan.retentionCopies < 0 || plan.retentionCopies > 365))) {
     throw invalid();
   }
-  const { revision, enabled, zone, time, retentionCopies } = plan;
-  return { revision, enabled, zone, time, ...(retentionCopies === undefined ? {} : { retentionCopies }) };
+  const { revision, enabled, zone, time, retentionCopies, dmOptions } = plan;
+  if (dmOptions !== undefined) {
+    if (!dmOptions || typeof dmOptions.compress !== "boolean" || typeof dmOptions.lowLoad !== "boolean"
+        || (dmOptions.fileVersion !== undefined && (!Number.isInteger(dmOptions.fileVersion) || dmOptions.fileVersion < 1))
+        || (dmOptions.compressionLevel !== undefined
+          && (!dmOptions.compress || !Number.isInteger(dmOptions.compressionLevel)
+            || dmOptions.compressionLevel < 0 || dmOptions.compressionLevel > 9))) throw invalid();
+  }
+  return { revision, enabled, zone, time, ...(retentionCopies === undefined ? {} : { retentionCopies }),
+    ...(dmOptions === undefined ? {} : { dmOptions }) };
+}
+
+export function sameDamengOptions(first?: DamengScheduleOptions, second?: DamengScheduleOptions) {
+  return first?.compress === second?.compress && first?.lowLoad === second?.lowLoad
+    && first?.fileVersion === second?.fileVersion && first?.compressionLevel === second?.compressionLevel;
 }
 
 function readAttempt(attempt: BackupAttempt): BackupAttempt {

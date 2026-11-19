@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Check, Clock, LockKeyhole, RefreshCw, X } from "lucide-react";
 import {
-  backupFilename, chooseBackupDestination, downloadBackup, maintenanceBackupApi, type BackupDownload, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
+  backupFilename, chooseBackupDestination, downloadBackup, maintenanceBackupApi, sameDamengOptions, type BackupDownload, type BackupArtifactAttempt, type BackupHistory, type BackupIntent, type BackupJob,
   type BackupOperation, type BackupPlan, type BackupSubmission, type BackupTarget, type BackupUpdate,
 } from "../../api/maintenanceBackup";
 import { maintenanceRequestId, maintenanceWindowApi, maintenanceWindowSession, type MaintenanceWindowSession } from "../../api/maintenanceRelations";
@@ -203,7 +203,8 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
           const saved = job.data.plan;
           if (input.operation === "plan-update" && (saved.revision !== input.update.expectedRevision + 1
               || saved.enabled !== input.update.enabled || saved.zone !== input.update.zone || saved.time !== input.update.time
-              || (input.update.retentionCopies !== undefined && saved.retentionCopies !== input.update.retentionCopies))) {
+              || (input.update.retentionCopies !== undefined && saved.retentionCopies !== input.update.retentionCopies)
+              || (input.update.dmOptions !== undefined && !sameDamengOptions(saved.dmOptions, input.update.dmOptions)))) {
             setPollIssue("保存回执与提交内容不一致");
             setRecheck(0);
             return;
@@ -543,12 +544,16 @@ function PlanForm({ plan, editable, busy, rejectedZone, taskStatusId, save }: {
   const savedRetention = plan.retentionCopies ?? 0;
   const [retentionCopies, setRetentionCopies] = useState(savedRetention);
   const retentionChanged = retentionCopies !== savedRetention;
-  const changed = enabled !== plan.enabled || zone !== plan.zone || time !== plan.time || retentionChanged;
+  const [dmOptions, setDmOptions] = useState(plan.dmOptions);
+  const advancedChanged = !sameDamengOptions(dmOptions, plan.dmOptions);
+  const versions = Array.from({ length: 17 }, (_, index) => index + 9);
+  if (plan.dmOptions?.fileVersion && !versions.includes(plan.dmOptions.fileVersion)) versions.push(plan.dmOptions.fileVersion);
+  const changed = enabled !== plan.enabled || zone !== plan.zone || time !== plan.time || retentionChanged || advancedChanged;
   const valid = zone !== rejectedZone && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
   return <form onSubmit={event => {
     event.preventDefault();
     if (editable && !busy && changed && valid) save({ expectedRevision: plan.revision, enabled, zone, time,
-      ...(retentionChanged ? { retentionCopies } : {}) });
+      ...(retentionChanged ? { retentionCopies } : {}), ...(advancedChanged ? { dmOptions } : {}) });
   }}>
     <fieldset className="maintenance-backup-plan" disabled={busy || !editable} aria-label="备份计划设置">
       <label className="maintenance-backup-toggle"><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} />启用自动备份</label>
@@ -564,6 +569,26 @@ function PlanForm({ plan, editable, busy, rejectedZone, taskStatusId, save }: {
         {Array.from({ length: 365 }, (_, index) => index + 1).map(copies => <option value={copies} key={copies}>{copies} 份</option>)}
       </select></label>
       {editable && <button type="submit" className="center-button center-button--primary" disabled={!changed || !valid}>保存计划</button>}
+      {dmOptions && <details className="maintenance-backup-advanced">
+        <summary>高级选项</summary>
+        <div className="maintenance-backup-plan">
+          <label className="center-node-select">DMP 兼容版本<select value={dmOptions.fileVersion ?? ""}
+            onChange={event => setDmOptions({ ...dmOptions, fileVersion: Number(event.target.value) || undefined })}>
+            <option value="">原生默认</option>
+            {versions.map(version => <option key={version} value={version}>{version}</option>)}
+          </select></label>
+          <label className="maintenance-backup-toggle"><input type="checkbox" checked={dmOptions.compress}
+            onChange={event => setDmOptions({ ...dmOptions, compress: event.target.checked,
+              compressionLevel: event.target.checked ? dmOptions.compressionLevel : undefined })} />压缩</label>
+          {dmOptions.compress && <label className="center-node-select">压缩级别<select value={dmOptions.compressionLevel ?? ""}
+            onChange={event => setDmOptions({ ...dmOptions, compressionLevel: event.target.value === "" ? undefined : Number(event.target.value) })}>
+            <option value="">原生默认</option>
+            {Array.from({ length: 10 }, (_, level) => <option key={level} value={level}>{level}</option>)}
+          </select></label>}
+          <label className="maintenance-backup-toggle"><input type="checkbox" checked={dmOptions.lowLoad}
+            onChange={event => setDmOptions({ ...dmOptions, lowLoad: event.target.checked })} />低负载</label>
+        </div>
+      </details>}
     </fieldset>
     <p className="maintenance-backup-meta">当前版本 {plan.revision}{!editable && " · 当前数据库目标无法修改计划"}</p>
   </form>;
