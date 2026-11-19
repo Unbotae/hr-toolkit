@@ -393,6 +393,11 @@ public final class MaintenanceDatabase {
                 "ALTER TABLE maintenance_tasks DROP CONSTRAINT IF EXISTS maintenance_task_previous_rollback_parameters",
                 "ALTER TABLE maintenance_backup_task_results DROP CONSTRAINT IF EXISTS maintenance_backup_result_download"
         ), c -> { }));
+        migrations.add(new SchemaMigration(36, "relation analysis target engine", Arrays.asList(
+                "ALTER TABLE maintenance_execution_targets ADD COLUMN IF NOT EXISTS relation_engine VARCHAR(8)",
+                "ALTER TABLE maintenance_execution_targets ADD CONSTRAINT IF NOT EXISTS maintenance_relation_engine "
+                        + "CHECK (relation_engine IS NULL OR (operation_id='RELATIONS_ANALYSIS' AND relation_engine='MYSQL'))"
+        ), c -> { }));
         return migrations;
     }
 

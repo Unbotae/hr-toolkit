@@ -298,7 +298,14 @@ function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode:
       setChallenge(false);
       setPending(phase);
       const input = draft ?? { ...selection, requestKey: maintenanceRequestId(), windowId: access.windowId,
-        ...(mode === "analysis" ? { query: { ...query, query: query.query.trim() } } : {}),
+        ...(mode === "analysis" ? { query: {
+          ...query,
+          query: query.query.trim(),
+          ...(target?.databaseType === "MYSQL" ? {
+            candidates: false,
+            depth: query.analysis === "update" ? 1 : query.depth,
+          } : {}),
+        } } : {}),
         ...(source ? { object: { ...source.object, ...(nextPage ?? { line: 0, offset: 0 }) } } : {}),
       };
       saveWork({ kind: "draft", request: input });
@@ -394,6 +401,7 @@ function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode:
     : source ? (nextPage ? "读取下一段" : page?.changed ? "从头读取" : "读取源码")
     : mode === "analysis" ? "分析关系" : "读取表数量";
   const analysisQuery = draft?.query ?? query;
+  const mysql = target?.databaseType === "MYSQL";
   const controlsLocked = !!draft || live || challenge || !!pending;
   const canLock = !!access.proof || pending === "lock" || !!lockIssue;
 
@@ -455,16 +463,17 @@ function RelationsWorkspace({ nodeId, csrfToken, mode, source }: Props & { mode:
             <option value="both">双向</option><option value="upstream">上游</option><option value="downstream">下游</option>
           </select>
         </label>}
+        {mysql && analysisQuery.analysis === "update" ? <p>按一层外键关系分析</p> :
         <label className="center-node-select">分析深度
           <select value={analysisQuery.depth} disabled={controlsLocked} onChange={event =>
             setQuery({ ...query, depth: Number(event.target.value) })}>
             {Array.from({ length: analysisQuery.analysis === "update" ? 6 : 3 }, (_, index) =>
               <option key={index} value={index + 1}>{index + 1} 层</option>)}
           </select>
-        </label>
+        </label>}
       </div>
       <div className="maintenance-relations-analysis-actions">
-        {analysisQuery.analysis === "references" && <label>
+        {!mysql && analysisQuery.analysis === "references" && <label>
           <input type="checkbox" checked={analysisQuery.candidates} disabled={controlsLocked} onChange={event =>
             setQuery({ ...query, candidates: event.target.checked })} /> 包含候选引用
         </label>}

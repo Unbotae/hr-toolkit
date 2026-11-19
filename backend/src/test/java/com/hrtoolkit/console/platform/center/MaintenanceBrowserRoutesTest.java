@@ -688,6 +688,17 @@ class MaintenanceBrowserRoutesTest {
         assertThat(activity.get()).isEqualTo(1);
     }
 
+    @Test void returnsMysqlAnalysisOptionsThroughTheAuthorizedBindingOnly() throws Exception {
+        String fingerprint = String.join("", Collections.nCopies(64, "a"));
+        targets.publishExecution(executor, 1, Collections.singletonList(
+                new ExecutionTarget("private-db", Operation.RELATIONS_ANALYSIS, "resource-db", fingerprint, "MYSQL")));
+        targets.publishEntry(entry, 1, Collections.singletonList(
+                new EntryTarget("fields", Operation.RELATIONS_ANALYSIS, executor, 2, "private-db")));
+        assertThat(call(HttpMethod.GET, base + "/relations-analysis-targets", owner, null, null, 200))
+                .isEqualTo(JSON.readTree("{\"targets\":[{\"targetId\":\"fields\",\"settingsRevision\":2,\"databaseType\":\"MYSQL\"}]}"));
+        call(HttpMethod.GET, "/api/maintenance/nodes/" + executor + "/relations-analysis-targets", owner, null, null, 403);
+    }
+
     @ParameterizedTest
     @EnumSource(value = Operation.class, names = { "RELATIONS_ANALYSIS", "RELATIONS_SOURCE" })
     void readsDetailedRelationsOnlyFromTheAuthorizedEntryAndRequestOwner(Operation operation) throws Exception {

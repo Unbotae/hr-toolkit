@@ -1,6 +1,6 @@
 import { request } from "./client";
 
-export type RelationsTarget = { targetId: string; settingsRevision: number };
+export type RelationsTarget = { targetId: string; settingsRevision: number; databaseType?: "MYSQL" };
 export type RelationsSubmission = RelationsTarget & { requestKey: string; windowId: string; query?: RelationsQuery; object?: RelationSourceRequest };
 export type RelationsMode = "overview" | "analysis" | "source";
 export type RelationObject = { name: string; type: "PROCEDURE" | "TRIGGER" | "FUNCTION" };
@@ -129,7 +129,9 @@ export const maintenanceRelationsApi = {
       if (!isId(target?.targetId) || !Number.isSafeInteger(target.settingsRevision) || target.settingsRevision < 1) {
         throw invalid();
       }
-      return { targetId: target.targetId, settingsRevision: target.settingsRevision };
+      if (target.databaseType !== undefined && target.databaseType !== "MYSQL") throw invalid();
+      return { targetId: target.targetId, settingsRevision: target.settingsRevision,
+        ...(target.databaseType ? { databaseType: target.databaseType } : {}) };
     });
   },
 

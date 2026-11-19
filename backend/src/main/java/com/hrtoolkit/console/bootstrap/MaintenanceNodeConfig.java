@@ -515,7 +515,8 @@ public final class MaintenanceNodeConfig {
                         if (guarded) fields.add(lockDirectory.toString());
                         fingerprint = scopeFingerprint(scopeKey, fields);
                     }
-                    executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint));
+                    executionTargets.add(new ExecutionTarget(targetId, operation, resourceId, fingerprint,
+                            operation == RELATIONS_ANALYSIS && "MYSQL".equals(driver) ? driver : null));
                 }
                 if (upgrade) {
                     LocalDatabaseLock.Engine engine = LocalDatabaseLock.Engine.valueOf(driver);

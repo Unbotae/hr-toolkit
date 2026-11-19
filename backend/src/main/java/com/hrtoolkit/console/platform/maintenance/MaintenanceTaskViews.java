@@ -36,7 +36,7 @@ public final class MaintenanceTaskViews {
             + "AND b.settings_revision=(SELECT MAX(revision) FROM node_settings WHERE node_id=b.node_id) "
             + "AND b.executor_revision=(SELECT MAX(revision) FROM maintenance_execution_revisions "
             + "WHERE node_id=b.executor_node_id)";
-    private static final String CURRENT_TARGETS = "SELECT b.target_id,b.settings_revision" + CURRENT_TARGETS_FROM;
+    private static final String CURRENT_TARGETS = "SELECT b.target_id,b.settings_revision,e.relation_engine" + CURRENT_TARGETS_FROM;
     private static final String OWN_JOB =
             "SELECT t.task_state,COALESCE(r.outcome,b.outcome,s.outcome,f.outcome,u.outcome,p.outcome,d.outcome,os.outcome,pd.outcome,px.outcome),r.table_count,"
             + "COALESCE(r.reason,b.reason,s.reason,f.reason,u.reason,p.reason,d.reason,os.reason,pd.reason,px.reason),COALESCE(b.data_json,d.data_json,os.data_json),COALESCE(v.verified_outcome,xr.verified_outcome),"
@@ -80,7 +80,10 @@ public final class MaintenanceTaskViews {
             s.setBoolean(3, operation == RELATIONS);
             try (ResultSet r = s.executeQuery()) {
                 while (r.next()) {
-                    targets.addObject().put("targetId", r.getString(1)).put("settingsRevision", r.getLong(2));
+                    ObjectNode target = targets.addObject().put("targetId", r.getString(1)).put("settingsRevision", r.getLong(2));
+                    if (operation == Operation.RELATIONS_ANALYSIS && "MYSQL".equals(r.getString(3))) {
+                        target.put("databaseType", "MYSQL");
+                    }
                 }
             }
         }

@@ -28,7 +28,7 @@ describe("maintenance database relations", () => {
     const fetch = vi.spyOn(window, "fetch").mockImplementation(async url => {
       switch (path(url)) {
         case entry + "/relations-targets":
-        case entry + "/relations-analysis-targets": return json({ targets: [target] });
+        case entry + "/relations-analysis-targets": return json({ targets: [{ ...target, ...(databaseType === "MYSQL" ? { databaseType } : {}) }] });
         case "/api/security/unlock": return json({ unlocked: true, unlockToken: "proof" });
         case entry + "/relations-analysis-jobs": return json({ taskId: jobId }, 202);
         case entry + "/relations-analysis-jobs/" + jobId:
@@ -47,7 +47,14 @@ describe("maintenance database relations", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "关系分析" }));
     await user.type(await screen.findByLabelText("对象或字段"), "EMP.ID");
+    if (databaseType === "MYSQL") {
+      expect(screen.queryByLabelText("分析深度")).not.toBeInTheDocument();
+      expect(screen.getByText("按一层外键关系分析")).toBeInTheDocument();
+    }
     await user.selectOptions(screen.getByLabelText("分析方式"), "references");
+    const candidates = screen.queryByRole("checkbox");
+    if (databaseType === "MYSQL") expect(candidates).not.toBeInTheDocument();
+    else expect(candidates).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "分析关系" }));
     await user.type(screen.getByLabelText("二级密码"), "personal-password");
     await user.click(screen.getByRole("button", { name: "解锁并读取" }));

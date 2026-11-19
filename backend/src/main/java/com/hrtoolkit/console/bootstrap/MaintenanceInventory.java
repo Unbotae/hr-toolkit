@@ -213,6 +213,7 @@ final class MaintenanceInventory {
             ObjectNode entry = targets.addObject().put("targetId", target.getTargetId())
                     .put("resourceId", target.getResourceId()).put("operation", target.getOperation().name());
             if (target.getScopeFingerprint() != null) entry.put("scopeFingerprint", target.getScopeFingerprint());
+            if (target.getRelationEngine() != null) entry.put("databaseType", target.getRelationEngine());
         }
         return manifest;
     }
@@ -337,14 +338,19 @@ final class MaintenanceInventory {
 
     private static ExecutionTarget executionTarget(JsonNode target) throws IOException {
         String fingerprint = null;
-        if (target.has("scopeFingerprint")) {
+        String relationEngine = null;
+        if (target.has("databaseType")) {
+            requireFields(target, "targetId", "resourceId", "operation", "scopeFingerprint", "databaseType");
+            fingerprint = requiredText(target.get("scopeFingerprint"), 64);
+            relationEngine = requiredText(target.get("databaseType"), 8);
+        } else if (target.has("scopeFingerprint")) {
             requireFields(target, "targetId", "resourceId", "operation", "scopeFingerprint");
             fingerprint = requiredText(target.get("scopeFingerprint"), 64);
         } else {
             requireFields(target, "targetId", "resourceId", "operation");
         }
         return new ExecutionTarget(requiredText(target.get("targetId"), 128), operation(target.get("operation")),
-                requiredText(target.get("resourceId"), 128), fingerprint);
+                requiredText(target.get("resourceId"), 128), fingerprint, relationEngine);
     }
 
     private static EntryTarget entryTarget(JsonNode target) throws IOException {

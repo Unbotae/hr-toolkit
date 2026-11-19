@@ -71,10 +71,11 @@ public final class MaintenanceTargets {
                 s.executeUpdate();
             }
             try (PreparedStatement s = c.prepareStatement("INSERT INTO maintenance_execution_targets "
-                    + "(node_id,revision,target_id,operation_id,resource_id,scope_fingerprint) VALUES (?,?,?,?,?,?)")) {
+                    + "(node_id,revision,target_id,operation_id,resource_id,scope_fingerprint,relation_engine) VALUES (?,?,?,?,?,?,?)")) {
                 for (ExecutionTarget target : inventory) {
                     bindTarget(s, nodeId, revision, target.targetId, target.operation, target.resourceId);
                     s.setString(6, target.scopeFingerprint);
+                    s.setString(7, target.relationEngine);
                     s.addBatch();
                 }
                 s.executeBatch();
@@ -256,12 +257,18 @@ public final class MaintenanceTargets {
         final Operation operation;
         final String resourceId;
         private final String scopeFingerprint;
+        private final String relationEngine;
 
         public ExecutionTarget(String targetId, Operation operation, String resourceId) {
             this(targetId, operation, resourceId, null);
         }
 
         public ExecutionTarget(String targetId, Operation operation, String resourceId, String scopeFingerprint) {
+            this(targetId, operation, resourceId, scopeFingerprint, null);
+        }
+
+        public ExecutionTarget(String targetId, Operation operation, String resourceId, String scopeFingerprint,
+                               String relationEngine) {
             this.targetId = identifier(targetId);
             this.operation = requireOperation(operation);
             this.resourceId = identifier(resourceId);
@@ -269,12 +276,17 @@ public final class MaintenanceTargets {
                 throw new IllegalArgumentException("Invalid maintenance scope fingerprint");
             }
             this.scopeFingerprint = scopeFingerprint;
+            if (relationEngine != null && (operation != Operation.RELATIONS_ANALYSIS || !"MYSQL".equals(relationEngine))) {
+                throw new IllegalArgumentException("Invalid relation analysis engine");
+            }
+            this.relationEngine = relationEngine;
         }
 
         public String getTargetId() { return targetId; }
         public Operation getOperation() { return operation; }
         public String getResourceId() { return resourceId; }
         public String getScopeFingerprint() { return scopeFingerprint; }
+        public String getRelationEngine() { return relationEngine; }
     }
 
     public static final class EntryTarget {
