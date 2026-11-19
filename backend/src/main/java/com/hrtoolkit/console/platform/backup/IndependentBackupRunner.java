@@ -183,7 +183,11 @@ final class IndependentBackupRunner {
         Files.delete(attempt.resolve(plan.mysql() ? MYSQL_CONFIG : NATIVE_CONFIG));
         status.put("nativeExitCode", exitCode);
         protectLogs(attempt, owner);
+        if (plan.volumeSize != null) DamengVolumeArchive.protectLogs(attempt, owner);
         Path artifact = attempt.resolve(plan.artifactName());
+        if (plan.volumeSize != null && exitCode == 0 && nativeExit == NativeExit.EXITED) {
+            DamengVolumeArchive.create(attempt, artifact, owner);
+        }
         BackupFiles.FileIdentity identity = Files.isRegularFile(artifact, LinkOption.NOFOLLOW_LINKS)
                 ? BackupFiles.protectAndIdentifyArtifact(artifact, owner) : null;
         if (nativeExit != NativeExit.EXITED) {
@@ -193,6 +197,7 @@ final class IndependentBackupRunner {
             return publish(status, pending, attempt, failed, Outcome.FAILED,
                     exitCode != 0 ? plan.nativeReason("EXIT_NONZERO") : "ARTIFACT_MISSING_OR_EMPTY");
         }
+        if (plan.volumeSize != null) status.put("artifactFormat", "ZIP");
         status.put("artifact", plan.artifactName());
         status.put("sizeBytes", identity.size).set("artifactIdentity", identity.published.json());
         Outcome outcome = publish(status, pending, attempt, unverified, Outcome.ARTIFACT_UNVERIFIED,
@@ -313,7 +318,11 @@ final class IndependentBackupRunner {
             for (String table : plan.includeTables) qualified.add(plan.schema + "." + table);
             scope = "TABLES=" + String.join(",", qualified);
         }
-        List<String> args = dmArguments(plan.executable, attempt, scope, plan.fileVersion);
+        List<String> args = dmArguments(plan.executable, attempt, scope, plan.fileVersion, plan.volumeSize != null);
+        if (plan.volumeSize != null) {
+            args.add("FILESIZE=" + plan.volumeSize);
+            args.add("FILENUM=99");
+        }
         if (!plan.excludeTables.isEmpty()) args.add("EXCLUDE=TABLES:" + String.join(",", plan.excludeTables));
         if (plan.structureOnly) args.add("ROWS=N");
         if (plan.encryptionAlgorithm != null) {
@@ -328,16 +337,17 @@ final class IndependentBackupRunner {
     }
 
     static List<String> command(Path executable, Path attempt, String schema, Integer fileVersion) {
-        return dmArguments(executable, attempt, "SCHEMAS=" + IndependentBackupPlan.identifier(schema), fileVersion);
+        return dmArguments(executable, attempt, "SCHEMAS=" + IndependentBackupPlan.identifier(schema), fileVersion, false);
     }
 
-    private static List<String> dmArguments(Path executable, Path attempt, String scope, Integer fileVersion) {
+    private static List<String> dmArguments(Path executable, Path attempt, String scope, Integer fileVersion, boolean split) {
         String configPath = attempt.resolve(NATIVE_CONFIG).toString();
         if (configPath.getBytes(StandardCharsets.UTF_8).length > 256) {
             throw new IllegalArgumentException("Native export path exceeds dexp length limit");
         }
         List<String> args = new ArrayList<>(Arrays.asList(executable.toString(), "CONFIG_FILE=" + configPath,
-                "FILE=" + ARTIFACT, "DIRECTORY=" + attempt, "LOG=" + NATIVE_LOG,
+                "FILE=" + (split ? "backup_%U.dmp" : ARTIFACT), "DIRECTORY=" + (split ? "." : attempt.toString()),
+                "LOG=" + (split ? "dexp_%U.log" : NATIVE_LOG),
                 scope, "DUMMY=N", "PARALLEL=1", "TABLE_PARALLEL=1"));
         if (fileVersion != null) args.add("FILE_VERSION=" + fileVersion);
         return args;

@@ -6,7 +6,7 @@ import type { RelationsJobStatus } from "./maintenanceRelations";
 export type BackupTarget = { targetId: string; settingsRevision: number };
 export type BackupPlan = { revision: number; enabled: boolean; zone: string; time: string; retentionCopies?: number };
 export type BackupUpdate = Omit<BackupPlan, "revision"> & { expectedRevision: number };
-type BackupType = { databaseType?: "MYSQL" };
+type BackupType = { databaseType?: "MYSQL"; artifactFormat?: "ZIP" };
 type BackupArtifact = BackupType & { attemptId: string; artifactToken: string };
 export type BackupIntent = { operation: "plan-read" | "history" }
   | { operation: "plan-update"; update: BackupUpdate }
@@ -66,9 +66,10 @@ function readPlan(plan: BackupPlan | undefined): BackupPlan {
 function readAttempt(attempt: BackupAttempt): BackupAttempt {
   if (!validId(attempt?.attemptId) || typeof attempt.startedAt !== "string" || typeof attempt.finishedAt !== "string"
       || !instant.test(attempt.startedAt) || !instant.test(attempt.finishedAt)) throw invalid();
-  const { attemptId, state, reason, startedAt, finishedAt, sizeBytes, artifactState, artifactToken, databaseType } = attempt;
+  const { attemptId, state, reason, startedAt, finishedAt, sizeBytes, artifactState, artifactToken, databaseType, artifactFormat } = attempt;
   if (databaseType !== undefined && databaseType !== "MYSQL") throw invalid();
-  const type: BackupType = databaseType ? { databaseType } : {};
+  if (artifactFormat !== undefined && (artifactFormat !== "ZIP" || databaseType !== undefined || state !== "ARTIFACT_UNVERIFIED")) throw invalid();
+  const type: BackupType = databaseType ? { databaseType } : artifactFormat ? { artifactFormat } : {};
   const start = Date.parse(startedAt);
   const finish = Date.parse(finishedAt);
   if (!Number.isFinite(start) || !Number.isFinite(finish) || finish < start) throw invalid();
@@ -95,8 +96,8 @@ function readHistory(history: BackupHistory): BackupHistory {
   return { attempts, limit: history.limit };
 }
 
-export function backupFilename(attemptId: string, databaseType?: "MYSQL") {
-  return "backup-" + attemptId + (databaseType === "MYSQL" ? ".sql" : ".dmp");
+export function backupFilename(attemptId: string, databaseType?: "MYSQL", artifactFormat?: "ZIP") {
+  return "backup-" + attemptId + (artifactFormat === "ZIP" ? ".zip" : databaseType === "MYSQL" ? ".sql" : ".dmp");
 }
 export async function downloadBackup(nodeId: string, input: BackupDownload, csrfToken: string, proof: string,
   signal: AbortSignal, progress: (bytes: number) => void, destination?: Awaited<ReturnType<typeof chooseBackupDestination>>) {
@@ -112,7 +113,7 @@ export async function downloadBackup(nodeId: string, input: BackupDownload, csrf
     throw Object.assign(new Error(reply?.error?.message || "下载失败，请重试"), { code: reply?.error?.code });
   }
   const size = input.artifact.sizeBytes;
-  await saveMaintenanceAttachment(response, size, backupFilename(input.artifact.attemptId, input.artifact.databaseType), signal, progress, destination);
+  await saveMaintenanceAttachment(response, size, backupFilename(input.artifact.attemptId, input.artifact.databaseType, input.artifact.artifactFormat), signal, progress, destination);
 }
 
 export const maintenanceBackupApi = {

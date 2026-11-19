@@ -335,16 +335,17 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
   async function startDownload(attempt: DeletableAttempt) {
     if (controlsDisabled || action.current || !downloadTarget || !history
         || historyResult?.settingsRevision !== downloadTarget.settingsRevision) return;
-    const { attemptId, artifactToken, sizeBytes, databaseType } = attempt;
+    const { attemptId, artifactToken, sizeBytes, databaseType, artifactFormat } = attempt;
     const input: BackupDownload = { ...downloadTarget, operation: "artifact-download",
-      requestKey: maintenanceRequestId(), windowId: access.windowId, artifact: { attemptId, artifactToken, sizeBytes, ...(databaseType ? { databaseType } : {}) } };
+      requestKey: maintenanceRequestId(), windowId: access.windowId, artifact: { attemptId, artifactToken, sizeBytes, ...(databaseType ? { databaseType } : {}),
+        ...(artifactFormat ? { artifactFormat } : {}) } };
     setActionIssue("");
     setDownloadStatus("");
     const selection = new AbortController();
     action.current = selection;
     setPending("download");
     try {
-      const destination = await chooseBackupDestination(sizeBytes, backupFilename(attemptId, databaseType));
+      const destination = await chooseBackupDestination(sizeBytes, backupFilename(attemptId, databaseType, artifactFormat));
       if (selection.signal.aborted) return;
       action.current = null;
       setPending(null);
@@ -381,8 +382,8 @@ function BackupTargetWorkspace({ nodeId, targetId, access, workByTarget, readTar
 
   function confirmDelete() {
     if (!deleteCandidate) return;
-    const { attemptId, artifactToken } = deleteCandidate;
-    start({ operation: "artifact-delete", artifact: { attemptId, artifactToken } });
+    const { attemptId, artifactToken, artifactFormat } = deleteCandidate;
+    start({ operation: "artifact-delete", artifact: { attemptId, artifactToken, ...(artifactFormat ? { artifactFormat } : {}) } });
     setDeleteCandidate(null);
   }
 

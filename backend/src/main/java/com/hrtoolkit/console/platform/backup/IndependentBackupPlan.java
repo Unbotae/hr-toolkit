@@ -26,7 +26,7 @@ final class IndependentBackupPlan {
     private static final List<String> FIELDS = Arrays.asList("version", "taskId", "schema", "port", "dexpPath",
             "credentialFile", "backupRoot", "fileVersion", "maxRuntimeSeconds", "dexpOwnerUid",
             "databaseType", "mysqldumpPath", "mysqldumpOwnerUid", "retentionCopies", "compress", "compressionLevel", "lowLoad",
-            "structureOnly", "includeTables", "excludeTables", "rowFilter", "encryptionAlgorithm");
+            "structureOnly", "includeTables", "excludeTables", "rowFilter", "encryptionAlgorithm", "volumeSize");
     private static final int DEFAULT_RUNTIME_SECONDS = 12 * 60 * 60;
     private static final Pattern DM_IDENTIFIER = Pattern.compile("[A-Z][A-Z0-9_]{0,127}");
     private static final Pattern TASK_ID = Pattern.compile("[a-z][a-z0-9-]{0,63}");
@@ -47,6 +47,7 @@ final class IndependentBackupPlan {
     final List<String> excludeTables;
     final String filterCondition;
     final String encryptionAlgorithm;
+    final String volumeSize;
     final int maxRuntimeSeconds;
     final Integer retentionCopies;
     final long executableOwnerUid;
@@ -65,7 +66,7 @@ final class IndependentBackupPlan {
         if (mysql() ? data.has("dexpPath") || data.has("dexpOwnerUid") || data.has("fileVersion")
                 || data.has("compress") || data.has("compressionLevel") || data.has("lowLoad")
                 || data.has("structureOnly") || data.has("includeTables") || data.has("excludeTables") || data.has("rowFilter")
-                || data.has("encryptionAlgorithm")
+                || data.has("encryptionAlgorithm") || data.has("volumeSize")
                 : data.has("mysqldumpPath") || data.has("mysqldumpOwnerUid")) {
             throw new IllegalArgumentException("Backup options must match the database type");
         }
@@ -81,6 +82,10 @@ final class IndependentBackupPlan {
         this.encryptionAlgorithm = data.has("encryptionAlgorithm") ? text(data, "encryptionAlgorithm") : null;
         if (encryptionAlgorithm != null && !Arrays.asList("AES128_CBC", "AES256_CBC").contains(encryptionAlgorithm)) {
             throw new IllegalArgumentException("Unsupported Dameng encryption algorithm");
+        }
+        this.volumeSize = data.has("volumeSize") ? text(data, "volumeSize") : null;
+        if (volumeSize != null && !Arrays.asList("128M", "256M", "512M", "1G", "2G").contains(volumeSize)) {
+            throw new IllegalArgumentException("Unsupported Dameng volume size");
         }
         this.compress = optionalFlag(data, "compress") || encryptionAlgorithm != null;
         this.compressionLevel = data.has("compressionLevel") ? integer(data, "compressionLevel", 0, 9) : null;
@@ -127,7 +132,7 @@ final class IndependentBackupPlan {
     }
 
     boolean oneTimeExport() {
-        return partial() || encryptionAlgorithm != null;
+        return partial() || encryptionAlgorithm != null || volumeSize != null;
     }
 
     String publicationTarget() {
@@ -135,10 +140,12 @@ final class IndependentBackupPlan {
         String scope = structureOnly + "|" + String.join(",", includeTables) + "|" + String.join(",", excludeTables);
         if (filterCondition != null) scope += "|" + filterCondition;
         if (encryptionAlgorithm != null) scope += "|encrypt=" + encryptionAlgorithm;
+        if (volumeSize != null) scope += "|volume=" + volumeSize;
         return targetName() + ":partial:" + BackupFiles.sha256(scope.getBytes(StandardCharsets.UTF_8));
     }
 
     String artifactName() {
+        if (volumeSize != null) return "backup.zip";
         return mysql() ? "backup.sql" : "backup.dmp";
     }
 

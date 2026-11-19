@@ -52,6 +52,20 @@ class BackupTaskContractTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void bindsDamengZipFormatToTheDownloadReceipt() {
+        ObjectNode request = object().put("attemptId", TASK).put("artifactToken", String.join("", Collections.nCopies(64, "a")))
+                .put("sizeBytes", 20).put("artifactFormat", "ZIP");
+        assertThat(BackupTaskPayload.download(request).path("artifactFormat").textValue()).isEqualTo("ZIP");
+        ObjectNode result = object().put("attemptId", TASK).put("sizeBytes", 20).put("artifactFormat", "ZIP");
+        assertThat(BackupTaskPayload.matchesDownload(request, result)).isTrue();
+        result.remove("artifactFormat");
+        assertThat(BackupTaskPayload.matchesDownload(request, result)).isFalse();
+        assertThatThrownBy(() -> BackupTaskPayload.download(request.deepCopy().put("databaseType", "MYSQL")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> BackupTaskPayload.download(request.deepCopy().put("artifactFormat", "RAW")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void validatesScopedTypedBackupResultsAndPreservesLegacyWire() {
         ObjectNode body = object().set("plan", object().put("revision", 1).put("enabled", true)
                 .put("zone", "UTC").put("time", "03:45"));

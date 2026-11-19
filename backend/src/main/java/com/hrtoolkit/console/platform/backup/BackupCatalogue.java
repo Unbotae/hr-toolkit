@@ -188,6 +188,10 @@ final class BackupCatalogue {
                 .put("state", bucket.state.name()).put("startedAt", started.toString())
                 .put("finishedAt", finished.toString()).put("reason", reason);
         if (plan.mysql()) summary.put("databaseType", plan.engine.name());
+        if (bucket == Bucket.UNVERIFIED && plan.volumeSize != null) {
+            if (!"ZIP".equals(status.path("artifactFormat").asText())) return null;
+            summary.put("artifactFormat", "ZIP");
+        }
         BackupFiles.PublishedIdentity artifactIdentity = null;
         if (bucket == Bucket.UNVERIFIED) {
             if (!plan.nativeReason("EXIT_ZERO").equals(reason) || !integerEquals(status, "nativeExitCode", 0)

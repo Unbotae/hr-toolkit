@@ -48,7 +48,8 @@ public final class BackupTaskPayload {
         ObjectNode admitted = download(parameters);
         return admitted.path("attemptId").equals(result.path("attemptId"))
                 && admitted.path("sizeBytes").longValue() == result.path("sizeBytes").longValue()
-                && admitted.path("databaseType").equals(result.path("databaseType"));
+                && admitted.path("databaseType").equals(result.path("databaseType"))
+                && admitted.path("artifactFormat").equals(result.path("artifactFormat"));
     }
 
     public static ObjectNode mailboxRequest(Operation operation, String taskId, Instant expiresAt, ObjectNode parameters) {
@@ -132,6 +133,7 @@ public final class BackupTaskPayload {
             artifactState = value.has("artifactState") ? text(value, "artifactState") : null;
             checkHistoryArtifact(value, artifactState);
         } else if ("FAILED".equals(state)) {
+            if (value.has("artifactFormat")) throw invalid();
             exactBackup(value, "attemptId", "state", "reason", "startedAt", "finishedAt");
         } else {
             throw invalid();
@@ -194,6 +196,7 @@ public final class BackupTaskPayload {
 
     private static ObjectNode copyType(JsonNode value, ObjectNode result) {
         if (value.has("databaseType")) result.put("databaseType", "MYSQL");
+        if (value.has("artifactFormat")) result.put("artifactFormat", "ZIP");
         return result;
     }
 
@@ -202,6 +205,11 @@ public final class BackupTaskPayload {
             if (!"MYSQL".equals(text(value, "databaseType"))) throw invalid();
             fields = Arrays.copyOf(fields, fields.length + 1);
             fields[fields.length - 1] = "databaseType";
+        }
+        if (value != null && value.has("artifactFormat")) {
+            if (value.has("databaseType") || !"ZIP".equals(text(value, "artifactFormat"))) throw invalid();
+            fields = Arrays.copyOf(fields, fields.length + 1);
+            fields[fields.length - 1] = "artifactFormat";
         }
         exact(value, fields);
     }

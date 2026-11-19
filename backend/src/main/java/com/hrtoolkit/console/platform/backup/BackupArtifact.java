@@ -103,6 +103,7 @@ final class BackupArtifact {
     static Download openDownload(IndependentBackupPlan plan, Reference reference, BooleanSupplier eligible)
             throws IOException {
         requireDownloadEligibility(eligible);
+        if (reference.zip != (plan.volumeSize != null)) throw new IOException("Backup artifact format differs");
         UserPrincipal owner = BackupCatalogue.requireOwner(plan);
         Path attempt = BackupCatalogue.requireUnverifiedAttempt(plan, owner, reference.attemptId);
         AttemptLock lock = tryLock(attempt, owner);
@@ -197,7 +198,9 @@ final class BackupArtifact {
     }
 
     static Deletion delete(IndependentBackupPlan plan, Reference reference, BooleanSupplier eligible) throws IOException {
-        if (reference.mysql && !plan.mysql()) return Deletion.ARTIFACT_UNAVAILABLE;
+        if ((reference.mysql && !plan.mysql()) || reference.zip != (plan.volumeSize != null)) {
+            return Deletion.ARTIFACT_UNAVAILABLE;
+        }
         UserPrincipal owner;
         Path attempt;
         AttemptLock lock;
@@ -534,14 +537,17 @@ final class BackupArtifact {
 
         final boolean mysql;
 
-        private Reference(String attemptId, String token, boolean mysql) {
+        final boolean zip;
+
+        private Reference(String attemptId, String token, boolean mysql, boolean zip) {
+            this.zip = zip;
             this.mysql = mysql;
             this.attemptId = attemptId;
             this.token = token;
         }
 
         static Reference parse(JsonNode raw) {
-            JsonNode data = IndependentBackupPlan.validateObject(raw, Arrays.asList("attemptId", "artifactToken", "databaseType"));
+            JsonNode data = IndependentBackupPlan.validateObject(raw, Arrays.asList("attemptId", "artifactToken", "databaseType", "artifactFormat"));
             String attemptId = IndependentBackupPlan.text(data, "attemptId");
             String token = IndependentBackupPlan.text(data, "artifactToken");
             if (!BackupCatalogue.isAttemptId(attemptId) || !TOKEN.matcher(token).matches()) {
@@ -551,7 +557,11 @@ final class BackupArtifact {
             if (mysql && !"MYSQL".equals(IndependentBackupPlan.text(data, "databaseType"))) {
                 throw new IllegalArgumentException("Invalid backup artifact type");
             }
-            return new Reference(attemptId, token, mysql);
+            boolean zip = data.has("artifactFormat");
+            if (zip && (mysql || !"ZIP".equals(IndependentBackupPlan.text(data, "artifactFormat")))) {
+                throw new IllegalArgumentException("Invalid backup artifact format");
+            }
+            return new Reference(attemptId, token, mysql, zip);
         }
     }
 

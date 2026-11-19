@@ -144,6 +144,21 @@ class IndependentBackupRunnerTest {
                 mysqlPlanJson().put("encryptionAlgorithm", "AES128_CBC").toString(), source)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test void createsNativeVolumeArgumentsOnlyForSupportedDamengSizes() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode settings = (com.fasterxml.jackson.databind.node.ObjectNode)
+                IndependentBackupPlan.JSON.readTree(planJson("JS"));
+        Path source = directory.resolve("plan.json");
+        IndependentBackupPlan volumes = IndependentBackupPlan.parse(settings.put("volumeSize", "128M").toString(), source);
+        assertThat(volumes.oneTimeExport()).isTrue();
+        assertThat(volumes.artifactName()).isEqualTo("backup.zip");
+        assertThat(IndependentBackupRunner.dmCommand(volumes, directory.resolve("attempt")))
+                .contains("FILE=backup_%U.dmp", "DIRECTORY=.", "LOG=dexp_%U.log", "FILESIZE=128M", "FILENUM=99");
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(settings.put("volumeSize", "16M").toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IndependentBackupPlan.parse(mysqlPlanJson().put("volumeSize", "128M").toString(), source))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test void rejectsInvalidRetentionCopies() throws Exception {
         Path source = directory.resolve("plan.json");
         for (String copies : Arrays.asList("0", "366", "1.5", "\"2\"", "null")) {
