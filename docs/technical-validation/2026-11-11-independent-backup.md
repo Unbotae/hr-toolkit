@@ -1,6 +1,6 @@
-# 独立达梦备份执行器实验
+# 独立数据库备份执行器实验
 
-执行器在数据库服务器本机运行。以独立非 root 账号执行一次 `java -jar`，由现场原生调度器决定何时运行。执行器只读取自己的计划文件，调用数据库服务器已安装的 `dexp` 导出单一模式。业务数据库地址固定为 `127.0.0.1`，端口和模式由计划指定。
+执行器在数据库服务器本机运行。以独立非 root 账号执行一次 `java -jar`，由现场原生调度器决定何时运行。执行器读取自己的计划文件，按数据库类型调用已安装的达梦 `dexp` 或 MySQL `mysqldump` 导出单个模式或数据库。连接使用 `127.0.0.1`，端口和目标由计划指定。
 
 ## 构建和配置
 
@@ -23,6 +23,8 @@
 ```
 
 `dexpOwnerUid` 默认为 0。达梦安装包由独立的数据库软件账号持有时，填写现场核实的 UID。备份账号和软件属主必须不同。执行器检查原生工具、安装路径及动态库属主和写权限。可选的 `fileVersion` 传递达梦逻辑导出版本；设置前先确认数据库版本及恢复需求。达梦固定使用 PARALLEL=1 和 TABLE_PARALLEL=1。节点本机计划可选 `compress: true` 以启用压缩，`compressionLevel` 允许整数 0–9 且须开启压缩，`lowLoad: true` 可额外将 TABLE_POOL 固定为 1。旧计划省略时沿用原生默认压缩和表缓冲设置。先确认节点登记的 dexp 构建支持这些参数。
+
+MySQL 计划填写 `"databaseType": "MYSQL"`，使用 `mysqldumpPath`、`mysqldumpOwnerUid`，在 `schema` 填实际库名，保留原拼写和大小写。`username` 填 SQL 导出账号，可以和库名不同。原生工具产物为单库 SQL 文件。MySQL 计划使用启停、时区、时间和保留份数。达梦高级参数适用于达梦计划。
 
 达梦一次性导出计划可设置 `structureOnly`，以及 `includeTables` 或 `excludeTables` 其中一项。表名填写当前登记模式中的未限定名称。使用单独的 taskId，避免和完整备份混用。执行器按模式及导出范围锁定任务标识，一次性部分导出沿用同库执行锁，不参与完整备份的自动调度或自动清理。 单表选表且导出数据时可加 `rowFilter`，指定 `column`、`operator`，数值或文本比较另带 `type`（NUMBER 或 TEXT）和字符串形式的 `value`。可用 EQ、NE，数值还可用 GT、GE、LT、LE。IS_NULL 和 NOT_NULL 只指定列名和运算符。节点将条件写在仅备份账号可读写的临时参数文件，原生进程确认退出后清除。
 
@@ -161,6 +163,8 @@ printf '%s\0%s\0%s' 'hr-toolkit-backup-mailbox-v1' \
   'hr2-backup:5236:HR_DEMO:/var/lib/hr-toolkit-backup/exports' \
   '/var/lib/hr-toolkit-backup/plan.json' | sha256sum
 ```
+
+MySQL 示例将中间字段写为 `mysql:hr2-backup:3306:hr_demo:/var/lib/hr-toolkit-backup/exports`，其余字段保持上述格式。端口、库名、任务名和路径均取实际计划值。
 
 备份账号可用单独的原生定时器触发以下入口，即使计划停用或另一个任务正在执行导出，仍能处理管理请求。
 
