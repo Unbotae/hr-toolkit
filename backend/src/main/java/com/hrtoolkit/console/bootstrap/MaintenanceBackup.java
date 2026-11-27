@@ -100,24 +100,41 @@ final class MaintenanceBackup implements AutoCloseable {
         } catch (IOException invalid) {
             throw new IllegalArgumentException("自动备份计划参数无效");
         }
-        ToolkitConfig.Database database = config.getInitialization().getDatabase();
+        ToolkitConfig.Database currentDatabase = config.getInitialization().getDatabase();
+        ToolkitConfig.BackupScheduleBinding binding = connection.getScheduleBinding();
+        boolean changed = binding != null && !matchesScheduleBinding(binding, currentDatabase);
+        boolean enabling = change != null && change.enabled;
+        ToolkitConfig.Database database = changed ? databaseForSchedule(binding) : currentDatabase;
+        String targetId = scheduleTargetId(connection, database);
+        if (change != null && !targetId.equals(change.targetId)) {
+            throw new IllegalArgumentException("备份计划目标已变化，请刷新后重新保存");
+        }
         if (!connection.isVerified() || database.getPort() < 1 || database.getPort() > 65535
                 || database.getUsername() == null || database.getUsername().trim().isEmpty()
-                || change != null && change.enabled && !view.isAvailable()) {
+                || enabling && !view.isAvailable()) {
             throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
         }
-        if (change != null && change.enabled && view.isRunning()) {
+        if (enabling && changed) {
+            throw new IllegalArgumentException("请先停用旧数据库的自动备份计划，再验证当前数据库的备份环境");
+        }
+        if (enabling && view.isRunning()) {
             throw new IllegalArgumentException("有备份任务正在执行或待核查");
         }
-        String pin = connection.getSshHostFingerprint();
-        if (pin == null && !trustedHostConfigured()) {
-            throw new IllegalArgumentException("请先验证数据库服务器的 SSH 主机身份");
+        RemoteDatabaseBackupPlan plan = planRuntime(connection);
+        if (enabling && (binding == null || binding.stopped)) {
+            RemoteDatabaseBackupPlan.checkChange(change);
+            binding = rememberScheduleBinding(connection, database);
         }
-        JschDmBackupRuntime transport = pin == null ? new JschDmBackupRuntime(knownHosts)
-                : JschDmBackupRuntime.pinned(pin, connection.getSshHostKeyType());
         JsonNode remote;
-        try { remote = new RemoteDatabaseBackupPlan(transport).query(config, change); }
+        try { remote = plan.query(connection, database, change); }
         catch (IOException failure) { throw new IllegalArgumentException(failure.getMessage()); }
+        if (change == null && binding == null && needsScheduleHandoff(remote)) {
+            binding = rememberScheduleBinding(connection, database);
+        }
+        if (change != null && !change.enabled && binding != null && !binding.stopped) {
+            binding.stopped = true;
+            saveSettings(connection);
+        }
         if (change != null) {
             try {
                 DatabaseBackupService.recordSettings(records, Instant.now(), connection.getHost(), "保存自动备份设置",
@@ -135,9 +152,60 @@ final class MaintenanceBackup implements AutoCloseable {
         settings.put("scheduleEnabled", schedule.path("enabled").asBoolean());
         settings.set("schedulePublicationId", schedule.path("publicationId"));
         settings.set("scheduleTimezone", schedule.path("timezone"));
+        settings.put("scheduleBindingChanged", changed);
+        settings.put("scheduleDatabase", database.getDatabase() + "/" + database.getUsername());
+        settings.put("scheduleTargetId", targetId);
+        settings.put("scheduleStopPending", binding != null && !binding.stopped && !schedule.path("enabled").asBoolean());
         settings.put("scheduleInstalled", remote.path("installed").asBoolean());
         settings.put("scheduleConsistent", remote.path("consistent").asBoolean());
         return result;
+    }
+
+    private static boolean matchesScheduleBinding(ToolkitConfig.BackupScheduleBinding binding, ToolkitConfig.Database database) {
+        return binding.port == database.getPort() && Objects.equals(binding.host, database.getHost())
+                && Objects.equals(binding.username, database.getUsername()) && Objects.equals(binding.database, database.getDatabase());
+    }
+
+    private static String scheduleTargetId(ToolkitConfig.DatabaseBackup connection, ToolkitConfig.Database database) {
+        String identity = JSON.createArrayNode().add(connection.getHost()).add(connection.getSshPort())
+                .add(connection.getUsername()).add(connection.getSshHostFingerprint())
+                .add(connection.getDexpPath()).add(connection.getRemoteDirectory())
+                .add(database.getHost()).add(database.getPort()).add(database.getDatabase()).add(database.getUsername()).toString();
+        return UUID.nameUUIDFromBytes(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
+    private ToolkitConfig.BackupScheduleBinding rememberScheduleBinding(ToolkitConfig.DatabaseBackup connection,
+                                                                         ToolkitConfig.Database database) throws IOException {
+        ToolkitConfig.BackupScheduleBinding binding = new ToolkitConfig.BackupScheduleBinding();
+        binding.host = database.getHost();
+        binding.database = database.getDatabase();
+        binding.username = database.getUsername();
+        binding.port = database.getPort();
+        connection.setScheduleBinding(binding);
+        saveSettings(connection);
+        return binding;
+    }
+
+    private RemoteDatabaseBackupPlan planRuntime(ToolkitConfig.DatabaseBackup connection) {
+        String pin = connection.getSshHostFingerprint();
+        if (pin == null && !trustedHostConfigured()) {
+            throw new IllegalArgumentException("请先验证数据库服务器的 SSH 主机身份");
+        }
+        return new RemoteDatabaseBackupPlan(pin == null ? new JschDmBackupRuntime(knownHosts)
+                : JschDmBackupRuntime.pinned(pin, connection.getSshHostKeyType()));
+    }
+
+    private static boolean needsScheduleHandoff(JsonNode plan) {
+        return plan.path("schedule").path("enabled").asBoolean() || !plan.path("consistent").asBoolean();
+    }
+
+    private static ToolkitConfig.Database databaseForSchedule(ToolkitConfig.BackupScheduleBinding binding) {
+        ToolkitConfig.Database database = new ToolkitConfig.Database();
+        database.setHost(binding.host);
+        database.setDatabase(binding.database);
+        database.setUsername(binding.username);
+        database.setPort(binding.port);
+        return database;
     }
 
     private ToolkitConfig currentConfig() throws IOException {
@@ -187,10 +255,29 @@ final class MaintenanceBackup implements AutoCloseable {
         connection.setSshHostKeyType(keyType);
         ToolkitConfig.DatabaseBackup prior = current.getDatabaseBackup();
         Path previousKey = managedKey(prior.getPrivateKeyPath());
-        boolean reuseKey = prior.isVerified() && previousKey != null
-                && Objects.equals(host, prior.getHost()) && input.getSshPort() == prior.getSshPort()
+        boolean sameSshTarget = Objects.equals(host, prior.getHost()) && input.getSshPort() == prior.getSshPort()
                 && Objects.equals(username, prior.getUsername())
                 && Objects.equals(fingerprint, prior.getSshHostFingerprint());
+        ToolkitConfig.BackupScheduleBinding binding = prior.getScheduleBinding();
+        if (binding == null && prior.isVerified() && Files.isRegularFile(settings)) {
+            try (InputStream profile = Files.newInputStream(settings)) {
+                if (!JSON.readTree(profile).has("scheduleBinding")) {
+                    ToolkitConfig.Database database = initialization.getDatabase();
+                    JsonNode priorPlan = planRuntime(prior).query(prior, database, null);
+                    if (needsScheduleHandoff(priorPlan)) binding = rememberScheduleBinding(prior, database);
+                }
+            } catch (IOException failure) {
+                throw new IllegalArgumentException("原自动备份计划状态无法确认，请先核对原备份环境");
+            }
+        }
+        if (binding != null && !binding.stopped && !sameSshTarget) {
+            throw new IllegalArgumentException("请先停用原备份账号上的自动备份计划，再更换备份账号");
+        }
+        if (binding != null && (!binding.stopped
+                || sameSshTarget && matchesScheduleBinding(binding, initialization.getDatabase()))) {
+            connection.setScheduleBinding(binding);
+        }
+        boolean reuseKey = prior.isVerified() && previousKey != null && sameSshTarget;
         Path candidate = reuseKey ? previousKey : knownHosts.resolveSibling("database-backup-" + UUID.randomUUID() + ".key");
         long began = System.nanoTime();
         try {

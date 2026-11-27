@@ -533,7 +533,8 @@ export type DatabaseBackupView = {
     cycle: string; weekday: number; hour: number; retentionCopies: number; retentionDays: number;
     fileVersion: string; nextRunAt: string | null; lastRunAt: string | null;
     scheduleConsistent?: boolean; scheduleInstalled?: boolean; schedulePublicationId?: string | null;
-    scheduleTimezone?: string | null };
+    scheduleTimezone?: string | null; scheduleBindingChanged?: boolean; scheduleDatabase?: string;
+    scheduleStopPending?: boolean; scheduleTargetId?: string };
   activeJob: null | { id: string; kind: string; status: string; message: string; startedAt: string;
     finishedAt: string | null; log?: string; stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
   records: Array<{ id: string; kind: string; status: string; fileName: string; filePath: string;
@@ -831,7 +832,8 @@ export const api = {
     request<DatabaseBackupView>("api/database/backup/table", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ table, fileVersion }) }),
   saveDatabaseBackupSchedule: (input: { enabled: boolean; cycle: string; weekday: number; hour: number;
-    retentionCopies: number; retentionDays: number; fileVersion: string; publicationId?: string; previousPublicationId?: string | null },
+    retentionCopies: number; retentionDays: number; fileVersion: string; publicationId?: string; previousPublicationId?: string | null;
+    targetId?: string },
     csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/schedule", { method: "PUT",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),

@@ -48,6 +48,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     nodeScoped ? sessionStorage.getItem(publicationKey) : null);
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const scheduleReadTarget = useRef<string | undefined>(undefined);
   const scheduleGeneration = useRef(0);
   const pendingScheduleRead = useRef(false);
   const stateGeneration = useRef(0);
@@ -88,9 +89,18 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
       if (generation !== scheduleGeneration.current) return;
       setScheduleView(result);
       const confirmed = savedSchedule(result.settings);
+      if (scheduleReadTarget.current && scheduleReadTarget.current !== result.settings.scheduleTargetId) {
+        trackPublication(null);
+        scheduleDirty.current = false;
+      }
+      scheduleReadTarget.current = result.settings.scheduleTargetId;
       const pending = sessionStorage.getItem(publicationKey);
       if (pending && result.settings.scheduleConsistent && result.settings.schedulePublicationId === pending) {
         trackPublication(null);
+        scheduleDirty.current = false;
+      }
+      if (result.settings.scheduleStopPending
+          && (result.settings.scheduleBindingChanged || !result.available || result.running)) {
         scheduleDirty.current = false;
       }
       setSchedule(draft => !scheduleDirty.current || JSON.stringify(draft) === JSON.stringify(confirmed) ? confirmed : draft);
@@ -142,8 +152,10 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const planUnconfirmed = scheduleUnavailable || Boolean(pendingPublication);
   const planInconsistent = planSettings?.scheduleConsistent === false;
   const scheduleDisabled = busy || scheduleUnavailable;
-  const scheduleStopOnly = nodeScoped && (!view?.available || Boolean(view.running));
-  const canSaveSchedule = scheduleStopOnly ? Boolean(planSettings?.scheduleEnabled && !schedule.enabled) : Boolean(view?.available);
+  const scheduleStopOnly = nodeScoped && (!view?.available || Boolean(view.running) || Boolean(planSettings?.scheduleBindingChanged));
+  const confirmingStop = Boolean(planSettings?.scheduleStopPending && !schedule.enabled);
+  const canSaveSchedule = scheduleStopOnly
+    ? Boolean((planSettings?.scheduleEnabled && !schedule.enabled) || confirmingStop) : Boolean(view?.available);
   const unsavedSchedule = Boolean(planSettings && JSON.stringify(schedule) !== JSON.stringify(savedSchedule(planSettings)));
   useEffect(() => {
     if (nodeScoped && planSettings && !unsavedSchedule) scheduleDirty.current = false;
@@ -157,7 +169,8 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     const publicationId = nodeScoped
       ? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")
       : null;
-    const input = publicationId ? { ...schedule, publicationId, previousPublicationId: planSettings?.schedulePublicationId ?? null } : schedule;
+    const input = publicationId ? { ...schedule, publicationId, previousPublicationId: planSettings?.schedulePublicationId ?? null,
+      targetId: planSettings?.scheduleTargetId } : schedule;
     if (publicationId) trackPublication(publicationId);
     let result: DatabaseBackupView;
     try {
@@ -213,6 +226,14 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
       <RotateCcw size={15} className={loading || (tab === "schedule" && scheduleLoading) ? "is-spinning" : undefined} /></button></header>
     {error && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{error}</div>}
     {tab === "schedule" && scheduleError && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{scheduleError}</div>}
+    {tab === "schedule" && planSettings?.scheduleStopPending && <div className="backup-message">
+      <AlertCircle size={14} />请保存停用状态，确认原计划停止后再更换备份环境。
+    </div>}
+    {tab === "schedule" && planSettings?.scheduleBindingChanged && !planSettings.scheduleStopPending && <div className="backup-message">
+      <AlertCircle size={14} />{planSettings.scheduleEnabled
+        ? `自动备份仍使用原数据库 ${planSettings.scheduleDatabase}。请先停用原计划，再验证当前数据库的备份环境。`
+        : `原数据库 ${planSettings.scheduleDatabase} 的计划已停用。请验证当前数据库的备份环境。`}
+    </div>}
     {downloadError && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{downloadError}</div>}
     {downloading && <div className="backup-message backup-download-status" role="status"><LoaderCircle size={16} className="is-spinning" />正在下载 {downloading}</div>}
     {view?.unavailableReason && <div className="backup-message"><AlertCircle size={14} />{view.unavailableReason}</div>}
@@ -251,7 +272,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
             <label><span>保留天数</span><input type="number" min={1} max={3650} value={schedule.retentionDays} onChange={(e)=>editSchedule({retentionDays:Number(e.target.value)})}/></label>
             <label><span>FILE_VERSION</span><input value={schedule.fileVersion} onChange={(e)=>editSchedule({fileVersion:e.target.value})} placeholder="可留空"/></label></fieldset>
           <footer><span className={unsavedSchedule ? "schedule-unsaved" : "schedule-synced"} role="status">{scheduleLoading ? "正在读取数据库服务器上的计划" : planUnconfirmed ? "请刷新后核对计划" : unsavedSchedule ? "有未保存修改" : planInconsistent ? "计划与定时任务状态不一致" : "计划已保存"}</span>
-            <button className="backup-primary" disabled={!canSaveSchedule || scheduleDisabled || (!unsavedSchedule && !planInconsistent)} onClick={() => void saveSchedule()}>{busy ? "正在保存" : "保存计划"}</button></footer></section>
+            <button className="backup-primary" disabled={!canSaveSchedule || scheduleDisabled || (!unsavedSchedule && !planInconsistent && !confirmingStop)} onClick={() => void saveSchedule()}>{busy ? "正在保存" : "保存计划"}</button></footer></section>
           {automaticOverview}</div>}
         {tab === "table" && <div className="table-backup-layout"><section><header><h2>单表备份</h2><span>执行前先校验表是否存在</span></header><div className="backup-form">
           <label><span>表名</span><input value={table} onChange={(e)=>setTable(e.target.value)} placeholder={`${view.schema || "SCHEMA"}.A01`} /></label>

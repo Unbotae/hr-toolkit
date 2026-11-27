@@ -132,6 +132,59 @@ test("can stop the database schedule during backup review and displays its own t
   expect(toggle).toBeDisabled();
 });
 
+test("only offers a stop when the published schedule belongs to the previous database", async () => {
+  const published = { ...view, settings: { ...view.settings, scheduleEnabled: true,
+    scheduleBindingChanged: true, scheduleDatabase: "原库/HR3", scheduleConsistent: true } };
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  vi.mocked(api.databaseBackupSchedule).mockResolvedValue(published);
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" nodeScoped />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  const toggle = await screen.findByRole("switch", { name: "自动备份计划" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.getByText(/原库\/HR3/)).toBeVisible();
+  expect(screen.getByLabelText("周期")).toBeDisabled();
+  await user.click(toggle);
+  expect(screen.getByRole("button", { name: "保存计划" })).toBeEnabled();
+});
+
+test("allows confirmation of a stopped plan before changing an unresolved binding", async () => {
+  const published = { ...view, settings: { ...view.settings, scheduleBindingChanged: true,
+    scheduleDatabase: "原库/HR3", scheduleStopPending: true, scheduleConsistent: true } };
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  vi.mocked(api.databaseBackupSchedule).mockResolvedValue(published);
+  vi.mocked(api.saveDatabaseBackupSchedule).mockImplementation(async ({ publicationId }) =>
+    ({ ...published, settings: { ...published.settings, scheduleStopPending: false, schedulePublicationId: publicationId } }));
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" nodeScoped />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  const confirm = screen.getByRole("button", { name: "保存计划" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  expect(screen.getByRole("switch", { name: "自动备份计划" })).toBeDisabled();
+  await user.click(confirm);
+  expect(api.saveDatabaseBackupSchedule).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }), "csrf", "window", "grant");
+  await waitFor(() => expect(confirm).toBeDisabled());
+});
+
+test("drops the draft when refresh reads a different backup destination", async () => {
+  const oldTarget = { ...view, settings: { ...view.settings, scheduleTargetId: "old-target" } };
+  vi.mocked(api.databaseBackup).mockResolvedValue(oldTarget);
+  vi.mocked(api.databaseBackupSchedule).mockResolvedValue(oldTarget);
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" nodeScoped />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  const toggle = screen.getByRole("switch", { name: "自动备份计划" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  await user.click(toggle);
+  expect(toggle).toBeChecked();
+  vi.mocked(api.databaseBackupSchedule).mockResolvedValue({
+    ...oldTarget, settings: { ...oldTarget.settings, scheduleTargetId: "new-target", hour: 4 },
+  });
+  await user.click(screen.getByRole("button", { name: "刷新数据库备份状态" }));
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  expect(screen.getByRole("button", { name: "保存计划" })).toBeDisabled();
+});
+
 test.each([false, true])("keeps the inline header badge on the saved state until an explicit save: enabled=%s", async (enabled) => {
   const initial = { ...view, settings: { ...view.settings, scheduleEnabled: enabled } };
   const saved = { ...view, settings: { ...view.settings, scheduleEnabled: !enabled } };

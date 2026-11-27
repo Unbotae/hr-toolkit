@@ -326,6 +326,7 @@ public class ToolkitConfig {
         private String localDirectory;
         private String verifiedAt;
         private BackupSchedule schedule = new BackupSchedule();
+        private BackupScheduleBinding scheduleBinding;
 
         public boolean isVerified() { return verified; }
         public void setVerified(boolean verified) { this.verified = verified; }
@@ -354,9 +355,17 @@ public class ToolkitConfig {
         public String getVerifiedAt() { return verifiedAt; }
         public void setVerifiedAt(String verifiedAt) { this.verifiedAt = verifiedAt; }
         public BackupSchedule getSchedule() { return schedule; }
+        public BackupScheduleBinding getScheduleBinding() { return scheduleBinding; }
+        public void setScheduleBinding(BackupScheduleBinding scheduleBinding) { this.scheduleBinding = scheduleBinding; }
         public void setSchedule(BackupSchedule schedule) {
             this.schedule = schedule == null ? new BackupSchedule() : schedule;
         }
+    }
+
+    public static class BackupScheduleBinding {
+        public String host, database, username;
+        public int port;
+        public boolean stopped;
     }
 
     public static class BackupSchedule {

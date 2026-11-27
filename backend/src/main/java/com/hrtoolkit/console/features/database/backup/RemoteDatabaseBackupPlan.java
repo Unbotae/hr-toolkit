@@ -31,17 +31,10 @@ public final class RemoteDatabaseBackupPlan {
         this.transport = transport;
     }
 
-    public JsonNode query(ToolkitConfig config, DatabaseBackupService.ScheduleInput change) throws IOException {
+    public JsonNode query(ToolkitConfig.DatabaseBackup connection, ToolkitConfig.Database database,
+                          DatabaseBackupService.ScheduleInput change) throws IOException {
         long began = System.nanoTime();
-        ToolkitConfig.Database database = config.getInitialization().getDatabase();
-        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
-        if (change != null) {
-            if (change.publicationId == null || !change.publicationId.matches("[0-9a-f]{32}")
-                    || change.previousPublicationId != null && !change.previousPublicationId.matches("[0-9a-f]{32}")) {
-                throw new IllegalArgumentException("计划发布编号无效，请刷新后重新保存");
-            }
-            DatabaseBackupService.prepareSchedule(change, new ToolkitConfig.BackupSchedule(), Instant.now());
-        }
+        if (change != null) checkChange(change);
         Session session = null;
         boolean submitted = false;
         try {
@@ -101,6 +94,14 @@ public final class RemoteDatabaseBackupPlan {
         } finally {
             if (session != null) session.disconnect();
         }
+    }
+
+    public static void checkChange(DatabaseBackupService.ScheduleInput change) {
+        if (change.publicationId == null || !change.publicationId.matches("[0-9a-f]{32}")
+                || change.previousPublicationId != null && !change.previousPublicationId.matches("[0-9a-f]{32}")) {
+            throw new IllegalArgumentException("计划发布编号无效，请刷新后重新保存");
+        }
+        DatabaseBackupService.prepareSchedule(change, new ToolkitConfig.BackupSchedule(), Instant.now());
     }
 
     private static boolean hasCronEntry(Session session, String directory) throws Exception {
