@@ -13,6 +13,7 @@ import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 public final class PeerTls {
     private static final String PROTOCOL = "TLSv1.2";
@@ -23,14 +24,50 @@ public final class PeerTls {
 
     public static SSLContext context(KeyStore identity, char[] keyPassword, byte[] peerFingerprint)
             throws GeneralSecurityException {
-        Objects.requireNonNull(identity, "identity");
         if (peerFingerprint == null || peerFingerprint.length != SHA256_LENGTH) {
             throw new IllegalArgumentException("A SHA-256 fingerprint is required for the peer certificate");
         }
+        return createContext(identity, keyPassword, new PinnedTrust(peerFingerprint));
+    }
+
+    static SSLContext enrollmentContext(KeyStore identity, char[] keyPassword, Supplier<byte[]> currentCenter)
+            throws GeneralSecurityException {
+        return createContext(identity, keyPassword, new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                byte[] registered = currentCenter.get();
+                if (registered != null) {
+                    checkPinned(chain, registered);
+                    return;
+                }
+                if (chain == null || chain.length != 1) {
+                    throw new CertificateException("Enrollment requires one machine certificate");
+                }
+                chain[0].checkValidity();
+                try {
+                    chain[0].verify(chain[0].getPublicKey());
+                } catch (GeneralSecurityException exception) {
+                    throw new CertificateException("Invalid machine certificate", exception);
+                }
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                throw new CertificateException("Node enrollment accepts client identities only");
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        });
+    }
+
+    private static SSLContext createContext(KeyStore identity, char[] keyPassword, X509TrustManager trust)
+            throws GeneralSecurityException {
+        Objects.requireNonNull(identity, "identity");
         KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
         keys.init(identity, keyPassword);
         SSLContext context = SSLContext.getInstance(PROTOCOL);
-        context.init(keys.getKeyManagers(), new TrustManager[]{new PinnedTrust(peerFingerprint)}, null);
+        context.init(keys.getKeyManagers(), new TrustManager[]{trust}, null);
         return context;
     }
 
@@ -54,6 +91,13 @@ public final class PeerTls {
         }
     }
 
+    private static void checkPinned(X509Certificate[] chain, byte[] expected) throws CertificateException {
+        if (chain == null || chain.length == 0 || !MessageDigest.isEqual(expected, fingerprint(chain[0]))) {
+            throw new CertificateException("Peer certificate does not match the registered fingerprint");
+        }
+        chain[0].checkValidity();
+    }
+
     private static final class PinnedTrust implements X509TrustManager {
         private final byte[] expected;
 
@@ -63,19 +107,12 @@ public final class PeerTls {
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-            checkPeer(chain);
+            checkPinned(chain, expected);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-            checkPeer(chain);
-        }
-
-        private void checkPeer(X509Certificate[] chain) throws CertificateException {
-            if (chain == null || chain.length == 0 || !MessageDigest.isEqual(expected, fingerprint(chain[0]))) {
-                throw new CertificateException("Peer certificate does not match the registered fingerprint");
-            }
-            chain[0].checkValidity();
+            checkPinned(chain, expected);
         }
 
         @Override

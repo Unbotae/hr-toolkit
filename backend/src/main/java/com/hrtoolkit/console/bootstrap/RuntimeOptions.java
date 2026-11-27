@@ -6,6 +6,8 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class RuntimeOptions {
+    public enum Role { STANDALONE, NODE, NODE_RESET }
+
     private static final Pattern SAFE_BASE_PATH = Pattern.compile("/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*");
 
     private final String host;
@@ -13,13 +15,15 @@ public final class RuntimeOptions {
     private final String basePath;
     private final Path configPath;
     private final Path workDir;
+    private final Role role;
 
-    private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir) {
+    private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir, Role role) {
         this.host = host;
         this.port = port;
         this.basePath = basePath;
         this.configPath = configPath;
         this.workDir = workDir;
+        this.role = role;
     }
 
     public static RuntimeOptions parse(String[] args, Path applicationDirectory) {
@@ -40,17 +44,31 @@ public final class RuntimeOptions {
         if (host.isEmpty()) {
             throw new IllegalArgumentException("host must not be empty");
         }
-        int port = parsePort(valueOrDefault(values, "port", "18080"));
+        Role role = parseRole(valueOrDefault(values, "role", "standalone"));
+        boolean standalone = role == Role.STANDALONE;
+        int port = parsePort(valueOrDefault(values, "port", standalone ? "18080" : "18443"));
         String basePath = normalizeBasePath(valueOrDefault(values, "base-path", ""));
+        if (!standalone && !basePath.isEmpty()) {
+            throw new IllegalArgumentException("base-path is only supported in browser-facing mode");
+        }
         Path base = applicationDirectory.toAbsolutePath().normalize();
         Path configPath = resolve(base, valueOrDefault(values, "config", "hr-toolkit.yml"));
-        Path workDir = resolve(base, valueOrDefault(values, "work-dir", "work"));
-        return new RuntimeOptions(host, port, basePath, configPath, workDir);
+        Path workDir = resolve(base, valueOrDefault(values, "work-dir", standalone ? "work" : "node-work"));
+        return new RuntimeOptions(host, port, basePath, configPath, workDir, role);
     }
 
     private static boolean isSupported(String name) {
         return "host".equals(name) || "port".equals(name) || "base-path".equals(name)
-                || "config".equals(name) || "work-dir".equals(name);
+                || "config".equals(name) || "work-dir".equals(name) || "role".equals(name);
+    }
+
+    private static Role parseRole(String raw) {
+        switch (raw) {
+            case "standalone": return Role.STANDALONE;
+            case "node": return Role.NODE;
+            case "node-reset": return Role.NODE_RESET;
+            default: throw new IllegalArgumentException("unsupported runtime role: " + raw);
+        }
     }
 
     private static String valueOrDefault(Map<String, String> values, String key, String fallback) {
@@ -106,4 +124,5 @@ public final class RuntimeOptions {
     public String getBasePath() { return basePath; }
     public Path getConfigPath() { return configPath; }
     public Path getWorkDir() { return workDir; }
+    public Role getRole() { return role; }
 }

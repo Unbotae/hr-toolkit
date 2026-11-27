@@ -64,6 +64,10 @@ public final class HrToolkitApplication {
         RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory());
         RuntimeInstanceLock instanceLock = RuntimeInstanceLock.acquire(options.getWorkDir());
         try {
+        if (options.getRole() != RuntimeOptions.Role.STANDALONE) {
+            NodeProcess.run(options);
+            return;
+        }
         RuntimeLayout layout = new RuntimeLayout(options.getConfigPath(), options.getWorkDir());
         layout.initialize();
 

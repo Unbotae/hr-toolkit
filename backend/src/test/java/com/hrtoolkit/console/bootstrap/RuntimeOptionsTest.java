@@ -29,11 +29,29 @@ class RuntimeOptionsTest {
     void usesJarDirectoryDefaults() {
         RuntimeOptions options = RuntimeOptions.parse(new String[0], Paths.get("C:/toolkit"));
 
+        assertThat(options.getRole()).isEqualTo(RuntimeOptions.Role.STANDALONE);
         assertThat(options.getHost()).isEqualTo("127.0.0.1");
         assertThat(options.getPort()).isEqualTo(18080);
         assertThat(options.getBasePath()).isEmpty();
         assertThat(options.getConfigPath().getFileName().toString()).isEqualTo("hr-toolkit.yml");
         assertThat(options.getWorkDir().getFileName().toString()).isEqualTo("work");
+    }
+
+    @Test
+    void nodeUsesPrivateDefaultsAndRequiresAnExplicitResetRole() {
+        RuntimeOptions node = RuntimeOptions.parse(new String[]{"--role=node"}, Paths.get("."));
+        assertThat(node.getRole()).isEqualTo(RuntimeOptions.Role.NODE);
+        assertThat(node.getHost()).isEqualTo("127.0.0.1");
+        assertThat(node.getPort()).isEqualTo(18443);
+        assertThat(node.getWorkDir().getFileName().toString()).isEqualTo("node-work");
+        RuntimeOptions reset = RuntimeOptions.parse(new String[]{"--role=node-reset"}, Paths.get("."));
+        assertThat(reset.getRole()).isEqualTo(RuntimeOptions.Role.NODE_RESET);
+        assertThat(reset.getWorkDir()).isEqualTo(node.getWorkDir());
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=unexpected"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("role");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=node", "--base-path=/browser"},
+                Paths.get("."))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("base-path");
     }
 
     @Test
