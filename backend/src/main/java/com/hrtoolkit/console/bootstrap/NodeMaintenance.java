@@ -108,7 +108,16 @@ public final class NodeMaintenance implements AutoCloseable {
     }
 
     public JsonNode backupHistory(Session session, String window, String token) throws IOException {
-        return callWorker(session, window, token, MaintenanceProcess::backupHistory);
+        return backupHistory(session, window, token, false);
+    }
+
+    public JsonNode backupHistory(Session session, String window, String token, boolean poll) throws IOException {
+        return callWorker(session, window, token, !poll, MaintenanceProcess::backupHistory);
+    }
+
+    public JsonNode backupAction(Session session, String window, String token, String method, String path,
+                                 byte[] body) throws IOException {
+        return callWorker(session, window, token, process -> process.backupAction(method, path, session.getUsername(), body));
     }
 
     public Path backupArtifact(Session session, String window, String token, String id, boolean log) throws IOException {
@@ -125,6 +134,10 @@ public final class NodeMaintenance implements AutoCloseable {
     }
 
     private JsonNode callWorker(Session session, String window, String token, WorkerCall call) throws IOException {
+        return callWorker(session, window, token, true, call);
+    }
+
+    private JsonNode callWorker(Session session, String window, String token, boolean touch, WorkerCall call) throws IOException {
         MaintenanceProcess selected;
         Lease lease;
         synchronized (this) {
@@ -132,7 +145,7 @@ public final class NodeMaintenance implements AutoCloseable {
                 throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
             }
             lease = leases.get(token);
-            lease.lastUsed = nanoClock.getAsLong();
+            if (touch) lease.lastUsed = nanoClock.getAsLong();
             activeCalls++;
             selected = worker;
         }
@@ -140,7 +153,7 @@ public final class NodeMaintenance implements AutoCloseable {
             return call.invoke(selected);
         } finally {
             synchronized (this) {
-                lease.lastUsed = nanoClock.getAsLong();
+                if (touch) lease.lastUsed = nanoClock.getAsLong();
                 activeCalls--;
                 collectIdle();
             }

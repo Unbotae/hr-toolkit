@@ -811,8 +811,8 @@ export const api = {
   rollbackDatabaseTransaction: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal/rollback", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
-  databaseBackup: (windowId?: string, unlockToken?: string) =>
-    request<DatabaseBackupView>("api/database/backup",
+  databaseBackup: (windowId?: string, unlockToken?: string, poll = false) =>
+    request<DatabaseBackupView>(poll ? "api/database/backup?poll=1" : "api/database/backup",
       windowId && unlockToken ? { headers: riskHeaders("", windowId, unlockToken) } : undefined),
   verifyDatabaseBackup: (input: DatabaseBackupVerification, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/verify", { method: "POST",
@@ -832,7 +832,7 @@ export const api = {
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
   deleteDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>(`api/database/backup/records/${encodeURIComponent(id)}`, { method: "DELETE",
-      headers: riskHeaders(csrfToken, windowId, unlockToken) }),
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: "{}" }),
   downloadDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/dmp`,
       { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }),

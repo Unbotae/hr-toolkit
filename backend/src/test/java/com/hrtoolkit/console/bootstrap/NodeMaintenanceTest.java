@@ -122,6 +122,24 @@ class NodeMaintenanceTest {
     }
 
     @Test
+    void startupDoesNotCreateManualBackupStateAndRejectsWritesBeforeValidation() throws Exception {
+        Fixture fixture = new Fixture();
+        try (NodeMaintenance maintenance = fixture.maintenance) {
+            assertThatThrownBy(() -> maintenance.backupAction(fixture.first, "a", null,
+                    "POST", "/backup/schema", "{}".getBytes(StandardCharsets.UTF_8)))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            String grant = maintenance.unlock(fixture.first, "a", Fixture.SECONDARY).getToken();
+            assertThat(maintenance.backupHistory(fixture.first, "a", grant).path("records").size()).isZero();
+            assertThat(fixture.work.resolve("database-backup")).doesNotExist();
+            assertThatThrownBy(() -> maintenance.backupAction(fixture.first, "a", grant,
+                    "POST", "/backup/schema", "{}".getBytes(StandardCharsets.UTF_8)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("SSH");
+            assertThat(fixture.work.resolve("database-backup/active-operation.json")).doesNotExist();
+        }
+    }
+
+    @Test
     void actualUseRenewsTheIdleWindowButStatusPollingDoesNot() throws Exception {
         Fixture fixture = new Fixture();
         try (NodeMaintenance maintenance = fixture.maintenance) {
@@ -130,6 +148,7 @@ class NodeMaintenanceTest {
             assertThat(maintenance.middlewareStatus(fixture.first, "a", grant).has("tomcat")).isTrue();
             fixture.nanoClock.set(Duration.ofMinutes(57).toNanos());
             assertThat(maintenance.isUnlocked(fixture.first, "a", grant)).isTrue();
+            assertThat(maintenance.backupHistory(fixture.first, "a", grant, true).has("records")).isTrue();
 
             fixture.nanoClock.set(Duration.ofMinutes(58).toNanos());
             maintenance.collectIdle();

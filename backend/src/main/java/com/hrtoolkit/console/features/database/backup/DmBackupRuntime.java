@@ -5,6 +5,11 @@ import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import java.nio.file.Path;
 
 public interface DmBackupRuntime {
+    final class OperationUnconfirmedException extends java.io.IOException {
+        public OperationUnconfirmedException(Exception cause) {
+            super("未收到数据库服务器的任务终态，请核对远端进程、工具日志和备份文件后再处理", cause);
+        }
+    }
     Verification verifyAndInstallKey(VerificationRequest request) throws Exception;
     RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception;
     RunResult restore(RestoreCommand command, LineListener listener) throws Exception;

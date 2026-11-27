@@ -28,6 +28,111 @@ class DatabaseBackupServiceTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void manualServiceKeepsScheduleDormantAndMasksCredentialsFromTheJobAndJournal() throws Exception {
+        ToolkitConfig config = configured();
+        config.getInitialization().getDatabase().setPassword("fixture'private");
+        ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+        schedule.setEnabled(true);
+        String past = Instant.now().minusSeconds(400).toString();
+        schedule.setNextRunAt(past);
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("manual.yml"));
+        store.save(config);
+        Path work = temporaryDirectory.resolve("manual-work");
+        Path journal = work.resolve("database-backup/records.json");
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.diagnostic = "USERID=HR3/fixture'private@127.0.0.1:5236";
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("manual-records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, Runnable::run, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1", 22, "fixture", "ssh-secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("output").toString()), "operator");
+            service.runScheduledCheck();
+            assertThat(runtime.attempts).isZero();
+            assertThat(store.load().getDatabaseBackup().getSchedule().getNextRunAt()).isEqualTo(past);
+            DatabaseBackupView result = service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "fixture.dmp", ""), "operator");
+            DatabaseBackupView.Record record = result.getRecords().get(0);
+            assertThat(record.getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(record.getCommand()).contains("USERID=***", "SCHEMAS='HR3'").doesNotContain("fixture'", "private@");
+            assertThat(new String(Files.readAllBytes(journal), StandardCharsets.UTF_8)).doesNotContain("private@");
+            assertThat(new String(Files.readAllBytes(java.nio.file.Paths.get(record.getLogPath())), StandardCharsets.UTF_8))
+                    .doesNotContain("private@");
+            assertThat(work.resolve("database-backup/active-operation.json")).doesNotExist();
+
+            runtime.unconfirmed = true;
+            DatabaseBackupView interrupted = service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "uncertain.dmp", ""), "operator");
+            assertThat(interrupted.getRecords().get(0).getStatus()).isEqualTo("INTERRUPTED");
+            assertThat(work.resolve("database-backup/active-operation.json")).exists();
+            assertThatThrownBy(() -> service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "uncertain.dmp", ""), "operator"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("待核查");
+            assertThat(runtime.attempts).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void manualServiceDoesNotReplayOrClearAnUnconfirmedBackup() throws Exception {
+        ToolkitConfig config = configured();
+        Path work = temporaryDirectory.resolve("uncertain-work");
+        Path backup = Files.createDirectories(work.resolve("database-backup"));
+        Path marker = Files.write(backup.resolve("active-operation.json"),
+                "{\"id\":\"pending-demo\"}".getBytes(StandardCharsets.UTF_8));
+        FakeRuntime runtime = new FakeRuntime();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("uncertain.yml"));
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("uncertain-records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, Runnable::run, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1", 22, "fixture", "ssh-secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("output").toString()), "operator");
+            assertThatThrownBy(() -> service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "", ""), "operator"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("待核查");
+            assertThat(service.view().isRunning()).isTrue();
+            assertThat(runtime.attempts).isZero();
+            assertThat(new String(Files.readAllBytes(marker), StandardCharsets.UTF_8)).isEqualTo("{\"id\":\"pending-demo\"}");
+        }
+    }
+
+    @Test
+    void acknowledgesManualRestoreBeforeRunningTheProtectionBackupAndKeepsItsOwnMarker() throws Exception {
+        ToolkitConfig config = configured();
+        Path work = temporaryDirectory.resolve("restore-work");
+        Path root = Files.createDirectories(work.resolve("database-backup"));
+        Path source = Files.write(root.resolve("source.dmp"), new byte[]{1, 2, 3});
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        mapper.writeValue(root.resolve("records.json").toFile(), mapper.createArrayNode().add(mapper.createObjectNode()
+                .put("id", "sample").put("fileName", "source.dmp").put("kind", "TABLE_MANUAL")
+                .put("status", "SUCCEEDED").put("target", "HR3.SAMPLE").put("fileAvailable", true)
+                .put("filePath", source.toString()).put("sizeBytes", 3)));
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("manual-restore.yml"));
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("manual-restore-records")));
+        FakeRuntime runtime = new FakeRuntime();
+        java.util.Queue<Runnable> operations = new java.util.ArrayDeque<>();
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, operations::add, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1", 22, "fixture", "ssh-secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("output").toString()), "operator");
+            DatabaseBackupView.Job accepted = service.restoreTable("sample", "operator").getActiveJob();
+            assertThat(accepted.getStatus()).isEqualTo("RUNNING");
+            assertThat(runtime.attempts).isZero();
+            assertThat(mapper.readTree(root.resolve("active-operation.json").toFile()).path("id").asText())
+                    .isEqualTo(accepted.getId());
+            assertThatThrownBy(() -> service.restoreTable("sample", "operator"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("正在执行");
+            operations.remove().run();
+            assertThat(runtime.attempts).isEqualTo(1);
+            assertThat(runtime.restores).isEqualTo(1);
+            assertThat(service.view().getActiveJob().getId()).isEqualTo(accepted.getId());
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(root.resolve("active-operation.json")).doesNotExist();
+        }
+    }
+
+    @Test
     void exposesChineseSshFailureAndPersistsOnlySanitizedTechnicalDetails() throws Exception {
         ToolkitConfig config = configured();
         config.getInitialization().getModules().put("BACKUP", new ToolkitConfig.ModuleState());
@@ -491,7 +596,10 @@ class DatabaseBackupServiceTest {
         volatile boolean failBackup;
         volatile boolean failFirstAttempt;
         volatile int attempts;
+        int restores;
         Exception verificationFailure;
+        String diagnostic;
+        boolean unconfirmed;
         @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
             if (verificationFailure != null) throw verificationFailure;
             lastVerificationRequest = request;
@@ -506,12 +614,17 @@ class DatabaseBackupServiceTest {
         }
         @Override public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
             attempts++;
+            if (unconfirmed) throw new OperationUnconfirmedException(new IOException("fixture link cut"));
             if (failBackup || failFirstAttempt && attempts == 1) throw new IOException("simulated export failure");
             lastCommand = command; lastLocalTarget = localTarget; listener.onLine("成功终止导出过程");
+            if (diagnostic != null) listener.onLine(diagnostic);
             Files.createDirectories(localTarget.getParent());
             Files.write(localTarget, "dmp-content".getBytes(StandardCharsets.UTF_8));
             return new RunResult(0, Files.size(localTarget));
         }
-        @Override public RunResult restore(RestoreCommand command, LineListener listener) { return new RunResult(0, 0L); }
+        @Override public RunResult restore(RestoreCommand command, LineListener listener) {
+            restores++;
+            return new RunResult(0, 0L);
+        }
     }
 }

@@ -22,11 +22,12 @@ function savedSchedule(settings: DatabaseBackupView["settings"]) {
 }
 
 export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = "", windowId = "", onRequireUnlock = () => undefined,
-  historyOnly = false }: {
-  csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void; historyOnly?: boolean;
+  nodeScoped = false }: {
+  csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void; nodeScoped?: boolean;
 }) {
   const [view, setView] = useState<DatabaseBackupView | null>(null);
-  const [tab, setTab] = useState<Tab>(historyOnly ? "records" : "schema");
+  const [tab, setTab] = useState<Tab>(nodeScoped ? "records" : "schema");
+  const historyOnly = nodeScoped && !view?.available;
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState<string | null>(null);
   const [fileVersion, setFileVersion] = useState(""); const [table, setTable] = useState(""); const [manualReady, setManualReady] = useState(false);
   const [detail, setDetail] = useState<DatabaseBackupView["records"][number] | null>(null);
@@ -47,7 +48,9 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     if (!quiet) setLoading(true);
     setError(null);
     try {
-      const result = historyOnly ? await api.databaseBackup(windowId, unlockToken) : await api.databaseBackup();
+      const result = nodeScoped
+        ? await (quiet ? api.databaseBackup(windowId, unlockToken, true) : api.databaseBackup(windowId, unlockToken))
+        : await api.databaseBackup();
       if (generation !== stateGeneration.current) return;
       setView(result);
       if (!scheduleDirty.current) setSchedule(savedSchedule(result.settings));
@@ -56,17 +59,19 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     } finally {
       if (generation === stateGeneration.current) setLoading(false);
     }
-  }, [historyOnly, windowId, unlockToken]);
+  }, [nodeScoped, windowId, unlockToken]);
   useEffect(() => { void load(); return () => { stateGeneration.current++; }; }, [load]);
   useEffect(() => () => activeDownload.current?.abort(), []);
   useEffect(() => { if (!view || manualReady) return; setManual({ databaseHost: view.databaseHost, databasePort: view.databasePort || 5236,
     databaseUsername: view.databaseUsername, databasePassword: "", schema: view.schema, fileName: "",
     localDirectory: view.settings.localDirectory, remoteDirectory: view.settings.remoteDirectory, fileVersion: "" }); setManualReady(true); }, [view, manualReady]);
+  const requiresReview = nodeScoped && Boolean(view?.running)
+    && (!view?.activeJob || view.activeJob.status === "INTERRUPTED");
   useEffect(() => {
-    if (historyOnly || !view?.running) return;
+    if (requiresReview || !view?.running) return;
     const timer = window.setInterval(() => void load(true), 1200);
     return () => window.clearInterval(timer);
-  }, [historyOnly, view?.running, load]);
+  }, [requiresReview, view?.running, load]);
   const operate = async (action: () => Promise<DatabaseBackupView>) => {
     if (!unlocked) { onRequireUnlock(); return; }
     if (mutationPending.current) return;
@@ -126,9 +131,11 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     {error && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{error}</div>}
     {downloadError && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{downloadError}</div>}
     {downloading && <div className="backup-message backup-download-status" role="status"><LoaderCircle size={16} className="is-spinning" />正在下载 {downloading}</div>}
-    {!historyOnly && view?.unavailableReason && <div className="backup-message"><AlertCircle size={14} />{view.unavailableReason}</div>}
+    {view?.unavailableReason && <div className="backup-message"><AlertCircle size={14} />{view.unavailableReason}</div>}
+    {requiresReview && !historyOnly && <div className="backup-message"><AlertCircle size={14} />已有数据库备份任务待核查，请先核对远端进程、日志和备份文件</div>}
     <section className="backup-workbench">
-      <div className="backup-tabs" role="tablist">{tabs.filter((item) => !historyOnly || item.id === "records").map((item) => { const Icon = item.icon; return <button type="button" role="tab" aria-selected={tab === item.id}
+      <div className="backup-tabs" role="tablist">{tabs.filter((item) =>
+        (!nodeScoped || item.id !== "schedule") && (!historyOnly || item.id === "records")).map((item) => { const Icon = item.icon; return <button type="button" role="tab" aria-selected={tab === item.id}
         className={tab === item.id ? "is-active" : ""} onClick={() => setTab(item.id)} key={item.id}><Icon size={15} />{item.label}</button>; })}</div>
       {loading && !view ? <div className="backup-loading"><LoaderCircle size={18} className="is-spinning" />正在读取</div> : view && <div className="backup-content">
         {tab === "schema" && <div className="backup-operation-grid">
@@ -145,7 +152,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
               <label className="backup-wide"><span>FILE_VERSION</span><input value={manual.fileVersion} onChange={(e)=>setManual({...manual,fileVersion:e.target.value})} placeholder="留空使用当前版本"/></label>
             </div>
               <button aria-label="开始备份" className="backup-primary" disabled={!view.available || activeBusy || !manual.databaseHost.trim() || !manual.databaseUsername.trim() || !manual.schema.trim()} onClick={() => void operate(() => api.startSchemaBackup(manual, csrfToken, windowId, unlockToken))}>
-                {activeBusy ? <LoaderCircle size={15} className="is-spinning" /> : <UploadCloud size={15} />}{activeBusy ? "正在备份" : "开始备份"}</button></div></section>
+                {activeBusy && !requiresReview ? <LoaderCircle size={15} className="is-spinning" /> : <UploadCloud size={15} />}{requiresReview ? "待核查" : activeBusy ? "正在备份" : "开始备份"}</button></div></section>
           <JobPanel job={view.activeJob} />
         </div>}
         {tab === "schedule" && <div className="backup-operation-grid"><section className="schedule-panel"><header><div className="schedule-heading"><h2>自动模式备份</h2>
@@ -165,8 +172,8 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
           <label><span>表名</span><input value={table} onChange={(e)=>setTable(e.target.value)} placeholder={`${view.schema || "SCHEMA"}.A01`} /></label>
           <label><span>FILE_VERSION</span><input value={fileVersion} onChange={(e)=>setFileVersion(e.target.value)} placeholder="可留空" /></label>
           <button className="backup-primary" disabled={!view.available || activeBusy || !table.trim()} onClick={() => void operate(() => api.startTableBackup(table, fileVersion, csrfToken, windowId, unlockToken))}>备份该表</button></div></section>
-          <section className="table-history"><header><h2>最近单表备份</h2></header><RecordRows records={view.records.filter((record)=>record.kind.includes("TABLE"))} compact downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section></div>}
-        {tab === "records" && <section className="backup-records"><header><h2>备份记录</h2><span>{view.records.length} 条</span></header><RecordRows records={view.records} historyOnly={historyOnly} downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section>}
+          <section className="table-history"><header><h2>最近单表备份</h2></header><RecordRows records={view.records.filter((record)=>record.kind.includes("TABLE"))} compact historyOnly={nodeScoped && activeBusy} downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section></div>}
+        {tab === "records" && <section className="backup-records"><header><h2>备份记录</h2><span>{view.records.length} 条</span></header><RecordRows records={view.records} historyOnly={historyOnly || nodeScoped && activeBusy} downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section>}
       </div>}
     </section>
     {detail && <div className="backup-detail-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetail(null); }}>

@@ -25,11 +25,11 @@ const view = { available: true, configured: true, running: false, unavailableRea
     finishedAt: "2026-09-27T09:01:00Z", message: "数据库备份完成", command: "dexp ...", fileAvailable: true }] };
 
 test("opens the original history under the node grant and releases an interrupted download for retry", async () => {
-  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, available: false });
   let interrupt!: (reason: Error) => void;
   vi.mocked(api.downloadDatabaseBackup).mockImplementation(() => new Promise((_, reject) => { interrupt = reject; }));
   const user = userEvent.setup();
-  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" historyOnly />);
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" nodeScoped />);
   const button = await screen.findByRole("button", { name: "下载 hr3.dmp" });
   expect(api.databaseBackup).toHaveBeenCalledWith("window", "grant");
   expect(screen.getByRole("tab", { name: "备份记录" })).toHaveAttribute("aria-selected", "true");
@@ -43,6 +43,18 @@ test("opens the original history under the node grant and releases an interrupte
   expect(button).toBeEnabled();
   await user.click(button);
   expect(api.downloadDatabaseBackup).toHaveBeenCalledTimes(2);
+});
+
+test("uses the original manual backup form on a configured node and defers the automatic tab", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  vi.mocked(api.startSchemaBackup).mockResolvedValue(view);
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" nodeScoped />);
+  await user.click(await screen.findByRole("tab", { name: "模式备份" }));
+  expect(screen.getByRole("tab", { name: "单表备份" })).toBeVisible();
+  expect(screen.queryByRole("tab", { name: "自动备份" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "开始备份" }));
+  expect(api.startSchemaBackup).toHaveBeenCalledWith(expect.objectContaining({ schema: "HR3" }), "csrf", "window", "grant");
 });
 
 test.each([false, true])("keeps the inline header badge on the saved state until an explicit save: enabled=%s", async (enabled) => {

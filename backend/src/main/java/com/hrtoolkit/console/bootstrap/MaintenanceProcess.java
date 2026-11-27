@@ -9,10 +9,12 @@ import com.hrtoolkit.console.features.records.ExecutionRecordService;
 import com.hrtoolkit.console.features.records.JsonExecutionRecordRepository;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
+import com.hrtoolkit.console.platform.transport.NodeRoutePolicy;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -52,6 +54,7 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final String BACKUP = "/backup";
     private static final String BACKUP_RECORDS = BACKUP + "/records/";
     private static final String RECORD_ID = "[A-Za-z0-9_-]{1,160}";
+    private static final int MAX_ACTION_BODY = 64 * 1024;
     private static final Pattern BACKUP_ARTIFACT = Pattern.compile(BACKUP_RECORDS + "(" + RECORD_ID + ")/(log|dmp)");
     private static final String REDIS_FLUSH = ROUTE + "/redis/flush";
     private static final String TOMCAT = ROUTE + "/tomcat/";
@@ -105,6 +108,13 @@ public final class MaintenanceProcess implements AutoCloseable {
         return request(BACKUP_RECORDS + id + (log ? "/log" : "/dmp"), null);
     }
 
+    JsonNode backupAction(String method, String path, String operator, byte[] body) throws IOException {
+        if (!NodeRoutePolicy.isBackupMutation(method, "/api/database" + path) || body.length > MAX_ACTION_BODY) {
+            throw new IllegalArgumentException("备份操作请求无效");
+        }
+        return request(method, path, operator, body);
+    }
+
     JsonNode startTomcat(String action, String operator) throws IOException {
         return request(TOMCAT + tomcatAction(action), operator);
     }
@@ -114,6 +124,10 @@ public final class MaintenanceProcess implements AutoCloseable {
     }
 
     private JsonNode request(String route, String operator) throws IOException {
+        return request(operator == null ? "GET" : "POST", route, operator, new byte[0]);
+    }
+
+    private JsonNode request(String method, String route, String operator, byte[] body) throws IOException {
         if (!process.isAlive()) throw new IOException("维护进程已停止");
         HttpURLConnection request = (HttpURLConnection) new URL(
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
@@ -123,25 +137,25 @@ public final class MaintenanceProcess implements AutoCloseable {
         request.setRequestProperty("Authorization", "Bearer " + capability);
         try {
             if (operator != null) {
-                request.setRequestMethod("POST");
+                request.setRequestMethod(method);
                 request.setRequestProperty(ACTOR, Base64.getUrlEncoder().withoutPadding()
                         .encodeToString(operator.getBytes(StandardCharsets.UTF_8)));
                 request.setDoOutput(true);
-                request.setFixedLengthStreamingMode(0); // A disconnected operation must never be retried by the transport.
-                request.getOutputStream().close();
+                request.setFixedLengthStreamingMode(body.length); // Do not replay a disconnected operation.
+                try (OutputStream output = request.getOutputStream()) { output.write(body); }
             }
             int status = request.getResponseCode();
             if (status == HttpURLConnection.HTTP_BAD_REQUEST) {
-                try (InputStream body = request.getErrorStream()) {
-                    JsonNode error = body == null ? null : JSON.readTree(body);
+                try (InputStream response = request.getErrorStream()) {
+                    JsonNode error = response == null ? null : JSON.readTree(response);
                     if (error != null) throw new IllegalArgumentException(error.path("message").asText("中间件操作未完成"));
                 }
             }
             if (status != HttpURLConnection.HTTP_OK) {
                 throw new IOException("维护进程未返回操作结果，请查看执行记录");
             }
-            try (InputStream body = request.getInputStream()) {
-                return JSON.readTree(body);
+            try (InputStream response = request.getInputStream()) {
+                return JSON.readTree(response);
             }
         } finally {
             request.disconnect();
@@ -211,12 +225,13 @@ public final class MaintenanceProcess implements AutoCloseable {
         ExecutorService operations = Executors.newSingleThreadExecutor();
         ExecutorService requests = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<Runnable>(8));
-        try (MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
+        try (MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
+             MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
                 records, work.resolve("middleware"), operations, Instant::now)) {
             HttpServer server = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 16);
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
-            server.createContext(ROUTE, request -> serve(request, authorization, middleware, configStore, work));
-            server.createContext(BACKUP, request -> serve(request, authorization, middleware, configStore, work));
+            server.createContext(ROUTE, request -> serve(request, authorization, middleware, backup, work));
+            server.createContext(BACKUP, request -> serve(request, authorization, middleware, backup, work));
             server.setExecutor(requests);
             try {
                 server.start();
@@ -234,7 +249,7 @@ public final class MaintenanceProcess implements AutoCloseable {
     }
 
     private static void serve(HttpExchange request, byte[] authorization, MiddlewareControlService middleware,
-                              YamlConfigStore configStore, Path work) throws IOException {
+                              MaintenanceBackup backup, Path work) throws IOException {
         try {
             String seen = request.getRequestHeaders().getFirst("Authorization");
             if (seen == null || !MessageDigest.isEqual(authorization, seen.getBytes(StandardCharsets.US_ASCII))) {
@@ -249,10 +264,12 @@ public final class MaintenanceProcess implements AutoCloseable {
             } else if (get && ROUTE.equals(path)) {
                 json(request, 200, middleware.view());
             } else if (get && BACKUP.equals(path)) {
-                json(request, 200, DatabaseBackupService.historyView(configStore.load(), work, Instant.now()));
+                json(request, 200, backup.history());
             } else if (get && artifact.matches()) {
                 Path registered = DatabaseBackupService.registeredArtifact(work, artifact.group(1), "log".equals(artifact.group(2)));
                 json(request, 200, Collections.singletonMap("path", registered.toString()));
+            } else if (NodeRoutePolicy.isBackupMutation(request.getRequestMethod(), "/api/database" + path)) {
+                json(request, 200, backup.apply(request.getRequestMethod(), path, readAction(request), operator(request)));
             } else if ("POST".equals(request.getRequestMethod()) && (REDIS_FLUSH.equals(path) || path.startsWith(TOMCAT))) {
                 String operator = operator(request);
                 Object result = REDIS_FLUSH.equals(path) ? middleware.flushRedis(operator)
@@ -266,6 +283,22 @@ public final class MaintenanceProcess implements AutoCloseable {
         } finally {
             request.close();
         }
+    }
+
+    private static JsonNode readAction(HttpExchange request) throws IOException {
+        ByteArrayOutputStream payload = new ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int count;
+        try (InputStream input = request.getRequestBody()) {
+            while ((count = input.read(buffer)) != -1) {
+                if (payload.size() + count > MAX_ACTION_BODY) throw new IllegalArgumentException("备份操作请求过大");
+                payload.write(buffer, 0, count);
+            }
+        }
+        if (payload.size() == 0) return JSON.createObjectNode();
+        JsonNode body = JSON.readTree(payload.toByteArray());
+        if (body == null || !body.isObject()) throw new IllegalArgumentException("备份操作请求格式有误");
+        return body;
     }
 
     private static String operator(HttpExchange request) {

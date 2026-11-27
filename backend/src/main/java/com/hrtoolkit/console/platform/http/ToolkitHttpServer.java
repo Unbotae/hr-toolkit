@@ -973,7 +973,21 @@ public final class ToolkitHttpServer implements AutoCloseable {
             Optional<Session> session = requireSession(context, request, keepAlive);
             if (!session.isPresent()) return;
             Object view = nodeMaintenance == null ? databaseBackup.view() : nodeMaintenance.backupHistory(session.get(),
-                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER),
+                    decoder.parameters().containsKey("poll"));
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
+        }
+        if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
+            CapabilityKey capability = CapabilityKey.DB_BACKUP_MODE;
+            if ("/api/database/backup/table".equals(path)) capability = CapabilityKey.DB_BACKUP_TABLE;
+            if (path.endsWith("/restore")) capability = CapabilityKey.DB_RESTORE_TABLE;
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, capability);
+            if (!session.isPresent()) return;
+            byte[] body = new byte[request.content().readableBytes()];
+            request.content().getBytes(request.content().readerIndex(), body);
+            Object view = nodeMaintenance.backupAction(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), request.method().name(),
+                    path.substring("/api/database".length()), body);
             writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/database/backup/verify".equals(path)) {

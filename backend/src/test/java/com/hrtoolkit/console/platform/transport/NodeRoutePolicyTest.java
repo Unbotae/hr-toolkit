@@ -20,7 +20,12 @@ class NodeRoutePolicyTest {
         assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/database/backup/records/abc/dmp"));
         assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/database/backup/records/abc/log"));
         assertFalse(NodeRoutePolicy.allows("GET", "/api/database/backup/records/%2e%2e/dmp"));
-        assertFalse(NodeRoutePolicy.allows("DELETE", "/api/database/backup/records/abc"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/database/backup/schema"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/database/backup/table"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/database/backup/records/abc/restore"));
+        assertTrue(NodeRoutePolicy.isMaintenance("DELETE", "/api/database/backup/records/abc"));
+        assertFalse(NodeRoutePolicy.allows("PUT", "/api/database/backup/schedule"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/database/backup/records/abc/dmp"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/security/unlock"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/security/unlock"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/security/lock"));

@@ -22,6 +22,15 @@ import java.util.Properties;
 public final class JschDmBackupRuntime implements DmBackupRuntime {
     private static final int CONNECT_TIMEOUT = 15_000;
     private static final int CHANNEL_CONNECT_TIMEOUT = 60_000;
+    private final Path knownHosts;
+
+    public JschDmBackupRuntime() {
+        this(null);
+    }
+
+    public JschDmBackupRuntime(Path knownHosts) {
+        this.knownHosts = knownHosts;
+    }
 
     @Override
     public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
@@ -91,7 +100,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             String remoteDirectory = parent(command.getRemoteDmp());
             String run = "mkdir -p " + shell(remoteDirectory) + "; cd "
                     + shell(remoteDirectory) + "; " + withToolEnvironment(command.getConnection().getDexpPath(), command.getCommand()) + " 2>&1";
-            ExecResult result = exec(session, run, listener);
+            ExecResult result = runOperation(session, run, listener);
             long remoteSize = remoteSize(session, command.getRemoteDmp());
             boolean completed = result.exitCode == 0
                     || remoteSize > 0L && exportCompletedWithWarnings(result.output);
@@ -115,14 +124,14 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
             try { sftp.connect(CHANNEL_CONNECT_TIMEOUT); sftp.put(command.getLocalSource().toString(), command.getRemoteDmp()); }
             finally { sftp.disconnect(); }
-            ExecResult result = exec(session, "cd " + shell(parent(command.getRemoteDmp())) + "; "
+            ExecResult result = runOperation(session, "cd " + shell(parent(command.getRemoteDmp())) + "; "
                     + withToolEnvironment(command.getConnection().getDimpPath(), command.getCommand()) + " 2>&1", listener);
             removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
             return new RunResult(result.exitCode, 0L);
         } finally { session.disconnect(); }
     }
 
-    private static Session keySession(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection) throws Exception {
+    private Session keySession(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection) throws Exception {
         if (blank(connection.getPrivateKeyPath()) || !Files.isRegularFile(java.nio.file.Paths.get(connection.getPrivateKeyPath())))
             throw new IllegalArgumentException("数据库备份专用 SSH 密钥不存在");
         JSch client = new JSch(); client.addIdentity(connection.getPrivateKeyPath());
@@ -130,12 +139,29 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         session.connect(CONNECT_TIMEOUT); return session;
     }
 
-    private static Session session(JSch client, String host, int port, String username) throws Exception {
+    private Session session(JSch client, String host, int port, String username) throws Exception {
+        if (knownHosts != null) {
+            if (!Files.isRegularFile(knownHosts) || !Files.isReadable(knownHosts)) {
+                throw new IllegalArgumentException("请先确认数据库服务器的 SSH 主机身份");
+            }
+            client.setKnownHosts(knownHosts.toString());
+        }
         Session session = client.getSession(username, host, port);
-        Properties settings = new Properties(); settings.put("StrictHostKeyChecking", "no");
+        Properties settings = new Properties(); settings.put("StrictHostKeyChecking", knownHosts == null ? "no" : "yes");
         settings.put("PreferredAuthentications", "publickey,password,keyboard-interactive");
         session.setConfig(settings); session.setServerAliveInterval(15_000); session.setServerAliveCountMax(4);
         return session;
+    }
+
+    private ExecResult runOperation(Session session, String command, LineListener listener) throws Exception {
+        if (knownHosts == null) return exec(session, command, listener);
+        try {
+            ExecResult result = exec(session, command, listener);
+            if (result.exitCode < 0) throw new java.io.EOFException("Missing native process exit status");
+            return result;
+        } catch (Exception failure) {
+            throw new OperationUnconfirmedException(failure);
+        }
     }
 
     private static ExecResult exec(Session session, String command, LineListener listener) throws Exception {
