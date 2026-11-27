@@ -53,6 +53,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.Arrays;
 
 public final class HrToolkitApplication {
     private static final Logger LOG = LoggerFactory.getLogger(HrToolkitApplication.class);
@@ -61,6 +62,10 @@ public final class HrToolkitApplication {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && "--local-launcher".equals(args[0])) {
+            LinuxLauncher.run(Arrays.copyOfRange(args, 1, args.length));
+            return;
+        }
         RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory());
         if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK
                 || options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_PLAN) {

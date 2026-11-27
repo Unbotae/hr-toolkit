@@ -1,1 +1,14 @@
-将目录放到 Linux 服务器，确认 Java 8 可用后执行 deploy/start.sh；Nginx 合并示例 location 并重载，通过 /hr-toolkit/ 访问。
+单机模式
+
+将目录放到 Linux 服务器，确认 Java 8 可用后执行 sh deploy/start.sh。使用已有 Nginx 代理时，合并示例 location 后通过 /hr-toolkit/ 访问。
+
+主控与节点启动验证
+
+同一份 hr-toolkit-console.jar 可运行主控和节点。两者可以放在同一目录启动，各自使用独立的工作目录、日志目录和 PID 文件。
+
+1. 当前主控候选版从程序目录下的 center.yml 读取 login.username 和 login.password。用启动账号可以读取的私有文件保存该配置，填写自定义密码。
+2. 在 deploy/center.sh 中修改主控端口后执行 sh deploy/center.sh。当前浏览器入口只监听本机。部署阶段的 HTTPS 浏览器入口另有验收项。
+3. 在 deploy/node.sh 中填写节点端口。主控与节点跨服务器时，填写主控可到达的节点内网地址。启动用 sh deploy/node.sh。未登记的节点首次启动时打印登记码。将实际节点地址和端口、登记码填入主控的服务器清单。业务路径等节点设置在进入工作台后初始化。
+4. 停止用 sh deploy/node.sh stop 或 sh deploy/center.sh stop。已有配置、登记关系与工作目录继续用于下次启动。
+
+启动和停止可在普通账号下执行。Java 8 不在 PATH 时，可在命令前设置 JAVA_BIN 为对应的 java 绝对路径。将程序放在不含冒号的 Linux 路径，以便 Java 8 加载 JAR。节点启动日志在 node-logs/bootstrap.log，主控启动日志在 center-logs/bootstrap.log。只在实施人员之间传递本次登记码。端口或目录改动在停止后生效。

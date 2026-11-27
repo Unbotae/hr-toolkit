@@ -2,9 +2,8 @@
 set -eu
 
 BASE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-PID_FILE=${HR_TOOLKIT_PID_FILE:-$BASE_DIR/hr-toolkit.pid}
-JAR=${HR_TOOLKIT_JAR:-$BASE_DIR/hr-toolkit-console.jar}
 . "$BASE_DIR/deploy/process-identity.sh"
+toolkit_role_paths
 
 if [ ! -f "$PID_FILE" ]; then
   echo "未找到运行中的工作台"
@@ -48,4 +47,5 @@ while [ -d "/proc/$PID" ]; do
 done
 toolkit_pid_file_unchanged "$PID"
 rm -f "$PID_FILE"
+if [ "$ROLE" != standalone ]; then rm -f "$PID_FILE.launch"; fi
 echo "工作台已停止"
