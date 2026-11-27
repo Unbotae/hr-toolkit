@@ -103,6 +103,10 @@ public final class MaintenanceProcess implements AutoCloseable {
         return request(BACKUP, null);
     }
 
+    JsonNode backupSchedule() throws IOException {
+        return request("/backup/schedule", null);
+    }
+
     JsonNode backupArtifact(String id, boolean log) throws IOException {
         if (!id.matches(RECORD_ID)) throw new IllegalArgumentException("备份记录编号无效");
         return request(BACKUP_RECORDS + id + (log ? "/log" : "/dmp"), null);
@@ -133,7 +137,7 @@ public final class MaintenanceProcess implements AutoCloseable {
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
-        request.setReadTimeout("/backup/verify".equals(route) ? 90_000 : 15_000);
+        request.setReadTimeout("/backup/schedule".equals(route) ? 110_000 : "/backup/verify".equals(route) ? 90_000 : 15_000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
         try {
             if (operator != null) {
@@ -265,6 +269,8 @@ public final class MaintenanceProcess implements AutoCloseable {
                 json(request, 200, middleware.view());
             } else if (get && BACKUP.equals(path)) {
                 json(request, 200, backup.history());
+            } else if (get && "/backup/schedule".equals(path)) {
+                json(request, 200, backup.schedule(null, null));
             } else if (get && artifact.matches()) {
                 Path registered = DatabaseBackupService.registeredArtifact(work, artifact.group(1), "log".equals(artifact.group(2)));
                 json(request, 200, Collections.singletonMap("path", registered.toString()));

@@ -224,7 +224,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         } finally { session.disconnect(); }
     }
 
-    private Session keySession(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection) throws Exception {
+    Session keySession(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection) throws Exception {
         if (blank(connection.getPrivateKeyPath()) || !Files.isRegularFile(java.nio.file.Paths.get(connection.getPrivateKeyPath())))
             throw new IllegalArgumentException("数据库备份专用 SSH 密钥不存在");
         JSch client = new JSch(); client.addIdentity(connection.getPrivateKeyPath());
@@ -276,9 +276,18 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
 
     private static ExecResult exec(Session session, String command, LineListener listener, int timeout) throws Exception {
+        return exec(session, command, listener, timeout, null, false);
+    }
+
+    static ExecResult execStdout(Session session, String command, int timeout, InputStream input) throws Exception {
+        return exec(session, command, null, timeout, input, true);
+    }
+
+    private static ExecResult exec(Session session, String command, LineListener listener, int timeout, InputStream input,
+                                   boolean stdoutOnly) throws Exception {
         ChannelExec channel = (ChannelExec) session.openChannel("exec");
         ByteArrayOutputStream errors = new ByteArrayOutputStream();
-        channel.setCommand(command); channel.setInputStream(null); channel.setErrStream(errors);
+        channel.setCommand(command); channel.setInputStream(input); channel.setErrStream(errors);
         try {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         InputStream output = channel.getInputStream(); channel.connect(timeout == 0 ? CHANNEL_CONNECT_TIMEOUT : timeout);
@@ -301,7 +310,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         }
         if (line.size() > 0) emit(line, text, listener);
         String error = new String(errors.toByteArray(), StandardCharsets.UTF_8);
-        if (!error.trim().isEmpty()) { text.append(error); if (listener != null) for (String value : error.split("\\R")) listener.onLine(value); }
+        if (!stdoutOnly && !error.trim().isEmpty()) { text.append(error); if (listener != null) for (String value : error.split("\\R")) listener.onLine(value); }
         int exit = channel.getExitStatus(); return new ExecResult(exit, text.toString());
         } finally { channel.disconnect(); }
     }
@@ -428,5 +437,5 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         @Override public HostKey[] getHostKey(String host, String type) { return new HostKey[0]; }
     }
 
-    private static final class ExecResult { final int exitCode; final String output; ExecResult(int exitCode, String output){this.exitCode=exitCode;this.output=output;} }
+    static final class ExecResult { final int exitCode; final String output; ExecResult(int exitCode, String output){this.exitCode=exitCode;this.output=output;} }
 }

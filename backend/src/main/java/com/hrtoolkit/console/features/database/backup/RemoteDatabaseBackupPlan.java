@@ -1,0 +1,209 @@
+package com.hrtoolkit.console.features.database.backup;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.jcraft.jsch.ChannelSftp;
+import com.jcraft.jsch.Session;
+import com.jcraft.jsch.SftpProgressMonitor;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+/** Deploys and calls only the local release's fixed database backup plan entry point. */
+public final class RemoteDatabaseBackupPlan {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int SHORT_TIMEOUT = 10_000;
+    private final JschDmBackupRuntime transport;
+
+    public RemoteDatabaseBackupPlan(JschDmBackupRuntime transport) {
+        this.transport = transport;
+    }
+
+    public JsonNode query(ToolkitConfig config, DatabaseBackupService.ScheduleInput change) throws IOException {
+        long began = System.nanoTime();
+        ToolkitConfig.Database database = config.getInitialization().getDatabase();
+        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
+        if (change != null) {
+            if (change.publicationId == null || !change.publicationId.matches("[0-9a-f]{32}")
+                    || change.previousPublicationId != null && !change.previousPublicationId.matches("[0-9a-f]{32}")) {
+                throw new IllegalArgumentException("计划发布编号无效，请刷新后重新保存");
+            }
+            DatabaseBackupService.prepareSchedule(change, new ToolkitConfig.BackupSchedule(), Instant.now());
+        }
+        Session session = null;
+        boolean submitted = false;
+        try {
+            session = transport.keySession(connection);
+            session.setTimeout(20_000);
+            String home = command(session, "account_home=$(getent passwd \"$(id -u)\" | cut -d: -f6); "
+                    + "test -n \"$account_home\" && cd -P \"$account_home\" && pwd -P");
+            if (!home.startsWith("/") || home.chars().anyMatch(Character::isISOControl)) {
+                throw new IOException("数据库服务器备份账号目录无效");
+            }
+            String scope = scope(database);
+            String parent = home + "/.hr-toolkit-dm-schedules";
+            String directory = parent + "/" + scope;
+            String runner = directory + "/runner.jar";
+            String qdir = shell(directory);
+            String root = shell(parent);
+            String rootCheck = "test ! -L " + root + " && test ! -L " + qdir + " && test ! -L " + shell(runner);
+            command(session, rootCheck);
+            boolean exists = "present".equals(command(session, "if test -f " + shell(runner) + "; then printf present; fi"));
+            if (!exists && change == null && !"present".equals(command(session,
+                    "if test -e " + shell(directory + "/plan.yml") + "; then printf present; fi"))) {
+                ObjectNode missing = JSON.createObjectNode();
+                missing.set("schedule", JSON.valueToTree(new ToolkitConfig.BackupSchedule()));
+                return missing.put("installed", false).put("consistent", !hasCronEntry(session, directory));
+            }
+            if (!exists && change == null) throw new IOException("数据库服务器上的计划运行包缺失");
+            if (change != null) ensureBundle(session, parent, directory, runner, began);
+
+            ObjectNode request = JSON.createObjectNode();
+            request.put("action", change == null ? "show" : "save");
+            if (change != null) {
+                request.set("schedule", JSON.valueToTree(change));
+                if (change.enabled) {
+                    request.set("database", JSON.valueToTree(database));
+                    request.put("dexpPath", connection.getDexpPath());
+                    String output = connection.getRemoteDirectory().replaceAll("/+$", "") + "/.hr-toolkit-automatic/" + scope;
+                    request.put("outputDirectory", output);
+                }
+            }
+            if (System.nanoTime() - began > TimeUnit.SECONDS.toNanos(70)) {
+                throw new IOException("计划传输超时，请刷新后重试");
+            }
+            submitted = change != null;
+            JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session,
+                    "command -v java >/dev/null && exec java -Dfile.encoding=UTF-8 -jar " + shell(runner)
+                            + " --role=database-backup-plan " + shell("--work-dir=" + directory),
+                    30_000, new ByteArrayInputStream(JSON.writeValueAsBytes(request)));
+            if (result.exitCode != 0) throw new IOException("数据库服务器未返回计划确认");
+            JsonNode status = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(result.output.trim());
+            validateStatus(status, change);
+            return status;
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (submitted) throw new IOException("计划结果未确认，请刷新后核对数据库服务器上的计划");
+            throw new IOException("无法读取或准备数据库服务器定时备份计划");
+        } finally {
+            if (session != null) session.disconnect();
+        }
+    }
+
+    private static boolean hasCronEntry(Session session, String directory) throws Exception {
+        String marker = " # hr-toolkit-dm-backup:" + UUID.nameUUIDFromBytes(directory.getBytes(StandardCharsets.UTF_8));
+        String check = "table=$(LC_ALL=C crontab -l 2>&1) || case \"$table\" in 'no crontab for '*) exit 0;; *) exit 1;; esac; "
+                + "if printf '%s\\n' \"$table\" | awk -v marker=" + shell(marker)
+                + " '$0 !~ /^[[:space:]]*#/ && substr($0, length($0)-length(marker)+1) == marker { found=1 } END { exit !found }'; "
+                + "then printf present; fi";
+        return "present".equals(command(session, check));
+    }
+
+    private static void validateStatus(JsonNode status, DatabaseBackupService.ScheduleInput change) throws IOException {
+        JsonNode schedule = status == null ? null : status.path("schedule");
+        if (schedule == null || !schedule.isObject() || !status.path("installed").isBoolean()
+                || !status.path("consistent").isBoolean() || !schedule.path("enabled").isBoolean()
+                || !schedule.path("cycle").isTextual() || !schedule.path("hour").isIntegralNumber()
+                || !schedule.path("weekday").isIntegralNumber() || !schedule.path("retentionCopies").isIntegralNumber()
+                || !schedule.path("retentionDays").isIntegralNumber()
+                || !(schedule.path("fileVersion").isTextual() || schedule.path("fileVersion").isNull())
+                || !timestamp(schedule.path("nextRunAt")) || !timestamp(schedule.path("lastRunAt"))
+                || !(schedule.path("publicationId").isNull() || schedule.path("publicationId").asText().matches("[0-9a-f]{32}"))) {
+            throw new IOException("数据库服务器计划回读无效");
+        }
+        if (change == null) return;
+        JsonNode expected = JSON.valueToTree(DatabaseBackupService.prepareSchedule(
+                change, new ToolkitConfig.BackupSchedule(), Instant.now()));
+        if (!status.path("consistent").asBoolean() || status.path("installed").asBoolean() != change.enabled
+                || !change.publicationId.equals(schedule.path("publicationId").asText())) {
+            throw new IOException("数据库服务器定时条目回读不一致");
+        }
+        for (String field : new String[]{"enabled", "cycle", "hour", "weekday", "retentionCopies", "retentionDays", "fileVersion"}) {
+            if (!schedule.path(field).equals(expected.path(field))) throw new IOException("数据库服务器计划回读不一致");
+        }
+    }
+
+    private static boolean timestamp(JsonNode value) {
+        if (value.isNull()) return true;
+        if (!value.isTextual()) return false;
+        try {
+            Instant.parse(value.asText());
+            return true;
+        } catch (java.time.format.DateTimeParseException invalid) {
+            return false;
+        }
+    }
+
+    private static String scope(ToolkitConfig.Database database) {
+        return "port-" + database.getPort() + "-" + UUID.nameUUIDFromBytes(
+                database.getUsername().trim().toUpperCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void ensureBundle(Session session, String parent, String directory, String runner, long began) throws Exception {
+        Path bundle = Paths.get(RemoteDatabaseBackupPlan.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        if (!Files.isRegularFile(bundle)) throw new IOException("数据库备份计划需要正式运行包");
+        String sha = sha256(bundle);
+        String candidate = directory + "/.runner-" + UUID.randomUUID() + ".part";
+        command(session, "set -e; umask 077; mkdir -p " + shell(directory) + "; chmod 700 " + shell(parent)
+                + " " + shell(directory) + "; command -v java >/dev/null; command -v sha256sum >/dev/null");
+        String actual = command(session, "if test -f " + shell(runner) + "; then " + digestCommand(runner) + "; fi");
+        if (sha.equals(actual)) return;
+        try {
+            ChannelSftp upload = (ChannelSftp) session.openChannel("sftp");
+            try (InputStream input = Files.newInputStream(bundle)) {
+                upload.connect(SHORT_TIMEOUT);
+                upload.put(input, candidate, new SftpProgressMonitor() {
+                    @Override public void init(int direction, String source, String destination, long max) { }
+                    @Override public boolean count(long bytes) {
+                        return System.nanoTime() - began < TimeUnit.SECONDS.toNanos(60);
+                    }
+                    @Override public void end() { }
+                }, ChannelSftp.OVERWRITE);
+            } finally {
+                upload.disconnect();
+            }
+            command(session, "set -e; chmod 600 " + shell(candidate) + "; test \"$(" + digestCommand(candidate) + ")\" = "
+                    + shell(sha) + "; mv -f " + shell(candidate) + " " + shell(runner));
+        } finally {
+            try { command(session, "rm -f " + shell(candidate)); }
+            catch (Exception ignored) { }
+        }
+    }
+
+    private static String digestCommand(String path) {
+        return "sha256sum " + shell(path) + " | cut -c 1-64";
+    }
+
+    private static String sha256(Path path) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[64 * 1024];
+        try (InputStream input = Files.newInputStream(path)) {
+            int read;
+            while ((read = input.read(buffer)) >= 0) digest.update(buffer, 0, read);
+        }
+        StringBuilder text = new StringBuilder(64);
+        for (byte value : digest.digest()) text.append(String.format(Locale.ROOT, "%02x", value & 0xff));
+        return text.toString();
+    }
+
+    private static String command(Session session, String command) throws Exception {
+        JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session, command, SHORT_TIMEOUT, null);
+        if (result.exitCode != 0) throw new IOException("数据库服务器拒绝定时计划文件操作");
+        return result.output.trim();
+    }
+
+    private static String shell(String value) { return DmBackupCommandBuilder.shell(value); }
+}

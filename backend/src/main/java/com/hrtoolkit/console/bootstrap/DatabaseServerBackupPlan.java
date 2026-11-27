@@ -48,6 +48,9 @@ final class DatabaseServerBackupPlan {
             return;
         }
         if (request.schedule == null) throw new IllegalArgumentException("定时备份计划缺失");
+        if (request.schedule.publicationId != null && !request.schedule.publicationId.matches("[0-9a-f]{32}")) {
+            throw new IllegalArgumentException("计划发布编号无效");
+        }
         try (RuntimeInstanceLock ignored = RuntimeInstanceLock.acquire(work)) {
             save(request, output, work, config, store, marker, cron);
         }
@@ -68,16 +71,22 @@ final class DatabaseServerBackupPlan {
         try (RuntimeInstanceLock ignored = RuntimeInstanceLock.acquire(cronLock)) {
             ToolkitConfig current = readCurrent(config, store);
             ToolkitConfig.BackupSchedule previous = current.getDatabaseBackup().getSchedule();
+            if (request.schedule.publicationId != null
+                    && !Objects.equals(request.schedule.previousPublicationId, previous.getPublicationId())) {
+                throw new IllegalArgumentException("数据库服务器上的计划已变更，请刷新后重新保存");
+            }
             ToolkitConfig.BackupSchedule schedule = DatabaseBackupService.prepareSchedule(request.schedule, previous, Instant.now());
             if (schedule.isEnabled()) {
                 schedule.setTimezone(ZoneId.systemDefault().getId());
                 schedule.setLocale(publishingLocale());
                 ToolkitConfig proposed = proposedConfig(request);
                 if (sameSchedule(previous, schedule) && sameBinding(current, proposed)) schedule = previous;
+                schedule.setPublicationId(request.schedule.publicationId);
                 proposed.getDatabaseBackup().setSchedule(schedule);
                 DatabaseBackupCron.manage(cron, marker, cronEntry(work, marker, schedule), () -> store.save(proposed));
             } else {
                 // Persist the stop before removing its trigger. An interrupted removal leaves an inert trigger.
+                schedule.setPublicationId(request.schedule.publicationId);
                 current.getDatabaseBackup().setSchedule(schedule);
                 store.save(current);
                 try { DatabaseBackupCron.manage(cron, marker, null, () -> { }); }

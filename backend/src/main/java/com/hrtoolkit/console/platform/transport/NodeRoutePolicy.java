@@ -12,8 +12,9 @@ public final class NodeRoutePolicy {
     public static final String WINDOW_HEADER = "X-Browser-Window-Id";
     public static final String UNLOCK_HEADER = "X-Unlock-Token";
     public static final String BACKUP_VERIFY = "/api/database/backup/verify";
+    public static final String BACKUP_SCHEDULE = "/api/database/backup/schedule";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
-            "/api/middleware", "/api/database/backup");
+            "/api/middleware", "/api/database/backup", BACKUP_SCHEDULE);
     private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
             "/api/middleware/tomcat/start", "/api/middleware/tomcat/stop", "/api/middleware/tomcat/restart",
             "/api/middleware/redis/flush");
@@ -54,6 +55,7 @@ public final class NodeRoutePolicy {
     }
 
     public static boolean isBackupMutation(String method, String path) {
+        if ("PUT".equals(method) && BACKUP_SCHEDULE.equals(path)) return true;
         if ("POST".equals(method) && ("/api/database/backup/schema".equals(path)
                 || "/api/database/backup/table".equals(path) || BACKUP_VERIFY.equals(path))) {
             return true;

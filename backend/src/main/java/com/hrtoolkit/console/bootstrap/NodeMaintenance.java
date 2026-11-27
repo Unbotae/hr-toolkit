@@ -116,9 +116,13 @@ public final class NodeMaintenance implements AutoCloseable {
         return callWorker(session, window, token, !poll, MaintenanceProcess::backupHistory);
     }
 
+    public JsonNode backupSchedule(Session session, String window, String token) throws IOException {
+        return callWorker(session, window, token, MaintenanceProcess::backupSchedule);
+    }
+
     public JsonNode backupAction(Session session, String window, String token, String method, String path,
                                  byte[] body) throws IOException {
-        return callWorker(session, window, token, true, "/backup/verify".equals(path),
+        return callWorker(session, window, token, true, "/backup/verify".equals(path) || "/backup/schedule".equals(path),
                 process -> process.backupAction(method, path, session.getUsername(), body));
     }
 

@@ -1114,6 +1114,7 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
     public static final class ScheduleInput {
         public boolean enabled; public String cycle; public int weekday, hour, retentionCopies, retentionDays; public String fileVersion;
+        public String publicationId, previousPublicationId;
     }
     public static final class StoredRecord {
         public String id, kind, status, target, fileName, filePath, logPath, startedAt, finishedAt, message, command;

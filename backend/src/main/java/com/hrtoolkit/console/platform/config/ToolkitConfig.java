@@ -373,6 +373,7 @@ public class ToolkitConfig {
         private int failedAttempts;
         private String timezone;
         private String locale;
+        private String publicationId;
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -400,6 +401,8 @@ public class ToolkitConfig {
         public void setTimezone(String timezone) { this.timezone = timezone; }
         public String getLocale() { return locale; }
         public void setLocale(String locale) { this.locale = locale; }
+        public String getPublicationId() { return publicationId; }
+        public void setPublicationId(String publicationId) { this.publicationId = publicationId; }
     }
 
     public static class Monitoring {

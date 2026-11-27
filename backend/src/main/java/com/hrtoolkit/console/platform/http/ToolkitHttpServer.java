@@ -977,6 +977,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     decoder.parameters().containsKey("poll"));
             writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.BACKUP_SCHEDULE.equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object view = nodeMaintenance.backupSchedule(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
+        }
         if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
             // The worker validates its separate backup settings. The node still owns application binding and drift.
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);

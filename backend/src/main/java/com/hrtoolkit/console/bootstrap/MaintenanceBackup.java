@@ -2,9 +2,11 @@ package com.hrtoolkit.console.bootstrap;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupView;
 import com.hrtoolkit.console.features.database.backup.JschDmBackupRuntime;
+import com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan;
 import com.hrtoolkit.console.features.database.terminal.EmbeddedDatabaseTerminalRuntime;
 import com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
@@ -48,8 +50,9 @@ final class MaintenanceBackup implements AutoCloseable {
         return DatabaseBackupService.historyView(currentConfig(), work, Instant.now());
     }
 
-    DatabaseBackupView apply(String method, String path, JsonNode body, String operator) throws IOException {
+    Object apply(String method, String path, JsonNode body, String operator) throws IOException {
         if ("/backup/verify".equals(path)) return verify(body, operator);
+        if ("/backup/schedule".equals(path)) return schedule(body, operator);
         if (service == null || !service.view().isRunning()) {
             ToolkitConfig current = currentConfig();
             ToolkitConfig.DatabaseBackup connection = current.getDatabaseBackup();
@@ -82,6 +85,48 @@ final class MaintenanceBackup implements AutoCloseable {
         }
         String id = path.substring(RECORDS.length(), path.length() - "/restore".length());
         return service.restoreTable(id, operator);
+    }
+
+    JsonNode schedule(JsonNode body, String operator) throws IOException {
+        ToolkitConfig config = currentConfig();
+        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
+        DatabaseBackupView view = history();
+        if (!view.isAvailable()) throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
+        if (body != null && view.isRunning()) throw new IllegalArgumentException("有备份任务正在执行或待核查");
+        DatabaseBackupService.ScheduleInput change;
+        try {
+            change = body == null ? null : JSON.treeToValue(body, DatabaseBackupService.ScheduleInput.class);
+        } catch (IOException invalid) {
+            throw new IllegalArgumentException("自动备份计划参数无效");
+        }
+        String pin = connection.getSshHostFingerprint();
+        if (pin == null && !trustedHostConfigured()) {
+            throw new IllegalArgumentException("请先验证数据库服务器的 SSH 主机身份");
+        }
+        JschDmBackupRuntime transport = pin == null ? new JschDmBackupRuntime(knownHosts)
+                : JschDmBackupRuntime.pinned(pin, connection.getSshHostKeyType());
+        JsonNode remote;
+        try { remote = new RemoteDatabaseBackupPlan(transport).query(config, change); }
+        catch (IOException failure) { throw new IllegalArgumentException(failure.getMessage()); }
+        if (change != null) {
+            try {
+                DatabaseBackupService.recordSettings(records, Instant.now(), connection.getHost(), "保存自动备份设置",
+                        "SUCCEEDED", change.enabled ? "自动备份已启用" : "自动备份已停用", operator);
+            } catch (IllegalStateException failure) {
+                org.slf4j.LoggerFactory.getLogger(MaintenanceBackup.class).warn("计划已保存，执行记录写入失败");
+            }
+        }
+        ObjectNode result = JSON.valueToTree(view);
+        ObjectNode settings = (ObjectNode) result.get("settings");
+        JsonNode schedule = remote.path("schedule");
+        for (String field : new String[]{"cycle", "weekday", "hour", "retentionCopies", "retentionDays", "fileVersion", "nextRunAt", "lastRunAt"}) {
+            settings.set(field, schedule.path(field));
+        }
+        settings.put("scheduleEnabled", schedule.path("enabled").asBoolean());
+        settings.set("schedulePublicationId", schedule.path("publicationId"));
+        settings.put("scheduleInstalled", remote.path("installed").asBoolean());
+        settings.put("scheduleConsistent", remote.path("consistent").asBoolean());
+        return result;
     }
 
     private ToolkitConfig currentConfig() throws IOException {
