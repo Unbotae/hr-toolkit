@@ -18,16 +18,33 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
+import java.util.concurrent.TimeUnit;
 
 /** Runs the planned dexp on the database server, under the database backup system account. */
 public final class LocalDmBackupRuntime implements DmBackupRuntime {
-    private static final Pattern FINISHED_WITH_WARNINGS = Pattern.compile(
-            "(?i)terminate export success with [1-9][0-9]* warnings?\\.?");
     private final Path workDirectory;
 
     public LocalDmBackupRuntime(Path workDirectory) {
         this.workDirectory = workDirectory;
+    }
+
+    @Override
+    public OperationLease acquireOperation(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection,
+                                           int databasePort, String operationId) throws Exception {
+        DatabaseBackupLock claim = new DatabaseBackupLock(databasePort, operationId);
+        claim.acquire(LocalDmBackupRuntime::lockCommand);
+        return () -> claim.release(LocalDmBackupRuntime::lockCommand);
+    }
+
+    private static int lockCommand(String command) throws Exception {
+        ProcessBuilder builder = new ProcessBuilder("/bin/sh", "-c", command).redirectErrorStream(true);
+        Process process = builder.redirectOutput(new java.io.File("/dev/null")).start();
+        try {
+            if (!process.waitFor(10, TimeUnit.SECONDS)) throw new IOException("数据库备份占用操作未返回结果");
+            return process.exitValue();
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
     }
     @Override
     public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
@@ -88,9 +105,7 @@ public final class LocalDmBackupRuntime implements DmBackupRuntime {
         removeConnectionFile(connectionFile);
         try {
             long size = Files.isRegularFile(stagingDmp, LinkOption.NOFOLLOW_LINKS) ? Files.size(stagingDmp) : 0L;
-            boolean completedWithWarnings = exitCode > 0 && exitCode < 128
-                    && FINISHED_WITH_WARNINGS.matcher(finalLine).matches();
-            boolean complete = size > 0 && (exitCode == 0 || completedWithWarnings);
+            boolean complete = size > 0 && JschDmBackupRuntime.verifiedExportExit(exitCode, finalLine);
             if (complete) {
                 Files.setPosixFilePermissions(stagingDmp, PosixFilePermissions.fromString("rw-------"));
                 Files.move(stagingDmp, localTarget, StandardCopyOption.ATOMIC_MOVE);

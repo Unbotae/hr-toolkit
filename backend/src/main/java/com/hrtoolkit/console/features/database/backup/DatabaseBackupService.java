@@ -293,6 +293,21 @@ public final class DatabaseBackupService implements AutoCloseable {
                 directory, schedule.getFileVersion());
         int attempt = retrying ? schedule.getFailedAttempts() + 1 : 1;
         writeAutomaticMarker(job, due, input);
+        DmBackupRuntime.OperationLease lease;
+        try {
+            lease = runtime.acquireOperation(backup, database.getPort(), job.id);
+        } catch (DmBackupRuntime.OperationBusyException busy) {
+            Files.delete(automaticMarker);
+            if (!retrying) schedule.setNextRunAt(nextRun(now, schedule).toString());
+            schedule.setRetryAt(due.toString());
+            configStore.save(config);
+            return view();
+        } catch (DmBackupRuntime.OperationNotAcquiredException unavailable) {
+            Files.delete(automaticMarker);
+            throw unavailable;
+        } catch (Exception failure) {
+            throw new IOException("数据库服务器备份占用无法确认", failure);
+        }
         job.line("自动备份尝试 " + attempt + "/3");
         runBackup(job, input, false);
         if ("INTERRUPTED".equals(job.status)) return view();
@@ -313,6 +328,11 @@ public final class DatabaseBackupService implements AutoCloseable {
             clearScheduleRetry(schedule);
         }
         configStore.save(config);
+        try {
+            lease.release();
+        } catch (Exception failure) {
+            throw new IOException("数据库服务器备份占用未确认释放", failure);
+        }
         Files.delete(automaticMarker);
         return view();
     }
@@ -362,8 +382,9 @@ public final class DatabaseBackupService implements AutoCloseable {
             table = qualifyTable(table);
             MutableJob job = new MutableJob("TABLE_RESTORE", table, executorName, clock.get());
             job.stage("PROTECTION", "WAITING", "等待执行还原前保护备份", clock.get());
-            writeActiveOperationMarker(job); active = job;
-            executor.execute(() -> runProtectedRestore(job, source));
+            int databasePort = config.getInitialization().getDatabase().getPort();
+            writeActiveOperationMarker(job, databasePort); active = job;
+            executor.execute(() -> runMaintenanceOperation(job, databasePort, () -> runProtectedRestore(job, source)));
             return view();
         }
         // The protection backup must complete before the replace import is allowed to begin.
@@ -379,6 +400,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         if (scheduler == null) requireIdle();
         StoredRecord record = requireRecord(id);
         if (active != null && active.running()) throw new IllegalArgumentException("备份任务进行中，暂不能删除文件");
+        if (scheduler == null && !record.fileAvailable) throw new IllegalArgumentException("备份文件不存在或已删除");
         try {
             Files.deleteIfExists(Paths.get(record.filePath));
             record.fileAvailable = false; persist();
@@ -407,11 +429,43 @@ public final class DatabaseBackupService implements AutoCloseable {
     private DatabaseBackupView start(String kind, String target, String executorName, boolean synchronous,
                                      BackupRunInput input) {
         MutableJob job = new MutableJob(kind, target, executorName, clock.get());
-        writeActiveOperationMarker(job);
+        writeActiveOperationMarker(job, scheduler == null ? input.database.getPort() : null);
         active = job;
-        Runnable task = () -> runBackup(job, input);
+        Runnable task = scheduler == null
+                ? () -> runMaintenanceOperation(job, input.database.getPort(), () -> runBackup(job, input, false))
+                : () -> runBackup(job, input);
         if (synchronous) task.run(); else executor.execute(task);
         return view();
+    }
+
+    private void runMaintenanceOperation(MutableJob job, int databasePort, Runnable action) {
+        DmBackupRuntime.OperationLease lease;
+        try {
+            lease = runtime.acquireOperation(config.getDatabaseBackup(), databasePort, job.id);
+        } catch (Exception failure) {
+            String state = failureStatus(failure);
+            String summary = failure instanceof DmBackupRuntime.OperationBusyException
+                    || failure instanceof DmBackupRuntime.OperationNotAcquiredException ? failure.getMessage()
+                    : "INTERRUPTED".equals(state) ? "数据库服务器占用未确认，请核查后再继续"
+                    : "无法连接数据库服务器确认备份占用";
+            job.stage("PRECHECK", state, summary, clock.get());
+            job.line(summary);
+            job.finish(state, summary, clock.get());
+            store(job, root.resolve("not-created-" + job.id + ".dmp"),
+                    root.resolve("logs").resolve("not-created-" + job.id + ".log"), 0L);
+            if (!"INTERRUPTED".equals(state)) clearActiveOperationMarker();
+            return;
+        }
+        try {
+            action.run();
+            if ("INTERRUPTED".equals(job.status)) return;
+            lease.release();
+            clearActiveOperationMarker();
+        } catch (Exception failure) {
+            String summary = "数据库备份记录或占用释放无法确认，请核查后再继续";
+            job.line(summary);
+            job.finish("INTERRUPTED", summary, clock.get());
+        }
     }
 
     private void runBackup(MutableJob job, String fileVersion) {
@@ -432,10 +486,12 @@ public final class DatabaseBackupService implements AutoCloseable {
         boolean databaseServer = runtime instanceof LocalDmBackupRuntime;
         String log = (databaseServer ? dmp.substring(0, dmp.length() - 4) : base) + ".log";
         Path local = input.localDirectory.resolve(dmp).toAbsolutePath().normalize();
-        String remoteDmp = remote(input.remoteDirectory, dmp), remoteLog = remote(input.remoteDirectory, log);
+        String exportDirectory = scheduler == null && !databaseServer
+                ? remote(input.remoteDirectory, ".staging-" + job.id) : input.remoteDirectory;
+        String remoteDmp = remote(exportDirectory, dmp), remoteLog = remote(exportDirectory, log);
         String tool = backup.getDexpPath();
         List<String> arguments = DmBackupCommandBuilder.exportArguments(tool, database, job.target, dmp,
-                input.remoteDirectory, log, input.fileVersion, job.kind.startsWith("TABLE"));
+                exportDirectory, log, input.fileVersion, job.kind.startsWith("TABLE"));
         String command = DmBackupCommandBuilder.renderExport(arguments, true);
         job.password = database.getPassword();
         job.command = redactCommand(command); job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
@@ -517,7 +573,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         Path log = root.resolve("logs").resolve("restore_" + FILE_TIME.format(job.startedAt) + ".log");
         try { Files.createDirectories(log.getParent()); Files.write(log, job.log.toString().getBytes(StandardCharsets.UTF_8)); } catch (IOException ignored) { }
         store(job, Paths.get(source.filePath), log, size(Paths.get(source.filePath)));
-        if (!"INTERRUPTED".equals(job.status)) clearActiveOperationMarker();
+        if (scheduler != null && !"INTERRUPTED".equals(job.status)) clearActiveOperationMarker();
     }
 
     private String failureStatus(Exception exception) {
@@ -564,9 +620,14 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
 
     private void writeActiveOperationMarker(MutableJob job) {
+        writeActiveOperationMarker(job, null);
+    }
+
+    private void writeActiveOperationMarker(MutableJob job, Integer databasePort) {
         Map<String, String> marker = new LinkedHashMap<String, String>();
         marker.put("id", job.id); marker.put("kind", job.kind); marker.put("target", job.target);
         marker.put("executor", job.executor); marker.put("startedAt", job.startedAt.toString());
+        if (databasePort != null) marker.put("databasePort", String.valueOf(databasePort));
         Path temporary = activeOperationMarker.resolveSibling(activeOperationMarker.getFileName() + ".tmp");
         try {
             JSON.writerWithDefaultPrettyPrinter().writeValue(temporary.toFile(), marker);
@@ -590,7 +651,9 @@ public final class DatabaseBackupService implements AutoCloseable {
         record.target = job.target; record.fileName = file.getFileName().toString(); record.filePath = file.toString();
         record.logPath = log.toString(); record.sizeBytes = size; record.startedAt = job.startedAt.toString();
         record.finishedAt = job.finishedAt == null ? null : job.finishedAt.toString(); record.message = job.message;
-        record.command = job.command; record.fileAvailable = Files.isRegularFile(file); history.add(0, record); persist();
+        record.command = job.command;
+        record.fileAvailable = (scheduler != null || "SUCCEEDED".equals(job.status)) && Files.isRegularFile(file);
+        history.add(0, record); persist();
         List<ExecutionStep> steps = new ArrayList<ExecutionStep>();
         for (DatabaseBackupView.Stage stage : job.stages) steps.add(new ExecutionStep(stage.getLabel(), stage.getStatus(), stage.getUpdatedAt(), stage.getMessage()));
         List<ExecutionArtifact> artifacts = new ArrayList<ExecutionArtifact>();
@@ -920,6 +983,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         marker.put("jobId", job.id); marker.put("schema", job.target);
         marker.put("dueAt", dueAt.toString()); marker.put("startedAt", job.startedAt.toString());
         if (input != null) {
+            marker.put("databasePort", String.valueOf(input.database.getPort()));
             marker.put("stagingDirectory", input.remoteDirectory);
             marker.put("outputFile", input.localDirectory.resolve(input.fileName).toString());
         }

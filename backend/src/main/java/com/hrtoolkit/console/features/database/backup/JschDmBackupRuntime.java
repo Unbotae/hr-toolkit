@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
@@ -26,11 +27,14 @@ import java.util.Base64;
 import java.util.EnumSet;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 public final class JschDmBackupRuntime implements DmBackupRuntime {
     private static final int CONNECT_TIMEOUT = 15_000;
     private static final int CHANNEL_CONNECT_TIMEOUT = 60_000;
     private static final int VERIFY_TIMEOUT = 10_000;
+    private static final Pattern FINISHED_WITH_WARNINGS = Pattern.compile(
+            "(?i)terminate export success with [1-9][0-9]* warnings?\\.?");
     private final Path knownHosts;
     private final PinnedHost pinnedHost;
 
@@ -49,6 +53,26 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
 
     public static JschDmBackupRuntime pinned(String fingerprint, String keyType) {
         return new JschDmBackupRuntime(null, new PinnedHost(fingerprint, keyType));
+    }
+
+    @Override
+    public OperationLease acquireOperation(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection,
+                                           int databasePort, String operationId) throws Exception {
+        DatabaseBackupLock claim = new DatabaseBackupLock(databasePort, operationId);
+        Session acquisition = keySession(connection);
+        try {
+            claim.acquire(command -> exec(acquisition, command, null, VERIFY_TIMEOUT).exitCode);
+        } finally {
+            acquisition.disconnect();
+        }
+        return () -> {
+            Session release = keySession(connection);
+            try {
+                claim.release(command -> exec(release, command, null, VERIFY_TIMEOUT).exitCode);
+            } finally {
+                release.disconnect();
+            }
+        };
     }
 
     @Override
@@ -131,6 +155,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
         Session session = keySession(command.getConnection());
         try {
+            if (pinnedHost != null || knownHosts != null) return executeTrustedExport(session, command, localTarget, listener);
             String remoteDirectory = parent(command.getRemoteDmp());
             String run = "mkdir -p " + shell(remoteDirectory) + "; cd "
                     + shell(remoteDirectory) + "; " + withToolEnvironment(command.getConnection().getDexpPath(), command.getCommand()) + " 2>&1";
@@ -148,6 +173,40 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
             return new RunResult(normalizedExitCode, remoteSize);
         } finally { session.disconnect(); }
+    }
+
+    private RunResult executeTrustedExport(Session session, BackupCommand command, Path localTarget,
+                                           LineListener listener) throws Exception {
+        String directory = parent(command.getRemoteDmp());
+        ExecResult prepared = runOperation(session, "set -e; umask 077; mkdir -p " + shell(parent(directory))
+                + "; mkdir " + shell(directory), null);
+        if (prepared.exitCode != 0) throw new IOException("无法创建本次备份的临时目录");
+        ExecResult result = runOperation(session, "set -e; cd " + shell(directory) + "; "
+                + withToolEnvironment(command.getConnection().getDexpPath(), command.getCommand()) + " 2>&1", listener);
+        try {
+            long size = remoteSize(session, command.getRemoteDmp());
+            String output = result.output.trim();
+            String finalLine = output.substring(output.lastIndexOf('\n') + 1).trim();
+            if (size <= 0 || !verifiedExportExit(result.exitCode, finalLine)) {
+                return new RunResult(result.exitCode == 0 ? 1 : result.exitCode, size);
+            }
+            Files.createDirectories(localTarget.getParent());
+            Path received = Files.createTempFile(localTarget.getParent(), ".dmp-", ".part");
+            try {
+                ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
+                try {
+                    sftp.connect(CHANNEL_CONNECT_TIMEOUT);
+                    sftp.get(command.getRemoteDmp(), received.toString());
+                } finally { sftp.disconnect(); }
+                if (Files.size(received) != size) throw new IOException("备份文件大小校验失败");
+                Files.move(received, localTarget, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally { Files.deleteIfExists(received); }
+            return new RunResult(0, size);
+        } finally {
+            removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
+            try { exec(session, "rmdir " + shell(directory), null, VERIFY_TIMEOUT); }
+            catch (Exception ignored) { /* Keep any remaining remote evidence local to this operation. */ }
+        }
     }
 
     @Override
@@ -302,6 +361,10 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         String value = output == null ? "" : output.toLowerCase(java.util.Locale.ROOT);
         return value.contains("terminate export success with")
                 || value.contains("successfully exported no.");
+    }
+
+    static boolean verifiedExportExit(int exitCode, String finalLine) {
+        return exitCode == 0 || exitCode > 0 && exitCode < 128 && FINISHED_WITH_WARNINGS.matcher(finalLine).matches();
     }
     private static String[] discoverNativeTools(Session session, String installationDirectory) throws Exception {
         if (blank(installationDirectory)) throw new IllegalArgumentException("DM 安装目录不能为空");

@@ -34,15 +34,20 @@ class DatabaseBackupServiceTest {
         configureDatabaseServerSchedule(config, due);
         config.getDatabaseBackup().getSchedule().setRetentionCopies(1);
         FakeRuntime runtime = new FakeRuntime();
+        runtime.sharedLockBusy = true;
         YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
         store.save(config);
-        DatabaseBackupView first = runServerSchedule(store, runtime, due.plusSeconds(20));
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(5)).getRecords()).isEmpty();
+        assertThat(store.load().getDatabaseBackup().getSchedule().getRetryAt()).isEqualTo(due.toString());
+        assertThat(runtime.attempts).isZero();
+        runtime.sharedLockBusy = false;
+        DatabaseBackupView first = runServerSchedule(store, runtime, due.plusSeconds(200));
         assertThat(first.getRecords()).hasSize(1);
         assertThat(first.getRecords().get(0).getKind()).isEqualTo("SCHEMA_AUTO");
         assertThat(first.getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
         assertThat(first.getRecords().get(0).getCommand()).contains("FILE_VERSION='9'", "USERID=***");
-        assertThat(first.getSettings().getLastRunAt()).isEqualTo(due.plusSeconds(20).toString());
-        assertThat(runServerSchedule(store, runtime, due.plusSeconds(40)).getRecords()).hasSize(1);
+        assertThat(first.getSettings().getLastRunAt()).isEqualTo(due.plusSeconds(200).toString());
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(240)).getRecords()).hasSize(1);
         assertThat(runtime.attempts).isEqualTo(1);
 
         Instant next = Instant.parse(first.getSettings().getNextRunAt());
@@ -50,6 +55,25 @@ class DatabaseBackupServiceTest {
         assertThat(second.getRecords()).hasSize(2);
         assertThat(second.getRecords().get(0).isFileAvailable()).isTrue();
         assertThat(second.getRecords().get(1).isFileAvailable()).isFalse();
+    }
+
+    @Test
+    void databaseServerDoesNotKeepAnOperationMarkerWhenSavingAConfirmedDeferralFails() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.sharedLockBusy = true;
+        Path unavailable = Files.createFile(temporaryDirectory.resolve("unavailable-plan-parent"));
+        YamlConfigStore store = new YamlConfigStore(unavailable.resolve("plan.yml"));
+        Path work = temporaryDirectory.resolve("server-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, Runnable::run, () -> due, null)) {
+            assertThatThrownBy(service::runDatabaseServerSchedule).isInstanceOf(IOException.class);
+            assertThat(work.resolve("database-backup/automatic-running.json")).doesNotExist();
+            assertThat(runtime.attempts).isZero();
+        }
     }
 
     @Test
@@ -64,6 +88,7 @@ class DatabaseBackupServiceTest {
         assertThat(runServerSchedule(store, runtime, due).getRecords().get(0).getStatus()).isEqualTo("FAILED");
         assertThat(runServerSchedule(store, runtime, due.plusSeconds(299)).getRecords()).hasSize(1);
         runtime.unconfirmed = true;
+        runtime.requireSharedLock = true;
         // The retry remains due after a temporary scheduler outage and is run only once.
         DatabaseBackupView interrupted = runServerSchedule(store, runtime, due.plusSeconds(600));
         assertThat(interrupted.getRecords()).hasSize(2);
@@ -71,6 +96,8 @@ class DatabaseBackupServiceTest {
         assertThat(interrupted.isRunning()).isTrue();
         assertThat(runServerSchedule(store, runtime, due.plusSeconds(900)).isRunning()).isTrue();
         assertThat(runtime.attempts).isEqualTo(2);
+        assertThat(runtime.sharedLockHeld).isTrue();
+        assertThat(runtime.sharedLockReleases).isZero();
     }
 
     @Test
@@ -193,6 +220,11 @@ class DatabaseBackupServiceTest {
         ExecutionRecordService records = new ExecutionRecordService(
                 new JsonExecutionRecordRepository(temporaryDirectory.resolve("manual-restore-records")));
         FakeRuntime runtime = new FakeRuntime();
+        runtime.requireSharedLock = true;
+        runtime.beforeSharedRelease = () -> {
+            assertThat(root.resolve("records.json").toFile()).content().contains("TABLE_RESTORE", "SUCCEEDED");
+            assertThat(root.resolve("active-operation.json")).exists();
+        };
         java.util.Queue<Runnable> operations = new java.util.ArrayDeque<>();
         try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
                 config, store, work, runtime, records, operations::add, Instant::now, null)) {
@@ -208,6 +240,8 @@ class DatabaseBackupServiceTest {
             operations.remove().run();
             assertThat(runtime.attempts).isEqualTo(1);
             assertThat(runtime.restores).isEqualTo(1);
+            assertThat(runtime.sharedLockHolders).containsExactly(accepted.getId());
+            assertThat(runtime.sharedLockReleases).isEqualTo(1);
             assertThat(service.view().getActiveJob().getId()).isEqualTo(accepted.getId());
             assertThat(service.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
             assertThat(root.resolve("active-operation.json")).doesNotExist();
@@ -682,6 +716,21 @@ class DatabaseBackupServiceTest {
         Exception verificationFailure;
         String diagnostic;
         boolean unconfirmed;
+        boolean sharedLockBusy;
+        boolean requireSharedLock;
+        boolean sharedLockHeld;
+        final java.util.List<String> sharedLockHolders = new java.util.ArrayList<>();
+        int sharedLockReleases;
+        Runnable beforeSharedRelease = () -> { };
+        @Override public OperationLease acquireOperation(ToolkitConfig.DatabaseBackup connection, int port, String id) throws Exception {
+            if (sharedLockBusy) throw new OperationBusyException();
+            if (!requireSharedLock) return () -> { };
+            assertThat(sharedLockHeld).isFalse();
+            assertThat(port).isEqualTo(5236);
+            sharedLockHeld = true;
+            sharedLockHolders.add(id);
+            return () -> { beforeSharedRelease.run(); sharedLockHeld = false; sharedLockReleases++; };
+        }
         @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
             if (verificationFailure != null) throw verificationFailure;
             lastVerificationRequest = request;
@@ -695,6 +744,7 @@ class DatabaseBackupServiceTest {
             return new Verification("Linux x86_64", "DM8");
         }
         @Override public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
+            if (requireSharedLock) assertThat(sharedLockHeld).isTrue();
             attempts++;
             if (unconfirmed) throw new OperationUnconfirmedException(new IOException("fixture link cut"));
             if (failBackup || failFirstAttempt && attempts == 1) throw new IOException("simulated export failure");
@@ -705,6 +755,7 @@ class DatabaseBackupServiceTest {
             return new RunResult(0, Files.size(localTarget));
         }
         @Override public RunResult restore(RestoreCommand command, LineListener listener) {
+            if (requireSharedLock) assertThat(sharedLockHeld).isTrue();
             restores++;
             return new RunResult(0, 0L);
         }
