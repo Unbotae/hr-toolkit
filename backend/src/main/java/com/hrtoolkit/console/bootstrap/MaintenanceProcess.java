@@ -37,6 +37,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
 import java.util.StringJoiner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -107,6 +109,10 @@ public final class MaintenanceProcess implements AutoCloseable {
         return request("/backup/schedule", null);
     }
 
+    JsonNode scheduledBackupHistory() throws IOException {
+        return request("/backup/automatic-records", null);
+    }
+
     JsonNode backupArtifact(String id, boolean log) throws IOException {
         if (!id.matches(RECORD_ID)) throw new IllegalArgumentException("备份记录编号无效");
         return request(BACKUP_RECORDS + id + (log ? "/log" : "/dmp"), null);
@@ -137,7 +143,8 @@ public final class MaintenanceProcess implements AutoCloseable {
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
-        request.setReadTimeout("/backup/schedule".equals(route) ? 110_000 : "/backup/verify".equals(route) ? 90_000 : 15_000);
+        request.setReadTimeout("/backup/schedule".equals(route) || "/backup/automatic-records".equals(route)
+                ? 110_000 : "/backup/verify".equals(route) ? 90_000 : 15_000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
         try {
             if (operator != null) {
@@ -229,6 +236,8 @@ public final class MaintenanceProcess implements AutoCloseable {
         ExecutorService operations = Executors.newSingleThreadExecutor();
         ExecutorService requests = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<Runnable>(8));
+        ExecutorService historyReads = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new SynchronousQueue<Runnable>());
         try (MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
              MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
                 records, work.resolve("middleware"), operations, Instant::now)) {
@@ -236,6 +245,17 @@ public final class MaintenanceProcess implements AutoCloseable {
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
             server.createContext(ROUTE, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(BACKUP, request -> serve(request, authorization, middleware, backup, work));
+            server.createContext("/backup/automatic-records", request -> {
+                try {
+                    historyReads.execute(() -> {
+                        try { serve(request, authorization, middleware, backup, work); }
+                        catch (IOException failure) { request.close(); }
+                    });
+                } catch (RejectedExecutionException busy) {
+                    try { json(request, 400, Collections.singletonMap("message", "自动备份记录正在读取，请稍后刷新")); }
+                    finally { request.close(); }
+                }
+            });
             server.setExecutor(requests);
             try {
                 server.start();
@@ -247,6 +267,7 @@ public final class MaintenanceProcess implements AutoCloseable {
             } finally {
                 server.stop(0);
                 finish(requests);
+                finish(historyReads);
                 finish(operations);
             }
         }
@@ -271,6 +292,8 @@ public final class MaintenanceProcess implements AutoCloseable {
                 json(request, 200, backup.history());
             } else if (get && "/backup/schedule".equals(path)) {
                 json(request, 200, backup.schedule(null, null));
+            } else if (get && "/backup/automatic-records".equals(path)) {
+                json(request, 200, backup.scheduledHistory());
             } else if (get && artifact.matches()) {
                 Path registered = DatabaseBackupService.registeredArtifact(work, artifact.group(1), "log".equals(artifact.group(2)));
                 json(request, 200, Collections.singletonMap("path", registered.toString()));

@@ -33,6 +33,15 @@ public final class RemoteDatabaseBackupPlan {
 
     public JsonNode query(ToolkitConfig.DatabaseBackup connection, ToolkitConfig.Database database,
                           DatabaseBackupService.ScheduleInput change) throws IOException {
+        return request(connection, database, change, false);
+    }
+
+    public JsonNode history(ToolkitConfig.DatabaseBackup connection, ToolkitConfig.Database database) throws IOException {
+        return request(connection, database, null, true);
+    }
+
+    private JsonNode request(ToolkitConfig.DatabaseBackup connection, ToolkitConfig.Database database,
+                             DatabaseBackupService.ScheduleInput change, boolean history) throws IOException {
         long began = System.nanoTime();
         if (change != null) checkChange(change);
         Session session = null;
@@ -56,6 +65,11 @@ public final class RemoteDatabaseBackupPlan {
             boolean exists = "present".equals(command(session, "if test -f " + shell(runner) + "; then printf present; fi"));
             if (!exists && change == null && !"present".equals(command(session,
                     "if test -e " + shell(directory + "/plan.yml") + "; then printf present; fi"))) {
+                if (history) {
+                    if ("present".equals(command(session, "if test -e " + shell(directory + "/database-backup/records.json")
+                            + "; then printf present; fi"))) throw new IOException("数据库服务器上的计划运行包缺失");
+                    return JSON.valueToTree(new DatabaseBackupService.ScheduledHistory(java.util.Collections.emptyList(), false, false));
+                }
                 ObjectNode missing = JSON.createObjectNode();
                 missing.set("schedule", JSON.valueToTree(new ToolkitConfig.BackupSchedule()));
                 return missing.put("installed", false).put("consistent", !hasCronEntry(session, directory));
@@ -64,7 +78,7 @@ public final class RemoteDatabaseBackupPlan {
             if (change != null) ensureBundle(session, parent, directory, runner, began);
 
             ObjectNode request = JSON.createObjectNode();
-            request.put("action", change == null ? "show" : "save");
+            request.put("action", history ? "history" : change == null ? "show" : "save");
             if (change != null) {
                 request.set("schedule", JSON.valueToTree(change));
                 if (change.enabled) {
@@ -85,12 +99,15 @@ public final class RemoteDatabaseBackupPlan {
             if (result.exitCode != 0) throw new IOException("数据库服务器未返回计划确认");
             JsonNode status = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .readTree(result.output.trim());
-            validateStatus(status, change);
+            if (history) {
+                if (status == null || !status.path("records").isArray() || !status.path("limited").isBoolean()
+                        || !status.path("activeMarker").isBoolean()) throw new IOException("数据库服务器自动备份记录回读无效");
+            } else validateStatus(status, change);
             return status;
         } catch (Exception failure) {
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
             if (submitted) throw new IOException("计划结果未确认，请刷新后核对数据库服务器上的计划");
-            throw new IOException("无法读取或准备数据库服务器定时备份计划");
+            throw new IOException(history ? "无法读取数据库服务器上的自动备份记录" : "无法读取或准备数据库服务器定时备份计划");
         } finally {
             if (session != null) session.disconnect();
         }

@@ -50,6 +50,22 @@ final class MaintenanceBackup implements AutoCloseable {
         return DatabaseBackupService.historyView(currentConfig(), work, Instant.now());
     }
 
+    JsonNode scheduledHistory() throws IOException {
+        ToolkitConfig config = currentConfig();
+        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
+        ToolkitConfig.BackupScheduleBinding binding = connection.getScheduleBinding();
+        ToolkitConfig.Database database = binding == null ? config.getInitialization().getDatabase() : databaseForSchedule(binding);
+        if (!connection.isVerified() || database.getPort() < 1 || database.getPort() > 65535
+                || database.getUsername() == null || database.getUsername().trim().isEmpty()) {
+            throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
+        }
+        try {
+            return planRuntime(connection).history(connection, database);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException(failure.getMessage());
+        }
+    }
+
     Object apply(String method, String path, JsonNode body, String operator) throws IOException {
         if ("/backup/verify".equals(path)) return verify(body, operator);
         if ("/backup/schedule".equals(path)) return schedule(body, operator);

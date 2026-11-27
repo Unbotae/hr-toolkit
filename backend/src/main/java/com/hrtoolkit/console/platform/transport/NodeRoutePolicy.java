@@ -13,8 +13,9 @@ public final class NodeRoutePolicy {
     public static final String UNLOCK_HEADER = "X-Unlock-Token";
     public static final String BACKUP_VERIFY = "/api/database/backup/verify";
     public static final String BACKUP_SCHEDULE = "/api/database/backup/schedule";
+    public static final String BACKUP_AUTOMATIC_HISTORY = "/api/database/backup/automatic-records";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
-            "/api/middleware", "/api/database/backup", BACKUP_SCHEDULE);
+            "/api/middleware", "/api/database/backup", BACKUP_SCHEDULE, BACKUP_AUTOMATIC_HISTORY);
     private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
             "/api/middleware/tomcat/start", "/api/middleware/tomcat/stop", "/api/middleware/tomcat/restart",
             "/api/middleware/redis/flush");

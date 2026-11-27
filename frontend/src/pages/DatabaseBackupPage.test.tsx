@@ -7,11 +7,14 @@ import { DatabaseBackupPage } from "./DatabaseBackupPage";
 vi.mock("../api/client", async () => {
   const actual = await vi.importActual<typeof import("../api/client")>("../api/client");
   return { ...actual, api: { ...actual.api, databaseBackup: vi.fn(), startSchemaBackup: vi.fn(),
-    startTableBackup: vi.fn(), databaseBackupSchedule: vi.fn(), saveDatabaseBackupSchedule: vi.fn(), deleteDatabaseBackup: vi.fn(),
+    startTableBackup: vi.fn(), databaseBackupSchedule: vi.fn(), scheduledBackupHistory: vi.fn(), saveDatabaseBackupSchedule: vi.fn(), deleteDatabaseBackup: vi.fn(),
     restoreTableBackup: vi.fn(), downloadDatabaseBackup: vi.fn(), downloadDatabaseBackupLog: vi.fn() } };
 });
 
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.mocked(api.scheduledBackupHistory).mockResolvedValue({ records: [], limited: false, activeMarker: false });
+});
 
 const view = { available: true, configured: true, running: false, unavailableReason: null,
   database: "HR3", schema: "HR3", databaseHost: "127.0.0.1", databasePort: 5236,
@@ -23,6 +26,21 @@ const view = { available: true, configured: true, running: false, unavailableRea
   records: [{ id: "r1", kind: "SCHEMA_MANUAL", status: "SUCCEEDED", fileName: "hr3.dmp",
     filePath: "/backup/hr3.dmp", logPath: "/backup/hr3.log", sizeBytes: 2048, startedAt: "2026-09-27T09:00:00Z",
     finishedAt: "2026-09-27T09:01:00Z", message: "数据库备份完成", command: "dexp ...", fileAvailable: true }] };
+
+test("shows database-side backup records and their IDs alongside manual records", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  vi.mocked(api.scheduledBackupHistory).mockResolvedValue({ limited: false, activeMarker: true, records: [
+    { ...view.records[0], id: "automatic-id", kind: "SCHEMA_AUTO", fileName: "automatic.dmp", filePath: "", logPath: "" },
+  ] });
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" nodeScoped />);
+  const details = await screen.findByRole("button", { name: "查看 automatic.dmp 详情" });
+  expect(screen.getByText("数据库服务器上的自动备份正在执行或等待核查")).toBeVisible();
+  expect(screen.getByRole("button", { name: "下载 hr3.dmp" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "删除 automatic.dmp" })).toBeNull();
+  await user.click(details);
+  expect(screen.getByText("automatic-id")).toBeVisible();
+});
 
 test("opens the original history under the node grant and releases an interrupted download for retry", async () => {
   vi.mocked(api.databaseBackup).mockResolvedValue({ ...view, available: false });

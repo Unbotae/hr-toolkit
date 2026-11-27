@@ -34,6 +34,10 @@ final class DatabaseServerBackupPlan {
         Path work = options.getWorkDir().toRealPath();
         Path config = options.getConfigPath();
         YamlConfigStore store = new YamlConfigStore(config);
+        if ("history".equals(request.action)) {
+            output.println(JSON.writeValueAsString(DatabaseBackupService.scheduledHistory(readCurrent(config, store), work)));
+            return;
+        }
         if (!"save".equals(request.action) && !"show".equals(request.action)) {
             throw new IllegalArgumentException("定时备份计划请求无效");
         }

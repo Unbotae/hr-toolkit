@@ -538,8 +538,10 @@ export type DatabaseBackupView = {
   activeJob: null | { id: string; kind: string; status: string; message: string; startedAt: string;
     finishedAt: string | null; log?: string; stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
   records: Array<{ id: string; kind: string; status: string; fileName: string; filePath: string;
-    logPath: string; sizeBytes: number; fileAvailable?: boolean; startedAt: string; finishedAt: string | null; message: string; command: string }>;
+    logPath: string; sizeBytes: number; fileAvailable?: boolean; startedAt: string; finishedAt: string | null; message: string; command: string;
+    databaseServer?: boolean }>;
 };
+export type ScheduledBackupHistory = { records: DatabaseBackupView["records"]; limited: boolean; activeMarker: boolean };
 
 export type DatabaseBackupVerification = {
   host: string; sshPort: number; username: string; password: string; installationDirectory?: string; dexpPath?: string; dimpPath?: string;
@@ -822,6 +824,8 @@ export const api = {
       windowId && unlockToken ? { headers: riskHeaders("", windowId, unlockToken) } : undefined),
   databaseBackupSchedule: (windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/schedule", { headers: riskHeaders("", windowId, unlockToken) }),
+  scheduledBackupHistory: (windowId: string, unlockToken: string) =>
+    request<ScheduledBackupHistory>("api/database/backup/automatic-records", { headers: riskHeaders("", windowId, unlockToken) }),
   verifyDatabaseBackup: (input: DatabaseBackupVerification, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/verify", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),

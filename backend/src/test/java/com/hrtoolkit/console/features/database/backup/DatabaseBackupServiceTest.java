@@ -28,6 +28,34 @@ class DatabaseBackupServiceTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void scheduledHistoryUsesTheDatabaseJournalWithoutExposingFilePaths() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        DatabaseBackupView.Record saved = runServerSchedule(store, new FakeRuntime(), due).getRecords().get(0);
+        DatabaseBackupService.ScheduledHistory result = DatabaseBackupService.scheduledHistory(
+                store.load(), temporaryDirectory.resolve("server-work"));
+        assertThat(result.getRecords()).hasSize(1);
+        DatabaseBackupView.Record listed = result.getRecords().get(0);
+        assertThat(listed.getId()).isEqualTo(saved.getId());
+        assertThat(listed.getSizeBytes()).isPositive().isEqualTo(saved.getSizeBytes());
+        assertThat(listed.isFileAvailable()).isTrue();
+        assertThat(listed.getFilePath()).isEmpty();
+        assertThat(listed.getLogPath()).isEmpty();
+        assertThat(listed.getCommand()).isEmpty();
+        assertThat(result.isActiveMarker()).isFalse();
+        Files.write(java.nio.file.Paths.get(saved.getFilePath()), new byte[0]);
+        Files.createFile(temporaryDirectory.resolve("server-work/database-backup/automatic-running.json"));
+        DatabaseBackupService.ScheduledHistory changed = DatabaseBackupService.scheduledHistory(
+                store.load(), temporaryDirectory.resolve("server-work"));
+        assertThat(changed.isActiveMarker()).isTrue();
+        assertThat(changed.getRecords().get(0).getId()).isEqualTo(saved.getId());
+        assertThat(changed.getRecords().get(0).isFileAvailable()).isFalse();
+    }
+
+    @Test
     void databaseServerRunsADueScheduleOnceAndReusesOriginalRecordsAndRetention() throws Exception {
         ToolkitConfig config = configured();
         Instant due = Instant.parse("2026-11-27T06:00:00Z");

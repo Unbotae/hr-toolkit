@@ -986,6 +986,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
             writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.BACKUP_AUTOMATIC_HISTORY.equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object history = nodeMaintenance.scheduledBackupHistory(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, history, keepAlive, null); return;
+        }
         if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
             // A stop changes the existing cron plan only. The worker still requires the window grant and trusted backup connection.
             JsonNode scheduleChange = NodeRoutePolicy.BACKUP_SCHEDULE.equals(path)

@@ -33,6 +33,7 @@ public final class NodeMaintenance implements AutoCloseable {
     private MaintenanceProcess worker;
     private int activeCalls;
     private boolean backupVerificationInProgress;
+    private boolean scheduledHistoryInProgress;
     private boolean closed;
 
     NodeMaintenance(ToolkitConfig config, YamlConfigStore store, Path configuration, Path work, LongSupplier nanoClock) {
@@ -120,6 +121,10 @@ public final class NodeMaintenance implements AutoCloseable {
         return callWorker(session, window, token, MaintenanceProcess::backupSchedule);
     }
 
+    public JsonNode scheduledBackupHistory(Session session, String window, String token) throws IOException {
+        return callWorker(session, window, token, true, false, true, MaintenanceProcess::scheduledBackupHistory);
+    }
+
     public JsonNode backupAction(Session session, String window, String token, String method, String path,
                                  byte[] body) throws IOException {
         return callWorker(session, window, token, true, "/backup/verify".equals(path) || "/backup/schedule".equals(path),
@@ -149,19 +154,26 @@ public final class NodeMaintenance implements AutoCloseable {
 
     private JsonNode callWorker(Session session, String window, String token, boolean touch, boolean backupVerification,
                                 WorkerCall call) throws IOException {
+        return callWorker(session, window, token, touch, backupVerification, false, call);
+    }
+
+    private JsonNode callWorker(Session session, String window, String token, boolean touch, boolean backupVerification,
+                                boolean scheduledHistory, WorkerCall call) throws IOException {
         MaintenanceProcess selected;
         Lease lease;
         synchronized (this) {
             if (!isUnlocked(session, window, token)) {
                 throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
             }
-            if (backupVerificationInProgress || backupVerification && activeCalls != 0) {
+            if (backupVerificationInProgress || backupVerification && activeCalls != 0
+                    || scheduledHistory && scheduledHistoryInProgress) {
                 throw new IllegalArgumentException("维护进程正在处理请求，请稍后重试");
             }
             backupVerificationInProgress = backupVerification;
             lease = leases.get(token);
             if (touch) lease.lastUsed = nanoClock.getAsLong();
-            activeCalls++;
+            if (scheduledHistory) scheduledHistoryInProgress = true;
+            else activeCalls++;
             selected = worker;
         }
         try {
@@ -169,7 +181,8 @@ public final class NodeMaintenance implements AutoCloseable {
         } finally {
             synchronized (this) {
                 if (touch) lease.lastUsed = nanoClock.getAsLong();
-                activeCalls--;
+                if (scheduledHistory) scheduledHistoryInProgress = false;
+                else activeCalls--;
                 if (backupVerification) backupVerificationInProgress = false;
                 collectIdle();
             }
@@ -190,7 +203,7 @@ public final class NodeMaintenance implements AutoCloseable {
             passwords.lock(lease.session, lease.window);
             return true;
         });
-        if (leases.isEmpty() && activeCalls == 0) {
+        if (leases.isEmpty() && activeCalls == 0 && !scheduledHistoryInProgress) {
             stopWorker();
         }
     }

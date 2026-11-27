@@ -1,6 +1,6 @@
 import { AlertCircle, Archive, CalendarClock, Check, Database, Download, Eye, FileClock, LoaderCircle, RotateCcw, Table2, Trash2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type DatabaseBackupView } from "../api/client";
+import { api, type DatabaseBackupView, type ScheduledBackupHistory } from "../api/client";
 import { nodeScope } from "../api/workspace-scope";
 import "./database-backup.css";
 
@@ -43,6 +43,8 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const [schedule, setSchedule] = useState({ enabled: false, cycle: "DAILY", weekday: 1, hour: 0, retentionCopies: 7, retentionDays: 30, fileVersion: "" });
   const scheduleDirty = useRef(false);
   const [scheduleView, setScheduleView] = useState<DatabaseBackupView | null>(null);
+  const [scheduledHistory, setScheduledHistory] = useState<ScheduledBackupHistory | null>(null);
+  const [scheduledHistoryError, setScheduledHistoryError] = useState("");
   const publicationKey = "hr-backup-schedule-publication:" + nodeScope();
   const [pendingPublication, setPendingPublication] = useState<string | null>(() =>
     nodeScoped ? sessionStorage.getItem(publicationKey) : null);
@@ -52,6 +54,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const scheduleGeneration = useRef(0);
   const pendingScheduleRead = useRef(false);
   const stateGeneration = useRef(0);
+  const historyGeneration = useRef(0);
   const mutationPending = useRef(false);
   const trackPublication = useCallback((id: string | null) => {
     if (id) sessionStorage.setItem(publicationKey, id);
@@ -61,15 +64,33 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const load = useCallback(async (quiet = false) => {
     if (mutationPending.current) return;
     const generation = ++stateGeneration.current;
+    const historyRequest = quiet ? historyGeneration.current : ++historyGeneration.current;
     if (!quiet) setLoading(true);
     setError(null);
     try {
       const result = nodeScoped
         ? await (quiet ? api.databaseBackup(windowId, unlockToken, true) : api.databaseBackup(windowId, unlockToken))
         : await api.databaseBackup();
-      if (generation !== stateGeneration.current) return;
-      setView(result);
-      if (!nodeScoped && !scheduleDirty.current) setSchedule(savedSchedule(result.settings));
+      if (generation === stateGeneration.current) {
+        setView(result);
+        if (!nodeScoped && !scheduleDirty.current) setSchedule(savedSchedule(result.settings));
+      }
+      if (quiet || !nodeScoped || historyRequest !== historyGeneration.current || mutationPending.current) return;
+      if (result.settings.verified) {
+        setScheduledHistoryError("");
+        try {
+          const history = await api.scheduledBackupHistory(windowId, unlockToken);
+          if (historyRequest === historyGeneration.current) setScheduledHistory(history);
+        } catch (reason) {
+          if (historyRequest === historyGeneration.current) {
+            setScheduledHistory(null);
+            setScheduledHistoryError(reason instanceof Error ? reason.message : "自动备份记录读取失败");
+          }
+        }
+      } else if (!result.settings.verified) {
+        setScheduledHistory(null);
+        setScheduledHistoryError("");
+      }
     } catch (reason) {
       if (generation === stateGeneration.current) setError(reason instanceof Error ? reason.message : "备份状态读取失败");
     } finally {
@@ -112,7 +133,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
       if (generation === scheduleGeneration.current) setScheduleLoading(false);
     }
   }, [windowId, unlockToken, publicationKey, trackPublication]);
-  useEffect(() => { void load(); return () => { stateGeneration.current++; }; }, [load]);
+  useEffect(() => { void load(); return () => { stateGeneration.current++; historyGeneration.current++; }; }, [load]);
   useEffect(() => {
     if (!nodeScoped || tab !== "schedule") return;
     void loadSchedule();
@@ -188,7 +209,8 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     return result;
   });
   const openDetail = async (record: DatabaseBackupView["records"][number]) => {
-    setDetail(record); setDetailLog(""); setDetailLogError(null); setDetailLoading(true);
+    setDetail(record); setDetailLog(""); setDetailLogError(null); setDetailLoading(!record.databaseServer);
+    if (record.databaseServer) return;
     try { setDetailLog(await readBlobText(await api.downloadDatabaseBackupLog(record.id, csrfToken, windowId, unlockToken))); }
     catch (reason) { setDetailLogError(reason instanceof Error ? reason.message : "备份日志读取失败"); }
     finally { setDetailLoading(false); }
@@ -211,8 +233,12 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
       if (!controller.signal.aborted) setDownloading("");
     }
   };
-  const existingBackups = view?.records.filter((record) => record.fileAvailable === true) ?? [];
-  const automaticOverview = view && <section className="backup-overview" aria-label="备份概况"><BackupSummary view={view} automatic
+  const records = scheduledHistory?.records.length
+    ? [...(view?.records ?? []), ...scheduledHistory.records.map(record => ({ ...record, databaseServer: true }))]
+      .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+    : view?.records ?? [];
+  const existingBackups = records.filter((record) => record.fileAvailable === true);
+  const automaticOverview = view && <section className="backup-overview" aria-label="备份概况"><BackupSummary view={{ ...view, records }} automatic
     planKnown={!planUnconfirmed && !planInconsistent} planSettings={planSettings} />
     {view.running && <RunningJobPanel job={view.activeJob} />}
     <header><h2>现有备份</h2><span>当前备份总数 {existingBackups.length} 份</span></header>
@@ -220,12 +246,14 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   </section>;
   return <div className="database-backup-page">
     <header className="page-heading"><div><h1>数据库备份</h1></div><button className="icon-command" aria-label="刷新数据库备份状态" onClick={() => {
-      void load();
-      if (nodeScoped && tab === "schedule") void loadSchedule();
+      void load().then(() => { if (nodeScoped && tab === "schedule") void loadSchedule(); });
     }}>
       <RotateCcw size={15} className={loading || (tab === "schedule" && scheduleLoading) ? "is-spinning" : undefined} /></button></header>
     {error && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{error}</div>}
     {tab === "schedule" && scheduleError && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{scheduleError}</div>}
+    {(tab === "records" || tab === "schedule") && scheduledHistoryError && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{scheduledHistoryError}</div>}
+    {(tab === "records" || tab === "schedule") && scheduledHistory?.activeMarker && <div className="backup-message"><AlertCircle size={14} />数据库服务器上的自动备份正在执行或等待核查</div>}
+    {(tab === "records" || tab === "schedule") && scheduledHistory?.limited && <div className="backup-message">显示数据库服务器上最近 1000 条自动备份记录</div>}
     {tab === "schedule" && planSettings?.scheduleStopPending && <div className="backup-message">
       <AlertCircle size={14} />请保存停用状态，确认原计划停止后再更换备份环境。
     </div>}
@@ -279,7 +307,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
           <label><span>FILE_VERSION</span><input value={fileVersion} onChange={(e)=>setFileVersion(e.target.value)} placeholder="可留空" /></label>
           <button className="backup-primary" disabled={!view.available || activeBusy || !table.trim()} onClick={() => void operate(() => api.startTableBackup(table, fileVersion, csrfToken, windowId, unlockToken))}>备份该表</button></div></section>
           <section className="table-history"><header><h2>最近单表备份</h2></header><RecordRows records={view.records.filter((record)=>record.kind.includes("TABLE"))} compact historyOnly={nodeScoped && activeBusy} downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section></div>}
-        {tab === "records" && <section className="backup-records"><header><h2>备份记录</h2><span>{view.records.length} 条</span></header><RecordRows records={view.records} historyOnly={historyOnly || nodeScoped && activeBusy} downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section>}
+        {tab === "records" && <section className="backup-records"><header><h2>备份记录</h2><span>{records.length} 条</span></header><RecordRows records={records} historyOnly={historyOnly || nodeScoped && activeBusy} downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section>}
       </div>}
     </section>
     {detail && <div className="backup-detail-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetail(null); }}>
@@ -288,11 +316,12 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
         <div className="backup-detail__body">
           <dl><Detail label="执行结果" value={detail.message}/><Detail label="开始时间" value={new Date(detail.startedAt).toLocaleString()}/>
             <Detail label="完成时间" value={detail.finishedAt ? new Date(detail.finishedAt).toLocaleString() : "-"}/><Detail label="文件大小" value={bytes(detail.sizeBytes)}/>
-            <Detail label="DMP 文件" value={detail.filePath} wide mono/><Detail label="日志文件" value={detail.logPath} wide mono/></dl>
-          <section><h2>执行命令</h2><pre>{detail.command || "-"}</pre></section>
-          <section className="backup-detail__log"><h2>执行日志</h2>{detailLogError
+            {detail.databaseServer ? <Detail label="执行编号" value={detail.id} wide mono/>
+              : <><Detail label="DMP 文件" value={detail.filePath} wide mono/><Detail label="日志文件" value={detail.logPath} wide mono/></>}</dl>
+          {!detail.databaseServer && <section><h2>执行命令</h2><pre>{detail.command || "-"}</pre></section>}
+          {!detail.databaseServer && <section className="backup-detail__log"><h2>执行日志</h2>{detailLogError
             ? <div className="backup-detail__error" role="alert"><AlertCircle size={14} />日志读取失败：{detailLogError}</div>
-            : <pre>{detailLoading ? "正在读取..." : detailLog || "日志为空"}</pre>}</section>
+            : <pre>{detailLoading ? "正在读取..." : detailLog || "日志为空"}</pre>}</section>}
         </div>
       </aside>
     </div>}
@@ -355,9 +384,9 @@ function RecordRows({ records, compact = false, filesOnly = false, historyOnly =
   onDownload: (loader: (signal: AbortSignal) => Promise<Blob>, name: string) => Promise<void>; csrfToken:string;windowId:string;unlockToken:string }) {
   if (!records.length) return <div className="backup-empty">{filesOnly ? "暂无可用备份文件" : "暂无备份记录"}</div>;
   return <div className={`backup-record-list${compact ? " is-compact" : ""}`}>{records.map((record) => <article key={record.id}><div className={`record-status is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div>
-    <div className="record-main"><strong title={record.fileName}>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small>{record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : `${record.status === "SUCCEEDED" ? "成功" : record.status === "FAILED" ? "失败" : record.status} · ${record.message}`}</small></div>
-    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={downloading || record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDownload((signal) => api.downloadDatabaseBackup(record.id, csrfToken, windowId, unlockToken, signal), record.fileName)}><Download size={14}/></button>}
+    <div className="record-main"><strong title={record.fileName}>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}{record.databaseServer && " · 自动备份"}</span><small>{record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : `${record.status === "SUCCEEDED" ? "成功" : record.status === "FAILED" ? "失败" : record.status} · ${record.message}`}</small></div>
+    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{!record.databaseServer && <>{record.status === "SUCCEEDED" && <button disabled={downloading || record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDownload((signal) => api.downloadDatabaseBackup(record.id, csrfToken, windowId, unlockToken, signal), record.fileName)}><Download size={14}/></button>}
       <button disabled={downloading} title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => void onDownload((signal) => api.downloadDatabaseBackupLog(record.id, csrfToken, windowId, unlockToken, signal), `${record.fileName}.log`)}><FileClock size={14}/></button>
       {!historyOnly && !filesOnly && record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "还原该表"} aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
-      {!historyOnly && !filesOnly && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button>}</div></article>)}</div>;
+      {!historyOnly && !filesOnly && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button>}</>}</div></article>)}</div>;
 }

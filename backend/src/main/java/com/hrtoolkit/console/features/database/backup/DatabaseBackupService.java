@@ -147,6 +147,56 @@ public final class DatabaseBackupService implements AutoCloseable {
         return backupView(config, pending, null, readHistory(root.resolve("records.json")), now);
     }
 
+    private static final int SCHEDULE_HISTORY_LIMIT = 1000;
+
+    public static ScheduledHistory scheduledHistory(ToolkitConfig config, Path workDirectory) throws IOException {
+        List<DatabaseBackupView.Record> records = new ArrayList<>();
+        boolean limited = false;
+        List<StoredRecord> history = readHistory(workDirectory.resolve("database-backup/records.json"));
+        for (StoredRecord record : history) {
+            if (!"SCHEMA_AUTO".equals(record.kind)) continue;
+            if (records.size() == SCHEDULE_HISTORY_LIMIT) {
+                limited = true;
+                break;
+            }
+            records.add(new DatabaseBackupView.Record(record.id, record.kind, record.status, record.fileName, "", "",
+                    record.sizeBytes, record.startedAt, record.finishedAt, record.message, "",
+                    scheduledFileAvailable(config.getDatabaseBackup().getLocalDirectory(), record)));
+        }
+        boolean activeMarker = Files.exists(workDirectory.resolve("database-backup/automatic-running.json"), LinkOption.NOFOLLOW_LINKS);
+        return new ScheduledHistory(records, limited, activeMarker);
+    }
+
+    private static boolean scheduledFileAvailable(String outputDirectory, StoredRecord record) {
+        if (!record.fileAvailable || !"SUCCEEDED".equals(record.status) || record.sizeBytes <= 0
+                || blank(outputDirectory) || blank(record.filePath)) return false;
+        try {
+            Path output = Paths.get(outputDirectory).toAbsolutePath().normalize();
+            Path file = Paths.get(record.filePath);
+            return file.isAbsolute() && output.equals(file.normalize().getParent())
+                    && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.isReadable(file)
+                    && file.toRealPath().getParent().equals(output.toRealPath())
+                    && Files.size(file) == record.sizeBytes;
+        } catch (IOException | java.nio.file.InvalidPathException invalid) {
+            return false;
+        }
+    }
+
+    public static final class ScheduledHistory {
+        private final List<DatabaseBackupView.Record> records;
+        private final boolean limited, activeMarker;
+
+        public ScheduledHistory(List<DatabaseBackupView.Record> records, boolean limited, boolean activeMarker) {
+            this.records = Collections.unmodifiableList(records);
+            this.limited = limited;
+            this.activeMarker = activeMarker;
+        }
+
+        public List<DatabaseBackupView.Record> getRecords() { return records; }
+        public boolean isLimited() { return limited; }
+        public boolean isActiveMarker() { return activeMarker; }
+    }
+
     public static Path registeredArtifact(Path workDirectory, String id, boolean log) throws IOException {
         StoredRecord record = requireRecord(readHistory(workDirectory.resolve("database-backup/records.json")), id);
         String registered = log ? record.logPath : record.filePath;
