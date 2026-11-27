@@ -21,8 +21,12 @@ class NodeRoutePolicyTest {
         assertTrue(NodeRoutePolicy.allows("GET", "/api/security/recovery-question"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/security/reset"));
         assertFalse(NodeRoutePolicy.allows("GET", "/api/security/lock"));
-        assertFalse(NodeRoutePolicy.allows("POST", "/api/middleware/redis/flush"));
-        assertFalse(NodeRoutePolicy.allows("POST", "/api/middleware/tomcat/restart"));
+        assertTrue(NodeRoutePolicy.allows("POST", "/api/middleware/redis/flush"));
+        assertTrue(NodeRoutePolicy.allows("POST", "/api/middleware/tomcat/start"));
+        assertTrue(NodeRoutePolicy.allows("POST", "/api/middleware/tomcat/stop"));
+        assertTrue(NodeRoutePolicy.allows("POST", "/api/middleware/tomcat/restart"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/middleware/tomcat/arbitrary"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/middleware/redis/flush"));
         assertFalse(NodeRoutePolicy.allows("GET", "/api/terminal/ws"));
         assertFalse(NodeRoutePolicy.allows("GET", "/api/database/terminal/objects"));
         assertFalse(NodeRoutePolicy.allows("GET", "/api/files/download"));

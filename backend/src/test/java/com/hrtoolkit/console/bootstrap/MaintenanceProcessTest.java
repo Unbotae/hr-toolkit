@@ -5,11 +5,26 @@ import com.hrtoolkit.console.platform.config.YamlConfigStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.hrtoolkit.console.features.records.JsonExecutionRecordRepository;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.Proxy;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -50,6 +65,56 @@ class MaintenanceProcessTest {
         }
         assertThat(worker.isAlive()).isFalse();
         assertThatThrownBy(worker::middlewareStatus).isInstanceOf(java.io.IOException.class);
+    }
+
+    @Test
+    void passesOnlyTheBoundRedisDatabaseToTheOriginalOperationAndPersistsItsRecord() throws Exception {
+        Path config = directory.resolve("redis.yml");
+        Path work = Files.createDirectory(directory.resolve("redis-work"));
+        ExecutorService redisFixture = Executors.newSingleThreadExecutor();
+        try (ServerSocket listener = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(6000);
+            ToolkitConfig fixture = ToolkitConfig.defaults();
+            fixture.getInitialization().setRedisEnabled(true);
+            fixture.getInitialization().setRedisVerified(true);
+            fixture.getInitialization().getRedis().setHost("127.0.0.1");
+            fixture.getInitialization().getRedis().setPort(listener.getLocalPort());
+            fixture.getInitialization().getRedis().setDatabase(4);
+            new YamlConfigStore(config).save(fixture);
+            Future<List<String>> commands = redisFixture.submit(() -> {
+                List<String> seen = new ArrayList<>();
+                for (String reply : Arrays.asList("+OK\r\n", "+PONG\r\n")) {
+                    try (Socket client = listener.accept()) {
+                        client.setSoTimeout(3000);
+                        BufferedReader input = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+                        assertThat(input.readLine()).isEqualTo("*2");
+                        assertThat(input.readLine()).isEqualTo("$6");
+                        assertThat(input.readLine()).isEqualTo("SELECT");
+                        assertThat(input.readLine()).isEqualTo("$1");
+                        seen.add(input.readLine());
+                        client.getOutputStream().write("+OK\r\n".getBytes(StandardCharsets.US_ASCII));
+                        assertThat(input.readLine()).isEqualTo("*1");
+                        assertThat(input.readLine()).startsWith("$");
+                        seen.add(input.readLine());
+                        client.getOutputStream().write(reply.getBytes(StandardCharsets.US_ASCII));
+                    }
+                }
+                return seen;
+            });
+            try (MaintenanceProcess worker = MaintenanceProcess.start(config, work)) {
+                assertThat(worker.flushRedis("fixture-operator").path("redis").path("lastMessage").asText())
+                        .isEqualTo("缓存清理成功");
+                assertThat(commands.get(6, TimeUnit.SECONDS)).containsExactly("4", "FLUSHDB", "4", "PING");
+            }
+            assertThat(new JsonExecutionRecordRepository(work.resolve("records")).load()).singleElement()
+                    .satisfies(record -> {
+                        assertThat(record.getResult()).isEqualTo("SUCCEEDED");
+                        assertThat(record.getExecutor()).isEqualTo("fixture-operator");
+                        assertThat(record.getOperation()).isEqualTo("清理 Redis 缓存");
+                    });
+        } finally {
+            redisFixture.shutdownNow();
+        }
     }
 
     @Test

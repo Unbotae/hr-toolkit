@@ -70,7 +70,12 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
             connection.setRequestProperty(NodeRoutePolicy.OPERATOR_HEADER,
                     Base64.getUrlEncoder().withoutPadding().encodeToString(operator.getBytes(StandardCharsets.UTF_8)));
             authorization.forEach(connection::setRequestProperty);
-            if (NodeRoutePolicy.isMaintenance(method, path)) connection.setReadTimeout(25000);
+            if ("POST".equals(method) && "/api/security/unlock".equals(path)) {
+                // Leave room for password verification, the worker's readiness deadline and startup cleanup.
+                connection.setReadTimeout(65000);
+            } else if (NodeRoutePolicy.isMaintenance(method, path)) {
+                connection.setReadTimeout(25000);
+            }
             if (body != null) {
                 connection.setDoOutput(true);
                 connection.setFixedLengthStreamingMode(body.length);

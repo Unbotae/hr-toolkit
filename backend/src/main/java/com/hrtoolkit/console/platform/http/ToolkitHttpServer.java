@@ -40,6 +40,7 @@ import com.hrtoolkit.console.platform.transport.NodeRoutePolicy;
 import com.hrtoolkit.console.bootstrap.NodeMaintenance;
 import com.hrtoolkit.console.platform.auth.LoginPasswordRecoveryService;
 import com.hrtoolkit.console.platform.capability.CapabilityKey;
+import com.hrtoolkit.console.platform.capability.CapabilityDecision;
 import com.hrtoolkit.console.platform.capability.CapabilityService;
 import com.hrtoolkit.console.platform.capability.RiskOperationDeniedException;
 import com.hrtoolkit.console.platform.capability.RiskOperationGuard;
@@ -91,6 +92,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Path;
 import java.nio.file.Files;
@@ -815,8 +817,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.TOMCAT_CONTROL);
             if (!session.isPresent()) return;
             String action = path.substring("/api/middleware/tomcat/".length()).toUpperCase(java.util.Locale.ROOT);
-            writeJson(context, HttpResponseStatus.OK,
-                    middleware.startTomcat(action, session.get().getUsername()), keepAlive, null);
+            Object result = nodeMaintenance == null ? middleware.startTomcat(action, session.get().getUsername())
+                    : nodeMaintenance.startTomcat(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                        request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), action);
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/middleware/redis/flush".equals(path)) {
@@ -827,8 +831,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!Boolean.TRUE.equals(body.get("confirmed"))) {
                 throw new IllegalArgumentException("请确认后再清理 Redis 缓存");
             }
-            writeJson(context, HttpResponseStatus.OK,
-                    middleware.flushRedis(session.get().getUsername()), keepAlive, null);
+            Object result = nodeMaintenance == null ? middleware.flushRedis(session.get().getUsername())
+                    : nodeMaintenance.flushRedis(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                        request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/files".equals(path)) {
@@ -1648,9 +1654,16 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     new TypeReference<Map<String, String>>() { });
             String window = body.get("windowId");
             String password = body.get("password");
-            SecondaryUnlockService.UnlockGrant grant = nodeMaintenance == null
-                    ? unlocks.unlock(session.get(), window, password)
-                    : nodeMaintenance.unlock(session.get(), window, password);
+            SecondaryUnlockService.UnlockGrant grant;
+            try {
+                grant = nodeMaintenance == null ? unlocks.unlock(session.get(), window, password)
+                        : nodeMaintenance.unlock(session.get(), window, password);
+            } catch (IOException failure) {
+                LOG.warn("Could not enable node maintenance", failure);
+                writeJson(context, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        error("MAINTENANCE_UNAVAILABLE", failure.getMessage()), keepAlive, null);
+                return;
+            }
             Map<String, Object> response = new LinkedHashMap<String, Object>();
             response.put("unlocked", true);
             response.put("unlockToken", grant.getToken());
@@ -1835,8 +1848,17 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!session.isPresent()) {
             return session;
         }
-        riskOperations.require(session.get(), request.headers().get("X-Browser-Window-Id"),
-                request.headers().get("X-Unlock-Token"), capability);
+        String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+        String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+        if (nodeMaintenance == null) {
+            riskOperations.require(session.get(), window, token, capability);
+        } else {
+            if (!nodeMaintenance.isUnlocked(session.get(), window, token)) {
+                throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+            }
+            CapabilityDecision decision = capabilities.decision(capability);
+            if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
+        }
         return session;
     }
 

@@ -29,6 +29,11 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.StringJoiner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -39,13 +44,18 @@ import java.util.regex.Pattern;
 /** Node-owned child process with a loopback-only service and lifetime tied to its input pipe. */
 public final class MaintenanceProcess implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int STARTUP_TIMEOUT_SECONDS = 45;
     private static final String LOOPBACK = "127.0.0.1";
     private static final String ROUTE = "/middleware";
+    private static final String REDIS_FLUSH = ROUTE + "/redis/flush";
+    private static final String TOMCAT = ROUTE + "/tomcat/";
+    private static final String ACTOR = "X-HR-Operator";
     private static final Pattern CAPABILITY = Pattern.compile("[A-Za-z0-9_-]{43}");
 
     private final Process process;
     private final int port;
     private final String capability;
+    private boolean draining;
 
     private MaintenanceProcess(Process process, int port, String capability) {
         this.process = process;
@@ -71,24 +81,49 @@ public final class MaintenanceProcess implements AutoCloseable {
             owner.flush();
             return new MaintenanceProcess(process, awaitPort(process), capability);
         } catch (IOException | RuntimeException failure) {
-            stop(process);
+            abortStart(process);
             throw failure;
         }
     }
 
     JsonNode middlewareStatus() throws IOException {
-        if (!process.isAlive()) {
-            throw new IOException("维护进程已停止");
-        }
+        return request(ROUTE, null);
+    }
+
+    JsonNode startTomcat(String action, String operator) throws IOException {
+        return request(TOMCAT + tomcatAction(action), operator);
+    }
+
+    JsonNode flushRedis(String operator) throws IOException {
+        return request(REDIS_FLUSH, operator);
+    }
+
+    private JsonNode request(String route, String operator) throws IOException {
+        if (!process.isAlive()) throw new IOException("维护进程已停止");
         HttpURLConnection request = (HttpURLConnection) new URL(
-                "http", LOOPBACK, port, ROUTE).openConnection(Proxy.NO_PROXY);
+                "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
         request.setReadTimeout(15000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
         try {
-            if (request.getResponseCode() != HttpURLConnection.HTTP_OK) {
-                throw new IOException("维护进程读取中间件状态失败");
+            if (operator != null) {
+                request.setRequestMethod("POST");
+                request.setRequestProperty(ACTOR, Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(operator.getBytes(StandardCharsets.UTF_8)));
+                request.setDoOutput(true);
+                request.setFixedLengthStreamingMode(0); // A disconnected operation must never be retried by the transport.
+                request.getOutputStream().close();
+            }
+            int status = request.getResponseCode();
+            if (status == HttpURLConnection.HTTP_BAD_REQUEST) {
+                try (InputStream body = request.getErrorStream()) {
+                    JsonNode error = body == null ? null : JSON.readTree(body);
+                    if (error != null) throw new IllegalArgumentException(error.path("message").asText("中间件操作未完成"));
+                }
+            }
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw new IOException("维护进程未返回操作结果，请查看执行记录");
             }
             try (InputStream body = request.getInputStream()) {
                 return JSON.readTree(body);
@@ -106,9 +141,29 @@ public final class MaintenanceProcess implements AutoCloseable {
         return port;
     }
 
+    synchronized boolean isDraining() {
+        return draining;
+    }
+
+    synchronized void drain() {
+        if (draining) return;
+        draining = true;
+        closeOwner(process);
+    }
+
+    boolean awaitExit(int seconds) {
+        try {
+            return process.waitFor(seconds, TimeUnit.SECONDS);
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     @Override
-    public synchronized void close() {
-        stop(process);
+    public void close() {
+        drain();
+        awaitExit(5);
     }
 
     public static void main(String[] args) throws Exception {
@@ -128,22 +183,34 @@ public final class MaintenanceProcess implements AutoCloseable {
             return;
         }
         Path work = Paths.get(args[1]);
+        try (RuntimeInstanceLock ignored = RuntimeInstanceLock.acquire(work.resolve("maintenance"))) {
+            serveWorker(owner, capability, config, work);
+        }
+    }
+
+    private static void serveWorker(BufferedReader owner, String capability, ToolkitConfig config, Path work)
+            throws IOException, InterruptedException {
         ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        ExecutorService operations = Executors.newSingleThreadExecutor();
+        ExecutorService requests = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<Runnable>(8));
         try (MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
-                records, work.resolve("middleware"), Runnable::run, Instant::now)) {
+                records, work.resolve("middleware"), operations, Instant::now)) {
             HttpServer server = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 16);
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
             server.createContext(ROUTE, request -> serve(request, authorization, middleware));
+            server.setExecutor(requests);
             try {
                 server.start();
                 System.out.println("READY " + server.getAddress().getPort());
                 System.out.flush();
-                // The parent holds this pipe open. EOF also stops the worker when the parent exits unexpectedly.
                 while (owner.read() != -1) {
-                    // No commands are accepted on this pipe.
+                    // EOF ends admission. Accepted work is allowed to reach its persisted terminal state.
                 }
             } finally {
                 server.stop(0);
+                finish(requests);
+                finish(operations);
             }
         }
     }
@@ -155,17 +222,53 @@ public final class MaintenanceProcess implements AutoCloseable {
                 request.sendResponseHeaders(403, -1);
                 return;
             }
-            if (!ROUTE.equals(request.getRequestURI().getRawPath()) || request.getRequestURI().getRawQuery() != null
-                    || !"GET".equals(request.getRequestMethod())) {
+            String path = request.getRequestURI().getRawPath();
+            if (request.getRequestURI().getRawQuery() != null) {
                 request.sendResponseHeaders(404, -1);
-                return;
+            } else if (ROUTE.equals(path) && "GET".equals(request.getRequestMethod())) {
+                json(request, 200, middleware.view());
+            } else if ("POST".equals(request.getRequestMethod()) && (REDIS_FLUSH.equals(path) || path.startsWith(TOMCAT))) {
+                String operator = operator(request);
+                Object result = REDIS_FLUSH.equals(path) ? middleware.flushRedis(operator)
+                        : middleware.startTomcat(tomcatAction(path.substring(TOMCAT.length())), operator);
+                json(request, 200, result);
+            } else {
+                request.sendResponseHeaders(404, -1);
             }
-            byte[] response = JSON.writeValueAsBytes(middleware.view());
-            request.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-            request.sendResponseHeaders(200, response.length);
-            request.getResponseBody().write(response);
+        } catch (IllegalArgumentException failure) {
+            json(request, 400, Collections.singletonMap("message", failure.getMessage()));
         } finally {
             request.close();
+        }
+    }
+
+    private static String operator(HttpExchange request) {
+        String encoded = request.getRequestHeaders().getFirst(ACTOR);
+        if (encoded == null || encoded.isEmpty() || encoded.length() > 768) {
+            throw new IllegalArgumentException("操作者无效");
+        }
+        return new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
+    }
+
+    private static String tomcatAction(String value) {
+        String action = value.toLowerCase(java.util.Locale.ROOT);
+        if (!"start".equals(action) && !"stop".equals(action) && !"restart".equals(action)) {
+            throw new IllegalArgumentException("不支持的 Tomcat 操作");
+        }
+        return action;
+    }
+
+    private static void json(HttpExchange request, int status, Object body) throws IOException {
+        byte[] response = JSON.writeValueAsBytes(body);
+        request.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        request.sendResponseHeaders(status, response.length);
+        request.getResponseBody().write(response);
+    }
+
+    private static void finish(ExecutorService executor) throws InterruptedException {
+        executor.shutdown();
+        while (!executor.awaitTermination(1, TimeUnit.MINUTES)) {
+            // Running operations retain ownership of the worker until their result is persisted.
         }
     }
 
@@ -190,12 +293,14 @@ public final class MaintenanceProcess implements AutoCloseable {
         reader.setDaemon(true);
         reader.start();
         try {
-            return port.get(10, TimeUnit.SECONDS);
+            return port.get(STARTUP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new IOException("维护进程启动等待已中断", failure);
-        } catch (ExecutionException | TimeoutException failure) {
-            throw new IOException("维护进程启动失败", failure);
+        } catch (TimeoutException failure) {
+            throw new IOException("维护进程未在 " + STARTUP_TIMEOUT_SECONDS + " 秒内就绪，请查看节点运行日志", failure);
+        } catch (ExecutionException failure) {
+            throw new IOException("维护进程启动失败，请查看节点运行日志", failure);
         }
     }
 
@@ -207,16 +312,19 @@ public final class MaintenanceProcess implements AutoCloseable {
         return result.toString();
     }
 
-    private static void stop(Process process) {
+    private static void closeOwner(Process process) {
         try {
             process.getOutputStream().close();
         } catch (IOException ignored) {
             // An exited child may have closed the pipe already.
         }
+    }
+
+    private static void abortStart(Process process) {
+        // The child has not accepted an operation during startup.
+        closeOwner(process);
         try {
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
-            }
+            if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
         } catch (InterruptedException failure) {
             process.destroyForcibly();
             Thread.currentThread().interrupt();

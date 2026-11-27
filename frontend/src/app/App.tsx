@@ -260,7 +260,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
           <Route path="/reference/linux" element={<LinuxReferencePage />} />
           <Route path="/operations/middleware" element={riskPage("中间件控制", <MiddlewareControlPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} statusOnly={Boolean(node)} />, true)} />
+            onRequireUnlock={() => setUnlockOpen(true)} nodeScoped={Boolean(node)} />, true)} />
           <Route path="/files" element={riskPage("文件传输", <FileTransferPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />

@@ -31,7 +31,7 @@ public final class NodeMaintenance implements AutoCloseable {
     private final ScheduledExecutorService collector;
     private final Map<String, Lease> leases = new HashMap<>();
     private MaintenanceProcess worker;
-    private int activeReads;
+    private int activeCalls;
     private boolean closed;
 
     NodeMaintenance(ToolkitConfig config, YamlConfigStore store, Path configuration, Path work, LongSupplier nanoClock) {
@@ -60,6 +60,13 @@ public final class NodeMaintenance implements AutoCloseable {
         collectIdle();
         SecondaryUnlockService.UnlockGrant grant = passwords.unlock(session, window, password);
         leases.values().removeIf(lease -> lease.matches(session, window));
+        if (worker != null && worker.isDraining()) {
+            if (!worker.awaitExit(1)) {
+                passwords.lock(session, window);
+                throw new IOException("维护进程正在收尾，请稍后再启用");
+            }
+            worker = null;
+        }
         if (worker == null) {
             try {
                 worker = MaintenanceProcess.start(configuration, work);
@@ -97,6 +104,18 @@ public final class NodeMaintenance implements AutoCloseable {
     }
 
     public JsonNode middlewareStatus(Session session, String window, String token) throws IOException {
+        return callWorker(session, window, token, MaintenanceProcess::middlewareStatus);
+    }
+
+    public JsonNode startTomcat(Session session, String window, String token, String action) throws IOException {
+        return callWorker(session, window, token, process -> process.startTomcat(action, session.getUsername()));
+    }
+
+    public JsonNode flushRedis(Session session, String window, String token) throws IOException {
+        return callWorker(session, window, token, process -> process.flushRedis(session.getUsername()));
+    }
+
+    private JsonNode callWorker(Session session, String window, String token, WorkerCall call) throws IOException {
         MaintenanceProcess selected;
         Lease lease;
         synchronized (this) {
@@ -105,15 +124,15 @@ public final class NodeMaintenance implements AutoCloseable {
             }
             lease = leases.get(token);
             lease.lastUsed = nanoClock.getAsLong();
-            activeReads++;
+            activeCalls++;
             selected = worker;
         }
         try {
-            return selected.middlewareStatus();
+            return call.invoke(selected);
         } finally {
             synchronized (this) {
                 lease.lastUsed = nanoClock.getAsLong();
-                activeReads--;
+                activeCalls--;
                 collectIdle();
             }
         }
@@ -133,7 +152,7 @@ public final class NodeMaintenance implements AutoCloseable {
             passwords.lock(lease.session, lease.window);
             return true;
         });
-        if (leases.isEmpty() && activeReads == 0) {
+        if (leases.isEmpty() && activeCalls == 0) {
             stopWorker();
         }
     }
@@ -144,7 +163,10 @@ public final class NodeMaintenance implements AutoCloseable {
         collector.shutdownNow();
         clearLeases();
         passwords.revokeAll();
-        stopWorker();
+        if (worker != null) {
+            worker.close();
+            if (!worker.isAlive()) worker = null;
+        }
     }
 
     private void clearLeases() {
@@ -154,9 +176,14 @@ public final class NodeMaintenance implements AutoCloseable {
 
     private void stopWorker() {
         if (worker != null) {
-            worker.close();
-            worker = null;
+            worker.drain();
+            if (!worker.isAlive()) worker = null;
         }
+    }
+
+    @FunctionalInterface
+    private interface WorkerCall {
+        JsonNode invoke(MaintenanceProcess worker) throws IOException;
     }
 
     private static final class Lease {

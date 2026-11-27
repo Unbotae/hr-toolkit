@@ -20,8 +20,8 @@ function StageIcon({ status }: { status: string }) {
 }
 
 export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken = "", windowId = "",
-  onRequireUnlock = () => undefined, statusOnly = false }: {
-  csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void; statusOnly?: boolean;
+  onRequireUnlock = () => undefined, nodeScoped = false }: {
+  csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void; nodeScoped?: boolean;
 }) {
   const [data, setData] = useState<MiddlewareControlView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -32,10 +32,10 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     setError(null);
-    try { setData(await (statusOnly ? api.middlewareStatus(windowId, unlockToken) : api.middlewareStatus())); }
+    try { setData(await (nodeScoped ? api.middlewareStatus(windowId, unlockToken) : api.middlewareStatus())); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "中间件状态读取失败"); }
     finally { if (!quiet) setLoading(false); }
-  }, [statusOnly, windowId, unlockToken]);
+  }, [nodeScoped, windowId, unlockToken]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
@@ -82,17 +82,17 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
           <div className="redis-fact"><span>连接</span><code>{redis?.host ? `${redis.host}:${redis.port}` : "-"}</code></div>
           <div className="redis-fact"><span>逻辑库</span><strong>DB {redis?.database ?? "-"}</strong></div>
           <div className={`redis-result${redis?.error ? " redis-result--error" : ""}`}>{redis?.error ?? redis?.lastMessage ?? ""}</div>
-          {!statusOnly && <button type="button" className="redis-clear" disabled={!redis?.available || submitting} onClick={() => requestAction("redis")}><Trash2 size={15} />清理缓存</button>}
+          <button type="button" className="redis-clear" disabled={!redis?.available || submitting} onClick={() => requestAction("redis")}><Trash2 size={15} />清理缓存</button>
         </section>
         <section className="middleware-tomcat" aria-labelledby="tomcat-title">
           <div className="middleware-section-head">
             <div className="middleware-title-icon"><Server size={18} /></div>
             <div><h2 id="tomcat-title">Tomcat</h2><span className={`runtime-state runtime-state--${tomcat?.status.toLowerCase()}`}><i />{statusText(tomcat?.status ?? "UNAVAILABLE")}</span></div>
-            {!statusOnly && <div className="middleware-actions">
+            <div className="middleware-actions">
               <button type="button" aria-label="启动 Tomcat" disabled={!tomcat?.available || busy || tomcat.status === "RUNNING"} onClick={() => requestAction("start")}><Play size={15} />启动</button>
               <button type="button" aria-label="停止 Tomcat" disabled={!tomcat?.available || busy || tomcat.status === "STOPPED"} onClick={() => requestAction("stop")}><Square size={14} />停止</button>
               <button type="button" className="primary" aria-label="重启 Tomcat" disabled={!tomcat?.available || busy} onClick={() => requestAction("restart")}><RotateCw size={15} />重启</button>
-            </div>}
+            </div>
           </div>
           <div className="middleware-facts">
             <div><span>部署目录</span><code>{tomcat?.home ?? "-"}</code></div>
@@ -101,7 +101,7 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
           </div>
           {tomcat?.error && <div className="component-unavailable">{tomcat.error}</div>}
 
-          {!statusOnly && <div className="tomcat-operation-grid">
+          <div className="tomcat-operation-grid">
             <div className="startup-flow" aria-label="Tomcat 操作进度">
               <div className="operation-caption"><strong>{data.operation ? `${actionText[data.operation.action.toLowerCase() as Action]}进度` : "启动检查"}</strong><span>{data.operation?.message ?? "等待操作"}</span></div>
               {["TOMCAT", "APPLICATION", "FRONTEND"].map((key) => {
@@ -116,7 +116,7 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
               <header><strong>catalina.out</strong><span>{data.operation ? "本次操作" : "暂无操作日志"}</span></header>
               <pre>{data.operation?.log || "启动或重启 Tomcat 后在此显示日志。"}</pre>
             </div>
-          </div>}
+          </div>
         </section>
 
       </div>}

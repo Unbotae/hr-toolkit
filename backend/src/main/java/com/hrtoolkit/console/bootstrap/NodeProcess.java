@@ -78,7 +78,7 @@ final class NodeProcess {
                 new CapabilityService(config, configuration, drift), metrics, new HostEnvironmentService(),
                 new ApplicationComponentsService(config, new RuntimeComponentProbe(work), Instant::now), notifications,
                 new LogCenterService(config, usage, false),
-                new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")), usage), drift,
+                ExecutionRecordService.readSharedHistory(new JsonExecutionRecordRepository(work.resolve("records"))), drift,
                 new NodeMaintenance(config, store, configuration, work, System::nanoTime));
         workbench.setUsageJournal(usage);
         try {

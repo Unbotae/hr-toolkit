@@ -12,7 +12,9 @@ public final class NodeRoutePolicy {
     public static final String WINDOW_HEADER = "X-Browser-Window-Id";
     public static final String UNLOCK_HEADER = "X-Unlock-Token";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question", "/api/middleware");
-    private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset");
+    private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
+            "/api/middleware/tomcat/start", "/api/middleware/tomcat/stop", "/api/middleware/tomcat/restart",
+            "/api/middleware/redis/flush");
     private static final Set<String> GET = paths("/api/bootstrap", "/api/capabilities", "/api/metrics",
             "/api/host/environment", "/api/components", "/api/notifications",
             "/api/init/host", "/api/init/draft", "/api/records", "/api/records/export",
