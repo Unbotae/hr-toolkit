@@ -27,6 +27,7 @@ import java.util.Base64;
 import java.util.EnumSet;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
 public final class JschDmBackupRuntime implements DmBackupRuntime {
@@ -276,15 +277,20 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
 
     private static ExecResult exec(Session session, String command, LineListener listener, int timeout) throws Exception {
-        return exec(session, command, listener, timeout, null, false);
+        return exec(session, command, listener, timeout, null, false, null);
     }
 
     static ExecResult execStdout(Session session, String command, int timeout, InputStream input) throws Exception {
-        return exec(session, command, null, timeout, input, true);
+        return execStdout(session, command, timeout, input, null);
+    }
+
+    static ExecResult execStdout(Session session, String command, int timeout, InputStream input,
+                                 BooleanSupplier receiving) throws Exception {
+        return exec(session, command, null, timeout, input, true, receiving);
     }
 
     private static ExecResult exec(Session session, String command, LineListener listener, int timeout, InputStream input,
-                                   boolean stdoutOnly) throws Exception {
+                                   boolean stdoutOnly, BooleanSupplier receiving) throws Exception {
         ChannelExec channel = (ChannelExec) session.openChannel("exec");
         ByteArrayOutputStream errors = new ByteArrayOutputStream();
         channel.setCommand(command); channel.setInputStream(input); channel.setErrStream(errors);
@@ -294,6 +300,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         StringBuilder text = new StringBuilder(); ByteArrayOutputStream line = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
         while (!channel.isClosed() || output.available() > 0) {
+            if (receiving != null && !receiving.getAsBoolean()) throw new IOException("SSH 文件接收已取消");
             if (timeout != 0) {
                 if (System.nanoTime() - deadline >= 0) throw new java.net.SocketTimeoutException("SSH 验证超时");
                 if (output.available() == 0) {

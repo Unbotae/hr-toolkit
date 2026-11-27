@@ -23,8 +23,9 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
-/** Deploys and calls only the local release's fixed database backup plan entry point. */
+/** Calls the fixed database backup plan entry point for the verified database scope. */
 public final class RemoteDatabaseBackupPlan {
     public static final int DOWNLOAD_TIMEOUT = 480_000;
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -55,7 +56,6 @@ public final class RemoteDatabaseBackupPlan {
             session.setTimeout(20_000);
             String scope = scope(database);
             String directory = verifiedPlanDirectory(session, scope);
-            String parent = directory.substring(0, directory.lastIndexOf('/'));
             String runner = directory + "/runner.jar";
             boolean exists = "present".equals(command(session, "if test -f " + shell(runner) + "; then printf present; fi"));
             if (!exists && change == null && !"present".equals(command(session,
@@ -70,7 +70,8 @@ public final class RemoteDatabaseBackupPlan {
                 return missing.put("installed", false).put("consistent", !hasCronEntry(session, directory));
             }
             if (!exists && change == null) throw new IOException("数据库服务器上的计划运行包缺失");
-            if (change != null) ensureBundle(session, parent, directory, runner, began);
+            if (change != null) ensureBundle(session, directory, runner, began);
+            String entry = history ? readBundle(session, directory, began, () -> true) : runner;
 
             ObjectNode request = JSON.createObjectNode();
             request.put("action", history ? "history" : change == null ? "show" : "save");
@@ -87,7 +88,7 @@ public final class RemoteDatabaseBackupPlan {
                 throw new IOException("计划传输超时，请刷新后重试");
             }
             submitted = change != null;
-            JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session, runnerCommand(directory),
+            JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session, runnerCommand(directory, entry),
                     30_000, new ByteArrayInputStream(JSON.writeValueAsBytes(request)));
             if (result.exitCode != 0) throw new IOException("数据库服务器未返回计划确认");
             JsonNode status = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -111,14 +112,17 @@ public final class RemoteDatabaseBackupPlan {
         Session session = null;
         ChannelExec channel = null;
         boolean complete = false;
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DOWNLOAD_TIMEOUT);
+        long began = System.nanoTime();
+        long deadline = began + TimeUnit.MILLISECONDS.toNanos(DOWNLOAD_TIMEOUT);
         try {
             session = transport.keySession(connection);
             session.setTimeout(20_000);
             String directory = verifiedPlanDirectory(session, scope(database));
+            String entry = readBundle(session, directory, began, () -> ScheduledBackupSpool.receiving(receiver));
+            if (!ScheduledBackupSpool.receiving(receiver)) throw new IOException("自动备份接收已取消");
             ObjectNode request = JSON.createObjectNode().put("action", "artifact").put("id", id).put("log", log);
             channel = (ChannelExec) session.openChannel("exec");
-            channel.setCommand(runnerCommand(directory));
+            channel.setCommand(runnerCommand(directory, entry));
             channel.setInputStream(new ByteArrayInputStream(JSON.writeValueAsBytes(request)));
             try (InputStream input = channel.getInputStream()) {
                 channel.connect(SHORT_TIMEOUT);
@@ -196,8 +200,8 @@ public final class RemoteDatabaseBackupPlan {
         return directory;
     }
 
-    private static String runnerCommand(String directory) {
-        return "command -v java >/dev/null && exec java -Dfile.encoding=UTF-8 -jar " + shell(directory + "/runner.jar")
+    private static String runnerCommand(String directory, String bundle) {
+        return "command -v java >/dev/null && exec java -Dfile.encoding=UTF-8 -jar " + shell(bundle)
                 + " --role=database-backup-plan " + shell("--work-dir=" + directory);
     }
 
@@ -258,15 +262,20 @@ public final class RemoteDatabaseBackupPlan {
                 database.getUsername().trim().toUpperCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8));
     }
 
-    private static void ensureBundle(Session session, String parent, String directory, String runner, long began) throws Exception {
+    private static Path runtimeBundle() throws Exception {
         Path bundle = Paths.get(RemoteDatabaseBackupPlan.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         if (!Files.isRegularFile(bundle)) throw new IOException("数据库备份计划需要正式运行包");
+        return bundle;
+    }
+
+    private static void ensureBundle(Session session, String directory, String runner, long began) throws Exception {
+        Path bundle = runtimeBundle();
         String sha = sha256(bundle);
-        String candidate = directory + "/.runner-" + UUID.randomUUID() + ".part";
+        String parent = directory.substring(0, directory.lastIndexOf('/'));
         command(session, "set -e; umask 077; mkdir -p " + shell(directory) + "; chmod 700 " + shell(parent)
                 + " " + shell(directory) + "; command -v java >/dev/null; command -v sha256sum >/dev/null");
-        String actual = command(session, "if test -f " + shell(runner) + "; then " + digestCommand(runner) + "; fi");
-        if (sha.equals(actual)) return;
+        if (sha.equals(installedDigest(session, runner))) return;
+        String candidate = directory + "/.runner-" + UUID.randomUUID() + ".part";
         try {
             ChannelSftp upload = (ChannelSftp) session.openChannel("sftp");
             try (InputStream input = Files.newInputStream(bundle)) {
@@ -281,12 +290,69 @@ public final class RemoteDatabaseBackupPlan {
             } finally {
                 upload.disconnect();
             }
-            command(session, "set -e; chmod 600 " + shell(candidate) + "; test \"$(" + digestCommand(candidate) + ")\" = "
-                    + shell(sha) + "; mv -f " + shell(candidate) + " " + shell(runner));
+            command(session, promoteBundle(candidate, runner, sha));
         } finally {
             try { command(session, "rm -f " + shell(candidate)); }
             catch (Exception ignored) { }
         }
+    }
+
+    private static String readBundle(Session session, String directory, long began, BooleanSupplier receiving) throws Exception {
+        String runner = directory + "/runner.jar";
+        String installed = installedDigest(session, runner);
+        if (!installed.matches("[a-f0-9]{64}")) throw new IOException("数据库服务器上的计划运行包缺失");
+        Path bundle = runtimeBundle();
+        String sha = sha256(bundle);
+
+        // A reader is pinned to this release even while another request publishes a new cron runner.
+        String parent = directory.substring(0, directory.lastIndexOf('/'));
+        String readers = parent + "/.readers";
+        String reader = readers + "/reader-" + sha + ".jar";
+        if (!receiving.getAsBoolean()) throw new IOException("自动备份接收已取消");
+        command(session, "set -e; umask 077; " + requirePrivateDirectory(parent) + "; test ! -L " + shell(readers)
+                + "; mkdir -p " + shell(readers) + "; " + requirePrivateDirectory(readers)
+                // Uploads expire in one minute. Sweep only this reader's abandoned staging files.
+                + "; find " + shell(readers) + " -maxdepth 1 -type f -name '.reader-????????-????-????-????-????????????.part'"
+                + " -mmin +10 -exec rm -f -- {} +");
+        if (sha.equals(installedDigest(session, reader))) return reader;
+        String candidate = readers + "/.reader-" + UUID.randomUUID() + ".part";
+        String stage = "set -e; umask 077; trap " + shell("rm -f -- " + shell(candidate))
+                + " EXIT; trap 'exit 1' HUP INT TERM; ";
+        String promote = promoteBundle(candidate, reader, sha);
+        if (sha.equals(installed)) {
+            JschDmBackupRuntime.ExecResult copied = JschDmBackupRuntime.execStdout(session,
+                    stage + "test ! -L " + shell(runner) + "; cp " + shell(runner) + " " + shell(candidate) + "; " + promote,
+                    SHORT_TIMEOUT, null);
+            if (copied.exitCode == 0) return reader;
+        }
+        try (InputStream input = Files.newInputStream(bundle)) {
+            long remaining = 60_000 - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
+            if (remaining <= 0 || !receiving.getAsBoolean()) throw new IOException("自动备份读取程序传输已取消或超时");
+            JschDmBackupRuntime.ExecResult uploaded = JschDmBackupRuntime.execStdout(session,
+                    stage + "cat > " + shell(candidate) + "; " + promote, (int) remaining, input, receiving);
+            if (uploaded.exitCode != 0) throw new IOException("数据库服务器未确认自动备份读取程序已就绪");
+        } catch (Exception failure) {
+            try { command(session, "rm -f -- " + shell(candidate)); }
+            catch (Exception ignored) { }
+            throw failure;
+        }
+        return reader;
+    }
+
+    private static String requirePrivateDirectory(String directory) {
+        return "test ! -L " + shell(directory) + "; test -d " + shell(directory)
+                + "; test \"$(stat -c %u:%a " + shell(directory) + ")\" = \"$(id -u):700\"";
+    }
+
+    private static String installedDigest(Session session, String path) throws Exception {
+        return command(session, "set -e; test ! -L " + shell(path) + "; if test -e " + shell(path)
+                + "; then test -f " + shell(path) + "; " + digestCommand(path) + "; fi");
+    }
+
+    private static String promoteBundle(String candidate, String destination, String sha) {
+        return "set -e; chmod 600 " + shell(candidate) + "; test \"$(" + digestCommand(candidate) + ")\" = "
+                + shell(sha) + "; test ! -L " + shell(destination) + "; test ! -d " + shell(destination)
+                + "; mv -f " + shell(candidate) + " " + shell(destination);
     }
 
     private static String digestCommand(String path) {
