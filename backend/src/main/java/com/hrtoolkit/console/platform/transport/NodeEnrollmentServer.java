@@ -5,6 +5,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
@@ -20,9 +21,14 @@ import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.QueryStringDecoder;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.ReadTimeoutHandler;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import io.netty.util.AttributeKey;
+import com.hrtoolkit.console.platform.auth.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,6 +39,7 @@ import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
@@ -40,10 +47,13 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 public final class NodeEnrollmentServer implements AutoCloseable {
+    public static final AttributeKey<Session> OPERATOR = AttributeKey.valueOf("hr-toolkit-node-operator");
     static final String ENROLL_PATH = "/node/v2/enrollment";
     static final String STATUS_PATH = "/node/v2/status";
     private static final Logger LOG = LoggerFactory.getLogger(NodeEnrollmentServer.class);
@@ -61,11 +71,17 @@ public final class NodeEnrollmentServer implements AutoCloseable {
     private volatile byte[] registeredCenter;
 
     public static NodeEnrollmentServer open(InetSocketAddress address, Path directory, Clock clock) throws Exception {
-        PeerIdentity identity = PeerIdentity.loadOrCreate(directory);
-        return new NodeEnrollmentServer(address, identity, directory.resolve(BINDING_FILE), clock);
+        return open(address, directory, clock, null);
     }
 
-    private NodeEnrollmentServer(InetSocketAddress address, PeerIdentity identity, Path bindingFile, Clock clock)
+    public static NodeEnrollmentServer open(InetSocketAddress address, Path directory, Clock clock,
+                                            Consumer<ChannelPipeline> workbench) throws Exception {
+        PeerIdentity identity = PeerIdentity.loadOrCreate(directory);
+        return new NodeEnrollmentServer(address, identity, directory.resolve(BINDING_FILE), clock, workbench);
+    }
+
+    private NodeEnrollmentServer(InetSocketAddress address, PeerIdentity identity, Path bindingFile, Clock clock,
+                                 Consumer<ChannelPipeline> workbench)
             throws Exception {
         this.identity = identity;
         this.bindingFile = bindingFile;
@@ -88,7 +104,9 @@ public final class NodeEnrollmentServer implements AutoCloseable {
                             SslHandler ssl = new SslHandler(engine);
                             ssl.setHandshakeTimeoutMillis(8000L);
                             socket.pipeline().addLast(ssl, new ReadTimeoutHandler(12), new HttpServerCodec(),
-                                    new HttpObjectAggregator(1024), new Requests());
+                                    new HttpObjectAggregator(64 * 1024), new ChunkedWriteHandler(),
+                                    new Requests(workbench != null));
+                            if (workbench != null) workbench.accept(socket.pipeline());
                         }
                     }).bind(address).syncUninterruptibly().channel();
             started = true;
@@ -154,8 +172,16 @@ public final class NodeEnrollmentServer implements AutoCloseable {
     }
 
     private final class Requests extends SimpleChannelInboundHandler<FullHttpRequest> {
+        private final boolean workbench;
+
+        private Requests(boolean workbench) { this.workbench = workbench; }
+
         @Override
         protected void channelRead0(ChannelHandlerContext context, FullHttpRequest request) throws Exception {
+            if (context.channel().attr(OPERATOR).get() != null) {
+                context.close();
+                return;
+            }
             HttpResponseStatus status = HttpResponseStatus.NOT_FOUND;
             if (!request.decoderResult().isSuccess()) {
                 status = HttpResponseStatus.BAD_REQUEST;
@@ -176,11 +202,33 @@ public final class NodeEnrollmentServer implements AutoCloseable {
                 }
             } else if (STATUS_PATH.equals(request.uri()) && HttpMethod.GET.equals(request.method())) {
                 status = isRegistered(principal(context)) ? HttpResponseStatus.NO_CONTENT : HttpResponseStatus.FORBIDDEN;
+            } else if (workbench && NodeRoutePolicy.allows(request.method().name(), new QueryStringDecoder(request.uri()).rawPath())) {
+                if (isRegistered(principal(context))) {
+                    Session operator = operator(request.headers().get(NodeRoutePolicy.OPERATOR_HEADER));
+                    if (operator != null && context.channel().attr(OPERATOR).compareAndSet(null, operator)) {
+                        HttpUtil.setKeepAlive(request, false);
+                        context.pipeline().remove(ReadTimeoutHandler.class);
+                        context.fireChannelRead(request.retain());
+                        return;
+                    }
+                }
+                status = HttpResponseStatus.FORBIDDEN;
             }
             FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status);
             response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
             if (!HttpResponseStatus.NO_CONTENT.equals(status)) response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
             context.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+        }
+
+        private Session operator(String encoded) {
+            if (encoded == null || encoded.length() > 768) return null;
+            try {
+                String username = new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
+                return username.trim().isEmpty() || username.chars().anyMatch(Character::isISOControl)
+                        ? null : Session.nodeOperator(username);
+            } catch (IllegalArgumentException invalid) {
+                return null;
+            }
         }
 
         private byte[] principal(ChannelHandlerContext context) throws Exception {

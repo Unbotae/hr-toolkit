@@ -1,7 +1,10 @@
+import { nodeScope } from "./workspace-scope";
+
 export type BootstrapState = {
   authenticated: boolean;
   initializationState: string;
-  mode?: "center";
+  mode?: "center" | "node";
+  nodeName?: string;
   username?: string;
   csrfToken?: string;
 };
@@ -588,7 +591,11 @@ function notifyExpiredSession(status: number, body: ApiErrorBody) {
 function apiUrl(path: string) {
   const base = new URL(document.baseURI);
   const normalized = path.replace(/^\//, "");
-  return new URL(normalized, base).toString();
+  const scope = nodeScope();
+  if (!scope || normalized.startsWith("api/auth/") || normalized.startsWith("api/center/")) {
+    return new URL(normalized, base).toString();
+  }
+  return new URL(scope.slice(1) + "/" + normalized, base).toString();
 }
 
 export function terminalWebSocketUrl(ticket: string, columns: number, rows: number) {

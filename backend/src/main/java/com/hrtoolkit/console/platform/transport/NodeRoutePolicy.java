@@ -1,0 +1,41 @@
+package com.hrtoolkit.console.platform.transport;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+public final class NodeRoutePolicy {
+    public static final String OPERATOR_HEADER = "X-HR-Operator";
+    private static final Set<String> GET = paths("/api/bootstrap", "/api/capabilities", "/api/metrics",
+            "/api/host/environment", "/api/components", "/api/notifications",
+            "/api/init/host", "/api/init/draft", "/api/records", "/api/records/export",
+            "/api/logs/sources", "/api/logs/chunk", "/api/logs/recent", "/api/logs/history/files",
+            "/api/logs/history/chunk", "/api/logs/history/find", "/api/logs/history/time", "/api/logs/history/download");
+    private static final Set<String> POST = paths("/api/metrics/refresh", "/api/host/environment/refresh",
+            "/api/components/refresh", "/api/notifications/read-all", "/api/logs/search",
+            "/api/init/bind", "/api/init/application/detect", "/api/init/application/select", "/api/init/select",
+            "/api/init/modules/complete", "/api/init/complete");
+    private static final String ID = "[A-Za-z0-9_-]{1,160}";
+    private static final Pattern GET_DETAILS = Pattern.compile("/api/(?:records/" + ID + "(?:/log)?|logs/search/" + ID + ")");
+    private static final Pattern POST_ACTION = Pattern.compile("/api/(?:notifications/" + ID + "/(?:read|handle)|logs/search/" + ID + "/stop)");
+    private static final Pattern INITIALIZE = Pattern.compile(
+            "/api/init/modules/(?:WORKSPACE|DATABASE|REDIS|LOGS|MIDDLEWARE|FRONTEND|WAR|INTERFACE|INJECTION)/(?:verify|skip)"
+                    + "|/api/init/modules/(?:BACKUP|FILES|TERMINAL)/skip");
+
+    private NodeRoutePolicy() { }
+
+    public static boolean allows(String method, String path) {
+        switch (method) {
+            case "GET": return GET.contains(path) || GET_DETAILS.matcher(path).matches();
+            case "POST": return POST.contains(path) || POST_ACTION.matcher(path).matches() || INITIALIZE.matcher(path).matches();
+            case "PUT": return "/api/init/project".equals(path) || "/api/init/paths".equals(path);
+            default: return false;
+        }
+    }
+
+    private static Set<String> paths(String... paths) {
+        return Collections.unmodifiableSet(new HashSet<>(Arrays.asList(paths)));
+    }
+}

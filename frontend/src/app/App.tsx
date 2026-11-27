@@ -31,7 +31,11 @@ import type { CapabilitySnapshot, NotificationView } from "../api/client";
 import { browserWindowId, clearUnlockToken, storedUnlockToken, storeUnlockToken } from "./unlockSession";
 import "./app-shell.css";
 
-export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: string; onLoggedOut?: () => void }) {
+export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
+  csrfToken: string;
+  onLoggedOut?: () => void;
+  node?: { name: string; home: string; operator: string };
+}) {
   const location = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(() => window.localStorage.getItem("hr-shell-collapsed") === "true");
@@ -43,7 +47,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recoveryQuestion, setRecoveryQuestion] = useState<string | null>(null);
   const [recoveryLoadError, setRecoveryLoadError] = useState<string | null>(null);
-  const initialUnlockToken = useRef(storedUnlockToken()).current;
+  const initialUnlockToken = useRef(node ? null : storedUnlockToken()).current;
   const [unlocked, setUnlocked] = useState(false);
   const [unlockStatus, setUnlockStatus] = useState<"checking" | "ready">(initialUnlockToken ? "checking" : "ready");
   const [capabilities, setCapabilities] = useState<CapabilitySnapshot | null>(null);
@@ -124,8 +128,8 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   }, [toast]);
 
   const groups = useMemo(
-    () => buildNavigation({ unlocked, capabilities, capabilityStatus }),
-    [unlocked, capabilities, capabilityStatus],
+    () => buildNavigation({ unlocked, capabilities, capabilityStatus }).filter((group) => !node || group.id !== "operate"),
+    [unlocked, capabilities, capabilityStatus, node],
   );
   const closeUnlock = useCallback(() => {
     setUnlockOpen(false);
@@ -181,7 +185,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   const unreadEvents = notifications?.events.filter((event) => event.state.endsWith("_UNREAD")) ?? [];
   const notificationSeverity = unreadEvents.some((event) => event.severity === "WARNING")
     ? "WARNING" : unreadEvents.length > 0 ? "REMINDER" : null;
-  const riskPage = (title: string, content: ReactNode) => unlocked
+  const riskPage = (title: string, content: ReactNode) => node ? <Navigate to="/server/status" replace /> : unlocked
     ? content
     : <RiskGate title={title} checking={unlockStatus === "checking"} onUnlock={() => setUnlockOpen(true)} />;
 
@@ -189,6 +193,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
     <>
       <AppShell
         applicationName={applicationName}
+        node={node}
         groups={groups}
         referenceItem={referenceItem}
         collapsed={collapsed}
@@ -213,7 +218,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
           <Route path="/server/status" element={<ServerStatusPage csrfToken={csrfToken} />} />
           <Route path="/server/environment" element={<HostEnvironmentPage csrfToken={csrfToken} />} />
           <Route path="/server/components" element={<ApplicationComponentsPage csrfToken={csrfToken} />} />
-          <Route path="/logs" element={<LogsPage csrfToken={csrfToken} unlocked={unlocked}
+          <Route path="/logs" element={<LogsPage csrfToken={csrfToken} unlocked={unlocked} managedOnly={Boolean(node)}
             unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />} />
           <Route path="/records" element={<ExecutionRecordsPage />} />
@@ -241,7 +246,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
           <Route path="/packages" element={riskPage("程序包升级", <PackageUpgradePage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
-          <Route path="/settings" element={<SettingsPage csrfToken={csrfToken}
+          <Route path="/settings" element={node ? <Navigate to="/server/status" replace /> : <SettingsPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} />} />
           {[...groups.flatMap((group) => group.items), referenceItem]

@@ -15,6 +15,10 @@ public final class Session {
         this.lastAccess = lastAccess;
     }
 
+    public static Session nodeOperator(String username) {
+        return new Session("", "", username, Instant.now());
+    }
+
     void touch(Instant instant) { this.lastAccess = instant; }
     Instant getLastAccess() { return lastAccess; }
     public String getToken() { return token; }

@@ -32,10 +32,11 @@ final class CenterProcess {
                 Duration.ofMinutes(Math.max(1, settings.getSessionIdleMinutes())), Instant::now);
         Path channel = options.getWorkDir().resolve("machine-channel");
         PeerIdentity identity = PeerIdentity.loadOrCreate(channel);
-        CenterNodeRegistry registry = new CenterNodeRegistry(channel.resolve("center-nodes.json"), new NodeEnrollmentClient(identity));
+        NodeEnrollmentClient client = new NodeEnrollmentClient(identity);
+        CenterNodeRegistry registry = new CenterNodeRegistry(channel.resolve("center-nodes.json"), client);
         InetSocketAddress address = new InetSocketAddress(options.getHost(), options.getPort());
         CountDownLatch finished = new CountDownLatch(1);
-        try (CenterHttpServer center = new CenterHttpServer(address, options.getBasePath(), instance, sessions, registry)) {
+        try (CenterHttpServer center = new CenterHttpServer(address, options.getBasePath(), instance, sessions, registry, client)) {
             int port = center.start();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 center.close();

@@ -40,6 +40,11 @@ public final class CenterNodeRegistry {
         return result;
     }
 
+    public synchronized Endpoint endpoint(String id) {
+        Entry entry = entries.get(id);
+        return entry == null || !entry.registered ? null : new Endpoint(entry);
+    }
+
     public NodeView register(String name, String rawAddress, String code) throws IOException {
         if (name == null || name.trim().isEmpty() || name.trim().length() > 80
                 || name.chars().anyMatch(Character::isISOControl)) {
@@ -215,5 +220,15 @@ public final class CenterNodeRegistry {
         public String getName() { return name; }
         public String getAddress() { return address; }
         public boolean isRegistered() { return registered; }
+    }
+
+    public static final class Endpoint {
+        private final Entry entry;
+
+        private Endpoint(Entry entry) { this.entry = entry; }
+
+        public String name() { return entry.name; }
+        public URI address() { return URI.create(entry.address); }
+        public byte[] fingerprint() { return entry.fingerprint.clone(); }
     }
 }

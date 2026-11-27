@@ -13,9 +13,10 @@ type DisplayLine = { id: number; text: string; marker?: boolean };
 
 const MAX_DISPLAY_LINES = 5000;
 
-export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", windowId = "",
+export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", windowId = "", managedOnly = false,
   onRequireUnlock = () => undefined }: {
   csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
+  managedOnly?: boolean;
 }) {
   const [activeTab, setActiveTab] = useState<"realtime" | "history" | "search" | "cleanup">("realtime");
   const [historyTarget, setHistoryTarget] = useState<{ fileId: string; offset: number } | null>(null);
@@ -196,7 +197,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
         <button role="tab" aria-selected={activeTab === "realtime"} onClick={() => setActiveTab("realtime")}>实时日志</button>
         <button role="tab" aria-selected={activeTab === "history"} onClick={() => setActiveTab("history")}>历史日志</button>
         <button role="tab" aria-selected={activeTab === "search"} onClick={() => setActiveTab("search")}>日志检索</button>
-        <button role="tab" aria-selected={activeTab === "cleanup"} onClick={() => setActiveTab("cleanup")}>清理设置</button>
+        {!managedOnly && <button role="tab" aria-selected={activeTab === "cleanup"} onClick={() => setActiveTab("cleanup")}>清理设置</button>}
       </div>
       {activeTab === "history" ? <HistoryLogsPanel target={historyTarget} onTargetOpened={() => setHistoryTarget(null)} />
         : activeTab === "search" ? <LogSearchPanel csrfToken={csrfToken} onOpenContext={(fileId, offset) => {
@@ -217,7 +218,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
               </button>)}
             </div>)}
           </div>
-          <button className="custom-log-button" onClick={() => setCustomOpen(true)}><FilePlus2 size={15} />添加自定义日志</button>
+          {!managedOnly && <button className="custom-log-button" onClick={() => setCustomOpen(true)}><FilePlus2 size={15} />添加自定义日志</button>}
         </aside>
         <div className="log-viewer">
           <header className="log-viewer__header">

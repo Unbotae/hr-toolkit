@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { CheckCircle2, Clock3, RefreshCw } from "lucide-react";
 import { api, type CenterNode } from "../api/client";
+import { nodeWorkspaceUrl } from "../api/workspace-scope";
 import "./app-shell.css";
 import "./center-workspace.css";
 
@@ -97,7 +98,8 @@ export function CenterWorkspace({ csrfToken, username, onLoggedOut }: {
                 <td><span className="center-state">{node.registered
                   ? <><CheckCircle2 className="center-state__ready" size={16} aria-hidden="true" />已登记</>
                   : <><Clock3 className="center-state__pending" size={16} aria-hidden="true" />待确认</>}</span></td>
-                <td>{!node.registered && <button className="button button--secondary" type="button" disabled={busy}
+                <td>{node.registered ? <a className="button button--secondary" href={nodeWorkspaceUrl(node.id)}
+                  aria-label={`打开工作台 ${node.name}`}>打开工作台</a> : <button className="button button--secondary" type="button" disabled={busy}
                   aria-label={`重新确认 ${node.name}`}
                   onClick={() => void run(node.id, async () => updateNode(await api.recoverCenterNode(node.id, csrfToken)))}>
                   {active === node.id ? "确认中" : "重新确认"}

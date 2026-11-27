@@ -35,6 +35,7 @@ import com.hrtoolkit.console.platform.auth.Session;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
 import com.hrtoolkit.console.platform.auth.SessionService;
+import com.hrtoolkit.console.platform.transport.NodeEnrollmentServer;
 import com.hrtoolkit.console.platform.auth.LoginPasswordRecoveryService;
 import com.hrtoolkit.console.platform.capability.CapabilityKey;
 import com.hrtoolkit.console.platform.capability.CapabilityService;
@@ -292,6 +293,20 @@ public final class ToolkitHttpServer implements AutoCloseable {
         }
     }
 
+    public static ToolkitHttpServer nodeReadOnly(ToolkitConfig config, HostProbe hostProbe,
+            InitializationService initialization, CapabilityService capabilities, ResourceMetricsService metrics,
+            HostEnvironmentService hostEnvironment, ApplicationComponentsService components,
+            NotificationService notifications, LogCenterService logs, ExecutionRecordService records,
+            ConfigurationDriftService configurationDrift) {
+        return new ToolkitHttpServer("127.0.0.1", 0, "", config, null, null, null, hostProbe, initialization,
+                capabilities, metrics, hostEnvironment, components, notifications, logs, null, records, null,
+                null, null, null, null, null, null, null, configurationDrift);
+    }
+
+    public void installNodeRoutes(io.netty.channel.ChannelPipeline pipeline) {
+        pipeline.addLast(new RequestHandler());
+    }
+
     public void awaitClose() throws InterruptedException {
         Channel current = channel;
         if (current != null) {
@@ -310,15 +325,15 @@ public final class ToolkitHttpServer implements AutoCloseable {
         Channel listener = channel; channel = null;
         if (listener != null) closeResource("HTTP listener", () -> listener.close().syncUninterruptibly());
         closeResource("HTTP connections", () -> connections.close().awaitUninterruptibly());
-        closeResource("SQL executions", this::closeSqlExecutions);
-        closeResource("log cleanup", logCleanup::close);
-        closeResource("middleware", middleware::close);
-        closeResource("file transfers", files::close);
-        closeResource("terminal", terminal::close);
+        if (databaseTerminal != null) closeResource("SQL executions", this::closeSqlExecutions);
+        if (logCleanup != null) closeResource("log cleanup", logCleanup::close);
+        if (middleware != null) closeResource("middleware", middleware::close);
+        if (files != null) closeResource("file transfers", files::close);
+        if (terminal != null) closeResource("terminal", terminal::close);
         closeResource("log searches", logs::close);
-        closeResource("database upgrade", databaseUpgrade::close);
-        closeResource("database backup", databaseBackup::close);
-        closeResource("package upgrade", packageUpgrade::close);
+        if (databaseUpgrade != null) closeResource("database upgrade", databaseUpgrade::close);
+        if (databaseBackup != null) closeResource("database backup", databaseBackup::close);
+        if (packageUpgrade != null) closeResource("package upgrade", packageUpgrade::close);
         closeResource("metrics", metrics::close);
         if (configurationDrift != null) closeResource("configuration drift", configurationDrift::close);
         if (platformSettings != null) closeResource("platform settings", platformSettings::close);
@@ -425,7 +440,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
         private void handleRequest(ChannelHandlerContext context, FullHttpRequest request) {
             boolean keepAlive = HttpUtil.isKeepAlive(request);
-            try (UsageRequestTracker.Binding ignored = trackUsage(request)) {
+            try (UsageRequestTracker.Binding ignored = trackUsage(context, request)) {
             try {
                 route(context, request, keepAlive);
             } catch (SecondaryUnlockService.UnlockDeniedException exception) {
@@ -454,7 +469,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
         }
 
-        private UsageRequestTracker.Binding trackUsage(FullHttpRequest request) {
+        private UsageRequestTracker.Binding trackUsage(ChannelHandlerContext context, FullHttpRequest request) {
             try {
                 QueryStringDecoder decoder = new QueryStringDecoder(request.uri());
                 String path = decoder.path();
@@ -463,7 +478,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     String query = firstQueryParameter(decoder.parameters(), "query");
                     if (query == null || query.trim().isEmpty()) return UsageRequestTracker.activate(null);
                 }
-                String actor = currentSession(request).map(Session::getUsername).orElse("");
+                String actor = currentSession(context, request).map(Session::getUsername).orElse("");
                 return UsageRequestTracker.begin(usageJournal, request.method().name(),
                         belongsToBasePath(path) ? stripBasePath(path) : "", actor);
             } catch (IllegalArgumentException ignored) {
@@ -637,7 +652,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/bootstrap".equals(path)) {
-            Optional<Session> session = currentSession(request);
+            Optional<Session> session = currentSession(context, request);
             Map<String, Object> body = new LinkedHashMap<String, Object>();
             body.put("authenticated", session.isPresent());
             body.put("initializationState", config.getInitializationState());
@@ -1671,7 +1686,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     expiredSessionCookie(isSecureProxy(request)));
             return;
         }
-        if (HttpMethod.GET.equals(request.method()) && serveFrontend(context, path, keepAlive)) {
+        if (context.channel().attr(NodeEnrollmentServer.OPERATOR).get() == null
+                && HttpMethod.GET.equals(request.method()) && serveFrontend(context, path, keepAlive)) {
             return;
         }
         writeJson(context, HttpResponseStatus.NOT_FOUND, error("NOT_FOUND", "请求地址不存在"), keepAlive, null);
@@ -1685,7 +1701,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     private Optional<Session> requireSession(ChannelHandlerContext context, FullHttpRequest request, boolean keepAlive) {
-        Optional<Session> session = currentSession(request);
+        Optional<Session> session = currentSession(context, request);
         if (!session.isPresent()) {
             writeJson(context, HttpResponseStatus.UNAUTHORIZED,
                     error("AUTH_REQUIRED", "请先登录"), keepAlive, null);
@@ -1758,7 +1774,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!session.isPresent()) {
             return session;
         }
-        if (!sessions.isValidCsrf(session.get(), request.headers().get("X-CSRF-Token"))) {
+        // The center validates its browser session and CSRF token before the mutual TLS hop.
+        if (context.channel().attr(NodeEnrollmentServer.OPERATOR).get() == null
+                && !sessions.isValidCsrf(session.get(), request.headers().get("X-CSRF-Token"))) {
             writeJson(context, HttpResponseStatus.FORBIDDEN,
                     error("INVALID_CSRF", "请求校验失败"), keepAlive, null);
             return Optional.empty();
@@ -1777,7 +1795,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
         return session;
     }
 
-    private Optional<Session> currentSession(FullHttpRequest request) {
+    private Optional<Session> currentSession(ChannelHandlerContext context, FullHttpRequest request) {
+        Session operator = context.channel().attr(NodeEnrollmentServer.OPERATOR).get();
+        if (operator != null) return Optional.of(operator);
+        if (sessions == null) return Optional.empty();
         String cookieHeader = request.headers().get(HttpHeaderNames.COOKIE);
         if (cookieHeader == null) {
             return Optional.empty();
@@ -1968,9 +1989,16 @@ public final class ToolkitHttpServer implements AutoCloseable {
             addSecurityHeaders(response);
             if (keepAlive) response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
             context.write(response);
-            ChannelFuture transferred = context.write(new io.netty.channel.DefaultFileRegion(input.getChannel(), 0, length));
-            UsageRequestTracker.fileResponse(transferred, 200, file.getFileName().toString(), length);
-            ChannelFuture completion = context.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
+            ChannelFuture completion;
+            if (context.pipeline().get(io.netty.handler.ssl.SslHandler.class) != null) {
+                completion = context.writeAndFlush(new io.netty.handler.codec.http.HttpChunkedInput(
+                        new io.netty.handler.stream.ChunkedNioFile(input.getChannel(), 0, length, 8192)));
+                UsageRequestTracker.fileResponse(completion, 200, file.getFileName().toString(), length);
+            } else {
+                ChannelFuture transferred = context.write(new io.netty.channel.DefaultFileRegion(input.getChannel(), 0, length));
+                UsageRequestTracker.fileResponse(transferred, 200, file.getFileName().toString(), length);
+                completion = context.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
+            }
             completion.addListener(future -> {
                 input.close();
                 if (deleteAfter) Files.deleteIfExists(file);

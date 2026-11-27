@@ -5,6 +5,7 @@ import { LoginPage } from "../pages/LoginPage";
 import { InitializationPage } from "../pages/InitializationPage";
 import { App } from "./App";
 import { CenterWorkspace } from "./CenterWorkspace";
+import { centerHomeUrl, nodeScope } from "../api/workspace-scope";
 
 type LoadState =
   | { kind: "loading" }
@@ -45,13 +46,14 @@ export function RootApp() {
         <strong>无法连接工作台</strong>
         <span>{state.message}</span>
         <button type="button" onClick={() => void loadBootstrap()}>重新连接</button>
+        {nodeScope() && <a href={centerHomeUrl()}>返回服务器清单</a>}
       </div>
     );
   }
 
   if (!state.bootstrap.authenticated) {
-    return <LoginPage allowRecovery={state.bootstrap.mode !== "center"}
-      onAuthenticated={(bootstrap) => setState({ kind: "ready", bootstrap })} />;
+    return <LoginPage allowRecovery={!state.bootstrap.mode}
+      onAuthenticated={(bootstrap) => nodeScope() ? void loadBootstrap() : setState({ kind: "ready", bootstrap })} />;
   }
 
   if (state.bootstrap.mode === "center") {
@@ -60,8 +62,13 @@ export function RootApp() {
   }
 
   if (state.bootstrap.initializationState !== "READY") {
-    return <InitializationPage csrfToken={state.bootstrap.csrfToken ?? ""} onCompleted={() => void loadBootstrap()} />;
+    const node = state.bootstrap.mode === "node" ? state.bootstrap.nodeName : undefined;
+    return <InitializationPage csrfToken={state.bootstrap.csrfToken ?? ""} onCompleted={() => void loadBootstrap()}
+      node={node ? { name: node, home: centerHomeUrl() } : undefined} />;
   }
 
-  return <App csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={() => void loadBootstrap()} />;
+  return <App csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={() => void loadBootstrap()}
+    node={state.bootstrap.mode === "node" ? {
+      name: state.bootstrap.nodeName ?? "", home: centerHomeUrl(), operator: state.bootstrap.username ?? "",
+    } : undefined} />;
 }

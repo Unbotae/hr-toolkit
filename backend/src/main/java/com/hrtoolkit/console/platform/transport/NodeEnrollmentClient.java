@@ -11,7 +11,9 @@ import java.security.MessageDigest;
 import java.security.GeneralSecurityException;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Objects;
 
 public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport {
@@ -38,13 +40,7 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
 
     private int exchange(URI address, String path, byte[] fingerprint, byte[] payload)
             throws IOException, GeneralSecurityException {
-        validateAddress(address);
-        HttpsURLConnection connection = (HttpsURLConnection) address.resolve(path).toURL().openConnection(Proxy.NO_PROXY);
-        connection.setSSLSocketFactory(identity.pinnedContext(fingerprint).getSocketFactory());
-        connection.setHostnameVerifier((hostname, session) -> matchesFingerprint(session, fingerprint));
-        connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(5000);
-        connection.setReadTimeout(10000);
+        HttpsURLConnection connection = connect(address, path, fingerprint);
         try {
             if (payload != null) {
                 connection.setRequestMethod("POST");
@@ -59,6 +55,42 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
         } finally {
             connection.disconnect();
         }
+    }
+
+    public HttpsURLConnection forward(URI address, byte[] fingerprint, String method, String path,
+                                      String query, byte[] body, String operator)
+            throws IOException, GeneralSecurityException {
+        if (!NodeRoutePolicy.allows(method, path)) throw new IllegalArgumentException("节点不支持此操作");
+        HttpsURLConnection connection = connect(address, query == null ? path : path + "?" + query, fingerprint);
+        boolean prepared = false;
+        try {
+            connection.setRequestMethod(method);
+            connection.setRequestProperty("Connection", "close");
+            connection.setRequestProperty(NodeRoutePolicy.OPERATOR_HEADER,
+                    Base64.getUrlEncoder().withoutPadding().encodeToString(operator.getBytes(StandardCharsets.UTF_8)));
+            if (body != null) {
+                connection.setDoOutput(true);
+                connection.setFixedLengthStreamingMode(body.length);
+                connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                try (OutputStream output = connection.getOutputStream()) { output.write(body); }
+            }
+            prepared = true;
+            return connection;
+        } finally {
+            if (!prepared) connection.disconnect();
+        }
+    }
+
+    private HttpsURLConnection connect(URI address, String target, byte[] fingerprint)
+            throws IOException, GeneralSecurityException {
+        validateAddress(address);
+        HttpsURLConnection connection = (HttpsURLConnection) address.resolve(target).toURL().openConnection(Proxy.NO_PROXY);
+        connection.setSSLSocketFactory(identity.pinnedContext(fingerprint).getSocketFactory());
+        connection.setHostnameVerifier((hostname, session) -> matchesFingerprint(session, fingerprint));
+        connection.setInstanceFollowRedirects(false);
+        connection.setConnectTimeout(5000);
+        connection.setReadTimeout(10000);
+        return connection;
     }
 
     private static boolean matchesFingerprint(SSLSession session, byte[] fingerprint) {

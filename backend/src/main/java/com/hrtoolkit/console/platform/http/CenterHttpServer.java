@@ -7,6 +7,8 @@ import com.hrtoolkit.console.platform.auth.Session;
 import com.hrtoolkit.console.platform.auth.SessionService;
 import com.hrtoolkit.console.platform.transport.CenterNodeRegistry;
 import com.hrtoolkit.console.platform.transport.CenterNodeRegistry.NodeView;
+import com.hrtoolkit.console.platform.transport.NodeEnrollmentClient;
+import com.hrtoolkit.console.platform.transport.NodeRoutePolicy;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.slf4j.Logger;
@@ -15,7 +17,10 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.security.GeneralSecurityException;
+import javax.net.ssl.HttpsURLConnection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,12 +28,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class CenterHttpServer implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(CenterHttpServer.class);
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_JSON_BYTES = 4096;
     private static final String NODES = "/api/center/nodes";
+    private static final Pattern SCOPED = Pattern.compile("/nodes/([0-9a-f-]{36})(/.*)?");
 
     private final HttpServer server;
     private final ExecutorService workers;
@@ -36,9 +44,15 @@ public final class CenterHttpServer implements AutoCloseable {
     private final String cookieName;
     private final SessionService sessions;
     private final CenterNodeRegistry registry;
+    private final NodeEnrollmentClient nodeClient;
 
     public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
                             CenterNodeRegistry registry) throws IOException {
+        this(address, basePath, identity, sessions, registry, null);
+    }
+
+    public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
+                            CenterNodeRegistry registry, NodeEnrollmentClient nodeClient) throws IOException {
         if (address.getAddress() == null || !address.getAddress().isLoopbackAddress()) {
             throw new IllegalArgumentException("当前主控 HTTP 入口仅支持本机监听");
         }
@@ -46,6 +60,7 @@ public final class CenterHttpServer implements AutoCloseable {
         this.cookieName = "HR_TOOLKIT_CENTER_" + identity.replace("-", "");
         this.sessions = sessions;
         this.registry = registry;
+        this.nodeClient = nodeClient;
         server = HttpServer.create(address, 32);
         workers = Executors.newFixedThreadPool(4, runnable -> new Thread(runnable, "hr-toolkit-center-http"));
         server.setExecutor(workers);
@@ -99,6 +114,11 @@ public final class CenterHttpServer implements AutoCloseable {
             authenticatedRoute(request, method, path);
             return;
         }
+        Matcher scoped = SCOPED.matcher(path);
+        if (nodeClient != null && scoped.matches()) {
+            scopedRoute(request, method, scoped.group(1), scoped.group(2));
+            return;
+        }
         if ("GET".equals(method) && (path.isEmpty() || "/".equals(path) || "/index.html".equals(path)
                 || path.matches("/assets/[A-Za-z0-9_.-]+") || "/favicon.svg".equals(path))) {
             BrowserAssets.Asset asset = BrowserAssets.load(path, basePath);
@@ -108,6 +128,95 @@ public final class CenterHttpServer implements AutoCloseable {
             }
         }
         sendError(request, 404, "NOT_FOUND", "请求地址不存在");
+    }
+
+    private void scopedRoute(HttpExchange request, String method, String id, String path) throws IOException {
+        String route = path == null ? "/" : path;
+        boolean bootstrap = "GET".equals(method) && "/api/bootstrap".equals(route);
+        if ("GET".equals(method) && ("/".equals(route) || "/server/status".equals(route)
+                || "/server/environment".equals(route) || "/server/components".equals(route)
+                || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route))) {
+            BrowserAssets.Asset asset = BrowserAssets.load("/", basePath);
+            if (asset != null) {
+                send(request, 200, asset.type, asset.content);
+                return;
+            }
+        }
+        if (!NodeRoutePolicy.allows(method, route)) {
+            sendError(request, 404, "NOT_FOUND", "节点工作台不提供此操作");
+            return;
+        }
+        Optional<Session> current = currentSession(request);
+        if (!current.isPresent()) {
+            if (bootstrap) {
+                Map<String, Object> state = bootstrap(current);
+                state.put("mode", "node");
+                sendJson(request, 200, state);
+            } else sendError(request, 401, "AUTH_REQUIRED", "请先登录");
+            return;
+        }
+        Session operator = current.get();
+        boolean mutation = !"GET".equals(method);
+        if (mutation && !sessions.isValidCsrf(operator, request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
+            sendError(request, 403, "INVALID_CSRF", "请求校验失败");
+            return;
+        }
+        CenterNodeRegistry.Endpoint endpoint = registry.endpoint(id);
+        if (endpoint == null) {
+            sendError(request, 404, "NODE_NOT_REGISTERED", "服务器尚未完成登记");
+            return;
+        }
+        byte[] payload = mutation ? readJsonRequest(request, 64 * 1024) : null;
+        forward(request, endpoint, operator, method, route, payload, bootstrap);
+    }
+
+    private void forward(HttpExchange request, CenterNodeRegistry.Endpoint endpoint, Session operator,
+                         String method, String route, byte[] payload, boolean bootstrap) {
+        HttpsURLConnection upstream = null;
+        boolean responseStarted = false;
+        try {
+            upstream = nodeClient.forward(endpoint.address(), endpoint.fingerprint(), method, route,
+                    request.getRequestURI().getRawQuery(), payload, operator.getUsername());
+            int status = upstream.getResponseCode();
+            if (status < 200 || status >= 600 || (status >= 300 && status < 400)) throw new IOException("Invalid node response");
+            if (status == 204) {
+                responseStarted = true;
+                request.sendResponseHeaders(204, -1);
+                return;
+            }
+            try (InputStream input = status >= 400 ? upstream.getErrorStream() : upstream.getInputStream()) {
+                if (status == 200 && bootstrap) {
+                    JsonNode remote = JSON.readTree(input);
+                    Map<String, Object> state = bootstrap(Optional.of(operator));
+                    state.put("mode", "node");
+                    state.put("initializationState", remote.path("initializationState").asText("UNINITIALIZED"));
+                    state.put("nodeName", endpoint.name());
+                    responseStarted = true;
+                    sendJson(request, 200, state);
+                    return;
+                }
+                forwardHeader(request, upstream, "Content-Type");
+                forwardHeader(request, upstream, "Content-Disposition");
+                long length = upstream.getContentLengthLong();
+                responseStarted = true;
+                request.sendResponseHeaders(status, input == null || length == 0 ? -1 : Math.max(length, 0));
+                if (input == null || length == 0) return;
+                try (OutputStream output = request.getResponseBody()) {
+                    byte[] buffer = new byte[8192];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                }
+            }
+        } catch (IOException | GeneralSecurityException failure) {
+            if (!responseStarted) sendError(request, 502, "NODE_UNAVAILABLE", "无法连接所选服务器，请检查节点状态");
+        } finally {
+            if (upstream != null) upstream.disconnect();
+        }
+    }
+
+    private static void forwardHeader(HttpExchange request, HttpsURLConnection upstream, String name) {
+        String value = upstream.getHeaderField(name);
+        if (value != null) request.getResponseHeaders().set(name, value);
     }
 
     private void authenticatedRoute(HttpExchange request, String method, String path) throws IOException {
@@ -183,6 +292,12 @@ public final class CenterHttpServer implements AutoCloseable {
     }
 
     private static JsonNode body(HttpExchange request) throws IOException {
+        JsonNode node = JSON.readTree(readJsonRequest(request, MAX_JSON_BYTES));
+        if (node == null || !node.isObject()) throw new IllegalArgumentException("请求必须为 JSON 对象");
+        return node;
+    }
+
+    private static byte[] readJsonRequest(HttpExchange request, int limit) throws IOException {
         String contentType = request.getRequestHeaders().getFirst("Content-Type");
         if (contentType == null || !contentType.split(";", 2)[0].trim().equalsIgnoreCase("application/json")) {
             throw new IllegalArgumentException("请求必须使用 JSON");
@@ -192,13 +307,11 @@ public final class CenterHttpServer implements AutoCloseable {
             byte[] buffer = new byte[1024];
             int count;
             while ((count = input.read(buffer)) != -1) {
-                if (output.size() + count > MAX_JSON_BYTES) throw new IllegalArgumentException("请求内容过长");
+                if (output.size() + count > limit) throw new IllegalArgumentException("请求内容过长");
                 output.write(buffer, 0, count);
             }
         }
-        JsonNode node = JSON.readTree(output.toByteArray());
-        if (node == null || !node.isObject()) throw new IllegalArgumentException("请求必须为 JSON 对象");
-        return node;
+        return output.toByteArray();
     }
 
     private static String text(JsonNode node, String name) {

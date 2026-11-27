@@ -21,6 +21,7 @@ const companySymbol = new URL("../assets/login/company-favicon.svg", import.meta
 type AppShellProps = {
   children: ReactNode;
   applicationName: string;
+  node?: { name: string; home: string; operator: string };
   groups: NavigationGroup[];
   referenceItem: NavigationItem;
   collapsed: boolean;
@@ -60,6 +61,7 @@ export function AppShell(props: AppShellProps) {
   const location = useLocation();
   const activeItem = [...props.groups.flatMap((group) => group.items), props.referenceItem].find((item) => item.path === location.pathname);
   const currentLabel = location.pathname === "/settings" ? "设置" : activeItem?.label ?? "服务器状态";
+  const operator = props.node?.operator || "admin";
 
   return (
     <div className={`app-shell${props.collapsed ? " app-shell--collapsed" : ""}${props.mobileOpen ? " app-shell--mobile-open" : ""}`}>
@@ -94,23 +96,26 @@ export function AppShell(props: AppShellProps) {
         <header className="topbar">
           <div className="topbar__context">
             <button className="icon-button topbar__menu" type="button" aria-label="打开导航" onClick={props.onToggleMobile}><Menu size={19} /></button>
-            <div><strong>{props.applicationName}</strong></div>
+            <div><strong>{props.node?.name || props.applicationName}</strong></div>
             <ChevronRight size={15} aria-hidden="true" />
             <span className="topbar__current">{currentLabel}</span>
           </div>
           <div className="topbar__actions">
+            {props.node && <a className="button button--secondary" href={props.node.home} title={props.node.name}>返回服务器清单</a>}
             <button className={`icon-button notification-button${props.notificationSeverity === "REMINDER" ? " notification-button--reminder" : ""}`}
               type="button" aria-label={`查看提醒，${props.notificationUnreadCount ? `${props.notificationUnreadCount} 条未读` : "无未读"}`}
               title="提醒" onClick={props.onOpenAlerts}><Bell size={18} />
               {props.notificationUnreadCount > 0 ? <span>{props.notificationUnreadCount > 99 ? "99+" : props.notificationUnreadCount}</span> : null}</button>
-            {props.unlocked ? (
+            {!props.node && (props.unlocked ? (
               <button className="security-button security-button--unlocked" type="button" aria-label="二级功能已解锁，点击锁定" onClick={props.onLock}><ShieldCheck size={17} /><span>已解锁</span></button>
             ) : (
               <button ref={props.unlockTriggerRef} className="security-button" type="button" aria-label="二级功能未解锁" onClick={props.onUnlock}><ShieldOff size={17} /><span>二级功能</span></button>
-            )}
+            ))}
             <span className="topbar__divider" />
-            <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>
-            <button className="user-button" type="button" aria-label="当前用户 admin"><span>A</span><b>admin</b></button>
+            {!props.node && <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>}
+            <button className="user-button" type="button" aria-label={`当前用户 ${operator}`}>
+              <span>{operator.charAt(0).toUpperCase()}</span><b>{operator}</b>
+            </button>
             <button className="icon-button" type="button" aria-label="退出登录" title="退出" onClick={props.onLogout}><LogOut size={18} /></button>
           </div>
         </header>

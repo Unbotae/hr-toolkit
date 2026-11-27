@@ -52,8 +52,9 @@ public final class RuntimeOptions {
             throw new IllegalArgumentException("base-path is only supported in browser-facing mode");
         }
         Path base = applicationDirectory.toAbsolutePath().normalize();
-        Path configPath = resolve(base, valueOrDefault(values, "config", role == Role.CENTER ? "center.yml" : "hr-toolkit.yml"));
         Path workDir = resolve(base, valueOrDefault(values, "work-dir", node ? "node-work" : role == Role.CENTER ? "center-work" : "work"));
+        String defaultConfig = node ? workDir.resolve("node.yml").toString() : role == Role.CENTER ? "center.yml" : "hr-toolkit.yml";
+        Path configPath = resolve(base, valueOrDefault(values, "config", defaultConfig));
         return new RuntimeOptions(host, port, basePath, configPath, workDir, role);
     }
 
