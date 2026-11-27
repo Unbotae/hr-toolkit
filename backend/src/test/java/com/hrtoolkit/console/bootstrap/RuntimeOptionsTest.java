@@ -2,6 +2,7 @@ package com.hrtoolkit.console.bootstrap;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Path;
 import java.nio.file.Paths;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -65,6 +66,18 @@ class RuntimeOptionsTest {
         assertThatThrownBy(() -> RuntimeOptions.parse(
                 new String[]{"--role=database-backup-tick", "--port=8080"}, Paths.get(".")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("network address");
+    }
+
+    @Test
+    void requiresBothBrowserTlsFilesAndRestrictsThemToCenterMode() {
+        Path base = Paths.get(".");
+        assertThat(RuntimeOptions.parse(new String[]{"--role=center", "--https-keystore=browser.p12",
+                "--https-password-file=browser.pass"}, base).getRole()).isEqualTo(RuntimeOptions.Role.CENTER);
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=center", "--https-keystore=browser.p12"},
+                base)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("https-password-file");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=node", "--https-keystore=browser.p12",
+                "--https-password-file=browser.pass"}, base)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("center");
     }
 
     @Test

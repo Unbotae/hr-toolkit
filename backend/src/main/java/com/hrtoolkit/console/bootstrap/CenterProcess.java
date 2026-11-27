@@ -8,6 +8,7 @@ import com.hrtoolkit.console.platform.transport.CenterNodeRegistry;
 import com.hrtoolkit.console.platform.transport.NodeEnrollmentClient;
 import com.hrtoolkit.console.platform.transport.PeerIdentity;
 
+import javax.net.ssl.SSLContext;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -20,6 +21,8 @@ final class CenterProcess {
     }
 
     static void run(RuntimeOptions options) throws Exception {
+        SSLContext browserTls = options.getHttpsKeystore() == null ? null
+                : CenterBrowserTls.load(options.getHttpsKeystore(), options.getHttpsPasswordFile());
         ToolkitConfig settings = new YamlConfigStore(options.getConfigPath()).load();
         String username = settings.getLogin().getUsername();
         String password = settings.getLogin().getPassword();
@@ -36,13 +39,16 @@ final class CenterProcess {
         CenterNodeRegistry registry = new CenterNodeRegistry(channel.resolve("center-nodes.json"), client);
         InetSocketAddress address = new InetSocketAddress(options.getHost(), options.getPort());
         CountDownLatch finished = new CountDownLatch(1);
-        try (CenterHttpServer center = new CenterHttpServer(address, options.getBasePath(), instance, sessions, registry, client)) {
+        try (CenterHttpServer center = new CenterHttpServer(address, options.getBasePath(), instance,
+                sessions, registry, client, browserTls)) {
             int port = center.start();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 center.close();
                 finished.countDown();
             }, "hr-toolkit-center-shutdown"));
-            System.out.println("HR 实施工具箱主控已启动 " + options.getHost() + ":" + port + options.getBasePath());
+            String scheme = browserTls == null ? "http" : "https";
+            System.out.println("HR 实施工具箱主控已启动 " + options.getHost() + ":" + port + options.getBasePath()
+                    + " (" + scheme + ")");
             finished.await();
         }
     }

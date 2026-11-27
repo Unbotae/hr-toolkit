@@ -26,7 +26,23 @@ if ! toolkit_valid_pid "$START_TIMEOUT_SECONDS" || [ "$START_TIMEOUT_SECONDS" -g
   exit 1
 fi
 HAS_CURL=false
-if [ "$ROLE" != node ] && command -v curl >/dev/null 2>&1; then HAS_CURL=true; fi
+CENTER_SCHEME=http
+case "$HOST" in
+  \[*\]) HOST_ADDRESS=$HOST ;;
+  *:*) HOST_ADDRESS="[$HOST]" ;;
+  *) HOST_ADDRESS=$HOST ;;
+esac
+HTTPS_KEYSTORE=${HR_TOOLKIT_HTTPS_KEYSTORE:-}
+HTTPS_PASSWORD_FILE=${HR_TOOLKIT_HTTPS_PASSWORD_FILE:-}
+if [ "$ROLE" = center ] && [ -n "$HTTPS_KEYSTORE$HTTPS_PASSWORD_FILE" ]; then
+  if [ -z "$HTTPS_KEYSTORE" ] || [ -z "$HTTPS_PASSWORD_FILE" ]; then
+    toolkit_refuse '主控 HTTPS 需要同时填写证书库和密码文件路径'; exit 1
+  fi
+  CENTER_SCHEME=https
+fi
+if [ "$ROLE" != node ] && [ "$CENTER_SCHEME" = http ] && command -v curl >/dev/null 2>&1; then HAS_CURL=true; fi
+HEALTH_ADDRESS=127.0.0.1
+if [ "$ROLE" = center ]; then HEALTH_ADDRESS=$HOST_ADDRESS; fi
 mkdir -p "$WORK_DIR" "$LOG_DIR"
 toolkit_identity_init
 case "$ROLE" in
@@ -52,8 +68,17 @@ if [ -f "$PID_FILE" ]; then
   if [ "$ROLE" != standalone ] && ! toolkit_launch_log_for_pid "$TOOLKIT_PID" "$OLD_START_TIME"; then
     toolkit_refuse '既有进程未确认启动或启动配置不同，请先检查启动日志'; exit 1
   fi
+  if [ "$CENTER_SCHEME" = https ] && ! HR_TOOLKIT_EXPECTED_KEYSTORE="--https-keystore=$HTTPS_KEYSTORE" \
+      HR_TOOLKIT_EXPECTED_PASSWORD_FILE="--https-password-file=$HTTPS_PASSWORD_FILE" awk '
+        BEGIN { RS = "\0" }
+        $0 == ENVIRON["HR_TOOLKIT_EXPECTED_KEYSTORE"] { keystore = 1 }
+        $0 == ENVIRON["HR_TOOLKIT_EXPECTED_PASSWORD_FILE"] { passwordFile = 1 }
+        END { exit !(keystore && passwordFile) }
+      ' "/proc/$TOOLKIT_PID/cmdline"; then
+    toolkit_refuse '主控正在使用其他 HTTPS 证书路径，请先停止再启动'; exit 1
+  fi
   if [ "$HAS_CURL" = true ]; then
-    curl -fsS --max-time "$START_TIMEOUT_SECONDS" "http://127.0.0.1:$PORT$BASE_PATH/api/health" >/dev/null 2>&1 || {
+    curl -fsS --noproxy '*' --max-time "$START_TIMEOUT_SECONDS" "http://$HEALTH_ADDRESS:$PORT$BASE_PATH/api/health" >/dev/null 2>&1 || {
       toolkit_refuse "existing PID $TOOLKIT_PID failed health verification"; exit 1;
     }
   else
@@ -66,6 +91,8 @@ if [ -f "$PID_FILE" ]; then
   toolkit_pid_file_unchanged "$TOOLKIT_PID"
   if [ "$HAS_CURL" = true ]; then
     echo "工作台已运行，PID=$TOOLKIT_PID"
+  elif [ "$CENTER_SCHEME" = https ]; then
+    echo "主控 HTTPS 已运行，PID=$TOOLKIT_PID"
   else
     echo "进程已运行，未安装curl，未验证HTTP（PID=$TOOLKIT_PID）"
   fi
@@ -80,6 +107,9 @@ if [ "$ROLE" != standalone ]; then rm -f "$PID_FILE.launch"; fi
 if [ "$ROLE" != standalone ]; then chmod 600 "$LOG_DIR/bootstrap.log"; fi
 set -- --host="$HOST" --port="$PORT" --base-path="$BASE_PATH" --config="$CONFIG" --work-dir="$WORK_DIR"
 if [ "$ROLE" != standalone ]; then set -- "--role=$ROLE" "$@"; fi
+if [ "$CENTER_SCHEME" = https ]; then
+  set -- "$@" --https-keystore="$HTTPS_KEYSTORE" --https-password-file="$HTTPS_PASSWORD_FILE"
+fi
 nohup "$JAVA_BIN" -Dfile.encoding=UTF-8 -DHR_TOOLKIT_LOG_DIR="$LOG_DIR" \
   -Xms128m -Xmx512m -jar "$JAR" "$@" </dev/null >> "$LOG_DIR/bootstrap.log" 2>&1 &
 PID=$!
@@ -127,7 +157,7 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
       echo "节点已启动，监听 $HOST:$PORT（PID=$PID）"
       awk '/^首次登记码/ { print; exit }' "$LOG_DIR/bootstrap.log"
     elif [ "${ROLE:-standalone}" = center ]; then
-      echo "主控已启动: http://$HOST:$PORT$BASE_PATH/"
+      echo "主控已启动: $CENTER_SCHEME://$HOST_ADDRESS:$PORT$BASE_PATH/"
     else
       echo "进程已启动，未安装curl，未验证HTTP（PID=$PID）"
     fi
@@ -135,14 +165,14 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
   fi
   REMAINING=$((DEADLINE - $(awk '{print int($1)}' /proc/uptime)))
   [ "$REMAINING" -gt 0 ] || break
-  if curl -fsS --max-time "$REMAINING" "http://127.0.0.1:$PORT$BASE_PATH/api/health" >/dev/null 2>&1; then
+  if curl -fsS --noproxy '*' --max-time "$REMAINING" "http://$HEALTH_ADDRESS:$PORT$BASE_PATH/api/health" >/dev/null 2>&1; then
     [ "$(toolkit_start_time "$PID")" = "$START_TIME" ] || {
       toolkit_refuse "PID $PID identity changed during health verification"; exit 1;
     }
     toolkit_verify_process "$PID"
     toolkit_pid_file_unchanged "$PID"
     [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ] || break
-    echo "工作台已启动: http://$HOST:$PORT$BASE_PATH/"
+    echo "工作台已启动: http://$HOST_ADDRESS:$PORT$BASE_PATH/"
     exit 0
   fi
   sleep 1

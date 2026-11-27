@@ -11,6 +11,9 @@ import com.hrtoolkit.console.platform.transport.NodeEnrollmentClient;
 import com.hrtoolkit.console.platform.transport.NodeRoutePolicy;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
+import com.sun.net.httpserver.HttpsServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,6 +27,9 @@ import java.security.MessageDigest;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,6 +59,7 @@ public final class CenterHttpServer implements AutoCloseable {
     private final SessionService sessions;
     private final CenterNodeRegistry registry;
     private final NodeEnrollmentClient nodeClient;
+    private final boolean https;
 
     public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
                             CenterNodeRegistry registry) throws IOException {
@@ -61,20 +68,42 @@ public final class CenterHttpServer implements AutoCloseable {
 
     public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
                             CenterNodeRegistry registry, NodeEnrollmentClient nodeClient) throws IOException {
-        if (address.getAddress() == null || !address.getAddress().isLoopbackAddress()) {
-            throw new IllegalArgumentException("当前主控 HTTP 入口仅支持本机监听");
+        this(address, basePath, identity, sessions, registry, nodeClient, null);
+    }
+
+    public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
+                            CenterNodeRegistry registry, NodeEnrollmentClient nodeClient, SSLContext browserTls)
+            throws IOException {
+        if (address.isUnresolved()) throw new IllegalArgumentException("无法解析主控监听地址");
+        if (browserTls == null && !address.getAddress().isLoopbackAddress()) {
+            throw new IllegalArgumentException("主控对外监听需要配置 HTTPS 证书");
         }
         this.basePath = basePath;
         this.cookieName = "HR_TOOLKIT_CENTER_" + identity.replace("-", "");
         this.sessions = sessions;
         this.registry = registry;
         this.nodeClient = nodeClient;
-        server = HttpServer.create(address, 32);
+        https = browserTls != null;
+        server = https ? browserServer(address, browserTls) : HttpServer.create(address, 32);
         workers = Executors.newFixedThreadPool(4, runnable -> new Thread(runnable, "hr-toolkit-center-http"));
         downloads = new ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
                 runnable -> new Thread(runnable, "hr-toolkit-center-download"));
         server.setExecutor(workers);
         server.createContext("/", this::handle);
+    }
+
+    private static HttpsServer browserServer(InetSocketAddress address, SSLContext tls) throws IOException {
+        HttpsServer server = HttpsServer.create(address, 32);
+        server.setHttpsConfigurator(new HttpsConfigurator(tls) {
+            @Override public void configure(HttpsParameters connection) {
+                SSLParameters parameters = tls.getDefaultSSLParameters();
+                parameters.setProtocols(Arrays.stream(parameters.getProtocols())
+                        .filter(protocol -> "TLSv1.2".equals(protocol) || "TLSv1.3".equals(protocol))
+                        .toArray(String[]::new));
+                connection.setSSLParameters(parameters);
+            }
+        });
+        return server;
     }
 
     public int start() {
@@ -356,7 +385,7 @@ public final class CenterHttpServer implements AutoCloseable {
 
     private String cookie(String value) {
         return cookieName + "=" + value + "; Path=" + (basePath.isEmpty() ? "/" : basePath)
-                + "; HttpOnly; SameSite=Strict";
+                + "; HttpOnly; SameSite=Strict" + (https ? "; Secure" : "");
     }
 
     private static JsonNode body(HttpExchange request) throws IOException {

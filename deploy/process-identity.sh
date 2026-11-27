@@ -119,7 +119,7 @@ toolkit_start_message_found() {
       return
       ;;
     center)
-      HR_TOOLKIT_EXPECTED_START_MESSAGE="HR 实施工具箱主控已启动 $HOST:$PORT$BASE_PATH" awk '
+      HR_TOOLKIT_EXPECTED_START_MESSAGE="HR 实施工具箱主控已启动 $HOST:$PORT$BASE_PATH ($CENTER_SCHEME)" awk '
         $0 == ENVIRON["HR_TOOLKIT_EXPECTED_START_MESSAGE"] { found = 1 }
         END { exit !found }
       ' "$LOG_DIR/bootstrap.log"

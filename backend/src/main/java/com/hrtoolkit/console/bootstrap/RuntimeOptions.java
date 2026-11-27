@@ -16,14 +16,19 @@ public final class RuntimeOptions {
     private final Path configPath;
     private final Path workDir;
     private final Role role;
+    private final Path httpsKeystore;
+    private final Path httpsPasswordFile;
 
-    private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir, Role role) {
+    private RuntimeOptions(String host, int port, String basePath, Path configPath, Path workDir, Role role,
+                           Path httpsKeystore, Path httpsPasswordFile) {
         this.host = host;
         this.port = port;
         this.basePath = basePath;
         this.configPath = configPath;
         this.workDir = workDir;
         this.role = role;
+        this.httpsKeystore = httpsKeystore;
+        this.httpsPasswordFile = httpsPasswordFile;
     }
 
     public static RuntimeOptions parse(String[] args, Path applicationDirectory) {
@@ -64,12 +69,25 @@ public final class RuntimeOptions {
         String defaultConfig = databaseTick ? workDir.resolve("plan.yml").toString()
                 : node ? workDir.resolve("node.yml").toString() : role == Role.CENTER ? "center.yml" : "hr-toolkit.yml";
         Path configPath = resolve(base, valueOrDefault(values, "config", defaultConfig));
-        return new RuntimeOptions(host, port, basePath, configPath, workDir, role);
+        String keystore = values.get("https-keystore");
+        String passwordFile = values.get("https-password-file");
+        if (keystore != null || passwordFile != null) {
+            if (role != Role.CENTER) {
+                throw new IllegalArgumentException("https-keystore and https-password-file require the center role");
+            }
+            if (keystore == null || keystore.trim().isEmpty() || passwordFile == null || passwordFile.trim().isEmpty()) {
+                throw new IllegalArgumentException("https-keystore and https-password-file are both required for HTTPS");
+            }
+        }
+        return new RuntimeOptions(host, port, basePath, configPath, workDir, role,
+                keystore == null ? null : resolve(base, keystore),
+                passwordFile == null ? null : resolve(base, passwordFile));
     }
 
     private static boolean isSupported(String name) {
         return "host".equals(name) || "port".equals(name) || "base-path".equals(name)
-                || "config".equals(name) || "work-dir".equals(name) || "role".equals(name);
+                || "config".equals(name) || "work-dir".equals(name) || "role".equals(name)
+                || "https-keystore".equals(name) || "https-password-file".equals(name);
     }
 
     private static Role parseRole(String raw) {
@@ -138,4 +156,6 @@ public final class RuntimeOptions {
     public Path getConfigPath() { return configPath; }
     public Path getWorkDir() { return workDir; }
     public Role getRole() { return role; }
+    Path getHttpsKeystore() { return httpsKeystore; }
+    Path getHttpsPasswordFile() { return httpsPasswordFile; }
 }
