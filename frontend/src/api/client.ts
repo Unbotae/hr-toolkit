@@ -853,6 +853,9 @@ export const api = {
   downloadDatabaseBackupLog: (id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/log`,
       { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }),
+  downloadScheduledBackupFile: (id: string, log: boolean, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
+    requestBlob(`api/database/backup/automatic-records/${encodeURIComponent(id)}/${log ? "log" : "dmp"}`,
+      { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }),
   packageUpgrade: () => packageUploadRequest<PackageUpgradeView>("api/packages", {}, 10_000, "程序包状态读取超时，请刷新重试"),
   platformSettings: () => request<PlatformSettingsView>("api/settings/platform"),
   configurationDrift: () => request<ConfigurationDriftView>("api/settings/configuration"),

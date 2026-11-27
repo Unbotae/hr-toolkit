@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.bootstrap;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
@@ -123,6 +124,26 @@ public final class NodeMaintenance implements AutoCloseable {
 
     public JsonNode scheduledBackupHistory(Session session, String window, String token) throws IOException {
         return callWorker(session, window, token, true, false, true, MaintenanceProcess::scheduledBackupHistory);
+    }
+
+    public Path prepareScheduledBackupDownload(Session session, String window, String token) throws IOException {
+        if (!isUnlocked(session, window, token)) {
+            throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+        }
+        return ScheduledBackupSpool.prepare(work);
+    }
+
+    public Path scheduledBackupArtifact(Session session, String window, String token, String id, boolean log,
+                                        Path receiver) throws IOException {
+        JsonNode reply = callWorker(session, window, token, true, false, true,
+                process -> process.scheduledBackupArtifact(id, log, receiver.getFileName().toString()));
+        Path file = ScheduledBackupSpool.require(ScheduledBackupSpool.root(work), reply.path("path").asText());
+        if (!receiver.equals(file.getParent())) throw new IOException("自动备份接收目录不一致");
+        if (!isUnlocked(session, window, token)) {
+            ScheduledBackupSpool.release(file);
+            throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+        }
+        return file;
     }
 
     public JsonNode backupAction(Session session, String window, String token, String method, String path,

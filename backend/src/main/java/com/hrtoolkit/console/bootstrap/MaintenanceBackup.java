@@ -7,6 +7,7 @@ import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupView;
 import com.hrtoolkit.console.features.database.backup.JschDmBackupRuntime;
 import com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan;
+import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.database.terminal.EmbeddedDatabaseTerminalRuntime;
 import com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
@@ -53,17 +54,35 @@ final class MaintenanceBackup implements AutoCloseable {
     JsonNode scheduledHistory() throws IOException {
         ToolkitConfig config = currentConfig();
         ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
+        ToolkitConfig.Database database = verifiedScheduledDatabase(config);
+        try {
+            return planRuntime(connection).history(connection, database);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException(failure.getMessage());
+        }
+    }
+
+    Path scheduledArtifact(String id, boolean log, String receiverName) throws IOException {
+        ToolkitConfig config = currentConfig();
+        ToolkitConfig.Database database = verifiedScheduledDatabase(config);
+        Path receiver = ScheduledBackupSpool.receivingDirectory(work, receiverName);
+        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
+        try {
+            return planRuntime(connection).download(connection, database, id, log, receiver);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException(failure.getMessage());
+        }
+    }
+
+    private static ToolkitConfig.Database verifiedScheduledDatabase(ToolkitConfig config) {
+        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
         ToolkitConfig.BackupScheduleBinding binding = connection.getScheduleBinding();
         ToolkitConfig.Database database = binding == null ? config.getInitialization().getDatabase() : databaseForSchedule(binding);
         if (!connection.isVerified() || database.getPort() < 1 || database.getPort() > 65535
                 || database.getUsername() == null || database.getUsername().trim().isEmpty()) {
             throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
         }
-        try {
-            return planRuntime(connection).history(connection, database);
-        } catch (IOException failure) {
-            throw new IllegalArgumentException(failure.getMessage());
-        }
+        return database;
     }
 
     Object apply(String method, String path, JsonNode body, String operator) throws IOException {

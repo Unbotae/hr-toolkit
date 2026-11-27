@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.platform.transport;
 
+import com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan;
+
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
@@ -75,6 +77,8 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
                 connection.setReadTimeout(65000);
             } else if (NodeRoutePolicy.BACKUP_SCHEDULE.equals(path) || NodeRoutePolicy.BACKUP_AUTOMATIC_HISTORY.equals(path)) {
                 connection.setReadTimeout(120_000);
+            } else if (NodeRoutePolicy.isScheduledBackupDownload(path)) {
+                connection.setReadTimeout(RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 20_000);
             } else if (NodeRoutePolicy.BACKUP_VERIFY.equals(path)) {
                 connection.setReadTimeout(100_000);
             } else if (NodeRoutePolicy.isMaintenance(method, path)) {

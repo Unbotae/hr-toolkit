@@ -38,6 +38,29 @@ final class DatabaseServerBackupPlan {
             output.println(JSON.writeValueAsString(DatabaseBackupService.scheduledHistory(readCurrent(config, store), work)));
             return;
         }
+        if ("artifact".equals(request.action)) {
+            DatabaseBackupService.ScheduledArtifact artifact = DatabaseBackupService.scheduledArtifact(readCurrent(config, store),
+                    work, request.id, request.log);
+            Path file = artifact.getPath();
+            try (java.nio.channels.FileChannel fileInput = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ,
+                    LinkOption.NOFOLLOW_LINKS)) {
+                long size = fileInput.size();
+                if (size != artifact.getSize()) throw new IOException("自动备份文件大小已变更");
+                output.println(JSON.createObjectNode().put("name", file.getFileName().toString()).put("size", size));
+                java.nio.ByteBuffer chunk = java.nio.ByteBuffer.allocate(64 * 1024);
+                long remaining = size;
+                while (remaining > 0) {
+                    chunk.clear();
+                    chunk.limit((int) Math.min(remaining, chunk.capacity()));
+                    int read = fileInput.read(chunk);
+                    if (read < 1) throw new IOException("自动备份文件读取中断");
+                    output.write(chunk.array(), 0, read);
+                    if (output.checkError()) throw new IOException("自动备份文件传输中断");
+                    remaining -= read;
+                }
+            }
+            return;
+        }
         if (!"save".equals(request.action) && !"show".equals(request.action)) {
             throw new IllegalArgumentException("定时备份计划请求无效");
         }
@@ -229,6 +252,8 @@ final class DatabaseServerBackupPlan {
 
     static final class Request {
         public String action;
+        public String id;
+        public boolean log;
         public ToolkitConfig.Database database;
         public String dexpPath;
         public String outputDirectory;

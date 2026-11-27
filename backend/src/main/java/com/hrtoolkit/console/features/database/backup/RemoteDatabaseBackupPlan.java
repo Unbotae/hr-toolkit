@@ -4,13 +4,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.jcraft.jsch.ChannelExec;
 import com.jcraft.jsch.ChannelSftp;
 import com.jcraft.jsch.Session;
 import com.jcraft.jsch.SftpProgressMonitor;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Deploys and calls only the local release's fixed database backup plan entry point. */
 public final class RemoteDatabaseBackupPlan {
+    public static final int DOWNLOAD_TIMEOUT = 480_000;
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int SHORT_TIMEOUT = 10_000;
     private final JschDmBackupRuntime transport;
@@ -49,19 +53,10 @@ public final class RemoteDatabaseBackupPlan {
         try {
             session = transport.keySession(connection);
             session.setTimeout(20_000);
-            String home = command(session, "account_home=$(getent passwd \"$(id -u)\" | cut -d: -f6); "
-                    + "test -n \"$account_home\" && cd -P \"$account_home\" && pwd -P");
-            if (!home.startsWith("/") || home.chars().anyMatch(Character::isISOControl)) {
-                throw new IOException("数据库服务器备份账号目录无效");
-            }
             String scope = scope(database);
-            String parent = home + "/.hr-toolkit-dm-schedules";
-            String directory = parent + "/" + scope;
+            String directory = verifiedPlanDirectory(session, scope);
+            String parent = directory.substring(0, directory.lastIndexOf('/'));
             String runner = directory + "/runner.jar";
-            String qdir = shell(directory);
-            String root = shell(parent);
-            String rootCheck = "test ! -L " + root + " && test ! -L " + qdir + " && test ! -L " + shell(runner);
-            command(session, rootCheck);
             boolean exists = "present".equals(command(session, "if test -f " + shell(runner) + "; then printf present; fi"));
             if (!exists && change == null && !"present".equals(command(session,
                     "if test -e " + shell(directory + "/plan.yml") + "; then printf present; fi"))) {
@@ -92,9 +87,7 @@ public final class RemoteDatabaseBackupPlan {
                 throw new IOException("计划传输超时，请刷新后重试");
             }
             submitted = change != null;
-            JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session,
-                    "command -v java >/dev/null && exec java -Dfile.encoding=UTF-8 -jar " + shell(runner)
-                            + " --role=database-backup-plan " + shell("--work-dir=" + directory),
+            JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session, runnerCommand(directory),
                     30_000, new ByteArrayInputStream(JSON.writeValueAsBytes(request)));
             if (result.exitCode != 0) throw new IOException("数据库服务器未返回计划确认");
             JsonNode status = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -111,6 +104,101 @@ public final class RemoteDatabaseBackupPlan {
         } finally {
             if (session != null) session.disconnect();
         }
+    }
+
+    public Path download(ToolkitConfig.DatabaseBackup connection, ToolkitConfig.Database database,
+                         String id, boolean log, Path receiver) throws IOException {
+        Session session = null;
+        ChannelExec channel = null;
+        boolean complete = false;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DOWNLOAD_TIMEOUT);
+        try {
+            session = transport.keySession(connection);
+            session.setTimeout(20_000);
+            String directory = verifiedPlanDirectory(session, scope(database));
+            ObjectNode request = JSON.createObjectNode().put("action", "artifact").put("id", id).put("log", log);
+            channel = (ChannelExec) session.openChannel("exec");
+            channel.setCommand(runnerCommand(directory));
+            channel.setInputStream(new ByteArrayInputStream(JSON.writeValueAsBytes(request)));
+            try (InputStream input = channel.getInputStream()) {
+                channel.connect(SHORT_TIMEOUT);
+                ByteArrayOutputStream header = new ByteArrayOutputStream();
+                for (int count = 0; count < 1024; count++) {
+                    if (available(input, channel, deadline, receiver) == 0) throw new IOException("自动备份文件头缺失");
+                    int next = input.read();
+                    if (next == '\n') break;
+                    if (next < 0 || count == 1023) throw new IOException("自动备份文件头无效");
+                    header.write(next);
+                }
+                JsonNode metadata = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                        .readTree(header.toByteArray());
+                if (metadata == null || !metadata.path("size").canConvertToLong() || !metadata.path("size").isIntegralNumber()) {
+                    throw new IOException("自动备份文件大小无效");
+                }
+                String name = metadata.path("name").asText();
+                long length = metadata.path("size").asLong();
+                if (!name.matches("[A-Za-z0-9_][A-Za-z0-9._-]{0,235}\\." + (log ? "log" : "dmp"))
+                        || length < 0 || !log && length == 0) throw new IOException("自动备份文件信息无效");
+                if (Files.getFileStore(receiver).getUsableSpace() < length) {
+                    throw new IllegalArgumentException("节点空间不足，无法接收备份文件");
+                }
+                Path received = receiver.resolve(name);
+                try (OutputStream output = Files.newOutputStream(received, java.nio.file.StandardOpenOption.CREATE_NEW,
+                        java.nio.file.StandardOpenOption.WRITE)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    for (long remaining = length; remaining > 0;) {
+                        int available = available(input, channel, deadline, receiver);
+                        if (available == 0) throw new IOException("自动备份文件传输中断");
+                        int count = input.read(buffer, 0, (int) Math.min(remaining, Math.min(available, buffer.length)));
+                        if (count < 1) throw new IOException("自动备份文件传输中断");
+                        output.write(buffer, 0, count);
+                        remaining -= count;
+                    }
+                }
+                if (available(input, channel, deadline, receiver) != 0 || channel.getExitStatus() != 0) {
+                    throw new IOException("数据库服务器未确认备份文件传输完成");
+                }
+                complete = true;
+                return received;
+            }
+        } catch (IllegalArgumentException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new IOException("数据库服务器备份文件不可用或传输中断，请刷新后重试");
+        } finally {
+            if (channel != null) channel.disconnect();
+            if (session != null) session.disconnect();
+            if (!complete) ScheduledBackupSpool.discard(receiver);
+        }
+    }
+
+    private static int available(InputStream input, ChannelExec channel, long deadline, Path receiver) throws Exception {
+        while (true) {
+            if (!ScheduledBackupSpool.receiving(receiver)) throw new IOException("自动备份接收已取消");
+            if (System.nanoTime() - deadline >= 0) throw new java.net.SocketTimeoutException("自动备份下载超时");
+            int bytes = input.available();
+            if (bytes > 0 || channel.isClosed()) return bytes;
+            Thread.sleep(20L);
+        }
+    }
+
+    private static String verifiedPlanDirectory(Session session, String scope) throws Exception {
+        String home = command(session, "account_home=$(getent passwd \"$(id -u)\" | cut -d: -f6); "
+                + "test -n \"$account_home\" && cd -P \"$account_home\" && pwd -P");
+        if (!home.startsWith("/") || home.chars().anyMatch(Character::isISOControl)) {
+            throw new IOException("数据库服务器备份账号目录无效");
+        }
+        String parent = home + "/.hr-toolkit-dm-schedules";
+        String directory = parent + "/" + scope;
+        command(session, "test ! -L " + shell(parent) + " && test ! -L " + shell(directory)
+                + " && test ! -L " + shell(directory + "/runner.jar"));
+        return directory;
+    }
+
+    private static String runnerCommand(String directory) {
+        return "command -v java >/dev/null && exec java -Dfile.encoding=UTF-8 -jar " + shell(directory + "/runner.jar")
+                + " --role=database-backup-plan " + shell("--work-dir=" + directory);
     }
 
     public static void checkChange(DatabaseBackupService.ScheduleInput change) {

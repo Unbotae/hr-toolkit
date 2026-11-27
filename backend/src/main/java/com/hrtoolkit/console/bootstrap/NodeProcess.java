@@ -4,6 +4,7 @@ import com.hrtoolkit.console.platform.transport.NodeEnrollmentServer;
 import com.hrtoolkit.console.platform.http.ToolkitHttpServer;
 import com.hrtoolkit.console.features.components.ApplicationComponentsService;
 import com.hrtoolkit.console.features.components.RuntimeComponentProbe;
+import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.host.HostEnvironmentService;
 import com.hrtoolkit.console.features.host.LocalHostProbe;
 import com.hrtoolkit.console.features.initialization.ApplicationConfigDetector;
@@ -60,6 +61,7 @@ final class NodeProcess {
         Path work = options.getWorkDir();
         Path configuration = options.getConfigPath();
         new RuntimeLayout(configuration, work).initialize();
+        ScheduledBackupSpool.cleanAtNodeStartup(work);
         YamlConfigStore store = new YamlConfigStore(configuration);
         ToolkitConfig config = store.load();
         ApplicationConfigDetector detector = new ApplicationConfigDetector(() -> config.getInitialization().getLogSourcePath());

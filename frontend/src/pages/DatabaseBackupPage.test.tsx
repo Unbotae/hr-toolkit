@@ -8,12 +8,13 @@ vi.mock("../api/client", async () => {
   const actual = await vi.importActual<typeof import("../api/client")>("../api/client");
   return { ...actual, api: { ...actual.api, databaseBackup: vi.fn(), startSchemaBackup: vi.fn(),
     startTableBackup: vi.fn(), databaseBackupSchedule: vi.fn(), scheduledBackupHistory: vi.fn(), saveDatabaseBackupSchedule: vi.fn(), deleteDatabaseBackup: vi.fn(),
-    restoreTableBackup: vi.fn(), downloadDatabaseBackup: vi.fn(), downloadDatabaseBackupLog: vi.fn() } };
+    restoreTableBackup: vi.fn(), downloadDatabaseBackup: vi.fn(), downloadDatabaseBackupLog: vi.fn(), downloadScheduledBackupFile: vi.fn() } };
 });
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(api.scheduledBackupHistory).mockResolvedValue({ records: [], limited: false, activeMarker: false });
+  vi.mocked(api.downloadScheduledBackupFile).mockResolvedValue(new Blob(["日志"]));
 });
 
 const view = { available: true, configured: true, running: false, unavailableReason: null,
@@ -38,6 +39,9 @@ test("shows database-side backup records and their IDs alongside manual records"
   expect(screen.getByText("数据库服务器上的自动备份正在执行或等待核查")).toBeVisible();
   expect(screen.getByRole("button", { name: "下载 hr3.dmp" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "删除 automatic.dmp" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "下载 automatic.dmp" }));
+  expect(await screen.findByText("备份文件大小不一致，请刷新记录后重试")).toBeVisible();
+  expect(api.downloadScheduledBackupFile).toHaveBeenCalledWith("automatic-id", false, "csrf", "window", "grant", expect.any(AbortSignal));
   await user.click(details);
   expect(screen.getByText("automatic-id")).toBeVisible();
 });
@@ -455,7 +459,7 @@ test("opens a backup detail drawer with paths command and the original log", asy
   expect(screen.getByText("/backup/hr3.dmp")).toBeInTheDocument();
   expect(screen.getByText("dexp ...")).toBeInTheDocument();
   expect(await screen.findByText("成功终止导出过程")).toBeInTheDocument();
-  expect(api.downloadDatabaseBackupLog).toHaveBeenCalledWith("r1", "csrf", "window", "unlock");
+  expect(api.downloadDatabaseBackupLog).toHaveBeenCalledWith("r1", "csrf", "window", "unlock", expect.any(AbortSignal));
 });
 
 test("shows a distinct error when the backup log cannot be loaded", async () => {

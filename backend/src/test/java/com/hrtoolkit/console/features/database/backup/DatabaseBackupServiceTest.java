@@ -46,7 +46,16 @@ class DatabaseBackupServiceTest {
         assertThat(listed.getLogPath()).isEmpty();
         assertThat(listed.getCommand()).isEmpty();
         assertThat(result.isActiveMarker()).isFalse();
+        Path work = temporaryDirectory.resolve("server-work");
+        assertThat(DatabaseBackupService.scheduledArtifact(store.load(), work, saved.getId(), false).getPath())
+                .isEqualTo(java.nio.file.Paths.get(saved.getFilePath()).toRealPath());
+        assertThat(DatabaseBackupService.scheduledArtifact(store.load(), work, saved.getId(), true).getPath())
+                .isEqualTo(java.nio.file.Paths.get(saved.getLogPath()).toRealPath());
+        assertThatThrownBy(() -> DatabaseBackupService.scheduledArtifact(store.load(), work, "../plan.yml", false))
+                .isInstanceOf(IllegalArgumentException.class);
         Files.write(java.nio.file.Paths.get(saved.getFilePath()), new byte[0]);
+        assertThatThrownBy(() -> DatabaseBackupService.scheduledArtifact(store.load(), work, saved.getId(), false))
+                .isInstanceOf(IllegalArgumentException.class);
         Files.createFile(temporaryDirectory.resolve("server-work/database-backup/automatic-running.json"));
         DatabaseBackupService.ScheduledHistory changed = DatabaseBackupService.scheduledHistory(
                 store.load(), temporaryDirectory.resolve("server-work"));

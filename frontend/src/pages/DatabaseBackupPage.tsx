@@ -35,6 +35,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const [detail, setDetail] = useState<DatabaseBackupView["records"][number] | null>(null);
   const [detailLog, setDetailLog] = useState(""); const [detailLogError, setDetailLogError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const activeDetail = useRef<AbortController | null>(null);
   const [downloading, setDownloading] = useState("");
   const [downloadError, setDownloadError] = useState("");
   const activeDownload = useRef<AbortController | null>(null);
@@ -139,7 +140,10 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     void loadSchedule();
     return () => { scheduleGeneration.current++; pendingScheduleRead.current = false; };
   }, [nodeScoped, tab, loadSchedule]);
-  useEffect(() => () => activeDownload.current?.abort(), []);
+  useEffect(() => () => {
+    activeDownload.current?.abort();
+    activeDetail.current?.abort();
+  }, []);
   useEffect(() => { if (!view || manualReady) return; setManual({ databaseHost: view.databaseHost, databasePort: view.databasePort || 5236,
     databaseUsername: view.databaseUsername, databasePassword: "", schema: view.schema, fileName: "",
     localDirectory: view.settings.localDirectory, remoteDirectory: view.settings.remoteDirectory, fileVersion: "" }); setManualReady(true); }, [view, manualReady]);
@@ -209,11 +213,26 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     return result;
   });
   const openDetail = async (record: DatabaseBackupView["records"][number]) => {
-    setDetail(record); setDetailLog(""); setDetailLogError(null); setDetailLoading(!record.databaseServer);
-    if (record.databaseServer) return;
-    try { setDetailLog(await readBlobText(await api.downloadDatabaseBackupLog(record.id, csrfToken, windowId, unlockToken))); }
-    catch (reason) { setDetailLogError(reason instanceof Error ? reason.message : "备份日志读取失败"); }
-    finally { setDetailLoading(false); }
+    activeDetail.current?.abort();
+    const controller = new AbortController();
+    activeDetail.current = controller;
+    setDetail(record); setDetailLog(""); setDetailLogError(null); setDetailLoading(true);
+    try {
+      const blob = record.databaseServer
+        ? await api.downloadScheduledBackupFile(record.id, true, csrfToken, windowId, unlockToken, controller.signal)
+        : await api.downloadDatabaseBackupLog(record.id, csrfToken, windowId, unlockToken, controller.signal);
+      const log = await readBlobText(blob);
+      if (!controller.signal.aborted) setDetailLog(log);
+    }
+    catch (reason) {
+      if (!controller.signal.aborted) setDetailLogError(reason instanceof Error ? reason.message : "备份日志读取失败");
+    } finally {
+      if (!controller.signal.aborted) setDetailLoading(false);
+    }
+  };
+  const closeDetail = () => {
+    activeDetail.current?.abort();
+    setDetail(null);
   };
   const downloadRecord = async (loader: (signal: AbortSignal) => Promise<Blob>, name: string) => {
     if (activeDownload.current) return;
@@ -310,18 +329,18 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
         {tab === "records" && <section className="backup-records"><header><h2>备份记录</h2><span>{records.length} 条</span></header><RecordRows records={records} historyOnly={historyOnly || nodeScoped && activeBusy} downloading={Boolean(downloading)} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section>}
       </div>}
     </section>
-    {detail && <div className="backup-detail-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetail(null); }}>
+    {detail && <div className="backup-detail-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDetail(); }}>
       <aside className="backup-detail" role="dialog" aria-modal="true" aria-label="备份详情">
-        <header><div><strong>备份详情</strong><span>{detail.fileName}</span></div><button aria-label="关闭备份详情" onClick={() => setDetail(null)}><X size={17}/></button></header>
+        <header><div><strong>备份详情</strong><span>{detail.fileName}</span></div><button aria-label="关闭备份详情" onClick={closeDetail}><X size={17}/></button></header>
         <div className="backup-detail__body">
           <dl><Detail label="执行结果" value={detail.message}/><Detail label="开始时间" value={new Date(detail.startedAt).toLocaleString()}/>
             <Detail label="完成时间" value={detail.finishedAt ? new Date(detail.finishedAt).toLocaleString() : "-"}/><Detail label="文件大小" value={bytes(detail.sizeBytes)}/>
             {detail.databaseServer ? <Detail label="执行编号" value={detail.id} wide mono/>
               : <><Detail label="DMP 文件" value={detail.filePath} wide mono/><Detail label="日志文件" value={detail.logPath} wide mono/></>}</dl>
           {!detail.databaseServer && <section><h2>执行命令</h2><pre>{detail.command || "-"}</pre></section>}
-          {!detail.databaseServer && <section className="backup-detail__log"><h2>执行日志</h2>{detailLogError
+          <section className="backup-detail__log"><h2>执行日志</h2>{detailLogError
             ? <div className="backup-detail__error" role="alert"><AlertCircle size={14} />日志读取失败：{detailLogError}</div>
-            : <pre>{detailLoading ? "正在读取..." : detailLog || "日志为空"}</pre>}</section>}
+            : <pre>{detailLoading ? "正在读取..." : detailLog || "日志为空"}</pre>}</section>
         </div>
       </aside>
     </div>}
@@ -383,10 +402,20 @@ function RecordRows({ records, compact = false, filesOnly = false, historyOnly =
   onAction: (action: () => Promise<DatabaseBackupView>) => Promise<void>;
   onDownload: (loader: (signal: AbortSignal) => Promise<Blob>, name: string) => Promise<void>; csrfToken:string;windowId:string;unlockToken:string }) {
   if (!records.length) return <div className="backup-empty">{filesOnly ? "暂无可用备份文件" : "暂无备份记录"}</div>;
+  const handleDownload = (record: DatabaseBackupView["records"][number], log: boolean) =>
+    onDownload(async signal => {
+      if (!record.databaseServer) {
+        const downloadFile = log ? api.downloadDatabaseBackupLog : api.downloadDatabaseBackup;
+        return downloadFile(record.id, csrfToken, windowId, unlockToken, signal);
+      }
+      const file = await api.downloadScheduledBackupFile(record.id, log, csrfToken, windowId, unlockToken, signal);
+      if (!log && file.size !== record.sizeBytes) throw new Error("备份文件大小不一致，请刷新记录后重试");
+      return file;
+    }, log ? `${record.databaseServer ? record.fileName.replace(/\.dmp$/i, "") : record.fileName}.log` : record.fileName);
   return <div className={`backup-record-list${compact ? " is-compact" : ""}`}>{records.map((record) => <article key={record.id}><div className={`record-status is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div>
     <div className="record-main"><strong title={record.fileName}>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}{record.databaseServer && " · 自动备份"}</span><small>{record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : `${record.status === "SUCCEEDED" ? "成功" : record.status === "FAILED" ? "失败" : record.status} · ${record.message}`}</small></div>
-    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{!record.databaseServer && <>{record.status === "SUCCEEDED" && <button disabled={downloading || record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDownload((signal) => api.downloadDatabaseBackup(record.id, csrfToken, windowId, unlockToken, signal), record.fileName)}><Download size={14}/></button>}
-      <button disabled={downloading} title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => void onDownload((signal) => api.downloadDatabaseBackupLog(record.id, csrfToken, windowId, unlockToken, signal), `${record.fileName}.log`)}><FileClock size={14}/></button>
+    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={downloading || record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void handleDownload(record, false)}><Download size={14}/></button>}
+      <button disabled={downloading} title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => void handleDownload(record, true)}><FileClock size={14}/></button>
       {!historyOnly && !filesOnly && record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "还原该表"} aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
-      {!historyOnly && !filesOnly && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button>}</>}</div></article>)}</div>;
+      {!record.databaseServer && !historyOnly && !filesOnly && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button>}</div></article>)}</div>;
 }

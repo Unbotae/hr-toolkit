@@ -8,6 +8,7 @@ import com.hrtoolkit.console.features.components.ApplicationComponentsService;
 import com.hrtoolkit.console.features.database.upgrade.DatabaseUpgradeService;
 import com.hrtoolkit.console.features.database.terminal.DatabaseTerminalService;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
+import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.files.FileTransferService;
 import com.hrtoolkit.console.features.terminal.TerminalService;
 import com.hrtoolkit.console.features.host.HostProbe;
@@ -992,6 +993,31 @@ public final class ToolkitHttpServer implements AutoCloseable {
             Object history = nodeMaintenance.scheduledBackupHistory(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
                     request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
             writeJson(context, HttpResponseStatus.OK, history, keepAlive, null); return;
+        }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.isScheduledBackupDownload(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            String suffix = path.substring(NodeRoutePolicy.BACKUP_AUTOMATIC_HISTORY.length() + 1);
+            boolean log = suffix.endsWith("/log");
+            String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+            String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+            Path receiver = nodeMaintenance.prepareScheduledBackupDownload(session.get(), window, token);
+            io.netty.channel.ChannelFutureListener disconnect =
+                    future -> ScheduledBackupSpool.cancel(receiver);
+            context.channel().closeFuture().addListener(disconnect);
+            boolean handedOff = false;
+            try {
+                Path file = nodeMaintenance.scheduledBackupArtifact(session.get(), window, token,
+                        suffix.substring(0, suffix.length() - 4), log, receiver);
+                if (!context.channel().isActive()) return;
+                writeFileDownload(context, file, log ? "text/plain; charset=utf-8" : "application/octet-stream", keepAlive, true,
+                        () -> ScheduledBackupSpool.release(file));
+                handedOff = true;
+            } finally {
+                context.channel().closeFuture().removeListener(disconnect);
+                if (!handedOff) ScheduledBackupSpool.discard(receiver);
+            }
+            return;
         }
         if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
             // A stop changes the existing cron plan only. The worker still requires the window grant and trusted backup connection.
@@ -2085,6 +2111,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
 
     private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
                                           boolean keepAlive, boolean noFollow) {
+        writeFileDownload(context, file, contentType, keepAlive, noFollow, () -> { });
+    }
+
+    private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
+                                          boolean keepAlive, boolean noFollow, Runnable completionAction) {
         FileChannel input;
         try {
             input = noFollow ? FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
@@ -2117,7 +2148,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             completion.addListener(future -> {
                 try { input.close(); }
-                finally { if (!future.isSuccess()) context.close(); }
+                finally {
+                    completionAction.run();
+                    if (!future.isSuccess()) context.close();
+                }
             });
             if (!keepAlive) completion.addListener(io.netty.channel.ChannelFutureListener.CLOSE);
         } catch (Exception exception) {

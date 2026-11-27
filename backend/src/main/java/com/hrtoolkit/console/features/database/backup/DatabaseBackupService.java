@@ -167,6 +167,44 @@ public final class DatabaseBackupService implements AutoCloseable {
         return new ScheduledHistory(records, limited, activeMarker);
     }
 
+    public static ScheduledArtifact scheduledArtifact(ToolkitConfig config, Path workDirectory, String id, boolean log) throws IOException {
+        if (id == null || !id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+            throw new IllegalArgumentException("自动备份执行编号无效");
+        }
+        StoredRecord record = requireRecord(readHistory(workDirectory.resolve("database-backup/records.json")), id);
+        if (!"SCHEMA_AUTO".equals(record.kind)) throw new IllegalArgumentException("自动备份记录不存在");
+        if (!log) {
+            if (!scheduledFileAvailable(config.getDatabaseBackup().getLocalDirectory(), record)) {
+                throw new IllegalArgumentException("自动备份文件不可用");
+            }
+            return new ScheduledArtifact(Paths.get(record.filePath).toRealPath(LinkOption.NOFOLLOW_LINKS), record.sizeBytes);
+        }
+        Path directory = workDirectory.resolve("database-backup/logs");
+        if (blank(record.logPath) || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("自动备份日志不可用");
+        }
+        Path file = Paths.get(record.logPath);
+        if (!file.isAbsolute() || !directory.equals(file.normalize().getParent())
+                || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(file)
+                || !file.toRealPath().getParent().equals(directory.toRealPath())) {
+            throw new IllegalArgumentException("自动备份日志不可用");
+        }
+        return new ScheduledArtifact(file.toRealPath(LinkOption.NOFOLLOW_LINKS), Files.size(file));
+    }
+
+    public static final class ScheduledArtifact {
+        private final Path path;
+        private final long size;
+
+        ScheduledArtifact(Path path, long size) {
+            this.path = path;
+            this.size = size;
+        }
+
+        public Path getPath() { return path; }
+        public long getSize() { return size; }
+    }
+
     private static boolean scheduledFileAvailable(String outputDirectory, StoredRecord record) {
         if (!record.fileAvailable || !"SUCCEEDED".equals(record.status) || record.sizeBytes <= 0
                 || blank(outputDirectory) || blank(record.filePath)) return false;

@@ -3,6 +3,8 @@ package com.hrtoolkit.console.bootstrap;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
+import com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan;
+import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.middleware.LinuxMiddlewareRuntime;
 import com.hrtoolkit.console.features.middleware.MiddlewareControlService;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
@@ -55,12 +57,16 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final String ROUTE = "/middleware";
     private static final String BACKUP = "/backup";
     private static final String BACKUP_RECORDS = BACKUP + "/records/";
+    private static final String AUTOMATIC_RECORDS = BACKUP + "/automatic-records";
     private static final String RECORD_ID = "[A-Za-z0-9_-]{1,160}";
     private static final int MAX_ACTION_BODY = 64 * 1024;
     private static final Pattern BACKUP_ARTIFACT = Pattern.compile(BACKUP_RECORDS + "(" + RECORD_ID + ")/(log|dmp)");
+    private static final Pattern SCHEDULED_ARTIFACT = Pattern.compile(AUTOMATIC_RECORDS + "/("
+            + NodeRoutePolicy.SCHEDULED_BACKUP_ID + ")/(log|dmp)");
     private static final String REDIS_FLUSH = ROUTE + "/redis/flush";
     private static final String TOMCAT = ROUTE + "/tomcat/";
     private static final String ACTOR = "X-HR-Operator";
+    private static final String RECEIVER = "X-HR-Download-Receiver";
     private static final Pattern CAPABILITY = Pattern.compile("[A-Za-z0-9_-]{43}");
 
     private final Process process;
@@ -110,7 +116,12 @@ public final class MaintenanceProcess implements AutoCloseable {
     }
 
     JsonNode scheduledBackupHistory() throws IOException {
-        return request("/backup/automatic-records", null);
+        return request(AUTOMATIC_RECORDS, null);
+    }
+
+    JsonNode scheduledBackupArtifact(String id, boolean log, String receiver) throws IOException {
+        if (!id.matches(NodeRoutePolicy.SCHEDULED_BACKUP_ID)) throw new IllegalArgumentException("自动备份执行编号无效");
+        return request("GET", AUTOMATIC_RECORDS + "/" + id + (log ? "/log" : "/dmp"), null, new byte[0], receiver);
     }
 
     JsonNode backupArtifact(String id, boolean log) throws IOException {
@@ -138,14 +149,21 @@ public final class MaintenanceProcess implements AutoCloseable {
     }
 
     private JsonNode request(String method, String route, String operator, byte[] body) throws IOException {
+        return request(method, route, operator, body, null);
+    }
+
+    private JsonNode request(String method, String route, String operator, byte[] body, String receiver) throws IOException {
         if (!process.isAlive()) throw new IOException("维护进程已停止");
         HttpURLConnection request = (HttpURLConnection) new URL(
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
-        request.setReadTimeout("/backup/schedule".equals(route) || "/backup/automatic-records".equals(route)
-                ? 110_000 : "/backup/verify".equals(route) ? 90_000 : 15_000);
+        request.setReadTimeout("/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
+                ? 110_000 : SCHEDULED_ARTIFACT.matcher(route).matches()
+                ? RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 10_000
+                : "/backup/verify".equals(route) ? 90_000 : 15_000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
+        if (receiver != null) request.setRequestProperty(RECEIVER, receiver);
         try {
             if (operator != null) {
                 request.setRequestMethod(method);
@@ -245,14 +263,14 @@ public final class MaintenanceProcess implements AutoCloseable {
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
             server.createContext(ROUTE, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(BACKUP, request -> serve(request, authorization, middleware, backup, work));
-            server.createContext("/backup/automatic-records", request -> {
+            server.createContext(AUTOMATIC_RECORDS, request -> {
                 try {
                     historyReads.execute(() -> {
                         try { serve(request, authorization, middleware, backup, work); }
                         catch (IOException failure) { request.close(); }
                     });
                 } catch (RejectedExecutionException busy) {
-                    try { json(request, 400, Collections.singletonMap("message", "自动备份记录正在读取，请稍后刷新")); }
+                    try { json(request, 400, Collections.singletonMap("message", "自动备份正在读取，请稍后重试")); }
                     finally { request.close(); }
                 }
             });
@@ -266,6 +284,7 @@ public final class MaintenanceProcess implements AutoCloseable {
                 }
             } finally {
                 server.stop(0);
+                historyReads.shutdownNow();
                 finish(requests);
                 finish(historyReads);
                 finish(operations);
@@ -283,6 +302,7 @@ public final class MaintenanceProcess implements AutoCloseable {
             }
             String path = request.getRequestURI().getRawPath();
             Matcher artifact = BACKUP_ARTIFACT.matcher(path);
+            Matcher scheduled = SCHEDULED_ARTIFACT.matcher(path);
             boolean get = "GET".equals(request.getRequestMethod());
             if (request.getRequestURI().getRawQuery() != null) {
                 request.sendResponseHeaders(404, -1);
@@ -292,8 +312,16 @@ public final class MaintenanceProcess implements AutoCloseable {
                 json(request, 200, backup.history());
             } else if (get && "/backup/schedule".equals(path)) {
                 json(request, 200, backup.schedule(null, null));
-            } else if (get && "/backup/automatic-records".equals(path)) {
+            } else if (get && AUTOMATIC_RECORDS.equals(path)) {
                 json(request, 200, backup.scheduledHistory());
+            } else if (get && scheduled.matches()) {
+                Path file = backup.scheduledArtifact(scheduled.group(1), "log".equals(scheduled.group(2)),
+                        request.getRequestHeaders().getFirst(RECEIVER));
+                try { json(request, 200, Collections.singletonMap("path", file.toString())); }
+                catch (IOException failure) {
+                    ScheduledBackupSpool.release(file);
+                    throw failure;
+                }
             } else if (get && artifact.matches()) {
                 Path registered = DatabaseBackupService.registeredArtifact(work, artifact.group(1), "log".equals(artifact.group(2)));
                 json(request, 200, Collections.singletonMap("path", registered.toString()));
