@@ -159,6 +159,35 @@ class NodeMaintenanceTest {
     }
 
     @Test
+    void aNewSessionCannotReuseAnUnreachableSessionsGrantAndTheWorkerReleasesItsLockOnExpiry() throws Exception {
+        Fixture fixture = new Fixture();
+        Path workerDirectory = fixture.work.resolve("maintenance");
+        try (NodeMaintenance maintenance = fixture.maintenance) {
+            String oldGrant = maintenance.unlock(fixture.first, "window", Fixture.SECONDARY).getToken();
+            fixture.nanoClock.set(Duration.ofMinutes(29).toNanos());
+            assertThatThrownBy(() -> maintenance.backupHistory(fixture.second, "window", oldGrant))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            maintenance.unlock(fixture.second, "window", Fixture.SECONDARY);
+            maintenance.lock(fixture.second, "window");
+            assertThatThrownBy(() -> RuntimeInstanceLock.acquire(workerDirectory))
+                    .isInstanceOf(RuntimeInstanceLock.AlreadyRunningException.class);
+
+            fixture.nanoClock.set(Duration.ofMinutes(30).toNanos());
+            maintenance.collectIdle();
+            assertThat(maintenance.isUnlocked(fixture.first, "window", oldGrant)).isFalse();
+            long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (true) {
+                try (RuntimeInstanceLock released = RuntimeInstanceLock.acquire(workerDirectory)) {
+                    break;
+                } catch (RuntimeInstanceLock.AlreadyRunningException running) {
+                    if (System.nanoTime() - deadline >= 0) throw running;
+                    Thread.sleep(50);
+                }
+            }
+        }
+    }
+
+    @Test
     void resettingTheOriginalSecondaryPasswordRevokesEveryWindowOnThisNode() throws Exception {
         Fixture fixture = new Fixture();
         try (NodeMaintenance maintenance = fixture.maintenance) {
