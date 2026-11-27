@@ -107,6 +107,10 @@ public final class NodeMaintenance implements AutoCloseable {
         return callWorker(session, window, token, MaintenanceProcess::middlewareStatus);
     }
 
+    public JsonNode backupHistory(Session session, String window, String token) throws IOException {
+        return callWorker(session, window, token, MaintenanceProcess::backupHistory);
+    }
+
     public JsonNode startTomcat(Session session, String window, String token, String action) throws IOException {
         return callWorker(session, window, token, process -> process.startTomcat(action, session.getUsername()));
     }

@@ -1,5 +1,7 @@
 package com.hrtoolkit.console.bootstrap;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.Session;
@@ -10,6 +12,7 @@ import com.hrtoolkit.console.platform.config.YamlConfigStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -46,6 +49,47 @@ class NodeMaintenanceTest {
                     .path("host").asText()).isEqualTo("node.fixture.invalid");
             maintenance.lock(fixture.second, "a");
             assertThat(maintenance.isUnlocked(fixture.second, "a", secondGrant)).isFalse();
+        }
+    }
+
+    @Test
+    void readsCurrentBackupHistoryOnlyInTheAuthorizedWindowAndLeavesRecoveryStateUntouched() throws Exception {
+        Fixture fixture = new Fixture();
+        Path backup = Files.createDirectory(fixture.work.resolve("database-backup"));
+        Path journal = backup.resolve("records.json");
+        Path pending = backup.resolve("active-operation.json");
+        byte[] marker = "{}".getBytes(StandardCharsets.UTF_8);
+        Files.write(pending, marker);
+        byte[] file = {1, 2, 3};
+        Path dmp = Files.write(backup.resolve("existing.dmp"), file);
+        String entry = new ObjectMapper().createObjectNode()
+                .put("id", "existing").put("kind", "SCHEMA_MANUAL").put("status", "SUCCEEDED")
+                .put("fileName", "existing.dmp").put("filePath", dmp.toString())
+                .put("sizeBytes", file.length).put("fileAvailable", true).toString();
+        byte[] records = ("[" + entry + "]").getBytes(StandardCharsets.UTF_8);
+        Files.write(journal, records);
+        try (NodeMaintenance maintenance = fixture.maintenance) {
+            assertThatThrownBy(() -> maintenance.backupHistory(fixture.first, "a", null))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            String grant = maintenance.unlock(fixture.first, "a", Fixture.SECONDARY).getToken();
+            assertThatThrownBy(() -> maintenance.backupHistory(fixture.first, "b", grant))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            JsonNode snapshot = maintenance.backupHistory(fixture.first, "a", grant);
+            assertThat(snapshot.path("running").asBoolean()).isTrue();
+            JsonNode history = snapshot.path("records");
+            assertThat(history.size()).isEqualTo(1);
+            assertThat(history.get(0).path("id").asText()).isEqualTo("existing");
+            assertThat(history.get(0).path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(history.get(0).path("sizeBytes").asLong()).isEqualTo(3L);
+            assertThat(history.get(0).path("fileAvailable").asBoolean()).isTrue();
+            assertThat(Files.readAllBytes(journal)).isEqualTo(records);
+            assertThat(Files.readAllBytes(pending)).isEqualTo(marker);
+            assertThat(Files.readAllBytes(dmp)).isEqualTo(file);
+            assertThat(backup.resolve("secrets")).doesNotExist();
+
+            Files.write(journal, ("[" + entry + ",{\"id\":\"later\",\"status\":\"FAILED\"}]")
+                    .getBytes(StandardCharsets.UTF_8));
+            assertThat(maintenance.backupHistory(fixture.first, "a", grant).path("records").size()).isEqualTo(2);
         }
     }
 

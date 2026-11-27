@@ -969,8 +969,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/database/backup".equals(path)) {
-            if (!requireSession(context, request, keepAlive).isPresent()) return;
-            writeJson(context, HttpResponseStatus.OK, databaseBackup.view(), keepAlive, null); return;
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object view = nodeMaintenance == null ? databaseBackup.view() : nodeMaintenance.backupHistory(session.get(),
+                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/database/backup/verify".equals(path)) {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);

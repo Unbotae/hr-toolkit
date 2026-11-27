@@ -15,6 +15,9 @@ class NodeRoutePolicyTest {
         assertTrue(NodeRoutePolicy.allows("POST", "/api/init/modules/WORKSPACE/verify"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/init/modules/complete"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/middleware"));
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/database/backup"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/database/backup"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/database/backup/records/abc/dmp"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/security/unlock"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/security/unlock"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/security/lock"));

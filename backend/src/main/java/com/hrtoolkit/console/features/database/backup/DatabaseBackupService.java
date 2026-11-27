@@ -14,8 +14,11 @@ import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
@@ -92,8 +95,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         this.activeOperationMarker = root.resolve("active-operation.json");
         try {
             Files.createDirectories(root); Files.createDirectories(keyFile.getParent());
-            if (Files.isRegularFile(recordsFile)) history.addAll(JSON.readValue(recordsFile.toFile(),
-                    new TypeReference<List<StoredRecord>>() { }));
+            history.addAll(readHistory(recordsFile));
         } catch (IOException exception) {
             throw new IllegalStateException("数据库备份工作目录初始化失败", exception);
         }
@@ -107,6 +109,28 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
 
     public DatabaseBackupView view() {
+        MutableJob current = active;
+        return backupView(config, current != null && current.running() || automaticRetryPending,
+                current == null ? null : current.view(), history, clock.get());
+    }
+
+    public static DatabaseBackupView historyView(ToolkitConfig config, Path workDirectory, Instant now) throws IOException {
+        Path root = workDirectory.resolve("database-backup");
+        boolean pending = Files.exists(root.resolve("active-operation.json"))
+                || Files.exists(root.resolve("automatic-running.json"));
+        return backupView(config, pending, null, readHistory(root.resolve("records.json")), now);
+    }
+
+    private static List<StoredRecord> readHistory(Path journal) throws IOException {
+        try (InputStream input = Files.newInputStream(journal)) {
+            return JSON.readValue(input, new TypeReference<List<StoredRecord>>() { });
+        } catch (NoSuchFileException missing) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static DatabaseBackupView backupView(ToolkitConfig config, boolean busy, DatabaseBackupView.Job job,
+                                                 List<StoredRecord> history, Instant now) {
         ToolkitConfig.Database database = config.getInitialization().getDatabase();
         ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup();
         boolean dm = text(config.getInitialization().getDatabaseType()).toLowerCase().contains("dm")
@@ -114,11 +138,10 @@ public final class DatabaseBackupService implements AutoCloseable {
         String reason = !dm ? "数据库备份首版仅支持达梦数据库"
                 : !config.getInitialization().isDatabaseVerified() ? "当前应用数据库尚未验证"
                 : !backup.isVerified() ? "请先验证数据库服务器 SSH 和备份目录" : null;
-        MutableJob current = active;
-        return new DatabaseBackupView(reason == null, backup.isVerified(), current != null && current.running() || automaticRetryPending, reason,
+        return new DatabaseBackupView(reason == null, backup.isVerified(), busy, reason,
                 text(database.getDatabase()), text(database.getUsername()), text(database.getHost()), database.getPort(),
                 text(database.getUsername()), settings(backup),
-                current == null ? null : current.view(), recordViews(), clock.get().toString());
+                job, recordViews(history), now.toString());
     }
 
     public synchronized DatabaseBackupView verify(VerificationInput input, String executorName) {
@@ -495,14 +518,25 @@ public final class DatabaseBackupService implements AutoCloseable {
             throw new IllegalArgumentException("DMP 文件名只能包含字母、数字、点、下划线和短横线");
         return value;
     }
-    private List<DatabaseBackupView.Record> recordViews() { List<DatabaseBackupView.Record> result = new ArrayList<DatabaseBackupView.Record>();
+    private static List<DatabaseBackupView.Record> recordViews(List<StoredRecord> history) { List<DatabaseBackupView.Record> result = new ArrayList<DatabaseBackupView.Record>();
         for (StoredRecord record : history) result.add(record.view()); return Collections.unmodifiableList(result); }
-    private DatabaseBackupView.Settings settings(ToolkitConfig.DatabaseBackup value) { ToolkitConfig.BackupSchedule s = value.getSchedule();
+    private static DatabaseBackupView.Settings settings(ToolkitConfig.DatabaseBackup value) { ToolkitConfig.BackupSchedule s = value.getSchedule();
         return new DatabaseBackupView.Settings(value.isVerified(), text(value.getHost()), value.getSshPort(), text(value.getUsername()),
                 text(value.getDexpPath()), text(value.getRemoteDirectory()), text(value.getLocalDirectory()), value.getVerifiedAt(), s.isEnabled(),
                 text(s.getCycle()), s.getWeekday(), s.getHour(), s.getRetentionCopies(), s.getRetentionDays(), text(s.getFileVersion()), s.getNextRunAt(), s.getLastRunAt()); }
-    private void persist() { try { Path temp = recordsFile.resolveSibling(recordsFile.getFileName() + ".tmp"); JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), history);
-            Files.move(temp, recordsFile, StandardCopyOption.REPLACE_EXISTING); } catch (IOException exception) { throw new IllegalStateException("备份记录写入失败", exception); } }
+    private void persist() {
+        try {
+            Path temp = recordsFile.resolveSibling(recordsFile.getFileName() + ".tmp");
+            JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), history);
+            try {
+                Files.move(temp, recordsFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temp, recordsFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException exception) {
+            throw new IllegalStateException("备份记录写入失败", exception);
+        }
+    }
     private static Path readable(String path, String error) { Path value = Paths.get(text(path)); if (!Files.isRegularFile(value) || !Files.isReadable(value)) throw new IllegalArgumentException(error); return value; }
     private static String remote(String directory, String file) { return text(directory).replaceAll("/+$", "") + "/" + file; }
     private static String safe(String value) { return text(value).replaceAll("[^A-Za-z0-9_.-]", "_"); }

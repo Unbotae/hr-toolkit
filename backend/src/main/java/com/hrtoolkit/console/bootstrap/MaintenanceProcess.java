@@ -2,6 +2,7 @@ package com.hrtoolkit.console.bootstrap;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.features.middleware.LinuxMiddlewareRuntime;
 import com.hrtoolkit.console.features.middleware.MiddlewareControlService;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
@@ -47,6 +48,7 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final int STARTUP_TIMEOUT_SECONDS = 45;
     private static final String LOOPBACK = "127.0.0.1";
     private static final String ROUTE = "/middleware";
+    private static final String BACKUP = "/backup";
     private static final String REDIS_FLUSH = ROUTE + "/redis/flush";
     private static final String TOMCAT = ROUTE + "/tomcat/";
     private static final String ACTOR = "X-HR-Operator";
@@ -88,6 +90,10 @@ public final class MaintenanceProcess implements AutoCloseable {
 
     JsonNode middlewareStatus() throws IOException {
         return request(ROUTE, null);
+    }
+
+    JsonNode backupHistory() throws IOException {
+        return request(BACKUP, null);
     }
 
     JsonNode startTomcat(String action, String operator) throws IOException {
@@ -175,20 +181,22 @@ public final class MaintenanceProcess implements AutoCloseable {
         if (capability == null || !CAPABILITY.matcher(capability).matches()) {
             throw new IllegalArgumentException("维护进程启动令牌无效");
         }
+        YamlConfigStore configStore = new YamlConfigStore(Paths.get(args[0]));
         ToolkitConfig config;
         try {
-            config = new YamlConfigStore(Paths.get(args[0])).load();
+            config = configStore.load();
         } catch (IOException failure) {
             System.err.println("维护进程无法读取节点配置");
             return;
         }
         Path work = Paths.get(args[1]);
         try (RuntimeInstanceLock ignored = RuntimeInstanceLock.acquire(work.resolve("maintenance"))) {
-            serveWorker(owner, capability, config, work);
+            serveWorker(owner, capability, config, configStore, work);
         }
     }
 
-    private static void serveWorker(BufferedReader owner, String capability, ToolkitConfig config, Path work)
+    private static void serveWorker(BufferedReader owner, String capability, ToolkitConfig config,
+                                    YamlConfigStore configStore, Path work)
             throws IOException, InterruptedException {
         ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
         ExecutorService operations = Executors.newSingleThreadExecutor();
@@ -198,7 +206,8 @@ public final class MaintenanceProcess implements AutoCloseable {
                 records, work.resolve("middleware"), operations, Instant::now)) {
             HttpServer server = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 16);
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
-            server.createContext(ROUTE, request -> serve(request, authorization, middleware));
+            server.createContext(ROUTE, request -> serve(request, authorization, middleware, configStore, work));
+            server.createContext(BACKUP, request -> serve(request, authorization, middleware, configStore, work));
             server.setExecutor(requests);
             try {
                 server.start();
@@ -215,7 +224,8 @@ public final class MaintenanceProcess implements AutoCloseable {
         }
     }
 
-    private static void serve(HttpExchange request, byte[] authorization, MiddlewareControlService middleware) throws IOException {
+    private static void serve(HttpExchange request, byte[] authorization, MiddlewareControlService middleware,
+                              YamlConfigStore configStore, Path work) throws IOException {
         try {
             String seen = request.getRequestHeaders().getFirst("Authorization");
             if (seen == null || !MessageDigest.isEqual(authorization, seen.getBytes(StandardCharsets.US_ASCII))) {
@@ -227,6 +237,8 @@ public final class MaintenanceProcess implements AutoCloseable {
                 request.sendResponseHeaders(404, -1);
             } else if (ROUTE.equals(path) && "GET".equals(request.getRequestMethod())) {
                 json(request, 200, middleware.view());
+            } else if (BACKUP.equals(path) && "GET".equals(request.getRequestMethod())) {
+                json(request, 200, DatabaseBackupService.historyView(configStore.load(), work, Instant.now()));
             } else if ("POST".equals(request.getRequestMethod()) && (REDIS_FLUSH.equals(path) || path.startsWith(TOMCAT))) {
                 String operator = operator(request);
                 Object result = REDIS_FLUSH.equals(path) ? middleware.flushRedis(operator)

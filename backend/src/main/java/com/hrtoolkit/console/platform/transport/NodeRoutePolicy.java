@@ -11,7 +11,8 @@ public final class NodeRoutePolicy {
     public static final String DELEGATED_SESSION_HEADER = "X-HR-Delegated-Session";
     public static final String WINDOW_HEADER = "X-Browser-Window-Id";
     public static final String UNLOCK_HEADER = "X-Unlock-Token";
-    private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question", "/api/middleware");
+    private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
+            "/api/middleware", "/api/database/backup");
     private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
             "/api/middleware/tomcat/start", "/api/middleware/tomcat/stop", "/api/middleware/tomcat/restart",
             "/api/middleware/redis/flush");
