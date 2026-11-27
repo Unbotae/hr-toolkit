@@ -4,22 +4,25 @@ import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 import java.io.OutputStream;
+import java.io.IOException;
 import java.net.Proxy;
 import java.net.URI;
 import java.security.MessageDigest;
+import java.security.GeneralSecurityException;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Objects;
 
-public final class NodeEnrollmentClient {
+public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport {
     private final PeerIdentity identity;
 
     public NodeEnrollmentClient(PeerIdentity identity) {
         this.identity = Objects.requireNonNull(identity, "identity");
     }
 
-    public int enroll(URI address, String code) throws Exception {
+    @Override
+    public int enroll(URI address, String code) throws IOException, GeneralSecurityException {
         NodeEnrollmentCode credentials = NodeEnrollmentCode.parse(code);
         try {
             return exchange(address, NodeEnrollmentServer.ENROLL_PATH, credentials.fingerprint(), credentials.secret());
@@ -28,11 +31,13 @@ public final class NodeEnrollmentClient {
         }
     }
 
-    public int status(URI address, byte[] fingerprint) throws Exception {
+    @Override
+    public int status(URI address, byte[] fingerprint) throws IOException, GeneralSecurityException {
         return exchange(address, NodeEnrollmentServer.STATUS_PATH, fingerprint, null);
     }
 
-    private int exchange(URI address, String path, byte[] fingerprint, byte[] payload) throws Exception {
+    private int exchange(URI address, String path, byte[] fingerprint, byte[] payload)
+            throws IOException, GeneralSecurityException {
         validateAddress(address);
         HttpsURLConnection connection = (HttpsURLConnection) address.resolve(path).toURL().openConnection(Proxy.NO_PROXY);
         connection.setSSLSocketFactory(identity.pinnedContext(fingerprint).getSocketFactory());
@@ -65,7 +70,7 @@ public final class NodeEnrollmentClient {
         }
     }
 
-    private static void validateAddress(URI address) {
+    static void validateAddress(URI address) {
         if (!"https".equalsIgnoreCase(address.getScheme()) || address.getHost() == null || address.getPort() < 1
                 || address.getPort() > 65535 || address.getRawUserInfo() != null || address.getRawQuery() != null
                 || address.getRawFragment() != null || !(address.getRawPath().isEmpty() || "/".equals(address.getRawPath()))) {

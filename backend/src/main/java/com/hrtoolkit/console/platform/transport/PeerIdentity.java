@@ -126,7 +126,7 @@ public final class PeerIdentity {
         try (FileChannel output = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
             output.force(true);
         }
-        Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     private static void restrict(Path path, String permissions) throws IOException {

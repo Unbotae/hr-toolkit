@@ -88,9 +88,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
-import java.io.ByteArrayOutputStream;
 import java.io.RandomAccessFile;
-import java.io.InputStream;
 import java.nio.file.Path;
 import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
@@ -1680,58 +1678,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     private boolean serveFrontend(ChannelHandlerContext context, String path, boolean keepAlive) throws Exception {
-        if (path.contains("..")) {
-            return false;
-        }
-        String relative = path.startsWith("/") ? path.substring(1) : path;
-        boolean clientRoute = relative.isEmpty() || relative.indexOf('.') < 0;
-        String resource = clientRoute ? "web/index.html" : "web/" + relative;
-        InputStream stream = ToolkitHttpServer.class.getClassLoader().getResourceAsStream(resource);
-        if (stream == null && clientRoute) {
-            stream = ToolkitHttpServer.class.getClassLoader().getResourceAsStream("web/index.html");
-        }
-        if (stream == null) {
-            return false;
-        }
-        try {
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = stream.read(buffer)) >= 0) {
-                output.write(buffer, 0, read);
-            }
-            byte[] bytes = output.toByteArray();
-            if (resource.endsWith("index.html")) {
-                bytes = prepareIndex(bytes);
-            }
-            writeBytes(context, HttpResponseStatus.OK, bytes, contentType(resource), keepAlive);
-            return true;
-        } finally {
-            stream.close();
-        }
-    }
-
-    private byte[] prepareIndex(byte[] source) {
-        String html = new String(source, StandardCharsets.UTF_8);
-        String runtimeBase = basePath.isEmpty() ? "/" : basePath + "/";
-        if (html.contains("<base href=\"/\"")) {
-            html = html.replace("<base href=\"/\"", "<base href=\"" + runtimeBase + "\"");
-        } else {
-            html = html.replace("<head>", "<head>\n    <base href=\"" + runtimeBase + "\" />");
-        }
-        html = html.replace("src=\"/assets/", "src=\"" + runtimeBase + "assets/")
-                .replace("href=\"/assets/", "href=\"" + runtimeBase + "assets/");
-        return html.getBytes(StandardCharsets.UTF_8);
-    }
-
-    private static String contentType(String resource) {
-        if (resource.endsWith(".html")) { return "text/html; charset=UTF-8"; }
-        if (resource.endsWith(".css")) { return "text/css; charset=UTF-8"; }
-        if (resource.endsWith(".js")) { return "text/javascript; charset=UTF-8"; }
-        if (resource.endsWith(".svg")) { return "image/svg+xml"; }
-        if (resource.endsWith(".png")) { return "image/png"; }
-        if (resource.endsWith(".ico")) { return "image/x-icon"; }
-        return "application/octet-stream";
+        BrowserAssets.Asset asset = BrowserAssets.load(path, basePath);
+        if (asset == null) return false;
+        writeBytes(context, HttpResponseStatus.OK, asset.content, asset.type, keepAlive);
+        return true;
     }
 
     private Optional<Session> requireSession(ChannelHandlerContext context, FullHttpRequest request, boolean keepAlive) {

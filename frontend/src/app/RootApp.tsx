@@ -4,6 +4,7 @@ import { clearUnlockToken } from "./unlockSession";
 import { LoginPage } from "../pages/LoginPage";
 import { InitializationPage } from "../pages/InitializationPage";
 import { App } from "./App";
+import { CenterWorkspace } from "./CenterWorkspace";
 
 type LoadState =
   | { kind: "loading" }
@@ -26,7 +27,7 @@ export function RootApp() {
     const expired = () => {
       clearUnlockToken();
       setState((current) => current.kind === "ready" && current.bootstrap.authenticated
-        ? { kind: "ready", bootstrap: { authenticated: false, initializationState: current.bootstrap.initializationState } }
+        ? { kind: "ready", bootstrap: { ...current.bootstrap, authenticated: false, username: undefined, csrfToken: undefined } }
         : current);
     };
     window.addEventListener(SESSION_EXPIRED_EVENT, expired);
@@ -49,7 +50,13 @@ export function RootApp() {
   }
 
   if (!state.bootstrap.authenticated) {
-    return <LoginPage onAuthenticated={(bootstrap) => setState({ kind: "ready", bootstrap })} />;
+    return <LoginPage allowRecovery={state.bootstrap.mode !== "center"}
+      onAuthenticated={(bootstrap) => setState({ kind: "ready", bootstrap })} />;
+  }
+
+  if (state.bootstrap.mode === "center") {
+    return <CenterWorkspace csrfToken={state.bootstrap.csrfToken ?? ""} username={state.bootstrap.username ?? ""}
+      onLoggedOut={() => void loadBootstrap()} />;
   }
 
   if (state.bootstrap.initializationState !== "READY") {

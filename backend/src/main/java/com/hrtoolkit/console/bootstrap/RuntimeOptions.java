@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class RuntimeOptions {
-    public enum Role { STANDALONE, NODE, NODE_RESET }
+    public enum Role { STANDALONE, CENTER, NODE, NODE_RESET }
 
     private static final Pattern SAFE_BASE_PATH = Pattern.compile("/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*");
 
@@ -45,15 +45,15 @@ public final class RuntimeOptions {
             throw new IllegalArgumentException("host must not be empty");
         }
         Role role = parseRole(valueOrDefault(values, "role", "standalone"));
-        boolean standalone = role == Role.STANDALONE;
-        int port = parsePort(valueOrDefault(values, "port", standalone ? "18080" : "18443"));
+        boolean node = role == Role.NODE || role == Role.NODE_RESET;
+        int port = parsePort(valueOrDefault(values, "port", node ? "18443" : "18080"));
         String basePath = normalizeBasePath(valueOrDefault(values, "base-path", ""));
-        if (!standalone && !basePath.isEmpty()) {
+        if (node && !basePath.isEmpty()) {
             throw new IllegalArgumentException("base-path is only supported in browser-facing mode");
         }
         Path base = applicationDirectory.toAbsolutePath().normalize();
-        Path configPath = resolve(base, valueOrDefault(values, "config", "hr-toolkit.yml"));
-        Path workDir = resolve(base, valueOrDefault(values, "work-dir", standalone ? "work" : "node-work"));
+        Path configPath = resolve(base, valueOrDefault(values, "config", role == Role.CENTER ? "center.yml" : "hr-toolkit.yml"));
+        Path workDir = resolve(base, valueOrDefault(values, "work-dir", node ? "node-work" : role == Role.CENTER ? "center-work" : "work"));
         return new RuntimeOptions(host, port, basePath, configPath, workDir, role);
     }
 
@@ -65,6 +65,7 @@ public final class RuntimeOptions {
     private static Role parseRole(String raw) {
         switch (raw) {
             case "standalone": return Role.STANDALONE;
+            case "center": return Role.CENTER;
             case "node": return Role.NODE;
             case "node-reset": return Role.NODE_RESET;
             default: throw new IllegalArgumentException("unsupported runtime role: " + raw);

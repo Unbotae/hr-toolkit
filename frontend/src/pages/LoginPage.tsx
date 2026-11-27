@@ -7,7 +7,10 @@ import "./login.css";
 const logo = new URL("../assets/login/company-logo.png", import.meta.url).href;
 const workbench = new URL("../assets/login/workbench-square.webp", import.meta.url).href;
 
-export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: BootstrapState) => void }) {
+export function LoginPage({ onAuthenticated, allowRecovery = true }: {
+  onAuthenticated: (state: BootstrapState) => void;
+  allowRecovery?: boolean;
+}) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -67,9 +70,9 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: (state: Bootst
               </div>
               <div className="login-field">
                 <div className="login-label-row"><label htmlFor="login-password">密码</label>
-                  <button className="login-forgot" type="button" disabled={busy} onClick={() => {
+                  {allowRecovery && <button className="login-forgot" type="button" disabled={busy} onClick={() => {
                     setPassword(""); setVisible(false); clearError(); setRecovering(true);
-                  }}>忘记密码</button></div>
+                  }}>忘记密码</button>}</div>
                 <div className="login-password-control">
                   <input ref={passwordRef} id="login-password" name="password" required type={visible ? "text" : "password"}
                     value={password} onChange={event => { setPassword(event.target.value); clearError(); }} disabled={busy}

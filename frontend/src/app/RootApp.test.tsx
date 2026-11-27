@@ -65,6 +65,35 @@ describe("RootApp", () => {
     expect(await screen.findByRole("heading", { name: "资源使用" })).toBeInTheDocument();
   });
 
+  it("registers a server from the center workspace with the current session", async () => {
+    const node = { id: "node-1", name: "四川测试", address: "https://127.0.0.1:18443", registered: true };
+    let registered = false;
+    const requests = vi.spyOn(window, "fetch").mockImplementation((input, init) => {
+      if (String(input).endsWith("api/bootstrap")) {
+        return jsonResponse({ authenticated: true, mode: "center", initializationState: "READY", username: "admin", csrfToken: "center-csrf" });
+      }
+      if (String(input).endsWith("api/center/nodes") && init?.method === "POST") {
+        expect(init.headers).toMatchObject({ "X-CSRF-Token": "center-csrf" });
+        expect(JSON.parse(String(init.body))).toEqual({ name: node.name, address: node.address, code: "test-code" });
+        registered = true;
+        return jsonResponse(node);
+      }
+      if (String(input).endsWith("api/center/nodes")) return jsonResponse(registered ? [node] : []);
+      throw new Error("Unexpected request " + String(input));
+    });
+    const user = userEvent.setup();
+    render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><RootApp /></MemoryRouter>);
+    expect(await screen.findByRole("heading", { name: "服务器清单" })).toBeInTheDocument();
+    await user.type(screen.getByLabelText("服务器名称"), node.name);
+    await user.type(screen.getByLabelText("节点地址"), node.address);
+    await user.type(screen.getByLabelText("登记码"), "test-code");
+    await user.click(screen.getByRole("button", { name: "登记服务器" }));
+    expect(await screen.findByText("四川测试")).toBeInTheDocument();
+    expect(screen.getByText("已登记")).toBeInTheDocument();
+    expect(screen.getByLabelText("登记码")).toHaveValue("");
+    expect(requests).not.toHaveBeenCalledWith(expect.stringContaining("/api/metrics"), expect.anything());
+  });
+
   it("returns to login when a protected request reports that the session expired", async () => {
     window.sessionStorage.setItem("hr-unlock-token", "expired-window-grant");
     vi.spyOn(window, "fetch").mockImplementation((input) => {

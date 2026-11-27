@@ -1,8 +1,16 @@
 export type BootstrapState = {
   authenticated: boolean;
   initializationState: string;
+  mode?: "center";
   username?: string;
   csrfToken?: string;
+};
+
+export type CenterNode = {
+  id: string;
+  name: string;
+  address: string;
+  registered: boolean;
 };
 
 export type HostDisk = {
@@ -672,6 +680,14 @@ function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: s
 
 export const api = {
   bootstrap: () => request<BootstrapState>("api/bootstrap"),
+  centerNodes: () => request<CenterNode[]>("api/center/nodes"),
+  registerCenterNode: (node: { name: string; address: string; code: string }, csrfToken: string) =>
+    request<CenterNode>("api/center/nodes", {
+      method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify(node),
+    }),
+  recoverCenterNode: (id: string, csrfToken: string) => request<CenterNode>("api/center/nodes/recover", {
+    method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({ id }),
+  }),
   logout: (csrfToken: string) => request<void>("api/auth/logout", { method: "POST",
     headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({}) }),
   capabilities: () => request<CapabilitySnapshot>("api/capabilities"),
