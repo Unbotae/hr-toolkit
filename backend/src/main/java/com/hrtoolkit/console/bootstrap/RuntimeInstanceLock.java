@@ -15,6 +15,11 @@ import java.time.Instant;
 import java.util.EnumSet;
 
 final class RuntimeInstanceLock implements AutoCloseable {
+    static final class AlreadyRunningException extends IllegalStateException {
+        AlreadyRunningException(Path work) {
+            super("工作目录正在使用，不能重复启动工作台：" + work);
+        }
+    }
     private final FileChannel channel;
     private final FileLock lock;
 
@@ -38,7 +43,7 @@ final class RuntimeInstanceLock implements AutoCloseable {
         }
         if (lock == null) {
             channel.close();
-            throw new IllegalStateException("工作目录正在使用，不能重复启动工作台：" + work);
+            throw new AlreadyRunningException(work);
         }
         String owner = "runtime=" + ManagementFactory.getRuntimeMXBean().getName()
                 + System.lineSeparator() + "startedAt=" + Instant.now() + System.lineSeparator();

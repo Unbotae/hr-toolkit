@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class RuntimeOptions {
-    public enum Role { STANDALONE, CENTER, NODE, NODE_RESET, DATABASE_BACKUP_TICK }
+    public enum Role { STANDALONE, CENTER, NODE, NODE_RESET, DATABASE_BACKUP_TICK, DATABASE_BACKUP_PLAN }
 
     private static final Pattern SAFE_BASE_PATH = Pattern.compile("/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*");
 
@@ -45,7 +45,7 @@ public final class RuntimeOptions {
             throw new IllegalArgumentException("host must not be empty");
         }
         Role role = parseRole(valueOrDefault(values, "role", "standalone"));
-        boolean databaseTick = role == Role.DATABASE_BACKUP_TICK;
+        boolean databaseTick = role == Role.DATABASE_BACKUP_TICK || role == Role.DATABASE_BACKUP_PLAN;
         boolean node = role == Role.NODE || role == Role.NODE_RESET;
         int port = parsePort(valueOrDefault(values, "port", node ? "18443" : "18080"));
         String basePath = normalizeBasePath(valueOrDefault(values, "base-path", ""));
@@ -79,6 +79,7 @@ public final class RuntimeOptions {
             case "node": return Role.NODE;
             case "node-reset": return Role.NODE_RESET;
             case "database-backup-tick": return Role.DATABASE_BACKUP_TICK;
+            case "database-backup-plan": return Role.DATABASE_BACKUP_PLAN;
             default: throw new IllegalArgumentException("unsupported runtime role: " + raw);
         }
     }

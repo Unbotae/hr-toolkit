@@ -346,27 +346,43 @@ public final class DatabaseBackupService implements AutoCloseable {
         if (scheduler == null) throw new IllegalArgumentException("节点自动备份由数据库服务器调度");
         requireAvailable();
         if (active != null && active.running()) throw new IllegalArgumentException("数据库备份任务执行中，暂不能修改自动备份设置");
-        String cycle = text(input.cycle).trim().toUpperCase();
-        if (!"DAILY".equals(cycle) && !"THREE_DAYS".equals(cycle) && !"WEEKLY".equals(cycle))
-            throw new IllegalArgumentException("自动备份周期无效");
-        if (input.hour < 0 || input.hour > 23) throw new IllegalArgumentException("备份时间应为整点 0 至 23");
-        if (input.weekday < 1 || input.weekday > 7) throw new IllegalArgumentException("每周备份日期无效");
-        if (input.retentionCopies < 1 || input.retentionCopies > 365) throw new IllegalArgumentException("保留份数应为 1 至 365");
-        if (input.retentionDays < 1 || input.retentionDays > 3650) throw new IllegalArgumentException("保留天数应为 1 至 3650");
+        String cycle = validatedScheduleCycle(input);
         ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
         scheduleGeneration++;
         if (automaticRetryPending) {
             automaticRetryPending = false;
             clearAutomaticMarker();
         }
-        schedule.setEnabled(input.enabled); schedule.setCycle(cycle); schedule.setWeekday(input.weekday);
-        schedule.setHour(input.hour); schedule.setRetentionCopies(input.retentionCopies);
-        schedule.setRetentionDays(input.retentionDays); schedule.setFileVersion(text(input.fileVersion).trim());
-        schedule.setNextRunAt(input.enabled ? nextRun(clock.get(), schedule).toString() : null);
+        configureSchedule(input, schedule, clock.get(), cycle);
         try { configStore.save(config); }
         catch (IOException exception) { throw new IllegalArgumentException("自动备份设置保存失败：" + message(exception), exception); }
         recordSettings("保存自动备份设置", "SUCCEEDED", input.enabled ? "自动备份已启用" : "自动备份已停用", executorName);
         return view();
+    }
+
+    public static ToolkitConfig.BackupSchedule prepareSchedule(ScheduleInput input, ToolkitConfig.BackupSchedule previous, Instant now) {
+        ToolkitConfig.BackupSchedule result = new ToolkitConfig.BackupSchedule();
+        result.setLastRunAt(previous.getLastRunAt());
+        configureSchedule(input, result, now, validatedScheduleCycle(input));
+        return result;
+    }
+
+    private static String validatedScheduleCycle(ScheduleInput input) {
+        String cycle = text(input.cycle).trim().toUpperCase(java.util.Locale.ROOT);
+        if (!"DAILY".equals(cycle) && !"THREE_DAYS".equals(cycle) && !"WEEKLY".equals(cycle))
+            throw new IllegalArgumentException("自动备份周期无效");
+        if (input.hour < 0 || input.hour > 23) throw new IllegalArgumentException("备份时间应为整点 0 至 23");
+        if (input.weekday < 1 || input.weekday > 7) throw new IllegalArgumentException("每周备份日期无效");
+        if (input.retentionCopies < 1 || input.retentionCopies > 365) throw new IllegalArgumentException("保留份数应为 1 至 365");
+        if (input.retentionDays < 1 || input.retentionDays > 3650) throw new IllegalArgumentException("保留天数应为 1 至 3650");
+        return cycle;
+    }
+
+    private static void configureSchedule(ScheduleInput input, ToolkitConfig.BackupSchedule schedule, Instant now, String cycle) {
+        schedule.setEnabled(input.enabled); schedule.setCycle(cycle); schedule.setWeekday(input.weekday);
+        schedule.setHour(input.hour); schedule.setRetentionCopies(input.retentionCopies);
+        schedule.setRetentionDays(input.retentionDays); schedule.setFileVersion(text(input.fileVersion).trim());
+        schedule.setNextRunAt(input.enabled ? nextRun(now, schedule).toString() : null);
     }
 
     public synchronized DatabaseBackupView restoreTable(String recordId, String executorName) {

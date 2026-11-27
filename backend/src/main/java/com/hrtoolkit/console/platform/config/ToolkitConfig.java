@@ -371,6 +371,8 @@ public class ToolkitConfig {
         private String lastRunAt;
         private String retryAt;
         private int failedAttempts;
+        private String timezone;
+        private String locale;
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -394,6 +396,10 @@ public class ToolkitConfig {
         public void setRetryAt(String retryAt) { this.retryAt = retryAt; }
         public int getFailedAttempts() { return failedAttempts; }
         public void setFailedAttempts(int failedAttempts) { this.failedAttempts = failedAttempts; }
+        public String getTimezone() { return timezone; }
+        public void setTimezone(String timezone) { this.timezone = timezone; }
+        public String getLocale() { return locale; }
+        public void setLocale(String locale) { this.locale = locale; }
     }
 
     public static class Monitoring {

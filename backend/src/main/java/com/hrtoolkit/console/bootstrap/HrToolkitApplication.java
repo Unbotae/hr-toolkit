@@ -62,10 +62,20 @@ public final class HrToolkitApplication {
 
     public static void main(String[] args) throws Exception {
         RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory());
-        if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK) {
+        if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK
+                || options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_PLAN) {
             DatabaseServerBackupTick.checkPrivateWorkDirectory(options.getWorkDir());
         }
-        RuntimeInstanceLock instanceLock = RuntimeInstanceLock.acquire(options.getWorkDir());
+        if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_PLAN) {
+            DatabaseServerBackupPlan.run(options, System.in, System.out);
+            return;
+        }
+        RuntimeInstanceLock instanceLock;
+        try { instanceLock = RuntimeInstanceLock.acquire(options.getWorkDir()); }
+        catch (RuntimeInstanceLock.AlreadyRunningException busy) {
+            if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK) return;
+            throw busy;
+        }
         try {
         if (options.getRole() == RuntimeOptions.Role.CENTER) {
             CenterProcess.run(options);
