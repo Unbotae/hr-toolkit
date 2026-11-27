@@ -106,11 +106,11 @@ export function AppShell(props: AppShellProps) {
               type="button" aria-label={`查看提醒，${props.notificationUnreadCount ? `${props.notificationUnreadCount} 条未读` : "无未读"}`}
               title="提醒" onClick={props.onOpenAlerts}><Bell size={18} />
               {props.notificationUnreadCount > 0 ? <span>{props.notificationUnreadCount > 99 ? "99+" : props.notificationUnreadCount}</span> : null}</button>
-            {!props.node && (props.unlocked ? (
+            {props.unlocked ? (
               <button className="security-button security-button--unlocked" type="button" aria-label="二级功能已解锁，点击锁定" onClick={props.onLock}><ShieldCheck size={17} /><span>已解锁</span></button>
             ) : (
               <button ref={props.unlockTriggerRef} className="security-button" type="button" aria-label="二级功能未解锁" onClick={props.onUnlock}><ShieldOff size={17} /><span>二级功能</span></button>
-            ))}
+            )}
             <span className="topbar__divider" />
             {!props.node && <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>}
             <button className="user-button" type="button" aria-label={`当前用户 ${operator}`}>

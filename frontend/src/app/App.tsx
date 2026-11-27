@@ -47,7 +47,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recoveryQuestion, setRecoveryQuestion] = useState<string | null>(null);
   const [recoveryLoadError, setRecoveryLoadError] = useState<string | null>(null);
-  const initialUnlockToken = useRef(node ? null : storedUnlockToken()).current;
+  const initialUnlockToken = useRef(storedUnlockToken()).current;
   const [unlocked, setUnlocked] = useState(false);
   const [unlockStatus, setUnlockStatus] = useState<"checking" | "ready">(initialUnlockToken ? "checking" : "ready");
   const [capabilities, setCapabilities] = useState<CapabilitySnapshot | null>(null);
@@ -77,6 +77,23 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
       .finally(() => { if (active) setUnlockStatus("ready"); });
     return () => { active = false; };
   }, [initialUnlockToken]);
+
+  useEffect(() => {
+    if (!node || !unlocked) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      const token = storedUnlockToken();
+      if (!token) return;
+      void api.unlockStatus(browserWindowId(), token).then((state) => {
+        if (active && storedUnlockToken() === token && !state.unlocked) {
+          clearUnlockToken();
+          setUnlocked(false);
+          setToast("运维操作已锁定");
+        }
+      }).catch(() => undefined);
+    }, 10_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [node, unlocked]);
 
   const loadNotifications = useCallback(() => {
     setNotificationsLoading(true);
@@ -128,7 +145,14 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
   }, [toast]);
 
   const groups = useMemo(
-    () => buildNavigation({ unlocked, capabilities, capabilityStatus }).filter((group) => !node || group.id !== "operate"),
+    () => buildNavigation({ unlocked, capabilities, capabilityStatus }).flatMap((group) => {
+      if (!node || group.id !== "operate") return [group];
+      if (!unlocked) return [];
+      const items = group.items.filter((item) => item.id === "middleware").map((item) => ({
+        ...item, disabled: false, disabledReason: undefined,
+      }));
+      return [{ ...group, items }];
+    }),
     [unlocked, capabilities, capabilityStatus, node],
   );
   const closeUnlock = useCallback(() => {
@@ -143,14 +167,21 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
     setUnlockOpen(false);
     setToast("运维操作已在当前窗口解锁");
   };
-  const lock = () => {
+  const lock = async () => {
     const token = storedUnlockToken();
+    if (node && token) {
+      try {
+        await api.lockOperations(browserWindowId(), token, csrfToken);
+      } catch (reason) {
+        setToast(reason instanceof Error ? reason.message : "锁定失败，请重试");
+        return;
+      }
+    } else if (token) {
+      void api.lockOperations(browserWindowId(), token, csrfToken).catch(() => undefined);
+    }
     clearUnlockToken();
     setUnlocked(false);
     setToast("运维操作已锁定");
-    if (token) {
-      void api.lockOperations(browserWindowId(), token, csrfToken).catch(() => undefined);
-    }
   };
   const loadRecoveryQuestion = () => {
     setRecoveryQuestion(null);
@@ -185,9 +216,13 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
   const unreadEvents = notifications?.events.filter((event) => event.state.endsWith("_UNREAD")) ?? [];
   const notificationSeverity = unreadEvents.some((event) => event.severity === "WARNING")
     ? "WARNING" : unreadEvents.length > 0 ? "REMINDER" : null;
-  const riskPage = (title: string, content: ReactNode) => node ? <Navigate to="/server/status" replace /> : unlocked
-    ? content
-    : <RiskGate title={title} checking={unlockStatus === "checking"} onUnlock={() => setUnlockOpen(true)} />;
+  const riskPage = (title: string, content: ReactNode, allowedOnNode = false) => {
+    if (node && (!allowedOnNode || (!unlocked && unlockStatus !== "checking"))) {
+      return <Navigate to="/server/status" replace />;
+    }
+    return unlocked ? content
+      : <RiskGate title={title} checking={unlockStatus === "checking"} onUnlock={() => setUnlockOpen(true)} />;
+  };
 
   return (
     <>
@@ -207,7 +242,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
         notificationSeverity={notificationSeverity}
         onUnlock={() => setUnlockOpen(true)}
         unlockTriggerRef={unlockTriggerRef}
-        onLock={lock}
+        onLock={() => void lock()}
         onOpenSettings={() => navigate("/settings")}
         onLogout={() => { void api.logout(csrfToken).then(() => { clearUnlockToken(); onLoggedOut(); })
           .catch((reason) => setToast(reason instanceof Error ? reason.message : "退出失败")); }}
@@ -225,7 +260,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
           <Route path="/reference/linux" element={<LinuxReferencePage />} />
           <Route path="/operations/middleware" element={riskPage("中间件控制", <MiddlewareControlPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} />)} />
+            onRequireUnlock={() => setUnlockOpen(true)} statusOnly={Boolean(node)} />, true)} />
           <Route path="/files" element={riskPage("文件传输", <FileTransferPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />

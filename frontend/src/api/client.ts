@@ -717,7 +717,8 @@ export const api = {
     headers: { "X-CSRF-Token": csrfToken },
     body: JSON.stringify({}),
   }),
-  middlewareStatus: () => request<MiddlewareControlView>("api/middleware"),
+  middlewareStatus: (windowId?: string, unlockToken?: string) => request<MiddlewareControlView>("api/middleware",
+    windowId && unlockToken ? { headers: { "X-Browser-Window-Id": windowId, "X-Unlock-Token": unlockToken } } : undefined),
   browseFiles: (path?: string) => request<FileDirectory>(`api/files${path ? `?path=${encodeURIComponent(path)}` : ""}`),
   searchFiles: (path: string, query: string, recursive: boolean) => request<FileSearch>(
     `api/files/search?path=${encodeURIComponent(path)}&query=${encodeURIComponent(query)}&recursive=${recursive}`),

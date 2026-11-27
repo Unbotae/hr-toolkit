@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Objects;
+import java.util.Map;
 
 public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport {
     private final PeerIdentity identity;
@@ -58,7 +59,7 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
     }
 
     public HttpsURLConnection forward(URI address, byte[] fingerprint, String method, String path,
-                                      String query, byte[] body, String operator)
+                                      String query, byte[] body, String operator, Map<String, String> authorization)
             throws IOException, GeneralSecurityException {
         if (!NodeRoutePolicy.allows(method, path)) throw new IllegalArgumentException("节点不支持此操作");
         HttpsURLConnection connection = connect(address, query == null ? path : path + "?" + query, fingerprint);
@@ -68,6 +69,8 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
             connection.setRequestProperty("Connection", "close");
             connection.setRequestProperty(NodeRoutePolicy.OPERATOR_HEADER,
                     Base64.getUrlEncoder().withoutPadding().encodeToString(operator.getBytes(StandardCharsets.UTF_8)));
+            authorization.forEach(connection::setRequestProperty);
+            if (NodeRoutePolicy.isMaintenance(method, path)) connection.setReadTimeout(25000);
             if (body != null) {
                 connection.setDoOutput(true);
                 connection.setFixedLengthStreamingMode(body.length);

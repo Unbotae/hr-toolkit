@@ -3,9 +3,11 @@ package com.hrtoolkit.console.bootstrap;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
+import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
 import com.hrtoolkit.console.platform.auth.Session;
 import com.hrtoolkit.console.platform.capability.RiskOperationDeniedException;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.config.YamlConfigStore;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -22,6 +24,7 @@ public final class NodeMaintenance implements AutoCloseable {
     private static final long IDLE_NANOS = Duration.ofMinutes(30).toNanos();
 
     private final SecondaryUnlockService passwords;
+    private final SecondaryPasswordRecoveryService recovery;
     private final Path configuration;
     private final Path work;
     private final LongSupplier nanoClock;
@@ -31,8 +34,10 @@ public final class NodeMaintenance implements AutoCloseable {
     private int activeReads;
     private boolean closed;
 
-    NodeMaintenance(ToolkitConfig.Security security, Path configuration, Path work, LongSupplier nanoClock) {
-        this.passwords = new SecondaryUnlockService(security, new SecretHasher(), Instant::now);
+    NodeMaintenance(ToolkitConfig config, YamlConfigStore store, Path configuration, Path work, LongSupplier nanoClock) {
+        SecretHasher hasher = new SecretHasher();
+        this.passwords = new SecondaryUnlockService(config.getInitialization().getSecurity(), hasher, Instant::now);
+        this.recovery = new SecondaryPasswordRecoveryService(config, store, hasher, passwords, Instant::now);
         this.configuration = configuration;
         this.work = work;
         this.nanoClock = nanoClock;
@@ -77,6 +82,17 @@ public final class NodeMaintenance implements AutoCloseable {
             passwords.lock(session, window);
             leases.values().removeIf(lease -> lease.matches(session, window));
         }
+        collectIdle();
+    }
+
+    public synchronized String recoveryQuestion() {
+        return recovery.question();
+    }
+
+    public synchronized void resetPassword(Session session, String answer, String password, String confirmation) {
+        recovery.reset(session, answer, password, confirmation);
+        passwords.revokeAll();
+        leases.clear();
         collectIdle();
     }
 

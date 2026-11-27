@@ -20,6 +20,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import javax.net.ssl.HttpsURLConnection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -135,7 +138,8 @@ public final class CenterHttpServer implements AutoCloseable {
         boolean bootstrap = "GET".equals(method) && "/api/bootstrap".equals(route);
         if ("GET".equals(method) && ("/".equals(route) || "/server/status".equals(route)
                 || "/server/environment".equals(route) || "/server/components".equals(route)
-                || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route))) {
+                || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
+                || "/operations/middleware".equals(route))) {
             BrowserAssets.Asset asset = BrowserAssets.load("/", basePath);
             if (asset != null) {
                 send(request, 200, asset.type, asset.content);
@@ -167,16 +171,24 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         byte[] payload = mutation ? readJsonRequest(request, 64 * 1024) : null;
-        forward(request, endpoint, operator, method, route, payload, bootstrap);
+        forward(request, endpoint, operator, id, method, route, payload, bootstrap);
     }
 
     private void forward(HttpExchange request, CenterNodeRegistry.Endpoint endpoint, Session operator,
-                         String method, String route, byte[] payload, boolean bootstrap) {
+                         String nodeId, String method, String route, byte[] payload, boolean bootstrap) {
         HttpsURLConnection upstream = null;
         boolean responseStarted = false;
         try {
+            Map<String, String> delegation = new LinkedHashMap<>();
+            byte[] scoped = MessageDigest.getInstance("SHA-256")
+                    .digest((nodeId + ":" + operator.getToken()).getBytes(StandardCharsets.UTF_8));
+            delegation.put(NodeRoutePolicy.DELEGATED_SESSION_HEADER, Base64.getUrlEncoder().withoutPadding().encodeToString(scoped));
+            if (NodeRoutePolicy.isMaintenance(method, route)) {
+                copyCredential(request, delegation, NodeRoutePolicy.WINDOW_HEADER, "[A-Za-z0-9_-]{1,128}");
+                copyCredential(request, delegation, NodeRoutePolicy.UNLOCK_HEADER, "[A-Za-z0-9_-]{43}");
+            }
             upstream = nodeClient.forward(endpoint.address(), endpoint.fingerprint(), method, route,
-                    request.getRequestURI().getRawQuery(), payload, operator.getUsername());
+                    request.getRequestURI().getRawQuery(), payload, operator.getUsername(), delegation);
             int status = upstream.getResponseCode();
             if (status < 200 || status >= 600 || (status >= 300 && status < 400)) throw new IOException("Invalid node response");
             if (status == 204) {
@@ -212,6 +224,11 @@ public final class CenterHttpServer implements AutoCloseable {
         } finally {
             if (upstream != null) upstream.disconnect();
         }
+    }
+
+    private static void copyCredential(HttpExchange request, Map<String, String> destination, String name, String pattern) {
+        String value = request.getRequestHeaders().getFirst(name);
+        if (value != null && value.matches(pattern)) destination.put(name, value);
     }
 
     private static void forwardHeader(HttpExchange request, HttpsURLConnection upstream, String name) {

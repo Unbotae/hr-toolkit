@@ -8,6 +8,11 @@ import java.util.regex.Pattern;
 
 public final class NodeRoutePolicy {
     public static final String OPERATOR_HEADER = "X-HR-Operator";
+    public static final String DELEGATED_SESSION_HEADER = "X-HR-Delegated-Session";
+    public static final String WINDOW_HEADER = "X-Browser-Window-Id";
+    public static final String UNLOCK_HEADER = "X-Unlock-Token";
+    private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question", "/api/middleware");
+    private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset");
     private static final Set<String> GET = paths("/api/bootstrap", "/api/capabilities", "/api/metrics",
             "/api/host/environment", "/api/components", "/api/notifications",
             "/api/init/host", "/api/init/draft", "/api/records", "/api/records/export",
@@ -27,12 +32,18 @@ public final class NodeRoutePolicy {
     private NodeRoutePolicy() { }
 
     public static boolean allows(String method, String path) {
+        if (isMaintenance(method, path)) return true;
         switch (method) {
             case "GET": return GET.contains(path) || GET_DETAILS.matcher(path).matches();
             case "POST": return POST.contains(path) || POST_ACTION.matcher(path).matches() || INITIALIZE.matcher(path).matches();
             case "PUT": return "/api/init/project".equals(path) || "/api/init/paths".equals(path);
             default: return false;
         }
+    }
+
+    public static boolean isMaintenance(String method, String path) {
+        return ("GET".equals(method) && MAINTENANCE_GET.contains(path))
+                || ("POST".equals(method) && MAINTENANCE_POST.contains(path));
     }
 
     private static Set<String> paths(String... paths) {

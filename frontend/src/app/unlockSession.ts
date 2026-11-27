@@ -1,3 +1,5 @@
+import { nodeScope } from "../api/workspace-scope";
+
 const WINDOW_ID_KEY = "hr-browser-window-id";
 const UNLOCK_TOKEN_KEY = "hr-unlock-token";
 
@@ -15,14 +17,19 @@ export function browserWindowId() {
   return created;
 }
 
+function unlockTokenKey() {
+  const scope = nodeScope();
+  return scope ? UNLOCK_TOKEN_KEY + scope : UNLOCK_TOKEN_KEY;
+}
+
 export function storedUnlockToken() {
-  return window.sessionStorage.getItem(UNLOCK_TOKEN_KEY);
+  return window.sessionStorage.getItem(unlockTokenKey());
 }
 
 export function storeUnlockToken(token: string) {
-  window.sessionStorage.setItem(UNLOCK_TOKEN_KEY, token);
+  window.sessionStorage.setItem(unlockTokenKey(), token);
 }
 
 export function clearUnlockToken() {
-  window.sessionStorage.removeItem(UNLOCK_TOKEN_KEY);
+  window.sessionStorage.removeItem(unlockTokenKey());
 }

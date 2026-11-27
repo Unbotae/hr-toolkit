@@ -36,6 +36,8 @@ import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
 import com.hrtoolkit.console.platform.auth.SessionService;
 import com.hrtoolkit.console.platform.transport.NodeEnrollmentServer;
+import com.hrtoolkit.console.platform.transport.NodeRoutePolicy;
+import com.hrtoolkit.console.bootstrap.NodeMaintenance;
 import com.hrtoolkit.console.platform.auth.LoginPasswordRecoveryService;
 import com.hrtoolkit.console.platform.capability.CapabilityKey;
 import com.hrtoolkit.console.platform.capability.CapabilityService;
@@ -137,6 +139,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final LogCleanupService logCleanup;
     private final ExecutionRecordService records;
     private final MiddlewareControlService middleware;
+    private NodeMaintenance nodeMaintenance;
     private final FileTransferService files;
     private final TerminalService terminal;
     private final DatabaseUpgradeService databaseUpgrade;
@@ -297,10 +300,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
             InitializationService initialization, CapabilityService capabilities, ResourceMetricsService metrics,
             HostEnvironmentService hostEnvironment, ApplicationComponentsService components,
             NotificationService notifications, LogCenterService logs, ExecutionRecordService records,
-            ConfigurationDriftService configurationDrift) {
-        return new ToolkitHttpServer("127.0.0.1", 0, "", config, null, null, null, hostProbe, initialization,
+            ConfigurationDriftService configurationDrift, NodeMaintenance nodeMaintenance) {
+        ToolkitHttpServer result = new ToolkitHttpServer("127.0.0.1", 0, "", config, null, null, null, hostProbe, initialization,
                 capabilities, metrics, hostEnvironment, components, notifications, logs, null, records, null,
                 null, null, null, null, null, null, null, configurationDrift);
+        result.nodeMaintenance = nodeMaintenance;
+        return result;
     }
 
     public void installNodeRoutes(io.netty.channel.ChannelPipeline pipeline) {
@@ -328,6 +333,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (databaseTerminal != null) closeResource("SQL executions", this::closeSqlExecutions);
         if (logCleanup != null) closeResource("log cleanup", logCleanup::close);
         if (middleware != null) closeResource("middleware", middleware::close);
+        if (nodeMaintenance != null) closeResource("node maintenance", nodeMaintenance::close);
         if (files != null) closeResource("file transfers", files::close);
         if (terminal != null) closeResource("terminal", terminal::close);
         closeResource("log searches", logs::close);
@@ -435,7 +441,29 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 if (pending.size() >= 8) { context.close(); return; }
                 pending.add(request.retain()); return;
             }
+            if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(),
+                    new QueryStringDecoder(request.uri()).rawPath())) {
+                handleNodeMaintenance(context, request);
+                return;
+            }
             handleRequest(context, request);
+        }
+
+        private void handleNodeMaintenance(ChannelHandlerContext context, FullHttpRequest request) {
+            request.retain();
+            try {
+                debugExecutor.execute(() -> {
+                    try {
+                        if (!closing.get() && context.channel().isActive()) handleRequest(context, request);
+                    } finally {
+                        request.release();
+                    }
+                });
+            } catch (RejectedExecutionException busy) {
+                request.release();
+                writeJson(context, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        error("MAINTENANCE_BUSY", "维护服务繁忙，请稍后重试"), false, null);
+            }
         }
 
         private void handleRequest(ChannelHandlerContext context, FullHttpRequest request) {
@@ -445,12 +473,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 route(context, request, keepAlive);
             } catch (SecondaryUnlockService.UnlockDeniedException exception) {
                 writeJson(context,
-                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : HttpResponseStatus.UNAUTHORIZED,
+                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : secondaryPasswordRejected(),
                         error(exception.isRateLimited() ? "UNLOCK_RATE_LIMITED" : "INVALID_SECONDARY_PASSWORD",
                                 exception.getMessage()), keepAlive, null);
             } catch (SecondaryPasswordRecoveryService.RecoveryDeniedException exception) {
                 writeJson(context,
-                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : HttpResponseStatus.UNAUTHORIZED,
+                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : secondaryPasswordRejected(),
                         error(exception.isRateLimited() ? "RECOVERY_RATE_LIMITED" : "INVALID_SECURITY_ANSWER",
                                 exception.getMessage()), keepAlive, null);
             } catch (LoginPasswordRecoveryService.RecoveryException exception) {
@@ -467,6 +495,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
                         error("INTERNAL_ERROR", "工作台处理请求失败"), keepAlive, null);
             }
             }
+        }
+
+        private HttpResponseStatus secondaryPasswordRejected() {
+            // The operator is already authenticated. Send an authorization rejection across the node hop.
+            return nodeMaintenance == null ? HttpResponseStatus.UNAUTHORIZED : HttpResponseStatus.FORBIDDEN;
         }
 
         private UsageRequestTracker.Binding trackUsage(ChannelHandlerContext context, FullHttpRequest request) {
@@ -771,8 +804,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/middleware".equals(path)) {
-            if (!requireSession(context, request, keepAlive).isPresent()) return;
-            writeJson(context, HttpResponseStatus.OK, middleware.view(), keepAlive, null);
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object view = nodeMaintenance == null ? middleware.view() : nodeMaintenance.middlewareStatus(session.get(),
+                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/middleware/tomcat/")) {
@@ -1610,8 +1646,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     new TypeReference<Map<String, String>>() { });
-            SecondaryUnlockService.UnlockGrant grant = unlocks.unlock(
-                    session.get(), body.get("windowId"), body.get("password"));
+            String window = body.get("windowId");
+            String password = body.get("password");
+            SecondaryUnlockService.UnlockGrant grant = nodeMaintenance == null
+                    ? unlocks.unlock(session.get(), window, password)
+                    : nodeMaintenance.unlock(session.get(), window, password);
             Map<String, Object> response = new LinkedHashMap<String, Object>();
             response.put("unlocked", true);
             response.put("unlockToken", grant.getToken());
@@ -1624,8 +1663,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 return;
             }
             String windowId = firstQueryParameter(decoder.parameters(), "windowId");
-            boolean unlocked = unlocks.isUnlocked(
-                    session.get(), windowId, request.headers().get("X-Unlock-Token"));
+            String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+            boolean unlocked = nodeMaintenance == null ? unlocks.isUnlocked(session.get(), windowId, token)
+                    : nodeMaintenance.isUnlocked(session.get(), windowId, token);
             writeJson(context, HttpResponseStatus.OK,
                     Collections.<String, Object>singletonMap("unlocked", unlocked), keepAlive, null);
             return;
@@ -1637,7 +1677,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     new TypeReference<Map<String, String>>() { });
-            unlocks.lock(session.get(), body.get("windowId"));
+            if (nodeMaintenance == null) unlocks.lock(session.get(), body.get("windowId"));
+            else nodeMaintenance.lock(session.get(), body.get("windowId"));
             writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive, null);
             return;
         }
@@ -1651,7 +1692,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 return;
             }
             writeJson(context, HttpResponseStatus.OK,
-                    Collections.<String, Object>singletonMap("question", recovery.question()), keepAlive, null);
+                    Collections.<String, Object>singletonMap("question", nodeMaintenance == null ? recovery.question() : nodeMaintenance.recoveryQuestion()), keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/security/reset".equals(path)) {
@@ -1666,7 +1707,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     new TypeReference<Map<String, String>>() { });
-            recovery.reset(session.get(), body.get("answer"), body.get("newPassword"), body.get("confirmation"));
+            if (nodeMaintenance == null) {
+                recovery.reset(session.get(), body.get("answer"), body.get("newPassword"), body.get("confirmation"));
+            } else {
+                nodeMaintenance.resetPassword(session.get(), body.get("answer"), body.get("newPassword"), body.get("confirmation"));
+            }
             writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive, null);
             return;
         }

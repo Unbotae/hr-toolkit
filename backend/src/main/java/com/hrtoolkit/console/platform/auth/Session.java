@@ -15,8 +15,8 @@ public final class Session {
         this.lastAccess = lastAccess;
     }
 
-    public static Session nodeOperator(String username) {
-        return new Session("", "", username, Instant.now());
+    public static Session nodeOperator(String username, String delegatedSession) {
+        return new Session(delegatedSession, "", username, Instant.now());
     }
 
     void touch(Instant instant) { this.lastAccess = instant; }

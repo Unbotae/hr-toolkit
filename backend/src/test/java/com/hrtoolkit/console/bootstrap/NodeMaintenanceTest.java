@@ -67,6 +67,23 @@ class NodeMaintenanceTest {
         }
     }
 
+    @Test
+    void resettingTheOriginalSecondaryPasswordRevokesEveryWindowOnThisNode() throws Exception {
+        Fixture fixture = new Fixture();
+        try (NodeMaintenance maintenance = fixture.maintenance) {
+            assertThat(maintenance.recoveryQuestion()).isEqualTo("fixture question");
+            String firstGrant = maintenance.unlock(fixture.first, "a", Fixture.SECONDARY).getToken();
+            String secondGrant = maintenance.unlock(fixture.second, "b", Fixture.SECONDARY).getToken();
+            maintenance.resetPassword(fixture.first, "fixture answer", "new-fixture-password", "new-fixture-password");
+            assertThat(maintenance.isUnlocked(fixture.first, "a", firstGrant)).isFalse();
+            assertThat(maintenance.isUnlocked(fixture.second, "b", secondGrant)).isFalse();
+            assertThatThrownBy(() -> maintenance.unlock(fixture.second, "b", Fixture.SECONDARY))
+                    .isInstanceOf(SecondaryUnlockService.UnlockDeniedException.class);
+            String replacement = maintenance.unlock(fixture.second, "b", "new-fixture-password").getToken();
+            assertThat(maintenance.isUnlocked(fixture.second, "b", replacement)).isTrue();
+        }
+    }
+
     private final class Fixture {
         static final String SECONDARY = "local-test-secondary";
         final Path work;
@@ -85,12 +102,17 @@ class NodeMaintenanceTest {
             security.setSecondaryPasswordSalt(secret.getSalt());
             security.setSecondaryPasswordHash(secret.getHash());
             security.setIterations(secret.getIterations());
-            new YamlConfigStore(configPath).save(config);
+            SecretHasher.HashedSecret answer = new SecretHasher().hash("fixture answer");
+            security.setSecurityQuestion("fixture question");
+            security.setSecurityAnswerSalt(answer.getSalt());
+            security.setSecurityAnswerHash(answer.getHash());
+            YamlConfigStore store = new YamlConfigStore(configPath);
+            store.save(config);
 
             SessionService sessions = new SessionService("fixture", "local-test-login", Duration.ofMinutes(30), Instant::now);
             first = sessions.login("fixture", "local-test-login").get();
             second = sessions.login("fixture", "local-test-login").get();
-            maintenance = new NodeMaintenance(security, configPath, work, nanoClock::get);
+            maintenance = new NodeMaintenance(config, store, configPath, work, nanoClock::get);
         }
     }
 }

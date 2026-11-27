@@ -204,7 +204,8 @@ public final class NodeEnrollmentServer implements AutoCloseable {
                 status = isRegistered(principal(context)) ? HttpResponseStatus.NO_CONTENT : HttpResponseStatus.FORBIDDEN;
             } else if (workbench && NodeRoutePolicy.allows(request.method().name(), new QueryStringDecoder(request.uri()).rawPath())) {
                 if (isRegistered(principal(context))) {
-                    Session operator = operator(request.headers().get(NodeRoutePolicy.OPERATOR_HEADER));
+                    Session operator = operator(request.headers().get(NodeRoutePolicy.OPERATOR_HEADER),
+                            request.headers().get(NodeRoutePolicy.DELEGATED_SESSION_HEADER));
                     if (operator != null && context.channel().attr(OPERATOR).compareAndSet(null, operator)) {
                         HttpUtil.setKeepAlive(request, false);
                         context.pipeline().remove(ReadTimeoutHandler.class);
@@ -220,12 +221,13 @@ public final class NodeEnrollmentServer implements AutoCloseable {
             context.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
         }
 
-        private Session operator(String encoded) {
-            if (encoded == null || encoded.length() > 768) return null;
+        private Session operator(String encoded, String delegatedSession) {
+            if (encoded == null || encoded.length() > 768 || delegatedSession == null
+                    || !delegatedSession.matches("[A-Za-z0-9_-]{43}")) return null;
             try {
                 String username = new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
                 return username.trim().isEmpty() || username.chars().anyMatch(Character::isISOControl)
-                        ? null : Session.nodeOperator(username);
+                        ? null : Session.nodeOperator(username, delegatedSession);
             } catch (IllegalArgumentException invalid) {
                 return null;
             }
