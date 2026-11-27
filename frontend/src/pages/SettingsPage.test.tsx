@@ -80,3 +80,24 @@ test("offers a bounded startup timeout for slow interface packages", async () =>
   expect(timeout).toHaveAttribute("min", "30");
   expect(timeout).toHaveAttribute("max", "1800");
 });
+
+test("verifies the database host from the original settings under the node grant", async () => {
+  const view = await api.databaseBackup();
+  vi.mocked(api.databaseBackup).mockClear();
+  vi.mocked(api.packageUpgrade).mockClear();
+  vi.mocked(api.verifyDatabaseBackup).mockResolvedValue({ ...view, settings: { ...view.settings, verified: true } });
+  render(<SettingsPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" nodeBackupOnly />);
+
+  const fingerprint = await screen.findByLabelText("SSH 主机指纹");
+  expect(api.databaseBackup).toHaveBeenCalledWith("window", "unlock");
+  expect(api.packageUpgrade).not.toHaveBeenCalled();
+  const pin = "SHA256:9N8/RNaOSf6pNZMk2SaVsuHVwY8JQFGUl8qZTy1B46k";
+  fireEvent.change(fingerprint, { target: { value: pin } });
+  fireEvent.change(screen.getByLabelText("SSH 密码"), { target: { value: "test-only" } });
+  fireEvent.click(screen.getByRole("button", { name: "验证并保存" }));
+
+  expect(await screen.findByText("数据库备份环境验证通过")).toBeInTheDocument();
+  expect(api.verifyDatabaseBackup).toHaveBeenCalledWith(expect.objectContaining({ sshHostFingerprint: pin,
+    host: "10.0.0.8", username: "dmdba", password: "test-only", dexpPath: "/dm/bin/dexp" }), "csrf", "window", "unlock");
+  expect(screen.getByLabelText("SSH 密码")).toHaveValue("");
+});

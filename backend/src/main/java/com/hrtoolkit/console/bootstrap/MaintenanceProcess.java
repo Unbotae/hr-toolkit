@@ -133,7 +133,7 @@ public final class MaintenanceProcess implements AutoCloseable {
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
-        request.setReadTimeout(15000);
+        request.setReadTimeout("/backup/verify".equals(route) ? 90_000 : 15_000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
         try {
             if (operator != null) {

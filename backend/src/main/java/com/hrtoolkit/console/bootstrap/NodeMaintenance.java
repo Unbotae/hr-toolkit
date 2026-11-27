@@ -32,6 +32,7 @@ public final class NodeMaintenance implements AutoCloseable {
     private final Map<String, Lease> leases = new HashMap<>();
     private MaintenanceProcess worker;
     private int activeCalls;
+    private boolean backupVerificationInProgress;
     private boolean closed;
 
     NodeMaintenance(ToolkitConfig config, YamlConfigStore store, Path configuration, Path work, LongSupplier nanoClock) {
@@ -117,7 +118,8 @@ public final class NodeMaintenance implements AutoCloseable {
 
     public JsonNode backupAction(Session session, String window, String token, String method, String path,
                                  byte[] body) throws IOException {
-        return callWorker(session, window, token, process -> process.backupAction(method, path, session.getUsername(), body));
+        return callWorker(session, window, token, true, "/backup/verify".equals(path),
+                process -> process.backupAction(method, path, session.getUsername(), body));
     }
 
     public Path backupArtifact(Session session, String window, String token, String id, boolean log) throws IOException {
@@ -138,12 +140,21 @@ public final class NodeMaintenance implements AutoCloseable {
     }
 
     private JsonNode callWorker(Session session, String window, String token, boolean touch, WorkerCall call) throws IOException {
+        return callWorker(session, window, token, touch, false, call);
+    }
+
+    private JsonNode callWorker(Session session, String window, String token, boolean touch, boolean backupVerification,
+                                WorkerCall call) throws IOException {
         MaintenanceProcess selected;
         Lease lease;
         synchronized (this) {
             if (!isUnlocked(session, window, token)) {
                 throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
             }
+            if (backupVerificationInProgress || backupVerification && activeCalls != 0) {
+                throw new IllegalArgumentException("维护进程正在处理请求，请稍后重试");
+            }
+            backupVerificationInProgress = backupVerification;
             lease = leases.get(token);
             if (touch) lease.lastUsed = nanoClock.getAsLong();
             activeCalls++;
@@ -155,6 +166,7 @@ public final class NodeMaintenance implements AutoCloseable {
             synchronized (this) {
                 if (touch) lease.lastUsed = nanoClock.getAsLong();
                 activeCalls--;
+                if (backupVerification) backupVerificationInProgress = false;
                 collectIdle();
             }
         }

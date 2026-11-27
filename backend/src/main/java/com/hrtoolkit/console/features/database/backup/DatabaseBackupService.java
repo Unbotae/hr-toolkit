@@ -186,24 +186,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         requireDm();
         validateVerification(input);
         try {
-            Path local = Paths.get(input.getLocalDirectory()).toAbsolutePath().normalize();
-            Files.createDirectories(local);
-            if (!Files.isDirectory(local) || !Files.isWritable(local)) throw new IllegalArgumentException("本地备份目录不可写");
-            DmBackupRuntime.Verification verification = runtime.verifyAndInstallKey(
-                    new DmBackupRuntime.VerificationRequest(input.getHost(), input.getSshPort(),
-                            input.getUsername(), input.getPassword(), input.getInstallationDirectory(),
-                            input.getDexpPath(), input.getDimpPath(), input.getRemoteDirectory(), keyFile, local));
-            String dexpPath = blank(verification.getDexpPath()) ? input.getDexpPath() : verification.getDexpPath();
-            String dimpPath = blank(verification.getDimpPath()) ? input.getDimpPath() : verification.getDimpPath();
-            if (blank(dexpPath) || blank(dimpPath)) throw new IllegalArgumentException("未发现可用的 dexp 或 dimp");
-            ToolkitConfig.DatabaseBackup target = config.getDatabaseBackup();
-            target.setHost(input.getHost().trim()); target.setSshPort(input.getSshPort());
-            target.setUsername(input.getUsername().trim());
-            target.setInstallationDirectory(blank(input.getInstallationDirectory()) ? null : input.getInstallationDirectory().trim());
-            target.setDexpPath(dexpPath.trim()); target.setDimpPath(dimpPath.trim());
-            target.setRemoteDirectory(input.getRemoteDirectory().trim());
-            target.setLocalDirectory(local.toString()); target.setPrivateKeyPath(keyFile.toString());
-            target.setVerified(true); target.setVerifiedAt(clock.get().toString());
+            verifyConnection(input, runtime, keyFile, config.getDatabaseBackup(), clock);
             markBackupModule("PASSED", "数据库服务器 SSH 与备份目录已验证", null);
             configStore.save(config);
             recordSettings("验证数据库备份环境", "SUCCEEDED", "SSH、dexp 和备份目录验证通过", executorName);
@@ -214,6 +197,28 @@ public final class DatabaseBackupService implements AutoCloseable {
             markBackupModule("FAILED", diagnostic.getMessage(), diagnostic.getTechnicalDetail());
             throw diagnostic;
         }
+    }
+
+    public static void verifyConnection(VerificationInput input, DmBackupRuntime runtime, Path keyFile,
+                                        ToolkitConfig.DatabaseBackup target, Supplier<Instant> clock) throws Exception {
+        validateVerification(input);
+        Path local = Paths.get(input.getLocalDirectory().trim()).toAbsolutePath().normalize();
+        Files.createDirectories(local);
+        if (!Files.isDirectory(local) || !Files.isWritable(local)) throw new IllegalArgumentException("本地备份目录不可写");
+        DmBackupRuntime.Verification verification = runtime.verifyAndInstallKey(
+                new DmBackupRuntime.VerificationRequest(input.getHost().trim(), input.getSshPort(),
+                        input.getUsername().trim(), input.getPassword(), input.getInstallationDirectory(),
+                        input.getDexpPath(), input.getDimpPath(), input.getRemoteDirectory().trim(), keyFile, local));
+        String dexpPath = blank(verification.getDexpPath()) ? input.getDexpPath() : verification.getDexpPath();
+        String dimpPath = blank(verification.getDimpPath()) ? input.getDimpPath() : verification.getDimpPath();
+        if (blank(dexpPath) || blank(dimpPath)) throw new IllegalArgumentException("未发现可用的 dexp 或 dimp");
+        target.setHost(input.getHost().trim()); target.setSshPort(input.getSshPort());
+        target.setUsername(input.getUsername().trim());
+        target.setInstallationDirectory(blank(input.getInstallationDirectory()) ? null : input.getInstallationDirectory().trim());
+        target.setDexpPath(dexpPath.trim()); target.setDimpPath(dimpPath.trim());
+        target.setRemoteDirectory(input.getRemoteDirectory().trim());
+        target.setLocalDirectory(local.toString()); target.setPrivateKeyPath(keyFile.toString());
+        target.setVerified(true); target.setVerifiedAt(clock.get().toString());
     }
 
     /**
@@ -532,8 +537,13 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
 
     private void recordSettings(String operation, String result, String summary, String executorName) {
-        Instant now = clock.get(); executionRecords.record(new ExecutionRecordInput("SETTINGS", "数据库备份", operation,
-                text(config.getDatabaseBackup().getHost()), executorName, result, summary, null,
+        recordSettings(executionRecords, clock.get(), config.getDatabaseBackup().getHost(), operation, result, summary, executorName);
+    }
+
+    public static void recordSettings(ExecutionRecordService records, Instant now, String host,
+                                      String operation, String result, String summary, String executorName) {
+        records.record(new ExecutionRecordInput("SETTINGS", "数据库备份", operation,
+                text(host), executorName, result, summary, null,
                 Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(),
                 Collections.singletonList(new ExecutionStep(operation, result, now.toString(), summary)), summary,
                 Collections.<String>emptyList(), Collections.<ExecutionArtifact>emptyList(), now, now));
@@ -601,7 +611,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         }
         throw new IllegalArgumentException("备份记录不存在");
     }
-    private void validateVerification(VerificationInput input) {
+    private static void validateVerification(VerificationInput input) {
         if (blank(input.host) || blank(input.username) || blank(input.password)) throw new IllegalArgumentException("SSH 地址、用户名和密码不能为空");
         if (input.sshPort < 1 || input.sshPort > 65535) throw new IllegalArgumentException("SSH 端口无效");
         if (blank(input.remoteDirectory) || blank(input.localDirectory))
@@ -654,7 +664,8 @@ public final class DatabaseBackupService implements AutoCloseable {
     private static DatabaseBackupView.Settings settings(ToolkitConfig.DatabaseBackup value) { ToolkitConfig.BackupSchedule s = value.getSchedule();
         return new DatabaseBackupView.Settings(value.isVerified(), text(value.getHost()), value.getSshPort(), text(value.getUsername()),
                 text(value.getDexpPath()), text(value.getRemoteDirectory()), text(value.getLocalDirectory()), value.getVerifiedAt(), s.isEnabled(),
-                text(s.getCycle()), s.getWeekday(), s.getHour(), s.getRetentionCopies(), s.getRetentionDays(), text(s.getFileVersion()), s.getNextRunAt(), s.getLastRunAt()); }
+                text(s.getCycle()), s.getWeekday(), s.getHour(), s.getRetentionCopies(), s.getRetentionDays(), text(s.getFileVersion()), s.getNextRunAt(), s.getLastRunAt(),
+                value.getSshHostFingerprint(), value.getSshHostKeyType(), text(value.getDimpPath())); }
     private void persist() {
         try {
             Path temp = recordsFile.resolveSibling(recordsFile.getFileName() + ".tmp");

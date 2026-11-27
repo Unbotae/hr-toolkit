@@ -1,25 +1,35 @@
 package com.hrtoolkit.console.bootstrap;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupView;
 import com.hrtoolkit.console.features.database.backup.JschDmBackupRuntime;
 import com.hrtoolkit.console.features.database.terminal.EmbeddedDatabaseTerminalRuntime;
+import com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.UUID;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 
 final class MaintenanceBackup implements AutoCloseable {
+    private static final ObjectMapper JSON = new ObjectMapper();
     private static final String RECORDS = "/backup/records/";
     private final YamlConfigStore store;
     private final Path work;
     private final Path knownHosts;
+    private final Path settings;
     private final ExecutionRecordService records;
     private final Executor operations;
     private DatabaseBackupService service;
@@ -28,23 +38,33 @@ final class MaintenanceBackup implements AutoCloseable {
         this.store = store;
         this.work = work;
         this.knownHosts = work.resolve("database-backup/secrets/known_hosts");
+        this.settings = work.resolve("database-backup/verified-settings.json");
         this.records = records;
         this.operations = operations;
     }
 
     DatabaseBackupView history() throws IOException {
         if (service != null) return service.view();
-        ToolkitConfig current = store.load();
-        if (!trustedHostConfigured()) current.getDatabaseBackup().setVerified(false);
-        return DatabaseBackupService.historyView(current, work, Instant.now());
+        return DatabaseBackupService.historyView(currentConfig(), work, Instant.now());
     }
 
     DatabaseBackupView apply(String method, String path, JsonNode body, String operator) throws IOException {
-        if (!trustedHostConfigured()) throw new IllegalArgumentException("请先验证数据库服务器的 SSH 主机身份");
+        if ("/backup/verify".equals(path)) return verify(body, operator);
         if (service == null || !service.view().isRunning()) {
+            ToolkitConfig current = currentConfig();
+            ToolkitConfig.DatabaseBackup connection = current.getDatabaseBackup();
+            String fingerprint = connection.getSshHostFingerprint();
+            if (fingerprint == null && !trustedHostConfigured()) {
+                throw new IllegalArgumentException("请先验证数据库服务器的 SSH 主机身份");
+            }
+            if (!DatabaseBackupService.historyView(current, work, Instant.now()).isAvailable()) {
+                throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
+            }
             close();
-            service = DatabaseBackupService.manualMaintenance(store.load(), store, work,
-                    new JschDmBackupRuntime(knownHosts), records, operations, Instant::now,
+            service = DatabaseBackupService.manualMaintenance(current, store, work,
+                    fingerprint == null ? new JschDmBackupRuntime(knownHosts)
+                            : JschDmBackupRuntime.pinned(fingerprint, connection.getSshHostKeyType()),
+                    records, operations, Instant::now,
                     new EmbeddedDatabaseTerminalRuntime(work));
         }
         if ("/backup/schema".equals(path)) {
@@ -64,8 +84,119 @@ final class MaintenanceBackup implements AutoCloseable {
         return service.restoreTable(id, operator);
     }
 
+    private ToolkitConfig currentConfig() throws IOException {
+        ToolkitConfig config = store.load();
+        try (InputStream input = Files.newInputStream(settings)) {
+            config.setDatabaseBackup(JSON.readValue(input, ToolkitConfig.DatabaseBackup.class));
+        } catch (NoSuchFileException missing) {
+            // Earlier node installations may already have a provisioned known_hosts and backup settings.
+            if (!trustedHostConfigured()) config.getDatabaseBackup().setVerified(false);
+        }
+        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
+        String key = connection.getPrivateKeyPath();
+        if (connection.isVerified() && (key == null || !Files.isRegularFile(Paths.get(key))
+                || !Files.isReadable(Paths.get(key)))) connection.setVerified(false);
+        return config;
+    }
+
+    private DatabaseBackupView verify(JsonNode body, String operator) throws IOException {
+        if (history().isRunning()) throw new IllegalArgumentException("已有数据库备份任务正在执行或待核查");
+        ToolkitConfig current = currentConfig();
+        ToolkitConfig.Initialization initialization = current.getInitialization();
+        if (!initialization.isDatabaseVerified()) throw new IllegalArgumentException("当前应用数据库尚未验证");
+        String databaseType = initialization.getDatabaseType() + " " + initialization.getDatabase().getType();
+        if (!databaseType.toLowerCase(java.util.Locale.ROOT).contains("dm")) {
+            throw new IllegalArgumentException("数据库备份首版仅支持达梦数据库");
+        }
+        String value = text(body, "sshHostFingerprint");
+        String fingerprint = value == null ? null : value.trim();
+        String keyType = text(body, "sshHostKeyType");
+        JschDmBackupRuntime runtime = JschDmBackupRuntime.pinned(fingerprint, keyType);
+        String dexp = absolutePath(body, "dexpPath", "dexp 路径");
+        String dimp = absolutePath(body, "dimpPath", "dimp 路径");
+        if (!dexp.endsWith("/dexp") || !dimp.endsWith("/dimp")
+                || !dexp.substring(0, dexp.length() - 4).equals(dimp.substring(0, dimp.length() - 4))) {
+            throw new IllegalArgumentException("请选择同一达梦工具目录下的 dexp 和 dimp");
+        }
+        String password = text(body, "password");
+        String host = requiredText(body, "host", "SSH 地址不能为空");
+        String username = requiredText(body, "username", "SSH 用户名不能为空");
+        DatabaseBackupService.VerificationInput input = new DatabaseBackupService.VerificationInput(
+                host, number(body, "sshPort", "SSH 端口无效"), username, password,
+                dexp, dimp, absolutePath(body, "remoteDirectory", "数据库服务器临时目录"),
+                absolutePath(body, "localDirectory", "应用服务器数据库备份保存路径"));
+        ToolkitConfig.DatabaseBackup connection = new ToolkitConfig.DatabaseBackup();
+        connection.setSchedule(current.getDatabaseBackup().getSchedule());
+        connection.setSshHostFingerprint(fingerprint);
+        connection.setSshHostKeyType(keyType);
+        ToolkitConfig.DatabaseBackup prior = current.getDatabaseBackup();
+        Path previousKey = managedKey(prior.getPrivateKeyPath());
+        boolean reuseKey = prior.isVerified() && previousKey != null
+                && Objects.equals(host, prior.getHost()) && input.getSshPort() == prior.getSshPort()
+                && Objects.equals(username, prior.getUsername())
+                && Objects.equals(fingerprint, prior.getSshHostFingerprint());
+        Path candidate = reuseKey ? previousKey : knownHosts.resolveSibling("database-backup-" + UUID.randomUUID() + ".key");
+        long began = System.nanoTime();
+        try {
+            DatabaseBackupService.verifyConnection(input, runtime, candidate, connection, Instant::now);
+            if (System.nanoTime() - began >= java.util.concurrent.TimeUnit.SECONDS.toNanos(75)) {
+                throw new java.net.SocketTimeoutException("SSH 验证超时");
+            }
+            saveSettings(connection);
+        } catch (Exception failure) {
+            if (!reuseKey) {
+                try { Files.deleteIfExists(candidate); }
+                catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            }
+            throw InitializationConnectionDiagnostics.backup(failure, password, initialization.getDatabase().getPassword());
+        }
+        close();
+        if (!reuseKey && previousKey != null) deletePriorKey(previousKey);
+        try {
+            DatabaseBackupService.recordSettings(records, Instant.now(), connection.getHost(),
+                    "验证数据库备份环境", "SUCCEEDED", "SSH、dexp 和备份目录验证通过", operator);
+        } catch (IllegalStateException failure) {
+            org.slf4j.LoggerFactory.getLogger(MaintenanceBackup.class).warn("备份验证已保存，执行记录写入失败");
+        }
+        return history();
+    }
+
+    private void saveSettings(ToolkitConfig.DatabaseBackup connection) throws IOException {
+        Path temp = Files.createTempFile(settings.getParent(), "verified-settings-", ".tmp");
+        try {
+            JSON.writeValue(temp.toFile(), connection);
+            Files.move(temp, settings, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
     private boolean trustedHostConfigured() {
         return Files.isRegularFile(knownHosts) && Files.isReadable(knownHosts);
+    }
+
+    private Path managedKey(String previous) {
+        if (previous == null) return null;
+        Path prior = Paths.get(previous);
+        if (!knownHosts.getParent().equals(prior.getParent())
+                || !prior.getFileName().toString().matches("database-backup-[a-f0-9-]{36}\\.key")) return null;
+        return prior;
+    }
+
+    private void deletePriorKey(Path prior) {
+        try { Files.deleteIfExists(prior); }
+        catch (IOException failure) {
+            org.slf4j.LoggerFactory.getLogger(MaintenanceBackup.class).warn("数据库备份旧密钥文件清理失败");
+        }
+    }
+
+    private static String absolutePath(JsonNode body, String field, String label) {
+        String value = text(body, field);
+        if (value == null || !value.startsWith("/") || value.matches(".*[\\p{Cntrl}].*")
+                || value.matches(".*(?:/\\.\\.?)(?:/.*|$)")) {
+            throw new IllegalArgumentException(label + "应为绝对路径");
+        }
+        return value;
     }
 
     private static String text(JsonNode body, String field) {
@@ -76,8 +207,18 @@ final class MaintenanceBackup implements AutoCloseable {
     private static Integer port(JsonNode body) {
         String port = text(body, "databasePort");
         if (port == null) return null;
-        try { return Integer.valueOf(port); }
-        catch (NumberFormatException failure) { throw new IllegalArgumentException("数据库端口无效"); }
+        return number(body, "databasePort", "数据库端口无效");
+    }
+
+    private static int number(JsonNode body, String field, String error) {
+        try { return Integer.parseInt(text(body, field)); }
+        catch (NumberFormatException failure) { throw new IllegalArgumentException(error); }
+    }
+
+    private static String requiredText(JsonNode body, String field, String error) {
+        String value = text(body, field);
+        if (value == null || value.trim().isEmpty()) throw new IllegalArgumentException(error);
+        return value.trim();
     }
 
     @Override

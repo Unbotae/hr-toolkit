@@ -139,7 +139,7 @@ public final class CenterHttpServer implements AutoCloseable {
         if ("GET".equals(method) && ("/".equals(route) || "/server/status".equals(route)
                 || "/server/environment".equals(route) || "/server/components".equals(route)
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
-                || "/operations/middleware".equals(route) || "/database/backup".equals(route))) {
+                || "/operations/middleware".equals(route) || "/database/backup".equals(route) || "/settings".equals(route))) {
             BrowserAssets.Asset asset = BrowserAssets.load("/", basePath);
             if (asset != null) {
                 send(request, 200, asset.type, asset.content);

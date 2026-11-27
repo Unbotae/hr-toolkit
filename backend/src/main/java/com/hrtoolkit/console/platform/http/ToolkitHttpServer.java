@@ -978,10 +978,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
         if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
-            CapabilityKey capability = CapabilityKey.DB_BACKUP_MODE;
-            if ("/api/database/backup/table".equals(path)) capability = CapabilityKey.DB_BACKUP_TABLE;
-            if (path.endsWith("/restore")) capability = CapabilityKey.DB_RESTORE_TABLE;
-            Optional<Session> session = requireRiskOperation(context, request, keepAlive, capability);
+            // The worker validates its separate backup settings. The node still owns application binding and drift.
+            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
             if (!session.isPresent()) return;
             byte[] body = new byte[request.content().readableBytes()];
             request.content().getBytes(request.content().readerIndex(), body);

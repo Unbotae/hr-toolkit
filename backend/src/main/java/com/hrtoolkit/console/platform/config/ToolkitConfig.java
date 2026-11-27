@@ -317,6 +317,8 @@ public class ToolkitConfig {
         private int sshPort = 22;
         private String username;
         private String privateKeyPath;
+        private String sshHostFingerprint;
+        private String sshHostKeyType;
         private String installationDirectory;
         private String dexpPath;
         private String dimpPath;
@@ -335,6 +337,10 @@ public class ToolkitConfig {
         public void setUsername(String username) { this.username = username; }
         public String getPrivateKeyPath() { return privateKeyPath; }
         public void setPrivateKeyPath(String privateKeyPath) { this.privateKeyPath = privateKeyPath; }
+        public String getSshHostFingerprint() { return sshHostFingerprint; }
+        public void setSshHostFingerprint(String fingerprint) { this.sshHostFingerprint = fingerprint; }
+        public String getSshHostKeyType() { return sshHostKeyType; }
+        public void setSshHostKeyType(String type) { this.sshHostKeyType = type; }
         public String getInstallationDirectory() { return installationDirectory; }
         public void setInstallationDirectory(String installationDirectory) { this.installationDirectory = installationDirectory; }
         public String getDexpPath() { return dexpPath; }

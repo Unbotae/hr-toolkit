@@ -73,6 +73,8 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
             if ("POST".equals(method) && "/api/security/unlock".equals(path)) {
                 // Leave room for password verification, the worker's readiness deadline and startup cleanup.
                 connection.setReadTimeout(65000);
+            } else if (NodeRoutePolicy.BACKUP_VERIFY.equals(path)) {
+                connection.setReadTimeout(100_000);
             } else if (NodeRoutePolicy.isMaintenance(method, path)) {
                 connection.setReadTimeout(25000);
             }

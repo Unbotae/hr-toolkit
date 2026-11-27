@@ -3,9 +3,12 @@ package com.hrtoolkit.console.features.database.backup;
 import com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics;
 import com.jcraft.jsch.ChannelExec;
 import com.jcraft.jsch.ChannelSftp;
+import com.jcraft.jsch.HostKey;
+import com.jcraft.jsch.HostKeyRepository;
 import com.jcraft.jsch.JSch;
 import com.jcraft.jsch.KeyPair;
 import com.jcraft.jsch.Session;
+import com.jcraft.jsch.UserInfo;
 import com.jcraft.jsch.SftpATTRS;
 import com.jcraft.jsch.ChannelSftp.LsEntry;
 
@@ -16,25 +19,46 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
 import java.util.EnumSet;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 
 public final class JschDmBackupRuntime implements DmBackupRuntime {
     private static final int CONNECT_TIMEOUT = 15_000;
     private static final int CHANNEL_CONNECT_TIMEOUT = 60_000;
+    private static final int VERIFY_TIMEOUT = 10_000;
     private final Path knownHosts;
+    private final PinnedHost pinnedHost;
 
     public JschDmBackupRuntime() {
         this(null);
     }
 
     public JschDmBackupRuntime(Path knownHosts) {
+        this(knownHosts, null);
+    }
+
+    private JschDmBackupRuntime(Path knownHosts, PinnedHost pinnedHost) {
         this.knownHosts = knownHosts;
+        this.pinnedHost = pinnedHost;
+    }
+
+    public static JschDmBackupRuntime pinned(String fingerprint, String keyType) {
+        return new JschDmBackupRuntime(null, new PinnedHost(fingerprint, keyType));
     }
 
     @Override
     public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
         Files.createDirectories(request.getPrivateKeyPath().getParent());
+        if (pinnedHost != null) {
+            Path secrets = request.getPrivateKeyPath().getParent();
+            if (Files.isSymbolicLink(secrets)) throw new IllegalArgumentException("备份专用密钥目录不能是符号链接");
+            Files.setPosixFilePermissions(secrets, PosixFilePermissions.fromString("rwx------"));
+        }
         Files.createDirectories(request.getLocalDirectory());
         if (!Files.isWritable(request.getLocalDirectory())) throw new IllegalArgumentException("应用服务器备份目录不可写");
 
@@ -46,33 +70,43 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         boolean ownsTemporary = false;
         try {
             passwordSession.setPassword(request.getPassword());
-            passwordSession.connect(CONNECT_TIMEOUT);
+            passwordSession.connect(pinnedHost == null ? CONNECT_TIMEOUT : VERIFY_TIMEOUT);
             if (blank(dexpPath) || blank(dimpPath)) {
                 String[] discovered = discoverNativeTools(passwordSession, request.getInstallationDirectory());
                 if (blank(dexpPath)) dexpPath = discovered[0];
                 if (blank(dimpPath)) dimpPath = discovered[1];
             }
-            String checks = verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory());
-            ExecResult checked = exec(passwordSession, checks, null);
-            if (checked.exitCode != 0) throw InitializationConnectionDiagnostics.remoteBackupCheck(checked.exitCode, checked.output);
+            String checks = verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory(), pinnedHost != null);
+            verifyTools(passwordSession, checks);
 
-            KeyPair keyPair = KeyPair.genKeyPair(passwordClient, KeyPair.RSA, 3072);
+            boolean reuseKey = pinnedHost != null && Files.isRegularFile(request.getPrivateKeyPath());
+            KeyPair keyPair = reuseKey ? KeyPair.load(passwordClient, request.getPrivateKeyPath().toString())
+                    : KeyPair.genKeyPair(passwordClient, KeyPair.RSA, 3072);
             String publicKey;
             try {
-                Files.createFile(temporary);
-                ownsTemporary = true;
-                setPrivatePermissions(temporary);
-                keyPair.writePrivateKey(temporary.toString());
-                publicKey = "ssh-rsa " + java.util.Base64.getEncoder().encodeToString(keyPair.getPublicKeyBlob())
+                if (!reuseKey) {
+                    if (pinnedHost == null) {
+                        Files.createFile(temporary);
+                        setPrivatePermissions(temporary);
+                    } else {
+                        Files.createFile(temporary, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+                    }
+                    ownsTemporary = true;
+                    keyPair.writePrivateKey(temporary.toString());
+                }
+                publicKey = (pinnedHost == null ? "" : "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty ")
+                        + "ssh-rsa " + Base64.getEncoder().encodeToString(keyPair.getPublicKeyBlob())
                         + " hr-toolkit-database-backup";
             } finally { keyPair.dispose(); }
             String install = "set -e; mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; "
                     + "grep -qxF " + shell(publicKey) + " ~/.ssh/authorized_keys || printf '%s\\n' " + shell(publicKey)
                     + " >> ~/.ssh/authorized_keys";
-            ExecResult installed = exec(passwordSession, install, null);
+            ExecResult installed = verifyExec(passwordSession, install);
             if (installed.exitCode != 0) throw new IllegalArgumentException("专用 SSH 密钥安装失败：" + installed.output.trim());
-            Files.move(temporary, request.getPrivateKeyPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            setPrivatePermissions(request.getPrivateKeyPath());
+            if (!reuseKey) {
+                Files.move(temporary, request.getPrivateKeyPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                if (pinnedHost == null) setPrivatePermissions(request.getPrivateKeyPath());
+            }
         } catch (Exception failure) {
             if (ownsTemporary) {
                 try { Files.deleteIfExists(temporary); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
@@ -83,9 +117,9 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         JSch keyClient = new JSch(); keyClient.addIdentity(request.getPrivateKeyPath().toString());
         Session keySession = session(keyClient, request.getHost(), request.getPort(), request.getUsername());
         try {
-            keySession.connect(CONNECT_TIMEOUT);
-            ExecResult result = exec(keySession, verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory()), null);
-            if (result.exitCode != 0) throw InitializationConnectionDiagnostics.remoteBackupCheck(result.exitCode, result.output);
+            keySession.connect(pinnedHost == null ? CONNECT_TIMEOUT : VERIFY_TIMEOUT);
+            ExecResult result = verifyTools(keySession,
+                    verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory(), pinnedHost != null));
             String first = firstLine(result.output);
             return new Verification(first, result.output.trim(), dexpPath, dimpPath);
         } catch (Exception failure) {
@@ -140,21 +174,25 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
 
     private Session session(JSch client, String host, int port, String username) throws Exception {
-        if (knownHosts != null) {
+        if (pinnedHost != null) {
+            client.setHostKeyRepository(pinnedHost);
+        } else if (knownHosts != null) {
             if (!Files.isRegularFile(knownHosts) || !Files.isReadable(knownHosts)) {
                 throw new IllegalArgumentException("请先确认数据库服务器的 SSH 主机身份");
             }
             client.setKnownHosts(knownHosts.toString());
         }
         Session session = client.getSession(username, host, port);
-        Properties settings = new Properties(); settings.put("StrictHostKeyChecking", knownHosts == null ? "no" : "yes");
+        Properties settings = new Properties();
+        settings.put("StrictHostKeyChecking", knownHosts != null || pinnedHost != null ? "yes" : "no");
+        if (pinnedHost != null && pinnedHost.algorithms != null) settings.put("server_host_key", pinnedHost.algorithms);
         settings.put("PreferredAuthentications", "publickey,password,keyboard-interactive");
         session.setConfig(settings); session.setServerAliveInterval(15_000); session.setServerAliveCountMax(4);
         return session;
     }
 
     private ExecResult runOperation(Session session, String command, LineListener listener) throws Exception {
-        if (knownHosts == null) return exec(session, command, listener);
+        if (knownHosts == null && pinnedHost == null) return exec(session, command, listener);
         try {
             ExecResult result = exec(session, command, listener);
             if (result.exitCode < 0) throw new java.io.EOFException("Missing native process exit status");
@@ -165,14 +203,36 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
 
     private static ExecResult exec(Session session, String command, LineListener listener) throws Exception {
+        return exec(session, command, listener, 0);
+    }
+
+    private ExecResult verifyExec(Session session, String command) throws Exception {
+        return exec(session, command, null, pinnedHost == null ? 0 : VERIFY_TIMEOUT);
+    }
+
+    private ExecResult verifyTools(Session session, String command) throws Exception {
+        ExecResult result = verifyExec(session, command);
+        if (result.exitCode != 0) throw InitializationConnectionDiagnostics.remoteBackupCheck(result.exitCode, result.output);
+        return result;
+    }
+
+    private static ExecResult exec(Session session, String command, LineListener listener, int timeout) throws Exception {
         ChannelExec channel = (ChannelExec) session.openChannel("exec");
         ByteArrayOutputStream errors = new ByteArrayOutputStream();
         channel.setCommand(command); channel.setInputStream(null); channel.setErrStream(errors);
         try {
-        InputStream output = channel.getInputStream(); channel.connect(CHANNEL_CONNECT_TIMEOUT);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        InputStream output = channel.getInputStream(); channel.connect(timeout == 0 ? CHANNEL_CONNECT_TIMEOUT : timeout);
         StringBuilder text = new StringBuilder(); ByteArrayOutputStream line = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
         while (!channel.isClosed() || output.available() > 0) {
+            if (timeout != 0) {
+                if (System.nanoTime() - deadline >= 0) throw new java.net.SocketTimeoutException("SSH 验证超时");
+                if (output.available() == 0) {
+                    Thread.sleep(40L);
+                    continue;
+                }
+            }
             int read = output.read(buffer);
             if (read < 0) { if (!channel.isClosed()) Thread.sleep(40L); continue; }
             for (int i = 0; i < read; i++) {
@@ -210,12 +270,16 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         return "export LD_LIBRARY_PATH=" + shell(directory) + ":${LD_LIBRARY_PATH:-}; " + command;
     }
     static String verificationCommand(String dexpPath, String dimpPath, String remoteDirectory) {
+        return verificationCommand(dexpPath, dimpPath, remoteDirectory, false);
+    }
+
+    private static String verificationCommand(String dexpPath, String dimpPath, String remoteDirectory, boolean pinned) {
         return "set -e; " + executableCheck(dexpPath) + executableCheck(dimpPath)
                 + "mkdir -p " + shell(remoteDirectory) + " || { printf '%s\\n' "
                 + shell("SSH 远端备份目录创建失败：" + remoteDirectory) + " >&2; exit 23; }; "
                 + "test -w " + shell(remoteDirectory) + " && test -x " + shell(remoteDirectory)
                 + " || { printf '%s\\n' " + shell("SSH 远端备份目录不可写或不可访问：" + remoteDirectory) + " >&2; exit 21; }; "
-                + "uname -srm; " + toolStartupCheck(dexpPath) + toolStartupCheck(dimpPath);
+                + "uname -srm; " + toolStartupCheck(dexpPath, pinned) + toolStartupCheck(dimpPath, pinned);
     }
 
     private static String executableCheck(String path) {
@@ -225,8 +289,12 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
                 + shell("SSH 远端工具不可执行：" + path) + " >&2; exit 21; }; ";
     }
 
-    private static String toolStartupCheck(String path) {
-        return withToolEnvironment(path, shell(path) + " HELP 2>&1") + " || { printf '%s\\n' "
+    private static String toolStartupCheck(String path, boolean pinned) {
+        String help = shell(path) + " HELP 2>&1";
+        if (pinned) {
+            help = "help=$(" + help + ") && printf '%s\\n' \"$help\" | grep -Eiq '(^|[^A-Z_])USERID([^A-Z_]|$)'";
+        }
+        return withToolEnvironment(path, help) + " || { printf '%s\\n' "
                 + shell("DM 工具启动失败：" + path) + " >&2; exit 22; }; ";
     }
 
@@ -259,5 +327,43 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
     private static String shell(String value) { return DmBackupCommandBuilder.shell(value); }
     private static boolean blank(String value) { return value == null || value.trim().isEmpty(); }
+
+    static final class PinnedHost implements HostKeyRepository {
+        private final byte[] fingerprint;
+        private final String algorithms;
+
+        PinnedHost(String value, String type) {
+            if (value == null || !value.matches("SHA256:[A-Za-z0-9+/]{43}")) {
+                throw new IllegalArgumentException("请填写数据库服务器的 SSH 主机指纹（SHA256: 开头）");
+            }
+            fingerprint = Base64.getDecoder().decode(value.substring("SHA256:".length()));
+            if (!value.equals("SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(fingerprint))) {
+                throw new IllegalArgumentException("SSH 主机指纹格式无效");
+            }
+            switch (type == null ? "" : type) {
+                case "": algorithms = null; break;
+                case "ED25519": algorithms = "ssh-ed25519"; break;
+                case "ECDSA": algorithms = "ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521"; break;
+                case "RSA": algorithms = "rsa-sha2-512,rsa-sha2-256"; break;
+                default: throw new IllegalArgumentException("SSH 主机公钥类型无效");
+            }
+        }
+
+        @Override public int check(String host, byte[] key) {
+            try {
+                return MessageDigest.isEqual(fingerprint, MessageDigest.getInstance("SHA-256").digest(key))
+                        ? OK : NOT_INCLUDED;
+            } catch (NoSuchAlgorithmException failure) {
+                throw new IllegalStateException("SHA-256 unavailable", failure);
+            }
+        }
+        @Override public void add(HostKey key, UserInfo user) { }
+        @Override public void remove(String host, String type) { }
+        @Override public void remove(String host, String type, byte[] key) { }
+        @Override public String getKnownHostsRepositoryID() { return "database-backup"; }
+        @Override public HostKey[] getHostKey() { return new HostKey[0]; }
+        @Override public HostKey[] getHostKey(String host, String type) { return new HostKey[0]; }
+    }
+
     private static final class ExecResult { final int exitCode; final String output; ExecResult(int exitCode, String output){this.exitCode=exitCode;this.output=output;} }
 }

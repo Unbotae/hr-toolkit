@@ -112,7 +112,7 @@ export function AppShell(props: AppShellProps) {
               <button ref={props.unlockTriggerRef} className="security-button" type="button" aria-label="二级功能未解锁" onClick={props.onUnlock}><ShieldOff size={17} /><span>二级功能</span></button>
             )}
             <span className="topbar__divider" />
-            {!props.node && <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>}
+            {(!props.node || props.unlocked) && <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>}
             <button className="user-button" type="button" aria-label={`当前用户 ${operator}`}>
               <span>{operator.charAt(0).toUpperCase()}</span><b>{operator}</b>
             </button>

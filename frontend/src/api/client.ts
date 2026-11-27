@@ -528,6 +528,7 @@ export type DatabaseBackupView = {
   available: boolean; configured: boolean; running: boolean; unavailableReason: string | null;
   database: string; schema: string; databaseHost: string; databasePort: number; databaseUsername: string; polledAt: string;
   settings: { verified: boolean; host: string; sshPort: number; username: string; dexpPath: string;
+    dimpPath?: string; sshHostFingerprint?: string | null; sshHostKeyType?: string | null;
     remoteDirectory: string; localDirectory: string; verifiedAt: string | null; scheduleEnabled: boolean;
     cycle: string; weekday: number; hour: number; retentionCopies: number; retentionDays: number;
     fileVersion: string; nextRunAt: string | null; lastRunAt: string | null };
@@ -540,6 +541,8 @@ export type DatabaseBackupView = {
 export type DatabaseBackupVerification = {
   host: string; sshPort: number; username: string; password: string; installationDirectory?: string; dexpPath?: string; dimpPath?: string;
   remoteDirectory: string; localDirectory: string;
+  sshHostFingerprint?: string;
+  sshHostKeyType?: string;
 };
 export type ManualSchemaBackupInput = {
   databaseHost: string; databasePort: number; databaseUsername: string; databasePassword: string;

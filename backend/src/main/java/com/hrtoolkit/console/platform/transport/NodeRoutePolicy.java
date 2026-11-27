@@ -11,6 +11,7 @@ public final class NodeRoutePolicy {
     public static final String DELEGATED_SESSION_HEADER = "X-HR-Delegated-Session";
     public static final String WINDOW_HEADER = "X-Browser-Window-Id";
     public static final String UNLOCK_HEADER = "X-Unlock-Token";
+    public static final String BACKUP_VERIFY = "/api/database/backup/verify";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
             "/api/middleware", "/api/database/backup");
     private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
@@ -53,7 +54,8 @@ public final class NodeRoutePolicy {
     }
 
     public static boolean isBackupMutation(String method, String path) {
-        if ("POST".equals(method) && ("/api/database/backup/schema".equals(path) || "/api/database/backup/table".equals(path))) {
+        if ("POST".equals(method) && ("/api/database/backup/schema".equals(path)
+                || "/api/database/backup/table".equals(path) || BACKUP_VERIFY.equals(path))) {
             return true;
         }
         if (!BACKUP_RECORD_WRITE.matcher(path).matches()) return false;

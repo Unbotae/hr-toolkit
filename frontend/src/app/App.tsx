@@ -281,9 +281,9 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
           <Route path="/packages" element={riskPage("程序包升级", <PackageUpgradePage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
-          <Route path="/settings" element={node ? <Navigate to="/server/status" replace /> : <SettingsPage csrfToken={csrfToken}
+          <Route path="/settings" element={node && !unlocked ? riskPage("设置", null, true) : <SettingsPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} />} />
+            onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} nodeBackupOnly={Boolean(node)} />} />
           {[...groups.flatMap((group) => group.items), referenceItem]
             .filter((item) => !["/server/status", "/server/environment", "/server/components", "/logs", "/records", "/reference/linux", "/operations/middleware", "/files", "/terminal", "/database/upgrade", "/database/terminal", "/database/backup", "/packages"].includes(item.path))
             .map((item) => <Route key={item.path} path={item.path} element={<PlaceholderPage title={routeTitles.get(item.path) ?? item.label} />} />)}
