@@ -21,6 +21,19 @@ function save(blob: Blob, name: string) {
 function size(value: number) { if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
   return value < 1024 ** 3 ? `${(value / 1024 ** 2).toFixed(1)} MB` : `${(value / 1024 ** 3).toFixed(2)} GB`; }
 
+function newUploadId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+type UploadTask = {
+  id: string; kind: PackageKind; controller: AbortController; reason: string;
+  cancel: () => Promise<unknown>;
+};
+
 export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = "", windowId = "", onRequireUnlock = () => undefined }: {
   csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
 }) {
@@ -35,8 +48,44 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
   const [detailLog, setDetailLog] = useState(""); const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
-  const load = useCallback(async (quiet = false) => { if (!quiet) setLoading(true); try { setView(await api.packageUpgrade()); setError(null); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "程序包状态读取失败"); } finally { if (!quiet) setLoading(false); } }, []);
+  const uploadTask = useRef<UploadTask | null>(null);
+  const mounted = useRef(true);
+  const viewGeneration = useRef(0);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState("");
+  const load = useCallback(async (quiet = false) => {
+    const generation = ++viewGeneration.current;
+    if (!quiet) setLoading(true);
+    try {
+      const result = await api.packageUpgrade();
+      if (mounted.current && generation === viewGeneration.current) {
+        setView(result);
+        if (!quiet) setError(null);
+      }
+    } catch (reason) {
+      if (mounted.current && generation === viewGeneration.current)
+        setError(reason instanceof Error ? reason.message : "程序包状态读取失败");
+    } finally { if (mounted.current && !quiet) setLoading(false); }
+  }, []);
+  useEffect(() => {
+    mounted.current = true;
+    const interrupt = () => {
+      const task = uploadTask.current;
+      if (!task) return;
+      task.reason = "上传已中断，请重新上传程序包";
+      task.controller.abort();
+      void task.cancel().catch(() => undefined);
+    };
+    window.addEventListener("pagehide", interrupt);
+    window.addEventListener("offline", interrupt);
+    return () => {
+      mounted.current = false;
+      viewGeneration.current++;
+      interrupt();
+      window.removeEventListener("pagehide", interrupt);
+      window.removeEventListener("offline", interrupt);
+    };
+  }, [csrfToken, windowId, unlockToken]);
   useEffect(() => { void load(); }, [load]);
   const discoverMiddleware = useCallback(async () => {
     const generation = ++middlewareGeneration.current;
@@ -60,15 +109,89 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
   useEffect(() => { if (!view?.activeJob || view.activeJob.status !== "RUNNING") return;
     const timer = window.setInterval(() => void load(true), 1000); return () => window.clearInterval(timer); }, [view?.activeJob?.status, load]);
   const requireUnlock = () => { if (unlocked) return true; onRequireUnlock(); return false; };
-  const upload = async (file: File) => { if (!requireUnlock()) return; setBusy(true); setError(null); setUploadProgress(0);
-    let id = ""; try { const session = await api.beginPackageUpload(kind, file.name, file.size, csrfToken, windowId, unlockToken); id = session.id;
-      const chunkSize = 512 * 1024; let offset = 0;
-      while (offset < file.size) { const chunk = file.slice(offset, Math.min(file.size, offset + chunkSize));
-        await api.appendPackageUpload(kind, id, offset, chunk, csrfToken, windowId, unlockToken); offset += chunk.size;
-        setUploadProgress(Math.round(offset / file.size * 100)); }
-      setView(await api.completePackageUpload(kind, id, csrfToken, windowId, unlockToken));
-    } catch (reason) { if (id) void api.cancelPackageUpload(kind, id, csrfToken, windowId, unlockToken).catch(() => undefined);
-      setError(reason instanceof Error ? reason.message : "程序包上传失败"); } finally { setBusy(false); setUploadProgress(null); if (input.current) input.current.value = ""; } };
+  useEffect(() => {
+    if (!view?.activeUpload || busy || cancelBusy) return;
+    const timer = window.setInterval(() => void load(true), 3000);
+    return () => window.clearInterval(timer);
+  }, [view?.activeUpload?.id, busy, cancelBusy, load]);
+
+  const upload = async (file: File) => {
+    if (!requireUnlock() || uploadTask.current) return;
+    viewGeneration.current++;
+    setBusy(true); setError(null); setUploadNotice(""); setUploadProgress(0);
+    const task: UploadTask = {
+      id: newUploadId(), kind, controller: new AbortController(), reason: "上传已取消，请重新上传程序包",
+      cancel: () => api.cancelPackageUpload(task.kind, task.id, csrfToken, windowId, unlockToken),
+    };
+    uploadTask.current = task;
+    const ensureActive = () => {
+      if (task.controller.signal.aborted) throw new Error(task.reason);
+    };
+    try {
+      const session = await api.beginPackageUpload(task.kind, file.name, file.size, csrfToken, windowId, unlockToken,
+        { signal: task.controller.signal, uploadId: task.id });
+      task.id = session.id;
+      ensureActive();
+      const chunkSize = 512 * 1024;
+      let offset = 0;
+      while (offset < file.size) {
+        ensureActive();
+        const chunk = file.slice(offset, Math.min(file.size, offset + chunkSize));
+        await api.appendPackageUpload(task.kind, task.id, offset, chunk, csrfToken, windowId, unlockToken, task.controller.signal);
+        ensureActive();
+        offset += chunk.size;
+        if (mounted.current) setUploadProgress(Math.round(offset / file.size * 100));
+      }
+      await api.completePackageUpload(task.kind, task.id, csrfToken, windowId, unlockToken, task.controller.signal);
+      ensureActive();
+      const result = await api.acknowledgePackageUpload(task.kind, task.id, csrfToken, windowId, unlockToken, task.controller.signal);
+      ensureActive();
+      if (mounted.current) { viewGeneration.current++; setView(result); }
+    } catch (reason) {
+      task.controller.abort();
+      let cleanupError = "";
+      try { await task.cancel(); }
+      catch {
+        cleanupError = "取消暂未完成，连接恢复后可取消旧上传；连续两分钟未收到分片后后台会自动清理。";
+      }
+      if (mounted.current) {
+        try {
+          const result = await api.packageUpgrade();
+          if (mounted.current) { viewGeneration.current++; setView(result); }
+        } catch { /* Preserve the upload failure when the connection remains unavailable. */ }
+        if (mounted.current) {
+          const message = reason instanceof Error && reason.name !== "AbortError" ? reason.message : task.reason;
+          setError(message + (message.includes("重新上传") ? "" : "。请重新上传程序包") + (cleanupError ? "。" + cleanupError : ""));
+        }
+      }
+    } finally {
+      if (uploadTask.current === task) uploadTask.current = null;
+      if (mounted.current) {
+        setBusy(false); setUploadProgress(null);
+        if (input.current) input.current.value = "";
+      }
+    }
+  };
+
+  const cancelUpload = async () => {
+    if (!requireUnlock()) return;
+    const task = uploadTask.current;
+    if (task) {
+      task.controller.abort();
+      return;
+    }
+    const pending = view?.activeUpload;
+    if (!pending || cancelBusy) return;
+    viewGeneration.current++;
+    setCancelBusy(true); setError(null); setUploadNotice("");
+    try {
+      await api.cancelPackageUpload(pending.kind, pending.id, csrfToken, windowId, unlockToken);
+      const result = await api.packageUpgrade();
+      if (mounted.current) { viewGeneration.current++; setView(result); setUploadNotice("旧上传已取消，请重新选择程序包"); }
+    } catch (reason) {
+      if (mounted.current) setError(reason instanceof Error ? reason.message : "取消失败，请重试");
+    } finally { if (mounted.current) setCancelBusy(false); }
+  };
   const run = async () => { if (!requireUnlock()) return; setBusy(true); setError(null); try {
     setView(await api.startPackageUpgrade(kind, kind === "WAR" && clearRedis, csrfToken, windowId, unlockToken));
   } catch (reason) { setError(reason instanceof Error ? reason.message : "程序包操作启动失败"); } finally { setBusy(false); } };
@@ -103,6 +226,7 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
     <header className="page-heading"><div><h1>程序包升级</h1></div><button className="icon-command" aria-label="刷新程序包状态" onClick={() => { void load(); void discoverMiddleware(); }}>
       <RotateCcw size={15} className={loading ? "is-spinning" : undefined} /></button></header>
     {error && <div className="package-message" role="alert"><AlertCircle size={14}/>{error}</div>}
+    {uploadNotice && <div className="package-upload-notice" role="status">{uploadNotice}</div>}
     {middleware.status === "ERROR" && <div className="package-message" role="alert"><AlertCircle size={14}/>中间件识别失败：{middleware.message}</div>}
     {(middleware.status === "LOADING" || middleware.status === "UNKNOWN") && <div className="package-discovery-status" role="status">
       {middleware.status === "LOADING" ? <LoaderCircle size={14} className="is-spinning"/> : <AlertCircle size={14}/>}
@@ -133,11 +257,19 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
               <div><dt>上传时间</dt><dd>{state.uploadedAt ? new Date(state.uploadedAt).toLocaleString() : "-"}</dd></div></>}</dl></details>
           <div className="package-upload-zone">
             <input ref={input} type="file" accept={tabs.find((tab)=>tab.kind===kind)?.accept} onChange={(event)=>{ const file=event.target.files?.[0]; if(file) void upload(file); }} />
-            <button type="button" disabled={!state.available || busy || job?.status === "RUNNING"} onClick={() => input.current?.click()}><UploadCloud size={16}/>{busy && uploadProgress !== null ? `上传 ${uploadProgress}%` : "选择程序包"}</button>
+            <button type="button" disabled={!state.available || busy || cancelBusy || Boolean(view?.activeUpload) || job?.status === "RUNNING"} onClick={() => input.current?.click()}><UploadCloud size={16}/>{busy && uploadProgress !== null ? `上传 ${uploadProgress}%` : "选择程序包"}</button>
             <div><strong>{state.uploadedName || "未选择程序包"}</strong><span title={state.uploadedName ? packageVersion(state.uploadedVersion, "上传包文件时间").detail : undefined}>{state.uploadedName ? `已检查 · ${packageVersion(state.uploadedVersion, "上传包文件时间").label}` : `支持 ${tabs.find((tab)=>tab.kind===kind)?.accept}`}</span></div>
           </div>
+          {(uploadProgress !== null || view?.activeUpload) && <div className="package-upload-status" role="status">
+            <p>{uploadProgress !== null ? "正在上传，离开页面会取消本次上传。"
+              : view?.activeUpload?.state === "CLEANUP_FAILED" ? view.activeUpload.message
+              : `存在未完成上传 ${view?.activeUpload?.name ?? ""}，可取消后重新选包。`}</p>
+            <button type="button" disabled={cancelBusy} onClick={() => void cancelUpload()}>
+              {cancelBusy ? "正在取消" : uploadProgress !== null ? "取消上传" : "取消旧上传"}
+            </button>
+          </div>}
           {kind === "WAR" && <label className="package-check"><input type="checkbox" checked={clearRedis} onChange={(e)=>setClearRedis(e.target.checked)}/><span>部署后清理当前应用 Redis 逻辑库</span></label>}
-          <button className="package-primary" disabled={!state.available || !state.uploadedValid || busy || job?.status === "RUNNING"} onClick={() => void run()}>
+          <button className="package-primary" disabled={!state.available || !state.uploadedValid || busy || cancelBusy || Boolean(view?.activeUpload) || job?.status === "RUNNING"} onClick={() => void run()}>
             {job?.status === "RUNNING" ? <LoaderCircle size={15} className="is-spinning"/> : <RotateCw size={15}/>} {kind === "INJECT" ? "注入配置文件" : "开始升级"}</button>
         </section>
         <section className="package-progress"><header><h2>执行进度</h2><span className={job ? `is-${job.status.toLowerCase()}` : ""}>{job?.message || "暂无任务"}</span></header>

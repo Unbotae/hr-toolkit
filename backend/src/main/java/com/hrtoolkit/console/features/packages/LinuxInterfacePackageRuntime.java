@@ -179,7 +179,9 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
     @Override public void start(ToolkitConfig.InterfacePackage config, Path workingDirectory, LineListener listener) throws Exception {
         if (config.getPort() == null || config.getPort() < 1 || config.getPort() > 65535)
             throw new IllegalArgumentException("接口启动前必须配置有效监听端口（1 至 65535），以验证目标进程归属");
-        Result started = command("cd " + shell(workingDirectory.toString()) + " && " + config.getStartCommand());
+        Process process = new ProcessBuilder("/bin/sh", "-lc", config.getStartCommand())
+                .directory(workingDirectory.toFile()).redirectErrorStream(true).start();
+        Result started = command(process, TimeUnit.SECONDS.toMillis(120));
         if (!blank(started.output)) listener.onLine(started.output);
         if (started.exit != 0) throw new IllegalStateException("接口启动命令退出码 " + started.exit);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.getStartupTimeoutSeconds());

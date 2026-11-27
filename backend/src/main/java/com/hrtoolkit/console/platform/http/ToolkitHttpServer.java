@@ -1012,9 +1012,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!session.isPresent()) return;
             Object size = body.get("size");
             if (!(size instanceof Number)) throw new IllegalArgumentException("程序包大小无效");
-            writeJson(context, HttpResponseStatus.OK, packageUpgrade.beginUpload(
-                    nullableString(body.get("kind")), nullableString(body.get("name")),
-                    ((Number) size).longValue()), keepAlive, null); return;
+            String requestId = nullableString(body.get("uploadId"));
+            writeJson(context, HttpResponseStatus.OK, requestId == null
+                    ? packageUpgrade.beginUpload(nullableString(body.get("kind")), nullableString(body.get("name")), ((Number) size).longValue())
+                    : packageUpgrade.beginUpload(nullableString(body.get("kind")), nullableString(body.get("name")), ((Number) size).longValue(), requestId),
+                    keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/upload/")) {
             String suffix = path.substring("/api/packages/upload/".length());
@@ -1023,10 +1025,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             String uploadId = suffix.substring(0, separator);
             String action = suffix.substring(separator + 1);
             String kind = requiredQueryParameter(decoder.parameters(), "kind", "程序包类型不能为空");
-            if (!packageUpgrade.uploadKind(uploadId).equalsIgnoreCase(kind)) {
+            if (!requireRiskOperation(context, request, keepAlive, packageCapability(kind)).isPresent()) return;
+            if (!"cancel".equals(action) && !packageUpgrade.uploadKind(uploadId).equalsIgnoreCase(kind)) {
                 throw new IllegalArgumentException("程序包上传类型不一致");
             }
-            if (!requireRiskOperation(context, request, keepAlive, packageCapability(kind)).isPresent()) return;
             Object result;
             if ("chunk".equals(action)) {
                 long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), -1L, "上传偏移无效");
@@ -1034,8 +1036,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 byte[] bytes = new byte[request.content().readableBytes()];
                 request.content().getBytes(request.content().readerIndex(), bytes);
                 result = packageUpgrade.appendUpload(uploadId, offset, bytes);
-            } else if ("complete".equals(action)) result = packageUpgrade.completeUpload(uploadId);
-            else if ("cancel".equals(action)) result = packageUpgrade.cancelUpload(uploadId);
+            } else if ("complete".equals(action)) {
+                Map<String, Object> body = readObjectBody(request);
+                result = packageUpgrade.completeUpload(uploadId, Boolean.TRUE.equals(body.get("awaitAcknowledgement")));
+            } else if ("acknowledge".equals(action)) result = packageUpgrade.acknowledgeUpload(uploadId);
+            else if ("cancel".equals(action)) result = packageUpgrade.cancelUpload(uploadId, kind);
             else throw new IllegalArgumentException("未知程序包上传操作");
             writeJson(context, HttpResponseStatus.OK, result, keepAlive, null); return;
         }

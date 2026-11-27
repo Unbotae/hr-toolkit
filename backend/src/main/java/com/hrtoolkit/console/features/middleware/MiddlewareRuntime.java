@@ -8,6 +8,14 @@ public interface MiddlewareRuntime {
     void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception;
     void flushRedis(ToolkitConfig.Redis config) throws Exception;
 
+    default TomcatOperation bindTomcat(ToolkitConfig config) throws Exception {
+        return (action, listener) -> operateTomcat(config, action, listener);
+    }
+
+    interface TomcatOperation {
+        void run(String action, OperationListener listener) throws Exception;
+    }
+
     interface OperationListener {
         void onStage(String key, String status, String message);
         void onLog(String line);

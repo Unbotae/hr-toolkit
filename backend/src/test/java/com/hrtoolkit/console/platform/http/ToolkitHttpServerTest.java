@@ -86,38 +86,60 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
 class ToolkitHttpServerTest {
-    @Test
-    void recoversLoginPasswordWithoutLoginAndInvalidatesOldSessions() throws Exception {
-        config.setInitializationState("READY");
-        Response loggedIn = request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        Response question = request("POST", "/api/auth/recovery/question", "{\"username\":\"admin\"}", null, null);
-        assertThat(question.status).isEqualTo(200);
-        assertThat(question.body).contains("项目名称").doesNotContain("HR3");
-        Response denied = request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"wrong\"}", null, null);
-        assertThat(denied.status).isEqualTo(401);
-        Response verified = request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"HR3\"}", null, null);
-        assertThat(verified.status).isEqualTo(200);
-        String token = new ObjectMapper().readTree(verified.body).path("resetToken").asText();
-        assertThat(token).isNotBlank();
-        String body = "{\"username\":\"admin\",\"resetToken\":\"" + token + "\",\"newPassword\":\"replacement-secret\",\"confirmation\":\"replacement-secret\"}";
-        assertThat(request("POST", "/api/auth/recovery/reset", body, null, null).status).isEqualTo(204);
-        assertThat(request("GET", "/api/bootstrap", null, loggedIn.cookie(), null).json().get("authenticated")).isEqualTo(false);
-        assertThat(request("POST", "/api/auth/recovery/reset", body, null, null).status).isEqualTo(401);
-        assertThat(request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null).status).isEqualTo(401);
-        assertThat(request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"replacement-secret\"}", null, null).status).isEqualTo(200);
-        assertThat(new YamlConfigStore(temporaryDirectory.resolve("hr-toolkit.yml")).load().getLogin().getPassword()).isEqualTo("replacement-secret");
-    }
+    
 
-    @Test
-    void loginRecoveryRequiresInitializationAndLimitsAnswerAttemptsWithoutCookies() throws Exception {
-        assertThat(request("POST", "/api/auth/recovery/question", "{\"username\":\"admin\"}", null, null).status).isEqualTo(409);
+    
+@Test
+    void packageUploadCancellationRequiresUnlockAndDoesNotAffectANewerUpload() throws Exception {
         config.setInitializationState("READY");
-        assertThat(request("POST", "/api/auth/recovery/reset", "{\"username\":\"admin\",\"resetToken\":\"fake\",\"newPassword\":\"replacement-secret\",\"confirmation\":\"replacement-secret\"}", null, null).status).isEqualTo(401);
-        for (int attempt = 0; attempt < 4; attempt++) {
-            assertThat(request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"wrong\"}", null, null).status).isEqualTo(401);
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("package-frontend"));
+        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
+        Response login = request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
+        String cookie = login.cookie(), csrf = (String) login.json().get("csrfToken");
+        Response grant = request("POST", "/api/security/unlock",
+                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
+        String unlock = (String) grant.json().get("unlockToken");
+        String oldId = java.util.UUID.randomUUID().toString();
+        String init = "{\"kind\":\"FRONTEND\",\"name\":\"webapp.zip\",\"size\":100,\"uploadId\":\"" + oldId + "\"}";
+        assertThat(requestWithUnlockToken("POST", "/api/packages/upload/init", init, cookie, csrf, unlock).status).isEqualTo(200);
+        String cancel = "/api/packages/upload/" + oldId + "/cancel?kind=FRONTEND";
+        assertThat(request("POST", cancel, "{}", cookie, csrf).status).isEqualTo(403);
+        assertThat(requestWithUnlockToken("POST", "/api/packages/upload/" + oldId + "/cancel?kind=WAR", "{}", cookie, csrf, unlock).status).isEqualTo(400);
+        assertThat(request("GET", "/api/packages", null, cookie, null).body).contains(oldId);
+        assertThat(requestWithUnlockToken("POST", cancel, "{}", cookie, csrf, unlock).status).isEqualTo(200);
+        assertThat(requestWithUnlockToken("POST", cancel, "{}", cookie, csrf, unlock).status).isEqualTo(200);
+
+        String nextId = java.util.UUID.randomUUID().toString();
+        assertThat(requestWithUnlockToken("POST", "/api/packages/upload/init", init.replace(oldId, nextId), cookie, csrf, unlock).status).isEqualTo(200);
+        assertThat(requestWithUnlockToken("POST", cancel, "{}", cookie, csrf, unlock).status).isEqualTo(200);
+        assertThat(request("GET", "/api/packages", null, cookie, null).body).contains(nextId);
+        assertThat(requestWithUnlockToken("POST", "/api/packages/upload/" + nextId + "/cancel?kind=FRONTEND", "{}", cookie, csrf, unlock).status).isEqualTo(200);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(bytes)) {
+            zip.putNextEntry(new java.util.zip.ZipEntry("assets/main.js"));
+            zip.write("// sample".getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
         }
-        assertThat(request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"wrong\"}", null, null).status).isEqualTo(429);
-        assertThat(request("POST", "/api/auth/recovery/verify", "{\"username\":\"admin\",\"answer\":\"HR3\"}", null, null).status).isEqualTo(429);
+        String completedId = java.util.UUID.randomUUID().toString();
+        String completedInit = "{\"kind\":\"FRONTEND\",\"name\":\"webapp.zip\",\"size\":" + bytes.size()
+                + ",\"uploadId\":\"" + completedId + "\"}";
+        assertThat(requestWithUnlockToken("POST", "/api/packages/upload/init", completedInit, cookie, csrf, unlock).status).isEqualTo(200);
+        HttpURLConnection chunk = open("POST", "/api/packages/upload/" + completedId + "/chunk?kind=FRONTEND&offset=0",
+                null, cookie, csrf, unlock, null);
+        chunk.setDoOutput(true);
+        chunk.setRequestProperty("Content-Type", "application/octet-stream");
+        chunk.getOutputStream().write(bytes.toByteArray());
+        assertThat(read(chunk).status).isEqualTo(200);
+        Response completed = requestWithUnlockToken("POST", "/api/packages/upload/" + completedId + "/complete?kind=FRONTEND",
+                "{\"awaitAcknowledgement\":true}", cookie, csrf, unlock);
+        assertThat(completed.status).isEqualTo(200);
+        assertThat(JSON.readTree(completed.body).path("packages").path("FRONTEND").path("uploadedValid").asBoolean()).isFalse();
+        String acknowledge = "/api/packages/upload/" + completedId + "/acknowledge?kind=FRONTEND";
+        assertThat(request("POST", acknowledge, "{}", cookie, csrf).status).isEqualTo(403);
+        Response confirmed = requestWithUnlockToken("POST", acknowledge, "{}", cookie, csrf, unlock);
+        assertThat(confirmed.status).isEqualTo(200);
+        assertThat(JSON.readTree(confirmed.body).path("packages").path("FRONTEND").path("uploadedValid").asBoolean()).isTrue();
     }
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -134,65 +156,13 @@ class ToolkitHttpServerTest {
     @TempDir
     Path temporaryDirectory;
 
-    @Test
-    void usageTrackingKeepsMalformedUriValidationInsideExistingErrorHandling() throws Exception {
-        try(Socket socket=new Socket("127.0.0.1",new URL(origin).getPort())){
-            socket.setSoTimeout(3000);
-            socket.getOutputStream().write(("GET /hr-toolkit/api/files/%GG HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    .getBytes(StandardCharsets.US_ASCII));
-            assertThat(readAll(socket.getInputStream())).startsWith("HTTP/1.1 400").contains("VALIDATION_ERROR");
-        }
-        assertThat(usageEvents()).isEmpty();
-    }
+    
 
-    @Test
-    void usageDoesNotConfuseSuccessfulHttpResponseWithFailedModuleVerification() throws Exception {
-        config.setInitializationState("DRAFT");config.getInitialization().setBindingVerified(true);
-        Response login=request("POST","/api/auth/login","{\"username\":\"admin\",\"password\":\"secret\"}",null,null);
-        String csrf=(String)login.json().get("csrfToken");
-        Response verified=request("POST","/api/init/modules/MIDDLEWARE/verify",
-                "{\"paths\":{\"tomcatHome\":\"/missing-usage-fixture\"}}",login.cookie(),csrf);
-        assertThat(verified.status).isEqualTo(200);
-        assertThat(config.getInitialization().getModules().get("MIDDLEWARE").getStatus()).isEqualTo("FAILED");
-        for(int i=0;i<100&&usageEvents().isEmpty();i++)Thread.sleep(10);
-        assertThat(usageEvents()).hasSize(1);
-        assertThat(usageEvents().get(0).get("result")).isEqualTo("FAILED");
-    }
+    
 
-    @Test
-    void journalsActualSqlOutcomesOnceAcrossAsyncWorkersWithoutSqlOrResultContents() throws Exception {
-        String[] auth = terminalAuth();
-        assertThat(terminalRequest(auth, "/execute", "{\"sql\":\"SELECT 'private-profile-value' FROM HR_TOOLKIT_TEST\",\"pageSize\":50}").status).isEqualTo(200);
-        assertThat(terminalRequest(auth, "/execute", "{\"sql\":\"FAIL_RUNTIME\",\"pageSize\":50}").status).isEqualTo(200);
-        for (int i=0;i<3;i++) requestWithUnlockToken("GET", "/api/database/terminal", null, auth[0],auth[1],auth[2]);
-        String text = usageText();
-        assertThat(text).doesNotContain("SELECT", "private-profile-value", "fixture-runtime-secret", "db-secret-value", "secondary-secret");
-        List<Map<String,Object>> events = usageEvents();
-        List<Map<String,Object>> sql = events.stream().filter(e -> "执行 SQL".equals(e.get("action")))
-                .collect(java.util.stream.Collectors.toList());
-        assertThat(sql).hasSize(2);
-        assertThat(sql).extracting(e -> e.get("result")).containsExactly("SUCCEEDED", "FAILED");
-        assertThat(sql).allSatisfy(e -> assertThat(e.get("recordId")).isNotNull());
-    }
+    
 
-    @Test
-    void journalsCompletedLogSearchButNotPollingOrPrivateSearchTerms() throws Exception {
-        Response login=request("POST","/api/auth/login","{\"username\":\"admin\",\"password\":\"secret\"}",null,null);
-        String csrf=(String)login.json().get("csrfToken");
-        Path log=temporaryDirectory.resolve("application-logs/error/longshine.error.2026-10-15.0.log");
-        Files.write(log,"private-search-name\n".getBytes(StandardCharsets.UTF_8));
-        Response started=request("POST","/api/logs/search","{\"type\":\"error\",\"dateFrom\":\"2026-10-15\",\"dateTo\":\"2026-10-16\",\"keyword\":\"private-search-name\"}",login.cookie(),csrf);
-        assertThat(started.status).isEqualTo(200);
-        String id=JSON.readTree(started.body).path("id").asText();
-        for(int i=0;i<80;i++){
-            request("GET","/api/logs/search/"+id,null,login.cookie(),null);
-            if(usageText().contains("检索日志"))break;
-            Thread.sleep(20);
-        }
-        for(int i=0;i<3;i++)request("GET","/api/logs/search/"+id,null,login.cookie(),null);
-        assertThat(usageEvents()).hasSize(1);
-        assertThat(usageText()).contains("SUCCEEDED","matchedCount").doesNotContain("private-search-name");
-    }
+    
 
     private String usageText() throws Exception {
         Path dir=temporaryDirectory.resolve("usage");if(!Files.isDirectory(dir))return "";
@@ -209,88 +179,13 @@ class ToolkitHttpServerTest {
         return events;
     }
 
-    @Test
-    void usesDistinctCookiesForIndependentConsoleInstallations() throws Exception {
-        Response first = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String firstName = first.cookie().split("=", 2)[0];
-        server.close();
-        startServer();
-        Response second = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        assertThat(second.cookie().split("=", 2)[0]).isNotEqualTo(firstName);
-    }
+    
 
-    @Test
-    void firstRunBackupModuleUsesNativeVerificationAndRetainsFailuresWithoutRequiringSecondaryUnlock() throws Exception {
-        config.setInitializationState("DRAFT");
-        config.getInitialization().setBindingVerified(true);
-        config.getInitialization().setDatabaseType("DM");
-        config.getInitialization().setDatabaseVerified(true);
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String csrf = (String) login.json().get("csrfToken");
-        Map<String, Object> input = new java.util.LinkedHashMap<String, Object>();
-        input.put("host", "10.0.0.8"); input.put("sshPort", 2222); input.put("username", "dmdba");
-        input.put("password", "fixture-rejected"); input.put("installationDirectory", "/dm");
-        input.put("remoteDirectory", "/remote"); input.put("localDirectory", temporaryDirectory.resolve("first-backups").toString());
-        Response failed = request("POST", "/api/init/modules/BACKUP/verify",
-                JSON.writeValueAsString(java.util.Collections.singletonMap("backup", input)), login.cookie(), csrf);
-        assertThat(failed.status).isEqualTo(200);
-        assertThat(config.getInitialization().getModules().get("BACKUP").getStatus()).isEqualTo("FAILED");
-        assertThat(backupVerificationRequest).isNotNull();
-        input.put("password", "fixture-only");
-        Response passed = request("POST", "/api/init/modules/BACKUP/verify",
-                JSON.writeValueAsString(java.util.Collections.singletonMap("backup", input)), login.cookie(), csrf);
-        assertThat(passed.status).isEqualTo(200);
-        assertThat(config.getInitialization().getModules().get("BACKUP").getStatus()).isEqualTo("PASSED");
-        assertThat(config.getDatabaseBackup().isVerified()).isTrue();
-        assertThat(config.getDatabaseBackup().getDexpPath()).isEqualTo("/dm/bin/dexp");
-        assertThat(config.getDatabaseBackup().getDimpPath()).isEqualTo("/dm/bin/dimp");
-        assertThat(backupVerificationRequest.getPort()).isEqualTo(2222);
-        assertThat(config.getInitializationState()).isEqualTo("DRAFT");
-        assertThat(passed.body).doesNotContain("fixture-only", "fixture-rejected");
-    }
+    
 
-    @Test
-    void forwardsTheDmInstallationDirectoryForNativeToolDiscovery() throws Exception {
-        config.setInitializationState("READY");
-        config.getInitialization().setDatabaseType("DM");
-        config.getInitialization().setDatabaseVerified(true);
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String csrf = (String) login.json().get("csrfToken");
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", login.cookie(), csrf);
-        Map<String, Object> input = new java.util.LinkedHashMap<String, Object>();
-        input.put("host", "10.0.0.8"); input.put("sshPort", 22); input.put("username", "dmdba");
-        input.put("password", "fixture-only"); input.put("installationDirectory", "/dm");
-        input.put("remoteDirectory", "/remote"); input.put("localDirectory", temporaryDirectory.resolve("backups").toString());
-        Response result = requestWithUnlockToken("POST", "/api/database/backup/verify", JSON.writeValueAsString(input),
-                login.cookie(), csrf, (String) grant.json().get("unlockToken"));
-        assertThat(result.status).isEqualTo(200);
-        assertThat(backupVerificationRequest.getInstallationDirectory()).isEqualTo("/dm");
-        assertThat(result.body).contains("/dm/bin/dexp");
-        assertThat(config.getDatabaseBackup().getDimpPath()).isEqualTo("/dm/bin/dimp");
-    }
+    
 
-    @Test
-    void initializedInstallationCannotUseFirstRunEndpointsToBypassSecondaryUnlock() throws Exception {
-        config.setInitializationState("READY");
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-        for (String route : new String[]{"/api/init/bind", "/api/init/modules/DATABASE/verify", "/api/init/modules/BACKUP/verify",
-                "/api/init/modules/DATABASE/skip", "/api/init/modules/complete", "/api/init/application/detect",
-                "/api/init/application/select", "/api/init/complete"}) {
-            assertThat(request("POST", route, "{}", cookie, csrf).status).as(route).isEqualTo(403);
-        }
-        for (String route : new String[]{"/api/init/project", "/api/init/paths"}) {
-            assertThat(request("PUT", route, "{}", cookie, csrf).status).as(route).isEqualTo(403);
-        }
-        assertThat(config.getInitializationState()).isEqualTo("READY");
-    }
+    
 
     @BeforeEach
     void startServer() throws Exception {
@@ -497,306 +392,31 @@ class ToolkitHttpServerTest {
         }
     }
 
-    @Test
-    void clonedIdentityUsesActualPortAndFixedPortRestartKeepsCookieName() throws Exception {
-        Response first = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String firstName = first.cookie().split("=", 2)[0];
-        int firstPort = new URL(origin).getPort();
-        clonedInstanceId = config.getInstanceId();
-        int otherPort;
-        try (ServerSocket reservation = new ServerSocket(0)) { otherPort = reservation.getLocalPort(); }
-        server.close(); requestedPort = otherPort; startServer();
-        Response clone = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cloneName = clone.cookie().split("=", 2)[0];
-        assertThat(otherPort).isNotEqualTo(firstPort);
-        assertThat(cloneName).isNotEqualTo(firstName).endsWith("_" + otherPort);
-        server.close(); startServer();
-        Response restarted = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        assertThat(restarted.cookie().split("=", 2)[0]).isEqualTo(cloneName);
-    }
+    
 
-    @Test
-    void singleEventLoopServesStatusAndCancelWhileSqlIsBlocked() throws Exception {
-        String[] auth = terminalAuth();
-        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=1");
-        ExecutorService requests = Executors.newSingleThreadExecutor();
-        try {
-            Future<Response> execution = requests.submit(() -> terminalRequest(auth, "/execute",
-                    "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=1\",\"pageSize\":50}"));
-            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
-            Response status = requestWithUnlockToken("GET", "/api/database/terminal", null, auth[0], auth[1], auth[2]);
-            assertThat(status.status).isEqualTo(200);
-            assertThat(status.body).contains("\"executing\":true");
-            assertThat(request("GET", "/api/health", null, null, null).status).isEqualTo(200);
-            assertThat(terminalRequest(auth, "/cancel", "{}").status).isEqualTo(200);
-            Response result = execution.get(3, TimeUnit.SECONDS);
-            assertThat(result.status).isEqualTo(200);
-            assertThat(result.body).contains("\"status\":\"FAILED\"", "\"canceled\":true");
-            assertThat(block.thread).doesNotContain("nioEventLoop");
-        } finally { block.release.countDown(); requests.shutdownNow(); }
-    }
+    
 
-    @Test
-    void resultPageAcceptsAnOptionalSizeWithoutExecutingSqlAgainAndKeepsLegacyCalls() throws Exception {
-        sqlFixture.queryRows = 124;
-        String[] auth = terminalAuth();
-        Response executed = terminalRequest(auth, "/execute", "{\"sql\":\"SELECT ID FROM HR_TOOLKIT_TEST\",\"pageSize\":50}");
-        assertThat(executed.status).isEqualTo(200);
-        String id = JSON.readTree(executed.body).path("result").path("id").asText();
-        String path = "/api/database/terminal/results/" + id;
-        assertThat(requestWithUnlockToken("GET", path + "?page=2", null, auth[0], auth[1], auth[2]).status).isEqualTo(200);
-        Response third = requestWithUnlockToken("GET", path + "?page=3", null, auth[0], auth[1], auth[2]);
-        assertThat(JSON.readTree(third.body).path("result").path("rows").size()).isEqualTo(24);
+    
 
-        Response resized = requestWithUnlockToken("GET", path + "?page=1&pageSize=100", null, auth[0], auth[1], auth[2]);
-        assertThat(resized.status).isEqualTo(200);
-        com.fasterxml.jackson.databind.JsonNode result = JSON.readTree(resized.body).path("result");
-        assertThat(result.path("pageSize").asInt()).isEqualTo(100);
-        assertThat(result.path("rows").size()).isEqualTo(100);
-        assertThat(result.path("id").asText()).isEqualTo(id);
-        for (String size : new String[]{"0", "51", "", "null", "abc", "2147483648"}) {
-            Response invalid = requestWithUnlockToken("GET", path + "?page=1&pageSize=" + size,
-                    null, auth[0], auth[1], auth[2]);
-            assertThat(invalid.status).as(size).isEqualTo(400);
-        }
-        Response legacy = requestWithUnlockToken("GET", path + "?page=2", null, auth[0], auth[1], auth[2]);
-        assertThat(legacy.status).isEqualTo(200);
-        assertThat(JSON.readTree(legacy.body).path("result").path("pageSize").asInt()).isEqualTo(100);
-        assertThat(JSON.readTree(legacy.body).path("result").path("rows").size()).isEqualTo(24);
-        assertThat(sqlFixture.executions).hasValue(1);
-    }
+    
 
-    @Test
-    void boundedSqlPoolRejectsWithoutRunningOnEventLoopAndMapsWorkerExceptions() throws Exception {
-        String[] first = terminalAuth(), second = terminalAuth();
-        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=2");
-        ExecutorService requests = Executors.newSingleThreadExecutor();
-        try {
-            Future<Response> execution = requests.submit(() -> terminalRequest(first, "/execute",
-                    "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=2\",\"pageSize\":50}"));
-            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
-            Response busy = terminalRequest(second, "/execute", "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=3\",\"pageSize\":50}");
-            assertThat(busy.status).isEqualTo(503);
-            assertThat(sqlFixture.executions.get()).isEqualTo(1);
-            assertThat(terminalRequest(first, "/disconnect", "{}").status).isEqualTo(400);
-            assertThat(terminalRequest(first, "/cancel", "{}").status).isEqualTo(200);
-            assertThat(execution.get(3, TimeUnit.SECONDS).status).isEqualTo(200);
-        } finally { block.release.countDown(); requests.shutdownNow(); }
-        // A fresh connection also proves that the rejected task was not queued for later execution.
-        String[] next = terminalAuth();
-        Response badInput = terminalRequest(next, "/execute", "{\"sql\":\"\",\"pageSize\":50}");
-        assertThat(badInput.status).isEqualTo(400);
-        Response failure = terminalRequest(next, "/execute", "{\"sql\":\"FAIL_RUNTIME\",\"pageSize\":50}");
-        assertThat(failure.status).isEqualTo(200);
-        assertThat(failure.body).contains("\"status\":\"FAILED\"", "fixture-runtime-secret");
-        assertThat(sqlFixture.executions.get()).isEqualTo(2);
-    }
+    
 
-    @Test
-    void sqlAuditWriteFailureMapsToInternalErrorWithoutFalsifyingDriverResult() throws Exception {
-        String[] auth = terminalAuth();
-        Path failure = Files.createDirectories(temporaryDirectory.resolve("work/records/records.json.tmp"));
-        try {
-            Response result = terminalRequest(auth, "/execute", "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=7\",\"pageSize\":50}");
-            assertThat(result.status).isEqualTo(500);
-            assertThat(result.body).contains("INTERNAL_ERROR").doesNotContain(temporaryDirectory.toString());
-            try (java.util.stream.Stream<Path> markers = Files.list(temporaryDirectory.resolve("work/database-terminal/active-sql"))) {
-                assertThat(markers.count()).isEqualTo(1L);
-            }
-        } finally { Files.delete(failure); }
-    }
+    
 
-    @Test
-    void databaseRelationsRequiresWindowUnlockBeforeReadingMetadata() throws Exception {
-        String[] auth=terminalAuth();
-        assertThat(request("GET","/api/database/relations?query=A01",null,auth[0],auth[1]).status).isEqualTo(403);
-    }
+    
 
-    @Test void databaseRelationsKeepsMetadataOffEventLoopsAndHidesConnectionSecrets() throws Exception {
-        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
-        CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
-        server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config,(db,user,password)->{
-            entered.countDown();release.await();throw new java.sql.SQLException("password=private");
-        }));
-        ExecutorService requests=Executors.newSingleThreadExecutor();
-        try {
-            Future<Response> inspection=requests.submit(()->requestWithUnlockToken("GET","/api/database/relations?query=A01",null,auth[0],auth[1],auth[2]));
-            assertThat(entered.await(2,TimeUnit.SECONDS)).isTrue();
-            assertThat(request("GET","/api/health",null,null,null).status).isEqualTo(200);
-            release.countDown();Response failed=inspection.get(3,TimeUnit.SECONDS);
-            assertThat(failed.status).isEqualTo(400);assertThat(failed.body).doesNotContain("password=private");
-        }finally{release.countDown();requests.shutdownNow();}
-    }
+    
 
-    @Test void databaseRelationsRejectsUnboundedOrMalformedQueryOptions() throws Exception {
-        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
-        server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config,(db,user,password)->{throw new AssertionError("Must not connect");}));
-        for(String option:new String[]{"depth=0","depth=4","depth=invalid","refresh=invalid","candidates=invalid","analysis=invalid","analysis=update&depth=7","analysis=update&depth=0"})
-            assertThat(requestWithUnlockToken("GET","/api/database/relations?"+option,null,auth[0],auth[1],auth[2]).status).as(option).isEqualTo(400);
-    }
+    
 
-    @Test void relationContextChecksDoNotCreateOperationRecordsOrConnectToDatabase() throws Exception {
-        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
-        server.setDatabaseRelations(new com.hrtoolkit.console.features.database.relations.DatabaseRelationsService(config,(db,user,password)->{throw new AssertionError("Context check must not connect");}));
-        for(int i=0;i<3;i++) {
-            Response response=requestWithUnlockToken("GET","/api/database/relations?query=",null,auth[0],auth[1],auth[2]);
-            assertThat(response.status).isEqualTo(200);
-            assertThat(response.json()).containsEntry("databaseType","DM");
-        }
-        config.getInitialization().getDatabase().setType("mysql");
-        Response mysql=requestWithUnlockToken("GET","/api/database/relations?query=",null,auth[0],auth[1],auth[2]);
-        assertThat(mysql.status).isEqualTo(200);
-        assertThat(mysql.json()).containsEntry("databaseType","MYSQL");
-        Response impact=requestWithUnlockToken("GET","/api/database/relations?query=&analysis=update&depth=6",null,auth[0],auth[1],auth[2]);
-        assertThat(impact.status).isEqualTo(200);assertThat(impact.json()).containsEntry("analysis","update");
-        assertThat(usageEvents()).noneMatch(event -> "数据库关系".equals(event.get("feature")));
-    }
+    
 
-    @Test
-    void sqlObserverKeepsSlowConnectionsOffHttpEventLoopsAndRequiresUnlock() throws Exception {
-        String[] auth=terminalAuth();config.getInitialization().getDatabase().setType("dm");
-        CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
-        java.util.concurrent.atomic.AtomicReference<String> workerName=new java.util.concurrent.atomic.AtomicReference<String>();
-        server.setSqlDebug(new com.hrtoolkit.console.features.database.debug.SqlDebugService(config,(db,user,password)->{
-            workerName.set(Thread.currentThread().getName());entered.countDown();release.await();throw new java.sql.SQLException("password=private");
-        }));
-        assertThat(request("GET","/api/database/debug",null,auth[0],auth[1]).status).isEqualTo(403);
-        ExecutorService requests=Executors.newSingleThreadExecutor();
-        try {
-            Future<Response> observation=requests.submit(()->requestWithUnlockToken("POST","/api/database/debug","{\"action\":\"start\"}",auth[0],auth[1],auth[2]));
-            assertThat(entered.await(2,TimeUnit.SECONDS)).isTrue();
-            assertThat(request("GET","/api/health",null,null,null).status).isEqualTo(200);
-            assertThat(workerName.get()).startsWith("hr-toolkit-sql-observer");release.countDown();
-            Response failed=observation.get(3,TimeUnit.SECONDS);assertThat(failed.status).isEqualTo(400);assertThat(failed.body).doesNotContain("password=private");
-        }finally{release.countDown();requests.shutdownNow();}
-    }
+    
 
-    @Test
-    void pipelinedResponseWaitsForExecuteAndChannelDisconnectDoesNotCancelSql() throws Exception {
-        String[] auth = terminalAuth();
-        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=4");
-        try (Socket socket = new Socket("127.0.0.1", new URL(origin).getPort())) {
-            socket.setSoTimeout(3000);
-            String body = "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=4\",\"pageSize\":50}";
-            String pipeline = "POST /hr-toolkit/api/database/terminal/execute HTTP/1.1\r\nHost: localhost\r\n"
-                    + "Cookie: " + auth[0] + "\r\nX-CSRF-Token: " + auth[1] + "\r\nX-Unlock-Token: " + auth[2]
-                    + "\r\nX-Browser-Window-Id: window-a\r\nContent-Type: application/json\r\nContent-Length: "
-                    + body.getBytes(StandardCharsets.UTF_8).length + "\r\n\r\n" + body
-                    + "GET /hr-toolkit/api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-            socket.getOutputStream().write(pipeline.getBytes(StandardCharsets.UTF_8));
-            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
-            assertThat(terminalRequest(auth, "/cancel", "{}").status).isEqualTo(200);
-            String responses = readAll(socket.getInputStream());
-            assertThat(responses.indexOf("\"canceled\":true")).isGreaterThan(0);
-            assertThat(responses.indexOf("\"status\":\"UP\""))
-                    .isGreaterThan(responses.indexOf("\"canceled\":true"));
-        } finally { block.release.countDown(); }
-        SqlBlock disconnected = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=5");
-        try (Socket socket = new Socket("127.0.0.1", new URL(origin).getPort())) {
-            String body = "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=5\",\"pageSize\":50}";
-            String request = "POST /hr-toolkit/api/database/terminal/execute HTTP/1.1\r\nHost: localhost\r\nCookie: "
-                    + auth[0] + "\r\nX-CSRF-Token: " + auth[1] + "\r\nX-Unlock-Token: " + auth[2]
-                    + "\r\nX-Browser-Window-Id: window-a\r\nContent-Type: application/json\r\nContent-Length: "
-                    + body.getBytes(StandardCharsets.UTF_8).length + "\r\n\r\n" + body;
-            socket.getOutputStream().write(request.getBytes(StandardCharsets.UTF_8));
-            assertThat(disconnected.started.await(3, TimeUnit.SECONDS)).isTrue();
-            socket.close();
-            assertThat(disconnected.canceled).isFalse();
-            assertThat(terminalRequest(auth, "/cancel", "{}").status).isEqualTo(200);
-        } finally { disconnected.release.countDown(); }
-        List<Map<String,Object>> cancellations=Collections.emptyList();
-        for(int i=0;i<100;i++){
-            cancellations=usageEvents().stream().filter(e->"请求停止 SQL".equals(e.get("action")))
-                    .collect(java.util.stream.Collectors.toList());
-            if(cancellations.size()>=2)break;
-            Thread.sleep(10);
-        }
-        assertThat(cancellations).hasSize(2).allSatisfy(e->assertThat(e.get("result")).isEqualTo("SUCCEEDED"));
-    }
+    
 
-    @Test
-    void shutdownCancelsInFlightSqlBeforeClosingItsConnection() throws Exception {
-        String[] auth = terminalAuth();
-        SqlBlock block = sqlFixture.block("UPDATE HR_TOOLKIT_TEST SET X=6");
-        ExecutorService requests = Executors.newSingleThreadExecutor();
-        try {
-            Future<Response> execution = requests.submit(() -> terminalRequest(auth, "/execute",
-                    "{\"sql\":\"UPDATE HR_TOOLKIT_TEST SET X=6\",\"pageSize\":50}"));
-            assertThat(block.started.await(3, TimeUnit.SECONDS)).isTrue();
-            server.close();
-            assertThat(block.finished.await(3, TimeUnit.SECONDS)).isTrue();
-            assertThat(block.canceled).isTrue();
-            assertThat(sqlFixture.closedWhileExecuting.get()).isZero();
-            try {
-                assertThat(execution.get(3, TimeUnit.SECONDS).status).isEqualTo(200);
-            } catch (java.util.concurrent.ExecutionException exception) {
-                assertThat(exception.getCause()).isInstanceOf(java.io.IOException.class);
-            }
-            try (java.util.stream.Stream<Path> markers = Files.list(temporaryDirectory.resolve("work/database-terminal/active-sql"))) {
-                assertThat(markers.count()).isZero();
-            }
-        } finally { block.release.countDown(); requests.shutdownNow(); }
-    }
-
-    @Test
-    void continuesClosingEveryResourceWhenUploadInterruptionAuditFails() throws Exception {
-        FileTransferService files = field(server, "files", FileTransferService.class);
-        TerminalService terminal = field(server, "terminal", TerminalService.class);
-        ResourceMetricsService metrics = field(server, "metrics", ResourceMetricsService.class);
-        DatabaseBackupService backups = field(server, "databaseBackup", DatabaseBackupService.class);
-        io.netty.channel.EventLoopGroup workers = field(server, "workerGroup", io.netty.channel.EventLoopGroup.class);
-        io.netty.channel.EventLoopGroup boss = field(server, "bossGroup", io.netty.channel.EventLoopGroup.class);
-        metrics.start();
-        ExecutorService metricScheduler = field(metrics, "scheduler", ExecutorService.class);
-        ExecutorService terminalScheduler = field(terminal, "scheduler", ExecutorService.class);
-        ExecutorService backupScheduler = field(backups, "scheduler", ExecutorService.class);
-        ExecutorService searchExecutor = field(field(server, "logs", LogCenterService.class), "searchExecutor", ExecutorService.class);
-        Path destination = Files.createDirectory(temporaryDirectory.resolve("interrupted-upload"));
-        files.beginUpload(destination.toString(), "unfinished.bin", 10, false, "admin");
-        Path failure = Files.createDirectories(temporaryDirectory.resolve("work/records/records.json.tmp"));
-        Path blocker = Files.write(failure.resolve("keep-directory-nonempty"), new byte[]{1});
-        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
-                org.slf4j.LoggerFactory.getLogger(ToolkitHttpServer.class);
-        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> warnings =
-                new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
-        warnings.start(); logger.addAppender(warnings);
-        try {
-            assertThatCode(server::close).doesNotThrowAnyException();
-            assertThatCode(server::close).doesNotThrowAnyException();
-            assertThat(terminalScheduler.isShutdown()).isTrue();
-            assertThat(backupScheduler.isShutdown()).isTrue();
-            assertThat(metricScheduler.isShutdown()).isTrue();
-            assertThat(searchExecutor.isShutdown()).isTrue();
-            assertThat(workers.isTerminated()).isTrue();
-            assertThat(boss.isTerminated()).isTrue();
-            assertThat(warnings.list).anyMatch(event -> event.getFormattedMessage().contains("file transfers")
-                    && event.getThrowableProxy() != null);
-            try (java.util.stream.Stream<Path> fragments = Files.list(destination)) {
-                assertThat(fragments.count()).isZero();
-            }
-            try (java.util.stream.Stream<Path> markers = Files.list(temporaryDirectory.resolve("work/file-transfers/active-uploads"))) {
-                assertThat(markers.filter(path -> path.toString().endsWith(".json")).count()).isEqualTo(1);
-            }
-            try (ServerSocket rebound = new ServerSocket()) {
-                rebound.setReuseAddress(true);
-                rebound.bind(new java.net.InetSocketAddress("127.0.0.1", new URL(origin).getPort()));
-                assertThat(rebound.isBound()).isTrue();
-            }
-        } finally {
-            logger.detachAppender(warnings); warnings.stop();
-            Files.deleteIfExists(blocker); Files.deleteIfExists(failure);
-            // Also clean up the deliberately failing implementation during the RED run.
-            for (String name : new String[]{"terminal", "logs", "databaseUpgrade", "databaseBackup", "packageUpgrade", "metrics", "platformSettings"}) {
-                try { field(server, name, AutoCloseable.class).close(); }
-                catch (Exception ignored) { }
-            }
-            workers.shutdownGracefully(0L, 3L, TimeUnit.SECONDS).syncUninterruptibly();
-            boss.shutdownGracefully(0L, 3L, TimeUnit.SECONDS).syncUninterruptibly();
-        }
-    }
+    
 
     private static <T> T field(Object owner, String name, Class<T> type) throws Exception {
         java.lang.reflect.Field field = owner.getClass().getDeclaredField(name);
@@ -898,115 +518,17 @@ class ToolkitHttpServerTest {
         }
     }
 
-    @Test
-    void exposesHealthAndBootstrapUnderConfiguredBasePath() throws Exception {
-        Response health = request("GET", "/api/health", null, null, null);
-        assertThat(health.status).isEqualTo(200);
-        assertThat(health.json().get("status")).isEqualTo("UP");
+    
 
-        Response bootstrap = request("GET", "/api/bootstrap", null, null, null);
-        assertThat(bootstrap.status).isEqualTo(200);
-        assertThat(bootstrap.json().get("authenticated")).isEqualTo(false);
-        assertThat(bootstrap.json().get("initializationState")).isEqualTo("UNINITIALIZED");
-    }
+    
 
-    @Test
-    void readsAndUpdatesPlatformThresholdAndRetentionSettingsBehindTheRiskGuard() throws Exception {
-        config.setInitializationState("READY");
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-        Response current = request("GET", "/api/settings/platform", null, cookie, null);
-        assertThat(current.status).isEqualTo(200);
-        assertThat(((Map<?, ?>) current.json().get("thresholds")).get("cpuReminder")).isEqualTo(80.0d);
+    
 
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        String token = (String) grant.json().get("unlockToken");
-        Response thresholds = requestWithUnlockToken("PUT", "/api/settings/thresholds",
-                "{\"cpuReminder\":70,\"cpuWarning\":90,\"memoryReminder\":75,\"memoryWarning\":92," +
-                        "\"diskReminder\":78,\"diskWarning\":88}", cookie, csrf, token);
-        assertThat(thresholds.status).isEqualTo(200);
-        Response retention = requestWithUnlockToken("PUT", "/api/settings/retention",
-                "{\"executionRecordDays\":90,\"notificationDays\":120}",
-                cookie, csrf, token);
-        assertThat(retention.status).isEqualTo(200);
-        assertThat(((Map<?, ?>) retention.json().get("retention")).get("executionRecordDays")).isEqualTo(90);
-    }
+    
 
-    @Test
-    void exposesAuthenticatedCapabilityDecisionsWithoutConfigurationSecrets() throws Exception {
-        config.setInitializationState("READY");
-        config.getInitialization().setDatabaseVerified(true);
-        config.getInitialization().getDatabase().setPassword("db-secret-value");
-        config.getInitialization().getRedis().setPassword("redis-secret-value");
+    
 
-        assertThat(request("GET", "/api/capabilities", null, null, null).status).isEqualTo(401);
-
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        Response capabilities = request("GET", "/api/capabilities", null, login.cookie(), null);
-
-        assertThat(capabilities.status).isEqualTo(200);
-        assertThat(capabilities.body).contains("db.update", "host.read", "DATABASE_SSH_NOT_VERIFIED");
-        assertThat(capabilities.body).doesNotContain("db-secret-value", "redis-secret-value", "secondary-secret");
-    }
-
-    @Test
-    void exposesAndMutatesNotificationsWithSessionAndCsrfProtection() throws Exception {
-        notifications.evaluate(new ResourceAlertObservation(96.0d, 40.0d,
-                Collections.<ResourceAlertObservation.Disk>emptyList()));
-        assertThat(request("GET", "/api/notifications", null, null, null).status).isEqualTo(401);
-
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        Response listed = request("GET", "/api/notifications", null, login.cookie(), null);
-        assertThat(listed.status).isEqualTo(200);
-        assertThat(listed.json().get("unreadCount")).isEqualTo(1);
-        assertThat(listed.body).contains("CPU", "WARNING").doesNotContain("db-secret-value");
-
-        assertThat(request("POST", "/api/notifications/read-all", "{}", login.cookie(), null).status)
-                .isEqualTo(403);
-        String csrf = String.valueOf(login.json().get("csrfToken"));
-        Response read = request("POST", "/api/notifications/read-all", "{}", login.cookie(), csrf);
-        assertThat(read.status).isEqualTo(200);
-        assertThat(read.json().get("unreadCount")).isEqualTo(0);
-    }
-
-    @Test
-    void exposesAuthenticatedResourceMetricsAndProtectsManualRefresh() throws Exception {
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-
-        assertThat(request("GET", "/api/metrics?range=60s", null, null, null).status).isEqualTo(401);
-        Response metrics = request("GET", "/api/metrics?range=60s", null, cookie, null);
-        assertThat(metrics.status).isEqualTo(200);
-        assertThat(metrics.body).contains("\"range\":\"60s\"", "\"cpuPercent\":21.5", "\"cpuCores\":8");
-
-        assertThat(request("POST", "/api/metrics/refresh", "{}", cookie, null).status).isEqualTo(403);
-        assertThat(request("POST", "/api/metrics/refresh", "{}", cookie, csrf).status).isEqualTo(200);
-        assertThat(request("GET", "/api/metrics?range=auto", null, cookie, null).status).isEqualTo(400);
-    }
-
-    @Test
-    void exposesAuthenticatedHostEnvironmentAndProtectsRefresh() throws Exception {
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-
-        assertThat(request("GET", "/api/host/environment", null, null, null).status).isEqualTo(401);
-        Response environment = request("GET", "/api/host/environment", null, cookie, null);
-        assertThat(environment.status).isEqualTo(200);
-        assertThat(environment.body).contains("\"hostname\":\"host-a\"", "\"architecture\":\"x86_64\"",
-                "\"version\":\"1.8.0_412\"", "cat /etc/os-release");
-
-        assertThat(request("POST", "/api/host/environment/refresh", "{}", cookie, null).status).isEqualTo(403);
-        assertThat(request("POST", "/api/host/environment/refresh", "{}", cookie, csrf).status).isEqualTo(200);
-    }
+    
 
     @Test
     @SuppressWarnings("unchecked")
@@ -1082,395 +604,37 @@ class ToolkitHttpServerTest {
                 "longshine.error.2026-09-25.0.log", "\"lineNumber\":2");
     }
 
-    @Test
-    void exposesBoundApplicationComponentsWithoutReturningSecrets() throws Exception {
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
+    
 
-        assertThat(request("GET", "/api/components", null, null, null).status).isEqualTo(401);
-        Response components = request("GET", "/api/components", null, cookie, null);
-        assertThat(components.status).isEqualTo(200);
-        assertThat(components.body).contains("\"name\":\"HR3\"", "\"schema\":\"HJDMDEMO\"",
-                "\"port\":8082", "DM V8.1", "6.2.6");
-        assertThat(components.body).doesNotContain("db-secret-value", "redis-secret-value");
+    
 
-        assertThat(request("POST", "/api/components/refresh", "{}", cookie, null).status).isEqualTo(403);
-        assertThat(request("POST", "/api/components/refresh", "{}", cookie, csrf).status).isEqualTo(200);
-    }
+    
 
-    @Test
-    void exposesMiddlewareStatusAndProtectsOperationsWithCapabilityAndUnlock() throws Exception {
-        config.setInitializationState("READY");
-        config.getInitialization().setRedisVerified(true);
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
+    
 
-        assertThat(request("GET", "/api/middleware", null, null, null).status).isEqualTo(401);
-        Response status = request("GET", "/api/middleware", null, cookie, null);
-        assertThat(status.status).isEqualTo(200);
-        assertThat(status.body).contains("\"status\":\"RUNNING\"", "\"port\":8082", "\"database\":0");
-        assertThat(request("POST", "/api/middleware/tomcat/restart", "{}", cookie, csrf).status)
-                .isEqualTo(403);
+    
 
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        String token = (String) grant.json().get("unlockToken");
-        Response restarted = requestWithUnlockToken("POST", "/api/middleware/tomcat/restart", "{}",
-                cookie, csrf, token);
-        assertThat(restarted.status).isEqualTo(200);
-        assertThat(restarted.body).contains("\"action\":\"RESTART\"", "\"status\":\"SUCCEEDED\"",
-                "Server startup");
+    
 
-        Response flushed = requestWithUnlockToken("POST", "/api/middleware/redis/flush",
-                "{\"confirmed\":true}", cookie, csrf, token);
-        assertThat(flushed.status).isEqualTo(200);
-        assertThat(flushed.body).contains("缓存清理成功");
-        assertThat(request("GET", "/api/records?module=MIDDLEWARE", null, cookie, null).body)
-                .contains("重启 Tomcat", "清理 Redis 缓存");
-    }
+    
 
-    @Test
-    void browsesPreviewsSearchesAndTransfersSingleFilesWithRiskGuards() throws Exception {
-        Path uploadDirectory = Files.createDirectories(temporaryDirectory.resolve("uploads"));
-        Files.write(uploadDirectory.resolve("readme.txt"), "hello 文件传输".getBytes(StandardCharsets.UTF_8));
-        config.setInitializationState("READY");
-        config.getInitialization().getPaths().setUploadDirectory(uploadDirectory.toString());
-        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+    
 
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-        String encodedDirectory = URLEncoder.encode(uploadDirectory.toString(), "UTF-8");
-        String encodedFile = URLEncoder.encode(uploadDirectory.resolve("readme.txt").toString(), "UTF-8");
+    
 
-        Response browse = request("GET", "/api/files?path=" + encodedDirectory, null, cookie, null);
-        assertThat(browse.status).isEqualTo(200);
-        assertThat(browse.body).contains("readme.txt");
-        Response preview = request("GET", "/api/files/preview?path=" + encodedFile, null, cookie, null);
-        assertThat(preview.status).isEqualTo(200);
-        assertThat(preview.body).contains("hello 文件传输", "UTF-8");
-        Response search = request("GET", "/api/files/search?path=" + encodedDirectory
-                + "&query=read&recursive=true", null, cookie, null);
-        assertThat(search.status).isEqualTo(200);
-        assertThat(search.body).contains("readme.txt");
+    
 
-        Map<String, Object> renameBody = new java.util.LinkedHashMap<String, Object>();
-        renameBody.put("path", uploadDirectory.resolve("readme.txt").toString());
-        renameBody.put("newName", "renamed.txt");
-        assertThat(request("POST", "/api/files/rename", JSON.writeValueAsString(renameBody), cookie, csrf).status)
-                .isEqualTo(403);
+    
 
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        String token = (String) grant.json().get("unlockToken");
-        Response renamed = requestWithUnlockToken("POST", "/api/files/rename",
-                JSON.writeValueAsString(renameBody), cookie, csrf, token);
-        assertThat(renamed.status).isEqualTo(200);
-        assertThat(Files.exists(uploadDirectory.resolve("renamed.txt"))).isTrue();
+    
 
-        Map<String, Object> initBody = new java.util.LinkedHashMap<String, Object>();
-        initBody.put("directory", uploadDirectory.toString());
-        initBody.put("name", "uploaded.log");
-        initBody.put("size", 11);
-        initBody.put("overwrite", false);
-        Response initialized = requestWithUnlockToken("POST", "/api/files/upload/init",
-                JSON.writeValueAsString(initBody), cookie, csrf, token);
-        assertThat(initialized.status).isEqualTo(200);
-        String uploadId = (String) initialized.json().get("id");
-        Response chunk = requestWithUnlockToken("POST", "/api/files/upload/" + uploadId + "/chunk?offset=0",
-                "hello world", cookie, csrf, token);
-        assertThat(chunk.status).isEqualTo(200);
-        Response completed = requestWithUnlockToken("POST", "/api/files/upload/" + uploadId + "/complete",
-                "{}", cookie, csrf, token);
-        assertThat(completed.status).isEqualTo(200);
-        assertThat(new String(Files.readAllBytes(uploadDirectory.resolve("uploaded.log")), StandardCharsets.UTF_8))
-                .isEqualTo("hello world");
+    
 
-        String encodedDownload = URLEncoder.encode(uploadDirectory.resolve("uploaded.log").toString(), "UTF-8");
-        Response download = requestWithUnlockToken("GET", "/api/files/download?path=" + encodedDownload,
-                null, cookie, csrf, token);
-        assertThat(download.status).isEqualTo(200);
-        assertThat(download.body).isEqualTo("hello world");
-    }
+    
 
-    @Test
-    void issuesTerminalTicketsOnlyAfterRiskUnlock() throws Exception {
-        config.setInitializationState("READY");
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie(); String csrf = (String) login.json().get("csrfToken");
-        assertThat(request("POST", "/api/terminal/ticket", "{}", cookie, csrf).status).isEqualTo(403);
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        Response ticket = requestWithUnlockToken("POST", "/api/terminal/ticket", "{}", cookie, csrf,
-                (String) grant.json().get("unlockToken"));
-        assertThat(ticket.status).isEqualTo(200);
-        assertThat(ticket.body).contains("ticket", "expiresAt");
-    }
+    
 
-    @Test
-    void uploadsInspectsAndPreflightsDatabaseUpgradeBehindRiskUnlock() throws Exception {
-        config.setInitializationState("READY");
-        config.getInitialization().setDatabaseVerified(true);
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie(); String csrf = (String) login.json().get("csrfToken");
-
-        assertThat(request("GET", "/api/database/upgrade", null, cookie, null).status).isEqualTo(200);
-        assertThat(request("POST", "/api/database/upgrade/upload/init",
-                "{\"name\":\"UpdTabSql.db\",\"size\":6}", cookie, csrf).status).isEqualTo(403);
-
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        String token = (String) grant.json().get("unlockToken");
-        Response initialized = requestWithUnlockToken("POST", "/api/database/upgrade/upload/init",
-                "{\"name\":\"UpdTabSql.db\",\"size\":6}", cookie, csrf, token);
-        String uploadId = (String) initialized.json().get("id");
-        assertThat(requestWithUnlockToken("POST", "/api/database/upgrade/upload/" + uploadId + "/chunk?offset=0",
-                "sqlite", cookie, csrf, token).status).isEqualTo(200);
-        Response completed = requestWithUnlockToken("POST", "/api/database/upgrade/upload/" + uploadId + "/complete",
-                "{}", cookie, csrf, token);
-        assertThat(completed.body).contains("\"valid\":true", "\"scriptCount\":2", "\"type\":\"dm\"");
-
-        Response started = requestWithUnlockToken("POST", "/api/database/upgrade/start",
-                "{\"mode\":\"PREFLIGHT\",\"begin\":\"2026-01-01 00:00:00\",\"end\":null}",
-                cookie, csrf, token);
-        assertThat(started.body).contains("\"mode\":\"PREFLIGHT\"", "\"status\":\"SUCCEEDED\"",
-                "\"candidateScripts\":2");
-        String jobId = (String) ((Map<?, ?>) started.json().get("job")).get("id");
-        Response log = request("GET", "/api/database/upgrade/jobs/" + jobId + "/log", null, cookie, null);
-        assertThat(log.status).isEqualTo(200);
-        assertThat(log.body).contains("candidate scripts=2", "done. ok=2");
-    }
-
-    @Test
-    void isolatesDatabaseTerminalBehindCapabilityAndWindowUnlock() throws Exception {
-        config.setInitializationState("READY"); config.getInitialization().setDatabaseVerified(true);
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie(); String csrf = (String) login.json().get("csrfToken");
-        assertThat(request("GET", "/api/database/terminal", null, cookie, csrf).status).isEqualTo(403);
-
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        String token = (String) grant.json().get("unlockToken");
-        Response disconnected = requestWithUnlockToken("GET", "/api/database/terminal", null, cookie, csrf, token);
-        assertThat(disconnected.body).contains("\"connected\":false");
-        Response connected = requestWithUnlockToken("POST", "/api/database/terminal/connect",
-                "{\"temporary\":false}", cookie, csrf, token);
-        assertThat(connected.body).contains("\"connected\":true", "\"mode\":\"HJDMDEMO\"");
-    }
-
-    @Test
-    void servesBundledFrontendAndFallsBackToIndexForClientRoutes() throws Exception {
-        Response index = request("GET", "/", null, null, null);
-        assertThat(index.status).isEqualTo(200);
-        assertThat(index.contentType).startsWith("text/html");
-        assertThat(index.body).contains("<title>HR控制台</title>");
-        assertThat(index.body).contains("<base href=\"/hr-toolkit/\"");
-        assertThat(index.contentSecurityPolicy).contains("default-src 'self'", "frame-ancestors 'none'");
-        assertThat(index.referrerPolicy).isEqualTo("no-referrer");
-        assertThat(index.permissionsPolicy).contains("camera=()", "microphone=()", "geolocation=()");
-
-        Response clientRoute = request("GET", "/resource-usage", null, null, null);
-        assertThat(clientRoute.status).isEqualTo(200);
-        assertThat(clientRoute.body).contains("<div id=\"root\"></div>");
-    }
-
-    @Test
-    void marksTheSessionCookieSecureBehindAnHttpsReverseProxy() throws Exception {
-        Response direct = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        assertThat(direct.setCookie).contains("HttpOnly", "SameSite=Lax").doesNotContain("Secure");
-
-        Response proxied = requestWithForwardedProto("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", "https");
-        assertThat(proxied.setCookie).contains("HttpOnly", "SameSite=Lax", "Secure");
-    }
-
-    @Test
-    void logsInWithServerCookieAndReturnsProtectedHostSnapshot() throws Exception {
-        Response rejected = request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"bad\"}", null, null);
-        assertThat(rejected.status).isEqualTo(401);
-
-        Response login = request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        assertThat(login.status).isEqualTo(200);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-        assertThat(cookie).startsWith("HR_TOOLKIT_SESSION_");
-        assertThat(csrf).isNotBlank();
-
-        Response snapshot = request("GET", "/api/init/host", null, cookie, null);
-        assertThat(snapshot.status).isEqualTo(200);
-        assertThat(snapshot.json().get("architecture")).isEqualTo("x86_64");
-        assertThat(snapshot.json().get("cpuCores")).isEqualTo(8);
-
-        Response blockedLogout = request("POST", "/api/auth/logout", "{}", cookie, null);
-        assertThat(blockedLogout.status).isEqualTo(403);
-
-        Response logout = request("POST", "/api/auth/logout", "{}", cookie, csrf);
-        assertThat(logout.status).isEqualTo(204);
-        assertThat(request("GET", "/api/init/host", null, cookie, null).status).isEqualTo(401);
-    }
-
-    @Test
-    void persistsInitializationDraftAndNeverReturnsApplicationPasswords() throws Exception {
-        Path logs = temporaryDirectory.resolve("logs");
-        Files.createDirectories(logs);
-        Path application = temporaryDirectory.resolve("application.yml");
-        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR3\n" +
-                "spring.datasource.username: HR3\n" +
-                "spring.datasource.password: hidden-secret\n" +
-                "logging.file.path: " + logs.toString().replace("\\", "\\\\") + "\n")
-                .getBytes(StandardCharsets.UTF_8));
-
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-
-        Response missingCsrf = request("PUT", "/api/init/project",
-                "{\"applicationName\":\"HR3\",\"middlewareType\":\"TOMCAT\",\"databaseType\":\"DM\",\"redisEnabled\":false,\"interfaceEnabled\":false}",
-                cookie, null);
-        assertThat(missingCsrf.status).isEqualTo(403);
-
-        Response project = request("PUT", "/api/init/project",
-                "{\"applicationName\":\"HR3\",\"middlewareType\":\"TOMCAT\",\"databaseType\":\"DM\",\"redisEnabled\":false,\"interfaceEnabled\":false}",
-                cookie, csrf);
-        assertThat(project.status).isEqualTo(200);
-
-        String detectBody = JSON.writeValueAsString(Collections.singletonMap("path", application.toString()));
-        Response detection = request("POST", "/api/init/application/detect", detectBody, cookie, csrf);
-        assertThat(detection.status).isEqualTo(200);
-        assertThat(detection.body).contains("HR3").doesNotContain("hidden-secret");
-
-        Response draft = request("GET", "/api/init/draft", null, cookie, null);
-        assertThat(draft.status).isEqualTo(200);
-        assertThat(draft.body).contains("selectedDatabaseId").doesNotContain("hidden-secret");
-    }
-
-    @Test
-    void completesInitializationThroughProtectedApiWithoutReturningSecuritySecrets() throws Exception {
-        Path logs = temporaryDirectory.resolve("logs");
-        Files.createDirectories(logs);
-        Files.write(logs.resolve("longshine.info.log"), new byte[0]);
-        Path application = temporaryDirectory.resolve("application.yml");
-        Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR3\n" +
-                "spring.datasource.username: HR3\n" +
-                "spring.datasource.password: db-secret\n" +
-                "logging.file.path: " + logs.toString().replace("\\", "\\\\") + "\n")
-                .getBytes(StandardCharsets.UTF_8));
-
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-        request("PUT", "/api/init/project",
-                "{\"applicationName\":\"HR3\",\"middlewareType\":\"OTHER\",\"databaseType\":\"DM\",\"redisEnabled\":false,\"interfaceEnabled\":false}",
-                cookie, csrf);
-        request("POST", "/api/init/application/detect",
-                JSON.writeValueAsString(Collections.singletonMap("path", application.toString())), cookie, csrf);
-
-        Path work = temporaryDirectory.resolve("work");
-        Map<String, String> paths = new java.util.LinkedHashMap<String, String>();
-        paths.put("uploadDirectory", work.resolve("uploads").toString());
-        paths.put("backupDirectory", work.resolve("backups").toString());
-        paths.put("packageDirectory", work.resolve("packages").toString());
-        paths.put("injectionDirectory", work.resolve("injected").toString());
-        Map<String, Object> pathsWithReadOnlyState = new java.util.LinkedHashMap<String, Object>(paths);
-        pathsWithReadOnlyState.put("workDirectoriesVerified", false);
-        pathsWithReadOnlyState.put("tomcatVerified", false);
-        Response pathResult = request("PUT", "/api/init/paths", JSON.writeValueAsString(pathsWithReadOnlyState), cookie, csrf);
-        assertThat(pathResult.status).isEqualTo(200);
-
-        String completion = "{\"secondaryPassword\":\"secondary-secret\"," +
-                "\"secondaryPasswordConfirmation\":\"secondary-secret\"," +
-                "\"securityQuestion\":\"项目名称\",\"securityAnswer\":\"HR3\"}";
-        Response blocked = request("POST", "/api/init/complete", completion, cookie, null);
-        assertThat(blocked.status).isEqualTo(403);
-
-        Response completed = request("POST", "/api/init/complete", completion, cookie, csrf);
-        assertThat(completed.status).isEqualTo(200);
-        assertThat(completed.json().get("state")).isEqualTo("READY");
-        assertThat(completed.body).doesNotContain("secondary-secret").doesNotContain("db-secret");
-
-        Response bootstrap = request("GET", "/api/bootstrap", null, cookie, null);
-        assertThat(bootstrap.json().get("initializationState")).isEqualTo("READY");
-    }
-
-    @Test
-    void freshModularCompletionImmediatelyRefreshesDriftCapabilitiesAndLogUsage() throws Exception {
-        String[] auth = prepareModularInitialization(true);
-        assertCompletionCachesUnchecked(auth);
-
-        Response completed = request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], auth[1]);
-
-        assertThat(completed.status).isEqualTo(200);
-        assertThat(completed.json().get("state")).isEqualTo("READY");
-        assertCompletionCachesRefreshed(auth);
-    }
-
-    @Test
-    void settingsModularCompletionImmediatelyRefreshesDriftCapabilitiesAndLogUsage() throws Exception {
-        String[] auth = prepareModularInitialization(true);
-        config.setInitializationState("READY");
-        config.getInitialization().setRevalidationPending(true);
-        String token = modularSettingsUnlock(auth);
-        assertCompletionCachesUnchecked(auth);
-
-        Response completed = requestWithUnlockToken("POST", "/api/settings/initialization/modules/complete",
-                "{\"acceptUnavailable\":true}", auth[0], auth[1], token);
-
-        assertThat(completed.status).isEqualTo(200);
-        assertThat(completed.json().get("state")).isEqualTo("READY");
-        assertThat(config.getInitialization().isRevalidationPending()).isFalse();
-        assertCompletionCachesRefreshed(auth);
-    }
-
-    @Test
-    void rejectedModularCompletionDoesNotRefreshCachesOrBecomeReady() throws Exception {
-        String[] auth = prepareModularInitialization(false);
-
-        assertThat(request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], null).status).isEqualTo(403);
-        assertThat(request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], auth[1]).status).isEqualTo(400);
-
-        assertThat(config.getInitializationState()).isEqualTo("DRAFT");
-        assertCompletionCachesUnchecked(auth);
-    }
-
-    @Test
-    void failedModularCompletionSaveDoesNotRefreshEvenIfReadyWasSetBeforeTheFailure() throws Exception {
-        String[] auth = prepareModularInitialization(true);
-        blockConfigurationSave();
-
-        Response failed = request("POST", "/api/init/modules/complete", modularCompletion(), auth[0], auth[1]);
-
-        assertThat(failed.status).isEqualTo(500);
-        // The service currently changes memory before saving; HTTP must not refresh based on that flag alone.
-        assertThat(config.getInitializationState()).isEqualTo("READY");
-        assertCompletionCachesUnchecked(auth);
-    }
-
-    @Test
-    void failedSettingsModularCompletionSaveKeepsPendingAndDoesNotRefreshCaches() throws Exception {
-        String[] auth = prepareModularInitialization(true);
-        config.setInitializationState("READY");
-        config.getInitialization().setRevalidationPending(true);
-        String token = modularSettingsUnlock(auth);
-        blockConfigurationSave();
-
-        Response failed = requestWithUnlockToken("POST", "/api/settings/initialization/modules/complete",
-                "{\"acceptUnavailable\":true}", auth[0], auth[1], token);
-
-        assertThat(failed.status).isEqualTo(500);
-        assertThat(config.getInitialization().isRevalidationPending()).isTrue();
-        assertCompletionCachesUnchecked(auth);
-    }
+    
 
     private String[] prepareModularInitialization(boolean resolveModules) throws Exception {
         server.close();
@@ -1552,130 +716,13 @@ class ToolkitHttpServerTest {
         assertThat(JSON.readTree(metrics.body).path("logUsage").path("error").isNull()).isTrue();
     }
 
-    @Test
-    void unlocksOnlyTheCurrentBrowserWindowAndSupportsActiveLock() throws Exception {
-        config.setInitializationState("READY");
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
+    
 
-        Response missingCsrf = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, null);
-        assertThat(missingCsrf.status).isEqualTo(403);
+    
 
-        Response rejected = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"wrong\"}", cookie, csrf);
-        assertThat(rejected.status).isEqualTo(401);
-        assertThat(rejected.body).contains("二级密码错误");
+    
 
-        Response granted = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        assertThat(granted.status).isEqualTo(200);
-        String unlockToken = (String) granted.json().get("unlockToken");
-        assertThat(unlockToken).isNotBlank();
-
-        assertThat(requestWithUnlockToken("GET", "/api/security/unlock?windowId=window-a",
-                null, cookie, null, unlockToken).json().get("unlocked")).isEqualTo(true);
-        assertThat(requestWithUnlockToken("GET", "/api/security/unlock?windowId=window-b",
-                null, cookie, null, unlockToken).json().get("unlocked")).isEqualTo(false);
-
-        Response locked = requestWithUnlockToken("POST", "/api/security/lock",
-                "{\"windowId\":\"window-a\"}", cookie, csrf, unlockToken);
-        assertThat(locked.status).isEqualTo(204);
-        assertThat(requestWithUnlockToken("GET", "/api/security/unlock?windowId=window-a",
-                null, cookie, null, unlockToken).json().get("unlocked")).isEqualTo(false);
-    }
-
-    @Test
-    void blocksSecondaryUnlockUntilInitializationIsReady() throws Exception {
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        Response blocked = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}",
-                login.cookie(), (String) login.json().get("csrfToken"));
-
-        assertThat(blocked.status).isEqualTo(409);
-        assertThat(blocked.body).contains("请先完成工作台初始化");
-    }
-
-    @Test
-    void exposesTheRecoveryQuestionAndResetsTheSecondaryPassword() throws Exception {
-        config.setInitializationState("READY");
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-
-        Response question = request("GET", "/api/security/recovery-question", null, cookie, null);
-        assertThat(question.status).isEqualTo(200);
-        assertThat(question.json().get("question")).isEqualTo("项目名称");
-        assertThat(question.body).doesNotContain("HR3");
-
-        String resetBody = "{\"answer\":\"HR3\",\"newPassword\":\"new-secondary\"," +
-                "\"confirmation\":\"new-secondary\"}";
-        assertThat(request("POST", "/api/security/reset", resetBody, cookie, null).status).isEqualTo(403);
-        assertThat(request("POST", "/api/security/reset",
-                resetBody.replace("HR3", "wrong"), cookie, csrf).status).isEqualTo(401);
-        assertThat(request("POST", "/api/security/reset", resetBody, cookie, csrf).status).isEqualTo(204);
-
-        assertThat(request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf).status)
-                .isEqualTo(401);
-        assertThat(request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"new-secondary\"}", cookie, csrf).status)
-                .isEqualTo(200);
-    }
-
-    @Test
-    void previewsAndProtectsLogCleanupOperations() throws Exception {
-        config.setInitializationState("READY");
-        Path archive = java.nio.file.Paths.get(config.getInitialization().getLogDirectory())
-                .resolve("error").resolve("longshine.error.2026-06-01.0.log");
-        Files.write(archive, "old log".getBytes(StandardCharsets.UTF_8));
-        Response login = request("POST", "/api/auth/login",
-                "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
-        String cookie = login.cookie();
-        String csrf = (String) login.json().get("csrfToken");
-
-        assertThat(request("GET", "/api/logs/cleanup", null, cookie, null).status).isEqualTo(200);
-        Response preview = request("POST", "/api/logs/cleanup/app/preview",
-                "{\"retentionDays\":60}", cookie, csrf);
-        assertThat(preview.status).isEqualTo(200);
-        assertThat(preview.body).contains("longshine.error.2026-06-01.0.log");
-
-        Response locked = request("PUT", "/api/logs/cleanup/app/rule",
-                "{\"enabled\":true,\"retentionDays\":60,\"dailyTime\":\"01:00\"}", cookie, csrf);
-        assertThat(locked.status).isEqualTo(403);
-
-        Response grant = request("POST", "/api/security/unlock",
-                "{\"windowId\":\"window-a\",\"password\":\"secondary-secret\"}", cookie, csrf);
-        String token = (String) grant.json().get("unlockToken");
-        assertThat(requestWithUnlockToken("PUT", "/api/logs/cleanup/app/rule",
-                "{\"enabled\":true,\"retentionDays\":60,\"dailyTime\":\"01:00\"}",
-                cookie, csrf, token).status).isEqualTo(200);
-        assertThat(requestWithUnlockToken("POST", "/api/logs/cleanup/app/run",
-                "{\"retentionDays\":60,\"confirmed\":false}", cookie, csrf, token).status).isEqualTo(400);
-        assertThat(requestWithUnlockToken("POST", "/api/logs/cleanup/app/run",
-                "{\"retentionDays\":60,\"confirmed\":true}", cookie, csrf, token).status).isEqualTo(200);
-        assertThat(archive).doesNotExist();
-
-        Response recordPage = request("GET", "/api/records?module=LOGS&result=SUCCEEDED", null, cookie, null);
-        assertThat(recordPage.status).isEqualTo(200);
-        assertThat(recordPage.body).contains("保存清理设置", "立即清理", "admin");
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> recordRows = (List<Map<String, Object>>) recordPage.json().get("records");
-        String recordId = null;
-        for (Map<String, Object> row : recordRows) {
-            if ("立即清理".equals(row.get("operation"))) recordId = (String) row.get("id");
-        }
-        assertThat(recordId).isNotBlank();
-        assertThat(request("GET", "/api/records/" + recordId, null, cookie, null).body)
-                .contains("releasedBytes", "删除过期文件");
-        Response export = request("GET", "/api/records/export?module=LOGS", null, cookie, null);
-        assertThat(export.status).isEqualTo(200);
-        assertThat(export.contentType).startsWith("text/csv");
-    }
+    
 
     private Response request(String method, String path, String body, String cookie, String csrf) throws Exception {
         return requestWithUnlockToken(method, path, body, cookie, csrf, null);

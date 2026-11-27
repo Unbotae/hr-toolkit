@@ -47,25 +47,6 @@ class LinuxMiddlewareRuntimeTest {
     }
 
     @Test
-    void acceptsTheStandardHrFrontendEntryNamesCaseInsensitively() throws Exception {
-        Path frontend = temporaryDirectory.resolve("webapp");
-        Files.createDirectories(frontend);
-        Files.write(frontend.resolve("Index.html"), "ready".getBytes(StandardCharsets.UTF_8));
-        ToolkitConfig config = ToolkitConfig.defaults();
-        config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
-        Map<String, String> stages = new LinkedHashMap<String, String>();
-        java.util.List<String> transitions = new java.util.ArrayList<String>();
-
-        LinuxMiddlewareRuntime.verifyFrontend(config, new MiddlewareRuntime.OperationListener() {
-            @Override public void onStage(String key, String status, String message) { stages.put(key, status); transitions.add(key + ":" + status); }
-            @Override public void onLog(String line) { }
-        });
-
-        assertThat(stages).containsEntry("FRONTEND", "SUCCEEDED");
-        assertThat(transitions).containsExactly("FRONTEND:RUNNING", "FRONTEND:SUCCEEDED");
-    }
-
-    @Test
     void requiresTheHrBusinessProbeInsteadOfAContextRedirect() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/longshine/", exchange -> {

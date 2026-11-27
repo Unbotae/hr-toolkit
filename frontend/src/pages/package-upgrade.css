@@ -39,3 +39,10 @@
   .package-page .package-history article { grid-template-columns: 28px minmax(0, 1fr); }
   .package-page .package-actions { grid-column: 2; }
 }
+
+.package-upload-status { margin: 0 14px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.package-upload-status p { flex: 1; min-width: 160px; margin: 0; font-size: 12px; color: var(--color-text-secondary); line-height: 1.5; }
+.package-upload-status button { min-height: 34px; padding: 0 11px; border: 1px solid var(--color-border-strong); border-radius: 4px; background: #fff; color: var(--color-text); font-size: 12px; }
+.package-upload-status button:disabled { opacity: .5; cursor: not-allowed; }
+.package-upload-status button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.package-upload-notice { margin-bottom: 10px; padding: 9px 11px; font-size: 12px; color: var(--color-text-secondary); background: var(--color-primary-soft); }

@@ -19,7 +19,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.DirectoryStream;
 import java.util.concurrent.TimeUnit;
 
 public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
@@ -54,14 +53,25 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
 
     @Override
     public void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception {
-        long applicationTimeout = "STOP".equals(action) ? APPLICATION_TIMEOUT_MILLIS : applicationTimeoutMillis(config);
+        bindTomcat(config).run(action, listener);
+    }
+
+    @Override
+    public TomcatOperation bindTomcat(ToolkitConfig config) throws Exception {
         Path home = Paths.get(config.getInitialization().getPaths().getTomcatHome()).toAbsolutePath().normalize();
-        if (!"START".equals(action) && !"STOP".equals(action) && !"RESTART".equals(action)) throw new IllegalArgumentException("不支持的 Tomcat 操作");
         TomcatLifecycle lifecycle = new TomcatLifecycle(home, new TomcatLifecycle.NativePlatform());
+        return (action, listener) -> operateTomcat(config, home, lifecycle, action, listener);
+    }
+
+    private void operateTomcat(ToolkitConfig config, Path home, TomcatLifecycle lifecycle, String action,
+                               OperationListener listener) throws Exception {
+        if (!"START".equals(action) && !"STOP".equals(action) && !"RESTART".equals(action)) {
+            throw new IllegalArgumentException("不支持的 Tomcat 操作");
+        }
+        long applicationTimeout = "STOP".equals(action) ? APPLICATION_TIMEOUT_MILLIS : applicationTimeoutMillis(config);
         TomcatLifecycle.RunnableScript scripts = start -> runScript(home.resolve("bin").resolve(start ? "startup.sh" : "shutdown.sh"), home, config, listener);
         if (lifecycle.managedUnit() != null) listener.onLog("Tomcat 由 systemd 服务管理：" + lifecycle.managedUnit());
         Path catalina = home.resolve("logs").resolve("catalina.out");
-        long logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
         if ("STOP".equals(action) || "RESTART".equals(action)) {
             listener.onStage("TOMCAT", "RUNNING", "正在停止 Tomcat");
             lifecycle.stop(scripts);
@@ -70,19 +80,32 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         }
         listener.onStage("TOMCAT", "RUNNING", "正在启动 Tomcat");
         listener.onStage("APPLICATION", "WAITING", "等待 HR 应用响应");
-        listener.onStage("FRONTEND", "WAITING", "等待前端资源就绪");
-        logOffset = Files.isRegularFile(catalina) ? Files.size(catalina) : 0L;
-        long startupStartedAt = System.currentTimeMillis();
-        lifecycle.start(scripts);
+        listener.onLog("Tomcat 启动日志：" + catalina);
+        long logOffset = logSize(catalina);
+        try {
+            lifecycle.start(scripts);
+        } catch (Exception failure) {
+            listener.onStage("TOMCAT", "FAILED", "Tomcat 启动异常，请查看 catalina.out");
+            listener.onStage("APPLICATION", "SKIPPED", "Tomcat 启动未确认");
+            throw failure;
+        }
         listener.onStage("TOMCAT", "SUCCEEDED", "Tomcat 进程和端口已就绪");
         listener.onStage("APPLICATION", "RUNNING", "正在等待 HR 应用响应");
-        awaitApplication(config, applicationTimeout, home, catalina, logOffset, startupStartedAt, listener);
-        lifecycle.verifyRunning();
-        listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
-        if (!blank(config.getInitialization().getPaths().getFrontendDirectory())) {
-            com.hrtoolkit.console.features.packages.FrontendPermissions.verifyInstalledReadAccess(config);
+        try {
+            awaitApplication(lifecycle, applicationTimeout, catalina, logOffset, listener);
+        } catch (Exception failure) {
+            listener.onStage("APPLICATION", "FAILED", "HR 后端启动异常，请查看 catalina.out");
+            throw failure;
         }
-        verifyFrontend(config, listener);
+        listener.onStage("APPLICATION", "SUCCEEDED", "HR 应用已响应");
+    }
+
+    private static long logSize(Path log) {
+        try {
+            return Files.size(log);
+        } catch (IOException unavailable) {
+            return 0L;
+        }
     }
 
     @Override
@@ -121,56 +144,20 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         }
     }
 
-    private void awaitApplication(ToolkitConfig config, long timeout, Path home, Path log, long offset,
-                                   long startupStartedAt, OperationListener listener) throws Exception {
-        Integer port = tomcatStatus(config).getPort();
-        if (port == null) throw new IllegalStateException("无法识别 Tomcat HTTP 端口");
-        long deadline = System.currentTimeMillis() + timeout;
+    private void awaitApplication(TomcatLifecycle lifecycle, long timeout, Path log, long offset,
+                                  OperationListener listener) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         long cursor = offset;
-        while (System.currentTimeMillis() < deadline) {
+        while (System.nanoTime() < deadline) {
             cursor = emitLog(log, cursor, listener);
-            if (!tomcatProcessAlive(home)) {
-                Path crashLog = latestJvmCrashLog(home, startupStartedAt);
-                if (crashLog != null) {
-                    listener.onLog("Tomcat JVM 崩溃日志：" + crashLog + "\n" + readTail(crashLog, 32 * 1024));
-                    throw new IllegalStateException("Tomcat JVM 进程已退出，检测到崩溃日志：" + crashLog.getFileName());
-                }
-                throw new IllegalStateException("Tomcat 进程已退出，HR 应用未启动");
+            lifecycle.checkRunning();
+            if (applicationReady(lifecycle.httpPort())) {
+                lifecycle.verifyRunning();
+                return;
             }
-            if (applicationReady(port)) return;
             Thread.sleep(1500L);
         }
-        listener.onStage("APPLICATION", "FAILED", "HR 应用未在限定时间内响应");
-        throw new IllegalStateException("HR 应用启动超时");
-    }
-
-    static void verifyFrontend(ToolkitConfig config, OperationListener listener) {
-        String directory = config.getInitialization().getPaths().getFrontendDirectory();
-        if (blank(directory)) {
-            listener.onStage("FRONTEND", "SKIPPED", "未配置前端目录");
-            return;
-        }
-        listener.onStage("FRONTEND", "RUNNING", "正在校验前端入口文件");
-        Path root = Paths.get(directory).toAbsolutePath().normalize();
-        boolean entryFound = false;
-        try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(root)) {
-            for (Path entry : entries) {
-                String name = entry.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
-                if (("index.html".equals(name) || "login.html".equals(name) || "home.html".equals(name))
-                        && Files.isRegularFile(entry) && Files.isReadable(entry)) {
-                    entryFound = true;
-                    break;
-                }
-            }
-        } catch (IOException exception) {
-            throw new IllegalStateException("前端目录读取失败：" + message(exception), exception);
-        }
-        if (entryFound) {
-            listener.onStage("FRONTEND", "SUCCEEDED", "前端入口文件已就绪");
-        } else {
-            listener.onStage("FRONTEND", "FAILED", "前端目录中未找到可读取的入口文件");
-            throw new IllegalStateException("前端资源校验失败");
-        }
+        throw new IllegalStateException("HR 后端未在限定时间内响应，请查看 catalina.out");
     }
 
     static boolean applicationReady(int port) {
@@ -204,63 +191,6 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
 
     static boolean isTomcatCommandLine(String commandLine, Path home) {
         return home != null && TomcatLifecycle.matches(commandLine, home);
-    }
-
-    private static boolean tomcatProcessAlive(Path home) {
-        Path proc = Paths.get("/proc");
-        if (!Files.isDirectory(proc)) return true;
-        boolean sawProcessEntry = false;
-        boolean readProcessEntry = false;
-        try (DirectoryStream<Path> entries = Files.newDirectoryStream(proc)) {
-            for (Path entry : entries) {
-                String name = entry.getFileName().toString();
-                if (!isNumeric(name)) continue;
-                sawProcessEntry = true;
-                try {
-                    String commandLine = new String(Files.readAllBytes(entry.resolve("cmdline")), StandardCharsets.UTF_8);
-                    readProcessEntry = true;
-                    if (isTomcatCommandLine(commandLine, home)) return true;
-                } catch (IOException ignored) { }
-            }
-        } catch (IOException ignored) { }
-        // hidepid and per-user proc policies can hide another account's cmdline. In that case
-        // let the HTTP probe decide instead of reporting a false JVM crash immediately.
-        if (sawProcessEntry && !readProcessEntry) return true;
-        return false;
-    }
-
-    private static Path latestJvmCrashLog(Path home, long startedAt) {
-        Path latest = null;
-        long latestModified = 0L;
-        try (DirectoryStream<Path> entries = Files.newDirectoryStream(home, "hs_err_pid*.log")) {
-            for (Path entry : entries) {
-                if (!Files.isRegularFile(entry)) continue;
-                long modified = Files.getLastModifiedTime(entry).toMillis();
-                if (modified >= startedAt - 1000L && modified >= latestModified) {
-                    latest = entry;
-                    latestModified = modified;
-                }
-            }
-        } catch (IOException ignored) { }
-        return latest;
-    }
-
-    private static String readTail(Path file, int limit) {
-        try {
-            byte[] bytes = Files.readAllBytes(file);
-            int start = Math.max(0, bytes.length - limit);
-            return new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8);
-        } catch (IOException exception) {
-            return "无法读取崩溃日志：" + exception.getMessage();
-        }
-    }
-
-    private static boolean isNumeric(String value) {
-        if (value == null || value.isEmpty()) return false;
-        for (int index = 0; index < value.length(); index++) {
-            if (!Character.isDigit(value.charAt(index))) return false;
-        }
-        return true;
     }
 
     private static long emitLog(Path file, long offset, OperationListener listener) {

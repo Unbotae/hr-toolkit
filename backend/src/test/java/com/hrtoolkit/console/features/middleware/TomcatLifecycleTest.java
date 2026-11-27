@@ -135,7 +135,7 @@ class TomcatLifecycleTest {
         assertThatThrownBy(() -> new TomcatLifecycle(p.home, p)).hasMessageContaining("多个服务");
         p.secondUnit = false;
         p.running = true;
-        p.cgroup = "0::/user.slice/session-2.scope";
+        p.cgroup = "0::/user.slice/custom-managed.scope";
         assertThatThrownBy(() -> new TomcatLifecycle(p.home, p)).hasMessageContaining("scope");
     }
 
@@ -239,12 +239,12 @@ class TomcatLifecycleTest {
     }
 
     @Test
-    void inheritedSessionScopeAllowsScriptsButExplicitTargetServiceRemainsAuthoritative()
+    void manualSessionScopeAllowsScriptsButExplicitTargetServiceRemainsAuthoritative()
             throws Exception {
         Fake p = new Fake(home());
         p.env = "";
         p.cgroup = "0::/user.slice/session-42.scope";
-        p.executionGroup = p.cgroup;
+        p.executionGroup = "0::/user.slice/session-43.scope";
         p.running = true;
         assertThat(new TomcatLifecycle(p.home, p).managedUnit()).isNull();
         p.env = "CATALINA_BASE=" + p.home;

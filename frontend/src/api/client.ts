@@ -537,6 +537,7 @@ export type ManualSchemaBackupInput = {
 
 export type PackageKind = "FRONTEND" | "WAR" | "INTERFACE" | "INJECT";
 export type PackageUpgradeView = {
+  activeUpload?: (PackageUpload & { kind: PackageKind; name: string }) | null;
   packages: Record<PackageKind, { kind: PackageKind; label: string; available: boolean; currentPath: string;
     currentVersion: string; versionSource: string; uploadedName: string | null; uploadedVersion: string | null;
     uploadedAt: string | null; uploadedValid: boolean; error: string | null }>;
@@ -614,6 +615,28 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
+}
+
+async function packageUploadRequest<T>(path: string, init: RequestInit, timeoutMs: number,
+                                       timeoutMessage = "上传请求超时，请重新上传程序包"): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const signal = init.signal;
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try { return await request<T>(path, { ...init, signal: controller.signal }); }
+  catch (failure) {
+    if (timedOut) throw new Error(timeoutMessage);
+    throw failure;
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
 }
 
 async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
@@ -790,7 +813,7 @@ export const api = {
   downloadDatabaseBackupLog: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/log`,
       { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
-  packageUpgrade: () => request<PackageUpgradeView>("api/packages"),
+  packageUpgrade: () => packageUploadRequest<PackageUpgradeView>("api/packages", {}, 10_000, "程序包状态读取超时，请刷新重试"),
   platformSettings: () => request<PlatformSettingsView>("api/settings/platform"),
   configurationDrift: () => request<ConfigurationDriftView>("api/settings/configuration"),
   checkConfigurationDrift: (csrfToken: string) => request<ConfigurationDriftView>("api/settings/configuration/check", {
@@ -810,18 +833,23 @@ export const api = {
   saveInterfacePackageSettings: (input: InterfacePackageSettings, csrfToken: string, windowId: string, unlockToken: string) =>
     request<PackageUpgradeView>("api/packages/interface/settings", { method: "PUT",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),
-  beginPackageUpload: (kind: PackageKind, name: string, size: number, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<PackageUpload>("api/packages/upload/init", { method: "POST", headers: riskHeaders(csrfToken, windowId, unlockToken),
-      body: JSON.stringify({ kind, name, size }) }),
-  appendPackageUpload: (kind: PackageKind, id: string, offset: number, chunk: Blob, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<PackageUpload>(`api/packages/upload/${encodeURIComponent(id)}/chunk?kind=${kind}&offset=${offset}`, { method: "POST",
-      headers: { ...riskHeaders(csrfToken, windowId, unlockToken), "Content-Type": "application/octet-stream" }, body: chunk }),
-  completePackageUpload: (kind: PackageKind, id: string, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<PackageUpgradeView>(`api/packages/upload/${encodeURIComponent(id)}/complete?kind=${kind}`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
+  beginPackageUpload: (kind: PackageKind, name: string, size: number, csrfToken: string, windowId: string, unlockToken: string,
+                       options?: { signal?: AbortSignal; uploadId?: string }) =>
+    packageUploadRequest<PackageUpload>("api/packages/upload/init", { method: "POST", headers: riskHeaders(csrfToken, windowId, unlockToken),
+      body: JSON.stringify({ kind, name, size, uploadId: options?.uploadId }), signal: options?.signal }, 30_000),
+  appendPackageUpload: (kind: PackageKind, id: string, offset: number, chunk: Blob, csrfToken: string, windowId: string, unlockToken: string,
+                        signal?: AbortSignal) =>
+    packageUploadRequest<PackageUpload>(`api/packages/upload/${encodeURIComponent(id)}/chunk?kind=${kind}&offset=${offset}`, { method: "POST",
+      headers: { ...riskHeaders(csrfToken, windowId, unlockToken), "Content-Type": "application/octet-stream" }, body: chunk, signal }, 60_000),
+  completePackageUpload: (kind: PackageKind, id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
+    packageUploadRequest<PackageUpgradeView>(`api/packages/upload/${encodeURIComponent(id)}/complete?kind=${kind}`, { method: "POST",
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ awaitAcknowledgement: true }), signal }, 120_000),
+  acknowledgePackageUpload: (kind: PackageKind, id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
+    packageUploadRequest<PackageUpgradeView>(`api/packages/upload/${encodeURIComponent(id)}/acknowledge?kind=${kind}`, { method: "POST",
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}), signal }, 30_000),
   cancelPackageUpload: (kind: PackageKind, id: string, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<PackageUpload>(`api/packages/upload/${encodeURIComponent(id)}/cancel?kind=${kind}`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
+    packageUploadRequest<PackageUpload>(`api/packages/upload/${encodeURIComponent(id)}/cancel?kind=${kind}`, { method: "POST",
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}), keepalive: true }, 10_000),
   startPackageUpgrade: (kind: PackageKind, clearRedis: boolean, csrfToken: string, windowId: string, unlockToken: string) =>
     request<PackageUpgradeView>(`api/packages/${kind}/start`, { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ clearRedis }) }),

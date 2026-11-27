@@ -96,7 +96,7 @@ final class TomcatLifecycle {
         inventory(loaded, units);
         for (ProcessInfo process : processes) {
             for (String segment : process.cgroup.split("[/\\n]")) {
-                if (segment.endsWith(".scope") && !inherited(process))
+                if (managedScope(segment) && !inherited(process))
                     throw failure("目标进程由 scope 管理，无法安全确定服务");
                 if (segment.endsWith(".service")) units.add(segment);
             }
@@ -116,6 +116,7 @@ final class TomcatLifecycle {
                         : parseServices(platform.command(query));
         if (services.size() != units.size()) throw failure("服务清单查询不完整，拒绝脚本回退");
         Map<String, String> selected = null;
+        boolean unreadableServiceEnvironment = false;
         for (Map<String, String> service : services) {
             // Empty array properties (ExecStart/EnvironmentFiles) have no output rows even
             // with --all. Environment is a scalar and must always be present.
@@ -125,7 +126,16 @@ final class TomcatLifecycle {
             if (control != null && !control.isEmpty())
                 for (ProcessInfo process : processes)
                     if (inGroup(process.cgroup, control)) owned = true;
-            boolean identified = identifies(service);
+            boolean identified = owned && processes.stream().anyMatch(process ->
+                    String.valueOf(process.pid).equals(service.get("MainPID")));
+            if (!identified) {
+                try {
+                    identified = identifies(service);
+                } catch (java.nio.file.AccessDeniedException inaccessible) {
+                    if (owned && !inGroup(executionGroup, control)) throw inaccessible;
+                    unreadableServiceEnvironment = true;
+                }
+            }
             if (owned && !identified) {
                 boolean mainMatches = false;
                 for (ProcessInfo process : processes)
@@ -153,6 +163,9 @@ final class TomcatLifecycle {
             }
         }
         if (selected == null) {
+            if (processes.isEmpty() && unreadableServiceEnvironment) {
+                throw failure("Tomcat 当前未运行，无法从可读取的服务配置确认启动方式");
+            }
             rejectManagedProcesses(processes);
             unit = null;
             group = null;
@@ -172,8 +185,16 @@ final class TomcatLifecycle {
     }
 
     void stop(RunnableScript script) throws Exception {
-        if (unit == null) script.run(false);
-        else platform.command(Arrays.asList("systemctl", "stop", unit));
+        boolean portsAlreadyFree = portsFree();
+        if (unit == null) {
+            if (matching().isEmpty()) {
+                if (portsAlreadyFree) return;
+                throw failure("目标端口仍在使用，未识别到可停止的 Tomcat 进程");
+            }
+            script.run(false);
+        } else {
+            platform.command(Arrays.asList("systemctl", "stop", unit));
+        }
         long deadline = platform.now() + 60000L;
         while (platform.now() < deadline) {
             boolean stopped = matching().isEmpty() && portsFree();
@@ -221,6 +242,16 @@ final class TomcatLifecycle {
         verifyStable(unit, restarts);
     }
 
+    int httpPort() {
+        return httpPorts.iterator().next();
+    }
+
+    void checkRunning() throws Exception {
+        List<ProcessInfo> processes = matching();
+        if (processes.size() != 1 || processes.get(0).pid != verifiedPid)
+            throw failure("HR 应用加载期间 Tomcat PID 改变或退出");
+    }
+
     void verifyRunning() throws Exception {
         if (verifiedPid <= 0) throw failure("Tomcat 尚无已验证的启动记录");
         verifyStable(unit, verifiedRestarts);
@@ -259,7 +290,7 @@ final class TomcatLifecycle {
             Map<Integer, Set<Long>> sockets = platform.listeners();
             for (Integer port : ports) {
                 Set<Long> owners = sockets.get(port);
-                if (owners != null && (!owners.equals(Collections.singleton(pid))))
+                if (owners != null && !owners.equals(Collections.singleton(pid)))
                     throw failure("Tomcat 端口 " + port + " 的监听不属于目标进程");
             }
             // Tomcat opens the shutdown listener after webapp deployment, which may take
@@ -373,9 +404,19 @@ final class TomcatLifecycle {
     }
 
     private void rejectManagedProcesses(List<ProcessInfo> processes) {
-        for (ProcessInfo p : processes)
-            if (!inherited(p) && (p.cgroup.contains(".service") || p.cgroup.contains(".scope")))
-                throw failure("无法明确关联目标进程的 systemd 服务，拒绝脚本回退");
+        for (ProcessInfo process : processes) {
+            if (inherited(process)) continue;
+            for (String segment : process.cgroup.split("[/\n]")) {
+                if (segment.endsWith(".service") || managedScope(segment)) {
+                    throw failure("无法明确关联目标进程的 systemd 服务，拒绝脚本回退");
+                }
+            }
+        }
+    }
+
+    private static boolean managedScope(String name) {
+        // systemd-logind assigns a session scope to interactive/manual shell commands as well.
+        return name.endsWith(".scope") && !name.matches("session-(?:c)?[0-9]+\\.scope");
     }
 
     static boolean inGroup(String raw, String group) {
@@ -624,7 +665,7 @@ final class TomcatLifecycle {
                                             new String(
                                                     Files.readAllBytes(entry.resolve("cgroup")),
                                                     StandardCharsets.UTF_8)));
-                    } catch (NoSuchFileException ignored) {
+                    } catch (NoSuchFileException | java.nio.file.AccessDeniedException ignored) {
                     }
                 }
             }
@@ -632,7 +673,15 @@ final class TomcatLifecycle {
         }
 
         public Map<Integer, Set<Long>> listeners() throws Exception {
-            String output = command(Arrays.asList("ss", "-H", "-ltnp"));
+            String ss = "ss";
+            for (String directory : Arrays.asList("/usr/sbin", "/usr/bin", "/sbin", "/bin")) {
+                Path executable = Paths.get(directory, "ss");
+                if (Files.isExecutable(executable)) {
+                    ss = executable.toString();
+                    break;
+                }
+            }
+            String output = command(Arrays.asList(ss, "-H", "-ltnp"));
             Map<Integer, Set<Long>> result = new HashMap<Integer, Set<Long>>();
             for (String line : output.split("\\r?\\n")) {
                 if (line.trim().isEmpty()) continue;
@@ -648,8 +697,8 @@ final class TomcatLifecycle {
                     result.put(port, owners);
                 }
                 Matcher matcher = Pattern.compile("pid=([0-9]+)").matcher(line);
-                while (matcher.find()) owners.add(Long.parseLong(matcher.group(1)));
-                if (owners.isEmpty()) owners.add(-1L);
+                if (!matcher.find()) owners.add(-1L);
+                else do { owners.add(Long.parseLong(matcher.group(1))); } while (matcher.find());
             }
             return result;
         }

@@ -6,10 +6,18 @@ import java.util.Map;
 public final class PackageUpgradeView {
     private final Map<String, PackageState> packages;
     private final Job activeJob;
+    private final Upload activeUpload;
     private final List<Record> records;
     private final InterfaceSettings interfaceSettings;
     private final String polledAt;
-    public PackageUpgradeView(Map<String,PackageState> packages,Job activeJob,List<Record> records,InterfaceSettings interfaceSettings,String polledAt){this.packages=packages;this.activeJob=activeJob;this.records=records;this.interfaceSettings=interfaceSettings;this.polledAt=polledAt;}
+    public PackageUpgradeView(Map<String,PackageState> packages,Job activeJob,List<Record> records,InterfaceSettings interfaceSettings,String polledAt){
+        this(packages, activeJob, records, interfaceSettings, polledAt, null);
+    }
+    public PackageUpgradeView(Map<String,PackageState> packages,Job activeJob,List<Record> records,InterfaceSettings interfaceSettings,String polledAt,Upload activeUpload){
+        this.packages=packages;this.activeJob=activeJob;this.records=records;this.interfaceSettings=interfaceSettings;
+        this.polledAt=polledAt;this.activeUpload=activeUpload;
+    }
+    public Upload getActiveUpload() { return activeUpload; }
     public Map<String,PackageState> getPackages(){return packages;} public Job getActiveJob(){return activeJob;} public List<Record> getRecords(){return records;} public InterfaceSettings getInterfaceSettings(){return interfaceSettings;} public String getPolledAt(){return polledAt;}
     public static final class InterfaceSettings{
         private final boolean enabled,verified;private final String jarPath,configPath,startCommand,healthUrl;private final Integer port;
@@ -32,5 +40,19 @@ public final class PackageUpgradeView {
     }
     public static final class Stage{private final String key,label,status,message,updatedAt;public Stage(String key,String label,String status,String message,String updatedAt){this.key=key;this.label=label;this.status=status;this.message=message;this.updatedAt=updatedAt;}public String getKey(){return key;}public String getLabel(){return label;}public String getStatus(){return status;}public String getMessage(){return message;}public String getUpdatedAt(){return updatedAt;}}
     public static final class Record{private final String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;private final long sizeBytes;public Record(String id,String kind,String operation,String status,String version,String packagePath,String logPath,long sizeBytes,String startedAt,String finishedAt,String message){this.id=id;this.kind=kind;this.operation=operation;this.status=status;this.version=version;this.packagePath=packagePath;this.logPath=logPath;this.sizeBytes=sizeBytes;this.startedAt=startedAt;this.finishedAt=finishedAt;this.message=message;}public String getId(){return id;}public String getKind(){return kind;}public String getOperation(){return operation;}public String getStatus(){return status;}public String getVersion(){return version;}public String getPackagePath(){return packagePath;}public String getLogPath(){return logPath;}public long getSizeBytes(){return sizeBytes;}public String getStartedAt(){return startedAt;}public String getFinishedAt(){return finishedAt;}public String getMessage(){return message;}}
-    public static final class Upload{private final String id,state,message;private final long uploadedBytes,totalBytes;public Upload(String id,String state,String message,long uploadedBytes,long totalBytes){this.id=id;this.state=state;this.message=message;this.uploadedBytes=uploadedBytes;this.totalBytes=totalBytes;}public String getId(){return id;}public String getState(){return state;}public String getMessage(){return message;}public long getUploadedBytes(){return uploadedBytes;}public long getTotalBytes(){return totalBytes;}}
+    public static final class Upload {
+        private final String id, state, message, kind, name;
+        private final long uploadedBytes, totalBytes;
+        public Upload(String id, String state, String message, long uploadedBytes, long totalBytes) {
+            this(id, state, message, uploadedBytes, totalBytes, null, null);
+        }
+        public Upload(String id, String state, String message, long uploadedBytes, long totalBytes, String kind, String name) {
+            this.id=id;this.state=state;this.message=message;this.uploadedBytes=uploadedBytes;
+            this.totalBytes=totalBytes;this.kind=kind;this.name=name;
+        }
+        public String getId(){return id;} public String getState(){return state;}
+        public String getMessage(){return message;} public long getUploadedBytes(){return uploadedBytes;}
+        public long getTotalBytes(){return totalBytes;} public String getKind(){return kind;}
+        public String getName(){return name;}
+    }
 }
