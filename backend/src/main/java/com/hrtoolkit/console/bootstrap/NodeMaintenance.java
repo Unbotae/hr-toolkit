@@ -1,0 +1,161 @@
+package com.hrtoolkit.console.bootstrap;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.hrtoolkit.console.features.initialization.SecretHasher;
+import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
+import com.hrtoolkit.console.platform.auth.Session;
+import com.hrtoolkit.console.platform.capability.RiskOperationDeniedException;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+public final class NodeMaintenance implements AutoCloseable {
+    private static final long IDLE_NANOS = Duration.ofMinutes(30).toNanos();
+
+    private final SecondaryUnlockService passwords;
+    private final Path configuration;
+    private final Path work;
+    private final LongSupplier nanoClock;
+    private final ScheduledExecutorService collector;
+    private final Map<String, Lease> leases = new HashMap<>();
+    private MaintenanceProcess worker;
+    private int activeReads;
+    private boolean closed;
+
+    NodeMaintenance(ToolkitConfig.Security security, Path configuration, Path work, LongSupplier nanoClock) {
+        this.passwords = new SecondaryUnlockService(security, new SecretHasher(), Instant::now);
+        this.configuration = configuration;
+        this.work = work;
+        this.nanoClock = nanoClock;
+        collector = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task, "hr-toolkit-maintenance-idle");
+            thread.setDaemon(true);
+            return thread;
+        });
+        collector.scheduleWithFixedDelay(this::collectIdle, 1, 1, TimeUnit.SECONDS);
+    }
+
+    public synchronized SecondaryUnlockService.UnlockGrant unlock(Session session, String window, String password)
+            throws IOException {
+        if (closed) {
+            throw new IOException("维护服务已关闭");
+        }
+        if (session == null || session.getToken().isEmpty()) {
+            throw new IllegalArgumentException("登录会话无效");
+        }
+        collectIdle();
+        SecondaryUnlockService.UnlockGrant grant = passwords.unlock(session, window, password);
+        leases.values().removeIf(lease -> lease.matches(session, window));
+        if (worker == null) {
+            try {
+                worker = MaintenanceProcess.start(configuration, work);
+            } catch (IOException | RuntimeException failure) {
+                passwords.lock(session, window);
+                throw failure;
+            }
+        }
+        leases.put(grant.getToken(), new Lease(session, window, nanoClock.getAsLong()));
+        return grant;
+    }
+
+    public synchronized boolean isUnlocked(Session session, String window, String token) {
+        collectIdle();
+        return worker != null && leases.containsKey(token) && passwords.isUnlocked(session, window, token);
+    }
+
+    public synchronized void lock(Session session, String window) {
+        if (session != null && window != null) {
+            passwords.lock(session, window);
+            leases.values().removeIf(lease -> lease.matches(session, window));
+        }
+        collectIdle();
+    }
+
+    public JsonNode middlewareStatus(Session session, String window, String token) throws IOException {
+        MaintenanceProcess selected;
+        Lease lease;
+        synchronized (this) {
+            if (!isUnlocked(session, window, token)) {
+                throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+            }
+            lease = leases.get(token);
+            lease.lastUsed = nanoClock.getAsLong();
+            activeReads++;
+            selected = worker;
+        }
+        try {
+            return selected.middlewareStatus();
+        } finally {
+            synchronized (this) {
+                lease.lastUsed = nanoClock.getAsLong();
+                activeReads--;
+                collectIdle();
+            }
+        }
+    }
+
+    synchronized void collectIdle() {
+        if (worker != null && !worker.isAlive()) {
+            clearLeases();
+            stopWorker();
+            return;
+        }
+        long now = nanoClock.getAsLong();
+        leases.values().removeIf(lease -> {
+            if (now - lease.lastUsed < IDLE_NANOS) {
+                return false;
+            }
+            passwords.lock(lease.session, lease.window);
+            return true;
+        });
+        if (leases.isEmpty() && activeReads == 0) {
+            stopWorker();
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        closed = true;
+        collector.shutdownNow();
+        clearLeases();
+        passwords.revokeAll();
+        stopWorker();
+    }
+
+    private void clearLeases() {
+        leases.values().forEach(lease -> passwords.lock(lease.session, lease.window));
+        leases.clear();
+    }
+
+    private void stopWorker() {
+        if (worker != null) {
+            worker.close();
+            worker = null;
+        }
+    }
+
+    private static final class Lease {
+        private final Session session;
+        private final String window;
+        private long lastUsed;
+
+        private Lease(Session session, String window, long lastUsed) {
+            this.session = session;
+            this.window = window;
+            this.lastUsed = lastUsed;
+        }
+
+        private boolean matches(Session otherSession, String otherWindow) {
+            return session.getToken().equals(otherSession.getToken()) && window.equals(otherWindow);
+        }
+    }
+}
