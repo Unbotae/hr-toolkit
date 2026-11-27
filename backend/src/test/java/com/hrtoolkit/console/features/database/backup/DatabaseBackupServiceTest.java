@@ -28,6 +28,88 @@ class DatabaseBackupServiceTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void databaseServerRunsADueScheduleOnceAndReusesOriginalRecordsAndRetention() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        config.getDatabaseBackup().getSchedule().setRetentionCopies(1);
+        FakeRuntime runtime = new FakeRuntime();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        DatabaseBackupView first = runServerSchedule(store, runtime, due.plusSeconds(20));
+        assertThat(first.getRecords()).hasSize(1);
+        assertThat(first.getRecords().get(0).getKind()).isEqualTo("SCHEMA_AUTO");
+        assertThat(first.getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(first.getRecords().get(0).getCommand()).contains("FILE_VERSION='9'", "USERID=***");
+        assertThat(first.getSettings().getLastRunAt()).isEqualTo(due.plusSeconds(20).toString());
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(40)).getRecords()).hasSize(1);
+        assertThat(runtime.attempts).isEqualTo(1);
+
+        Instant next = Instant.parse(first.getSettings().getNextRunAt());
+        DatabaseBackupView second = runServerSchedule(store, runtime, next);
+        assertThat(second.getRecords()).hasSize(2);
+        assertThat(second.getRecords().get(0).isFileAvailable()).isTrue();
+        assertThat(second.getRecords().get(1).isFileAvailable()).isFalse();
+    }
+
+    @Test
+    void databaseServerRetriesKnownFailureButKeepsUnconfirmedRunOccupied() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.failFirstAttempt = true;
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        assertThat(runServerSchedule(store, runtime, due).getRecords().get(0).getStatus()).isEqualTo("FAILED");
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(299)).getRecords()).hasSize(1);
+        runtime.unconfirmed = true;
+        // The retry remains due after a temporary scheduler outage and is run only once.
+        DatabaseBackupView interrupted = runServerSchedule(store, runtime, due.plusSeconds(600));
+        assertThat(interrupted.getRecords()).hasSize(2);
+        assertThat(interrupted.getRecords().get(0).getStatus()).isEqualTo("INTERRUPTED");
+        assertThat(interrupted.isRunning()).isTrue();
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(900)).isRunning()).isTrue();
+        assertThat(runtime.attempts).isEqualTo(2);
+    }
+
+    @Test
+    void databaseServerAdvancesAnExpiredScheduleWithoutRepeatingMissedExports() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        FakeRuntime runtime = new FakeRuntime();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        Instant later = due.plusSeconds(92000);
+        DatabaseBackupView result = runServerSchedule(store, runtime, later);
+        assertThat(result.getRecords()).isEmpty();
+        assertThat(Instant.parse(result.getSettings().getNextRunAt())).isAfter(later);
+        assertThat(runtime.attempts).isZero();
+    }
+
+    private void configureDatabaseServerSchedule(ToolkitConfig config, Instant due) {
+        ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup();
+        backup.setVerified(true);
+        backup.setDexpPath("/dm/bin/dexp");
+        backup.setLocalDirectory(temporaryDirectory.resolve("database-artifacts").toString());
+        ToolkitConfig.BackupSchedule schedule = backup.getSchedule();
+        schedule.setEnabled(true);
+        schedule.setNextRunAt(due.toString());
+        schedule.setHour(due.atZone(java.time.ZoneId.systemDefault()).getHour());
+        schedule.setFileVersion("9");
+    }
+
+    private DatabaseBackupView runServerSchedule(YamlConfigStore store, FakeRuntime runtime, Instant now) throws IOException {
+        Path work = temporaryDirectory.resolve("server-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                store.load(), store, work, runtime, records, Runnable::run, () -> now, null)) {
+            return service.runDatabaseServerSchedule();
+        }
+    }
+
+    @Test
     void manualServiceKeepsScheduleDormantAndMasksCredentialsFromTheJobAndJournal() throws Exception {
         ToolkitConfig config = configured();
         config.getInitialization().getDatabase().setPassword("fixture'private");

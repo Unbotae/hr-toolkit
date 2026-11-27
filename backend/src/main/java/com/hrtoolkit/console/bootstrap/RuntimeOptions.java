@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class RuntimeOptions {
-    public enum Role { STANDALONE, CENTER, NODE, NODE_RESET }
+    public enum Role { STANDALONE, CENTER, NODE, NODE_RESET, DATABASE_BACKUP_TICK }
 
     private static final Pattern SAFE_BASE_PATH = Pattern.compile("/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*");
 
@@ -45,15 +45,24 @@ public final class RuntimeOptions {
             throw new IllegalArgumentException("host must not be empty");
         }
         Role role = parseRole(valueOrDefault(values, "role", "standalone"));
+        boolean databaseTick = role == Role.DATABASE_BACKUP_TICK;
         boolean node = role == Role.NODE || role == Role.NODE_RESET;
         int port = parsePort(valueOrDefault(values, "port", node ? "18443" : "18080"));
         String basePath = normalizeBasePath(valueOrDefault(values, "base-path", ""));
+        if (databaseTick && (values.containsKey("host") || values.containsKey("port") || values.containsKey("base-path"))) {
+            throw new IllegalArgumentException("database backup tick does not listen on a network address");
+        }
+        if (databaseTick && values.containsKey("config")) {
+            throw new IllegalArgumentException("database backup tick uses plan.yml in its own work directory");
+        }
         if (node && !basePath.isEmpty()) {
             throw new IllegalArgumentException("base-path is only supported in browser-facing mode");
         }
         Path base = applicationDirectory.toAbsolutePath().normalize();
-        Path workDir = resolve(base, valueOrDefault(values, "work-dir", node ? "node-work" : role == Role.CENTER ? "center-work" : "work"));
-        String defaultConfig = node ? workDir.resolve("node.yml").toString() : role == Role.CENTER ? "center.yml" : "hr-toolkit.yml";
+        String defaultWork = databaseTick ? "database-schedule" : node ? "node-work" : role == Role.CENTER ? "center-work" : "work";
+        Path workDir = resolve(base, valueOrDefault(values, "work-dir", defaultWork));
+        String defaultConfig = databaseTick ? workDir.resolve("plan.yml").toString()
+                : node ? workDir.resolve("node.yml").toString() : role == Role.CENTER ? "center.yml" : "hr-toolkit.yml";
         Path configPath = resolve(base, valueOrDefault(values, "config", defaultConfig));
         return new RuntimeOptions(host, port, basePath, configPath, workDir, role);
     }
@@ -69,6 +78,7 @@ public final class RuntimeOptions {
             case "center": return Role.CENTER;
             case "node": return Role.NODE;
             case "node-reset": return Role.NODE_RESET;
+            case "database-backup-tick": return Role.DATABASE_BACKUP_TICK;
             default: throw new IllegalArgumentException("unsupported runtime role: " + raw);
         }
     }

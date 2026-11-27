@@ -55,6 +55,19 @@ class RuntimeOptionsTest {
     }
 
     @Test
+    void databaseBackupTickDoesNotAcceptAnExternalPlanOrListener() {
+        RuntimeOptions options = RuntimeOptions.parse(new String[]{"--role=database-backup-tick"}, Paths.get("."));
+        assertThat(options.getRole()).isEqualTo(RuntimeOptions.Role.DATABASE_BACKUP_TICK);
+        assertThat(options.getConfigPath()).isEqualTo(options.getWorkDir().resolve("plan.yml"));
+        assertThatThrownBy(() -> RuntimeOptions.parse(
+                new String[]{"--role=database-backup-tick", "--config=shared.yml"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("plan.yml");
+        assertThatThrownBy(() -> RuntimeOptions.parse(
+                new String[]{"--role=database-backup-tick", "--port=8080"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("network address");
+    }
+
+    @Test
     void rejectsUnsafeBasePathAndInvalidPort() {
         assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--base-path=/../admin"}, Paths.get(".")))
                 .isInstanceOf(IllegalArgumentException.class)

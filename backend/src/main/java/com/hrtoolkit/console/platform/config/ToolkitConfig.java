@@ -369,6 +369,8 @@ public class ToolkitConfig {
         private String fileVersion;
         private String nextRunAt;
         private String lastRunAt;
+        private String retryAt;
+        private int failedAttempts;
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -388,6 +390,10 @@ public class ToolkitConfig {
         public void setNextRunAt(String nextRunAt) { this.nextRunAt = nextRunAt; }
         public String getLastRunAt() { return lastRunAt; }
         public void setLastRunAt(String lastRunAt) { this.lastRunAt = lastRunAt; }
+        public String getRetryAt() { return retryAt; }
+        public void setRetryAt(String retryAt) { this.retryAt = retryAt; }
+        public int getFailedAttempts() { return failedAttempts; }
+        public void setFailedAttempts(int failedAttempts) { this.failedAttempts = failedAttempts; }
     }
 
     public static class Monitoring {

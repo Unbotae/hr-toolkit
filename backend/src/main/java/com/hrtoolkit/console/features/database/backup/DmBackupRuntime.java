@@ -3,6 +3,7 @@ package com.hrtoolkit.console.features.database.backup;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 
 import java.nio.file.Path;
+import java.util.List;
 
 public interface DmBackupRuntime {
     final class OperationUnconfirmedException extends java.io.IOException {
@@ -64,13 +65,17 @@ public interface DmBackupRuntime {
     final class BackupCommand {
         private final ToolkitConfig.DatabaseBackup connection;
         private final String command, remoteDmp, remoteLog;
-        public BackupCommand(ToolkitConfig.DatabaseBackup connection, String command, String remoteDmp, String remoteLog) {
+        private final List<String> arguments;
+        public BackupCommand(ToolkitConfig.DatabaseBackup connection, String command, String remoteDmp, String remoteLog,
+                             List<String> arguments) {
             this.connection = connection; this.command = command; this.remoteDmp = remoteDmp; this.remoteLog = remoteLog;
+            this.arguments = arguments;
         }
         public ToolkitConfig.DatabaseBackup getConnection() { return connection; }
         public String getCommand() { return command; }
         public String getRemoteDmp() { return remoteDmp; }
         public String getRemoteLog() { return remoteLog; }
+        public List<String> getArguments() { return arguments; }
     }
 
     final class RestoreCommand {

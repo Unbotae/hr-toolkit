@@ -53,6 +53,8 @@ public final class DatabaseBackupService implements AutoCloseable {
             "(?i)(\\bUSERID\\s*=\\s*)'(?:'\"'\"'|[^'])*+'|(?i:(\\bUSERID\\s*=\\s*)[^\\s]+)");
     private static final DateTimeFormatter FILE_TIME = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
             .withZone(ZoneId.systemDefault());
+    private static final long SCHEDULE_RETRY_SECONDS = TimeUnit.MINUTES.toSeconds(5);
+    private static final long SCHEDULE_TICK_WINDOW_SECONDS = TimeUnit.MINUTES.toSeconds(2);
     private final ToolkitConfig config;
     private final YamlConfigStore configStore;
     private final Path root, recordsFile, keyFile, automaticMarker, activeOperationMarker;
@@ -82,7 +84,7 @@ public final class DatabaseBackupService implements AutoCloseable {
                                  NotificationService notifications, Executor executor, Supplier<Instant> clock,
                                  DatabaseTerminalRuntime databaseRuntime) {
         this(config, configStore, workDirectory, runtime, executionRecords, notifications, executor, clock,
-                databaseRuntime, TimeUnit.MINUTES.toMillis(5L));
+                databaseRuntime, TimeUnit.SECONDS.toMillis(SCHEDULE_RETRY_SECONDS));
     }
 
     DatabaseBackupService(ToolkitConfig config, YamlConfigStore configStore, Path workDirectory,
@@ -260,6 +262,66 @@ public final class DatabaseBackupService implements AutoCloseable {
         return start("TABLE_MANUAL", qualified, fileVersion, executorName, false);
     }
 
+    /** The database-server launcher owns the work-directory lock for this entire invocation. */
+    public synchronized DatabaseBackupView runDatabaseServerSchedule() throws IOException {
+        ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup();
+        ToolkitConfig.BackupSchedule schedule = backup.getSchedule();
+        if (pendingOperation() || !schedule.isEnabled() || !backup.isVerified() || !automaticBindingAvailable()) return view();
+        requireDm();
+        Instant now = clock.get();
+        Instant next = schedule.getNextRunAt() == null ? null : Instant.parse(schedule.getNextRunAt());
+        Instant retry = schedule.getRetryAt() == null ? null : Instant.parse(schedule.getRetryAt());
+        boolean retrying = retry != null && (next == null || now.isBefore(next));
+        Instant due = retrying ? retry : next;
+        if (due == null || !retrying && now.isAfter(due.plusSeconds(SCHEDULE_TICK_WINDOW_SECONDS))) {
+            clearScheduleRetry(schedule);
+            if (!retrying || next == null) schedule.setNextRunAt(nextRun(now, schedule).toString());
+            configStore.save(config);
+            return view();
+        }
+        if (now.isBefore(due)) return view();
+
+        ToolkitConfig.Database database = copyDatabase(config.getInitialization().getDatabase());
+        String schema = text(database.getUsername());
+        validateIdentifier(schema, "模式名");
+        Path directory = Paths.get(text(backup.getLocalDirectory()));
+        if (!directory.isAbsolute()) throw new IllegalArgumentException("数据库服务器备份目录应为绝对路径");
+        directory = directory.normalize();
+        MutableJob job = new MutableJob("SCHEMA_AUTO", schema, "system", now);
+        String fileName = safe(schema).toLowerCase(java.util.Locale.ROOT) + "_" + FILE_TIME.format(now) + "_" + job.id + ".dmp";
+        BackupRunInput input = new BackupRunInput(database, fileName, directory.resolve(".staging-" + job.id).toString(),
+                directory, schedule.getFileVersion());
+        int attempt = retrying ? schedule.getFailedAttempts() + 1 : 1;
+        writeAutomaticMarker(job, due, input);
+        job.line("自动备份尝试 " + attempt + "/3");
+        runBackup(job, input, false);
+        if ("INTERRUPTED".equals(job.status)) return view();
+
+        if (!retrying) schedule.setNextRunAt(nextRun(now, schedule).toString());
+        if ("SUCCEEDED".equals(job.status)) {
+            schedule.setLastRunAt(job.finishedAt.toString());
+            clearScheduleRetry(schedule);
+            try {
+                applyRetention(schedule);
+            } catch (IOException cleanupFailure) {
+                recordSettings("清理自动备份", "FAILED", "自动备份已完成，清理旧文件失败", "system");
+            }
+        } else if (attempt < 3) {
+            schedule.setFailedAttempts(attempt);
+            schedule.setRetryAt(clock.get().plusSeconds(SCHEDULE_RETRY_SECONDS).toString());
+        } else {
+            clearScheduleRetry(schedule);
+        }
+        configStore.save(config);
+        Files.delete(automaticMarker);
+        return view();
+    }
+
+    private static void clearScheduleRetry(ToolkitConfig.BackupSchedule schedule) {
+        schedule.setRetryAt(null);
+        schedule.setFailedAttempts(0);
+    }
+
     public synchronized DatabaseBackupView saveSchedule(ScheduleInput input, String executorName) {
         if (scheduler == null) throw new IllegalArgumentException("节点自动备份由数据库服务器调度");
         requireAvailable();
@@ -367,30 +429,35 @@ public final class DatabaseBackupService implements AutoCloseable {
         String base = safe(job.target).toLowerCase() + "_" + stamp;
         if (scheduler == null && "TABLE_PROTECTION".equals(job.kind)) base += "_before_restore";
         String dmp = input.fileName == null ? base + ".dmp" : input.fileName;
-        String log = base + ".log";
+        boolean databaseServer = runtime instanceof LocalDmBackupRuntime;
+        String log = (databaseServer ? dmp.substring(0, dmp.length() - 4) : base) + ".log";
         Path local = input.localDirectory.resolve(dmp).toAbsolutePath().normalize();
         String remoteDmp = remote(input.remoteDirectory, dmp), remoteLog = remote(input.remoteDirectory, log);
         String tool = backup.getDexpPath();
-        String generated = job.kind.startsWith("TABLE")
-                ? commands.tableBackup(database, job.target, dmp, input.remoteDirectory, log, input.fileVersion)
-                : commands.schemaBackup(database, job.target, dmp, input.remoteDirectory, log, input.fileVersion);
-        String command = DmBackupCommandBuilder.shell(tool) + generated.substring("dexp".length());
+        List<String> arguments = DmBackupCommandBuilder.exportArguments(tool, database, job.target, dmp,
+                input.remoteDirectory, log, input.fileVersion, job.kind.startsWith("TABLE"));
+        String command = DmBackupCommandBuilder.renderExport(arguments, true);
         job.password = database.getPassword();
         job.command = redactCommand(command); job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
-        job.stage("EXPORT", "RUNNING", "正在远端导出", clock.get());
+        job.stage("EXPORT", "RUNNING", databaseServer ? "正在数据库服务器导出" : "正在远端导出", clock.get());
         Path localLog = root.resolve("logs").resolve(log);
         long size = 0L;
         try {
             DmBackupRuntime.RunResult result = runtime.execute(new DmBackupRuntime.BackupCommand(backup, command,
-                    remoteDmp, remoteLog), local, job::line);
+                    remoteDmp, remoteLog, arguments), local, job::line);
             if (result.getExitCode() != 0) throw new IllegalStateException("dexp 退出码 " + result.getExitCode());
             job.stage("EXPORT", "SUCCEEDED", "dexp 执行完成", clock.get());
-            job.stage("TRANSFER", "SUCCEEDED", "备份文件已传回应用服务器", clock.get());
+            job.stage("TRANSFER", "SUCCEEDED", databaseServer ? "备份文件已保存到数据库服务器" : "备份文件已传回应用服务器", clock.get());
             size = Files.size(local);
             if (size <= 0L || result.getRemoteSize() > 0L && size != result.getRemoteSize())
                 throw new IllegalStateException("备份文件大小校验失败");
-            Files.createDirectories(localLog.getParent());
-            Files.write(localLog, job.log.toString().getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.createDirectories(localLog.getParent());
+                Files.write(localLog, job.log.toString().getBytes(StandardCharsets.UTF_8));
+            } catch (IOException logFailure) {
+                if (!databaseServer) throw logFailure;
+                job.line("导出已完成，任务日志文件未写入，请查看执行记录");
+            }
             job.stage("VERIFY", "SUCCEEDED", "备份文件大小校验通过", clock.get());
             job.finish("SUCCEEDED", "数据库备份完成", clock.get());
         } catch (Exception exception) {
@@ -845,9 +912,17 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
 
     private void writeAutomaticMarker(MutableJob job, Instant dueAt) throws IOException {
+        writeAutomaticMarker(job, dueAt, null);
+    }
+
+    private void writeAutomaticMarker(MutableJob job, Instant dueAt, BackupRunInput input) throws IOException {
         Map<String, String> marker = new LinkedHashMap<String, String>();
         marker.put("jobId", job.id); marker.put("schema", job.target);
         marker.put("dueAt", dueAt.toString()); marker.put("startedAt", job.startedAt.toString());
+        if (input != null) {
+            marker.put("stagingDirectory", input.remoteDirectory);
+            marker.put("outputFile", input.localDirectory.resolve(input.fileName).toString());
+        }
         Path temp = automaticMarker.resolveSibling(automaticMarker.getFileName() + ".tmp");
         JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), marker);
         try { Files.move(temp, automaticMarker, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
@@ -979,10 +1054,9 @@ public final class DatabaseBackupService implements AutoCloseable {
             stages.add(new DatabaseBackupView.Stage(key,labelKey(key),state,message,at.toString()));}
         String redact(String value) {
             if (value == null) return null;
-            String masked = redactCommand(value);
-            if (blank(password)) return masked;
-            return masked.replace("/" + password + "@", "/***@")
+            String masked = blank(password) ? value : value.replace("/" + password + "@", "/***@")
                     .replace("password=" + password, "password=***");
+            return redactCommand(masked);
         }
         synchronized void line(String value){log.append(redact(value)).append(System.lineSeparator());}
         synchronized void finish(String state,String message,Instant at){
