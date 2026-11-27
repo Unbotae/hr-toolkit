@@ -91,13 +91,23 @@ final class MaintenanceBackup implements AutoCloseable {
         ToolkitConfig config = currentConfig();
         ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
         DatabaseBackupView view = history();
-        if (!view.isAvailable()) throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
-        if (body != null && view.isRunning()) throw new IllegalArgumentException("有备份任务正在执行或待核查");
         DatabaseBackupService.ScheduleInput change;
         try {
+            if (body != null && !body.path("enabled").isBoolean()) {
+                throw new IllegalArgumentException("自动备份计划状态无效");
+            }
             change = body == null ? null : JSON.treeToValue(body, DatabaseBackupService.ScheduleInput.class);
         } catch (IOException invalid) {
             throw new IllegalArgumentException("自动备份计划参数无效");
+        }
+        ToolkitConfig.Database database = config.getInitialization().getDatabase();
+        if (!connection.isVerified() || database.getPort() < 1 || database.getPort() > 65535
+                || database.getUsername() == null || database.getUsername().trim().isEmpty()
+                || change != null && change.enabled && !view.isAvailable()) {
+            throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
+        }
+        if (change != null && change.enabled && view.isRunning()) {
+            throw new IllegalArgumentException("有备份任务正在执行或待核查");
         }
         String pin = connection.getSshHostFingerprint();
         if (pin == null && !trustedHostConfigured()) {
@@ -124,6 +134,7 @@ final class MaintenanceBackup implements AutoCloseable {
         }
         settings.put("scheduleEnabled", schedule.path("enabled").asBoolean());
         settings.set("schedulePublicationId", schedule.path("publicationId"));
+        settings.set("scheduleTimezone", schedule.path("timezone"));
         settings.put("scheduleInstalled", remote.path("installed").asBoolean());
         settings.put("scheduleConsistent", remote.path("consistent").asBoolean());
         return result;

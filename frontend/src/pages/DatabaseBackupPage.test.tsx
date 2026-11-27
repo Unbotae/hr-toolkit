@@ -107,6 +107,31 @@ test("shows a lost save as unconfirmed until the database returns its publicatio
   expect(screen.getByText("计划已保存")).toBeInTheDocument();
 });
 
+test("can stop the database schedule during backup review and displays its own time zone", async () => {
+  const blocked = { ...view, available: false, running: true };
+  const published = { ...blocked, settings: { ...view.settings, scheduleEnabled: true, scheduleTimezone: "Asia/Shanghai",
+    nextRunAt: "2026-09-28T01:00:00Z", hour: 9, schedulePublicationId: "11111111111111111111111111111111", scheduleConsistent: true } };
+  vi.mocked(api.databaseBackup).mockResolvedValue(blocked);
+  vi.mocked(api.databaseBackupSchedule).mockResolvedValue(published);
+  vi.mocked(api.saveDatabaseBackupSchedule).mockImplementation(async ({ publicationId }) => ({
+    ...blocked, settings: { ...published.settings, scheduleEnabled: false, nextRunAt: null, schedulePublicationId: publicationId },
+  }));
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" nodeScoped />);
+  await user.click(await screen.findByRole("tab", { name: "自动备份" }));
+  const toggle = await screen.findByRole("switch", { name: "自动备份计划" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.getByText(/09:00:00.*Asia\/Shanghai/)).toBeVisible();
+  expect(screen.getByLabelText("周期")).toBeDisabled();
+  await user.click(toggle);
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  expect(api.saveDatabaseBackupSchedule).toHaveBeenCalledWith(expect.objectContaining({
+    enabled: false, previousPublicationId: published.settings.schedulePublicationId,
+  }), "csrf", "window", "grant");
+  expect(await screen.findByText("已停止")).toBeInTheDocument();
+  expect(toggle).toBeDisabled();
+});
+
 test.each([false, true])("keeps the inline header badge on the saved state until an explicit save: enabled=%s", async (enabled) => {
   const initial = { ...view, settings: { ...view.settings, scheduleEnabled: enabled } };
   const saved = { ...view, settings: { ...view.settings, scheduleEnabled: !enabled } };

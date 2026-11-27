@@ -58,7 +58,7 @@ final class DatabaseServerBackupPlan {
 
     private static void save(Request request, PrintStream output, Path work, Path config, YamlConfigStore store,
                              String marker, DatabaseBackupCron.Table cron) throws IOException {
-        if (Files.exists(work.resolve("database-backup/automatic-running.json"))) {
+        if (request.schedule.enabled && Files.exists(work.resolve("database-backup/automatic-running.json"))) {
             throw new IllegalArgumentException("已有定时备份任务待核查");
         }
         Path cronLock = DatabaseBackupCron.accountHome().resolve(".hr-toolkit-backup-cron-publication");
@@ -87,6 +87,7 @@ final class DatabaseServerBackupPlan {
             } else {
                 // Persist the stop before removing its trigger. An interrupted removal leaves an inert trigger.
                 schedule.setPublicationId(request.schedule.publicationId);
+                schedule.setTimezone(previous.getTimezone());
                 current.getDatabaseBackup().setSchedule(schedule);
                 store.save(current);
                 try { DatabaseBackupCron.manage(cron, marker, null, () -> { }); }

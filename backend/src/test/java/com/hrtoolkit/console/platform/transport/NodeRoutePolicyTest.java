@@ -9,6 +9,9 @@ class NodeRoutePolicyTest {
     @Test
     void scopesBothMethodAndRawPath() {
         assertTrue(NodeRoutePolicy.allows("GET", "/api/metrics"));
+        assertTrue(NodeRoutePolicy.allows("GET", "/api/settings/configuration"));
+        assertTrue(NodeRoutePolicy.allows("POST", "/api/settings/configuration/check"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/settings/configuration/revalidate"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/metrics/refresh"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/logs/history/download"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/records/abc-123/log"));

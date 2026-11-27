@@ -532,7 +532,8 @@ export type DatabaseBackupView = {
     remoteDirectory: string; localDirectory: string; verifiedAt: string | null; scheduleEnabled: boolean;
     cycle: string; weekday: number; hour: number; retentionCopies: number; retentionDays: number;
     fileVersion: string; nextRunAt: string | null; lastRunAt: string | null;
-    scheduleConsistent?: boolean; scheduleInstalled?: boolean; schedulePublicationId?: string | null };
+    scheduleConsistent?: boolean; scheduleInstalled?: boolean; schedulePublicationId?: string | null;
+    scheduleTimezone?: string | null };
   activeJob: null | { id: string; kind: string; status: string; message: string; startedAt: string;
     finishedAt: string | null; log?: string; stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
   records: Array<{ id: string; kind: string; status: string; fileName: string; filePath: string;

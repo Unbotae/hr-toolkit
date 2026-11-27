@@ -29,6 +29,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const [view, setView] = useState<DatabaseBackupView | null>(null);
   const [tab, setTab] = useState<Tab>(nodeScoped ? "records" : "schema");
   const historyOnly = nodeScoped && !view?.available;
+  const canReadSchedule = Boolean(nodeScoped && view?.settings.verified);
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState<string | null>(null);
   const [fileVersion, setFileVersion] = useState(""); const [table, setTable] = useState(""); const [manualReady, setManualReady] = useState(false);
   const [detail, setDetail] = useState<DatabaseBackupView["records"][number] | null>(null);
@@ -140,7 +141,9 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
   const scheduleUnavailable = nodeScoped && (scheduleLoading || !scheduleView);
   const planUnconfirmed = scheduleUnavailable || Boolean(pendingPublication);
   const planInconsistent = planSettings?.scheduleConsistent === false;
-  const scheduleDisabled = busy || scheduleUnavailable || (nodeScoped && Boolean(view?.running));
+  const scheduleDisabled = busy || scheduleUnavailable;
+  const scheduleStopOnly = nodeScoped && (!view?.available || Boolean(view.running));
+  const canSaveSchedule = scheduleStopOnly ? Boolean(planSettings?.scheduleEnabled && !schedule.enabled) : Boolean(view?.available);
   const unsavedSchedule = Boolean(planSettings && JSON.stringify(schedule) !== JSON.stringify(savedSchedule(planSettings)));
   useEffect(() => {
     if (nodeScoped && planSettings && !unsavedSchedule) scheduleDirty.current = false;
@@ -216,7 +219,7 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
     {requiresReview && !historyOnly && <div className="backup-message"><AlertCircle size={14} />已有数据库备份任务待核查，请先核对远端进程、日志和备份文件</div>}
     <section className="backup-workbench">
       <div className="backup-tabs" role="tablist">{tabs.filter((item) =>
-        !historyOnly || item.id === "records").map((item) => { const Icon = item.icon; return <button type="button" role="tab" aria-selected={tab === item.id}
+        !historyOnly || item.id === "records" || (item.id === "schedule" && canReadSchedule)).map((item) => { const Icon = item.icon; return <button type="button" role="tab" aria-selected={tab === item.id}
         className={tab === item.id ? "is-active" : ""} onClick={() => setTab(item.id)} key={item.id}><Icon size={15} />{item.label}</button>; })}</div>
       {loading && !view ? <div className="backup-loading"><LoaderCircle size={18} className="is-spinning" />正在读取</div> : view && <div className="backup-content">
         {tab === "schema" && <div className="backup-operation-grid">
@@ -240,15 +243,15 @@ export function DatabaseBackupPage({ csrfToken, unlocked = false, unlockToken = 
           <span className={`schedule-saved-state ${planSettings?.scheduleEnabled && !planUnconfirmed && !planInconsistent ? "is-enabled" : "is-stopped"}`}>
             {planUnconfirmed || planInconsistent ? <AlertCircle size={14}/> : planSettings?.scheduleEnabled ? <Check size={14}/> : <X size={14}/>}
             {scheduleLoading ? "读取中" : planUnconfirmed ? "未确认" : planInconsistent ? "待核查" : planSettings?.scheduleEnabled ? "已启用" : "已停止"}</span></div>
-          <label className="schedule-switch-control" title="修改后需保存计划"><input role="switch" aria-label="自动备份计划" type="checkbox" checked={schedule.enabled} disabled={scheduleDisabled} onChange={(e) => editSchedule({ enabled: e.target.checked })} /><span aria-hidden="true" />启用</label></header>
-          <fieldset className="schedule-grid" disabled={scheduleDisabled}><label><span>周期</span><select value={schedule.cycle} onChange={(e) => editSchedule({ cycle: e.target.value })}><option value="DAILY">每天</option><option value="THREE_DAYS">每三天</option><option value="WEEKLY">每周</option></select></label>
+          <label className="schedule-switch-control" title="修改后需保存计划"><input role="switch" aria-label="自动备份计划" type="checkbox" checked={schedule.enabled} disabled={scheduleDisabled || (scheduleStopOnly && !planSettings?.scheduleEnabled)} onChange={(e) => editSchedule({ enabled: e.target.checked })} /><span aria-hidden="true" />启用</label></header>
+          <fieldset className="schedule-grid" disabled={scheduleDisabled || scheduleStopOnly}><label><span>周期</span><select value={schedule.cycle} onChange={(e) => editSchedule({ cycle: e.target.value })}><option value="DAILY">每天</option><option value="THREE_DAYS">每三天</option><option value="WEEKLY">每周</option></select></label>
             {schedule.cycle === "WEEKLY" && <label><span>星期</span><select value={schedule.weekday} onChange={(e) => editSchedule({ weekday: Number(e.target.value) })}>{["一","二","三","四","五","六","日"].map((v,i)=><option value={i+1} key={v}>星期{v}</option>)}</select></label>}
             <label><span>执行时间</span><select value={schedule.hour} onChange={(e) => editSchedule({ hour: Number(e.target.value) })}>{Array.from({length:24},(_,i)=><option value={i} key={i}>{String(i).padStart(2,"0")}:00</option>)}</select></label>
             <label><span>保留份数</span><input type="number" min={1} max={365} value={schedule.retentionCopies} onChange={(e)=>editSchedule({retentionCopies:Number(e.target.value)})}/></label>
             <label><span>保留天数</span><input type="number" min={1} max={3650} value={schedule.retentionDays} onChange={(e)=>editSchedule({retentionDays:Number(e.target.value)})}/></label>
             <label><span>FILE_VERSION</span><input value={schedule.fileVersion} onChange={(e)=>editSchedule({fileVersion:e.target.value})} placeholder="可留空"/></label></fieldset>
           <footer><span className={unsavedSchedule ? "schedule-unsaved" : "schedule-synced"} role="status">{scheduleLoading ? "正在读取数据库服务器上的计划" : planUnconfirmed ? "请刷新后核对计划" : unsavedSchedule ? "有未保存修改" : planInconsistent ? "计划与定时任务状态不一致" : "计划已保存"}</span>
-            <button className="backup-primary" disabled={!view.available || scheduleDisabled || (!unsavedSchedule && !planInconsistent)} onClick={() => void saveSchedule()}>{busy ? "正在保存" : "保存计划"}</button></footer></section>
+            <button className="backup-primary" disabled={!canSaveSchedule || scheduleDisabled || (!unsavedSchedule && !planInconsistent)} onClick={() => void saveSchedule()}>{busy ? "正在保存" : "保存计划"}</button></footer></section>
           {automaticOverview}</div>}
         {tab === "table" && <div className="table-backup-layout"><section><header><h2>单表备份</h2><span>执行前先校验表是否存在</span></header><div className="backup-form">
           <label><span>表名</span><input value={table} onChange={(e)=>setTable(e.target.value)} placeholder={`${view.schema || "SCHEMA"}.A01`} /></label>
@@ -288,7 +291,19 @@ function BackupSummary({ view, automatic = false, planKnown = true, planSettings
     {last.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}<span>{last.message}<small>{new Date(last.finishedAt!).toLocaleString()}</small></span></>
     : !planKnown ? "待确认" : automatic && planSettings.lastRunAt ? new Date(planSettings.lastRunAt).toLocaleString()
     : automatic ? "暂无自动备份结果" : "暂无备份结果"}</dd></div>
-    <div><dt>下次执行</dt><dd>{!planKnown ? "待确认" : planSettings.scheduleEnabled && planSettings.nextRunAt ? new Date(planSettings.nextRunAt).toLocaleString() : "未安排"}</dd></div></dl>;
+    <div><dt>下次执行</dt><dd>{!planKnown ? "待确认" : planSettings.scheduleEnabled && planSettings.nextRunAt
+      ? formatScheduledRun(planSettings.nextRunAt, planSettings.scheduleTimezone) : "未安排"}</dd></div></dl>;
+}
+
+function formatScheduledRun(value: string, timezone?: string | null) {
+  const date = new Date(value);
+  if (!timezone) return date.toLocaleString();
+  try {
+    return date.toLocaleString(undefined, { timeZone: timezone, hourCycle: "h23" }) + " · " + timezone;
+  } catch (reason) {
+    if (!(reason instanceof RangeError)) throw reason;
+    return date.toLocaleString(undefined, { timeZone: "UTC", hourCycle: "h23" }) + " · UTC";
+  }
 }
 
 function JobPanel({ job }: { job: DatabaseBackupView["activeJob"] }) {

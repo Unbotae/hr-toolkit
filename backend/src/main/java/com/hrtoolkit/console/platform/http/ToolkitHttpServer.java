@@ -1,7 +1,9 @@
 package com.hrtoolkit.console.platform.http;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.hrtoolkit.console.features.components.ApplicationComponentsService;
 import com.hrtoolkit.console.features.database.upgrade.DatabaseUpgradeService;
 import com.hrtoolkit.console.features.database.terminal.DatabaseTerminalService;
@@ -985,8 +987,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
         if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
-            // The worker validates its separate backup settings. The node still owns application binding and drift.
-            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
+            // A stop changes the existing cron plan only. The worker still requires the window grant and trusted backup connection.
+            JsonNode scheduleChange = NodeRoutePolicy.BACKUP_SCHEDULE.equals(path)
+                    ? JSON.readTree(request.content().toString(StandardCharsets.UTF_8)) : null;
+            boolean stopping = scheduleChange != null
+                    && BooleanNode.FALSE.equals(scheduleChange.get("enabled"));
+            Optional<Session> session = stopping ? requireMutationSession(context, request, keepAlive)
+                    : requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
             if (!session.isPresent()) return;
             byte[] body = new byte[request.content().readableBytes()];
             request.content().getBytes(request.content().readerIndex(), body);
