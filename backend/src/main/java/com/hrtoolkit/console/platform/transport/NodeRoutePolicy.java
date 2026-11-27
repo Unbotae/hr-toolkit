@@ -26,6 +26,7 @@ public final class NodeRoutePolicy {
             "/api/init/bind", "/api/init/application/detect", "/api/init/application/select", "/api/init/select",
             "/api/init/modules/complete", "/api/init/complete");
     private static final String ID = "[A-Za-z0-9_-]{1,160}";
+    private static final Pattern BACKUP_DOWNLOAD = Pattern.compile("/api/database/backup/records/" + ID + "/(?:dmp|log)");
     private static final Pattern GET_DETAILS = Pattern.compile("/api/(?:records/" + ID + "(?:/log)?|logs/search/" + ID + ")");
     private static final Pattern POST_ACTION = Pattern.compile("/api/(?:notifications/" + ID + "/(?:read|handle)|logs/search/" + ID + "/stop)");
     private static final Pattern INITIALIZE = Pattern.compile(
@@ -45,7 +46,7 @@ public final class NodeRoutePolicy {
     }
 
     public static boolean isMaintenance(String method, String path) {
-        return ("GET".equals(method) && MAINTENANCE_GET.contains(path))
+        return ("GET".equals(method) && (MAINTENANCE_GET.contains(path) || BACKUP_DOWNLOAD.matcher(path).matches()))
                 || ("POST".equals(method) && MAINTENANCE_POST.contains(path));
     }
 

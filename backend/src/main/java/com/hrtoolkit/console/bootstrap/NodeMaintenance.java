@@ -111,6 +111,11 @@ public final class NodeMaintenance implements AutoCloseable {
         return callWorker(session, window, token, MaintenanceProcess::backupHistory);
     }
 
+    public Path backupArtifact(Session session, String window, String token, String id, boolean log) throws IOException {
+        JsonNode artifact = callWorker(session, window, token, process -> process.backupArtifact(id, log));
+        return java.nio.file.Paths.get(artifact.path("path").asText());
+    }
+
     public JsonNode startTomcat(Session session, String window, String token, String action) throws IOException {
         return callWorker(session, window, token, process -> process.startTomcat(action, session.getUsername()));
     }

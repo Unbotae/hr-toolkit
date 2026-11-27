@@ -93,9 +93,10 @@ import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
 import java.io.IOException;
-import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -1040,13 +1041,19 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, databaseBackup.view(), keepAlive, null); return;
         }
         if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/database/backup/records/")) {
-            if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_MODE).isPresent()) return;
+            Optional<Session> session = nodeMaintenance == null
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_MODE)
+                    : requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
             String suffix = path.substring("/api/database/backup/records/".length());
-            if (suffix.endsWith("/dmp")) writeFileDownload(context, databaseBackup.backupFile(
-                    suffix.substring(0, suffix.length() - 4)), "application/octet-stream", keepAlive);
-            else if (suffix.endsWith("/log")) writeFileDownload(context, databaseBackup.logFile(
-                    suffix.substring(0, suffix.length() - 4)), "text/plain; charset=utf-8", keepAlive);
-            else throw new IllegalArgumentException("备份文件地址无效");
+            boolean log = suffix.endsWith("/log");
+            if (!log && !suffix.endsWith("/dmp")) throw new IllegalArgumentException("备份文件地址无效");
+            String id = suffix.substring(0, suffix.length() - 4);
+            Path artifact = nodeMaintenance == null ? (log ? databaseBackup.logFile(id) : databaseBackup.backupFile(id))
+                    : nodeMaintenance.backupArtifact(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                            request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), id, log);
+            writeFileDownload(context, artifact, log ? "text/plain; charset=utf-8" : "application/octet-stream",
+                    keepAlive, nodeMaintenance != null);
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/packages".equals(path)) {
@@ -2044,10 +2051,16 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
-                                          boolean keepAlive, final boolean deleteAfter) {
+                                          boolean keepAlive, boolean noFollow) {
+        FileChannel input;
         try {
-            final RandomAccessFile input = new RandomAccessFile(file.toFile(), "r");
-            long length = input.length();
+            input = noFollow ? FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+                    : FileChannel.open(file, StandardOpenOption.READ);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("文件下载失败：" + failure.getMessage());
+        }
+        try {
+            long length = input.size();
             DefaultHttpResponse response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
             response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
             response.headers().set(HttpHeaderNames.CONTENT_LENGTH, length);
@@ -2062,20 +2075,22 @@ public final class ToolkitHttpServer implements AutoCloseable {
             ChannelFuture completion;
             if (context.pipeline().get(io.netty.handler.ssl.SslHandler.class) != null) {
                 completion = context.writeAndFlush(new io.netty.handler.codec.http.HttpChunkedInput(
-                        new io.netty.handler.stream.ChunkedNioFile(input.getChannel(), 0, length, 8192)));
+                        new io.netty.handler.stream.ChunkedNioFile(input, 0, length, 8192)));
                 UsageRequestTracker.fileResponse(completion, 200, file.getFileName().toString(), length);
             } else {
-                ChannelFuture transferred = context.write(new io.netty.channel.DefaultFileRegion(input.getChannel(), 0, length));
+                ChannelFuture transferred = context.write(new io.netty.channel.DefaultFileRegion(input, 0, length));
                 UsageRequestTracker.fileResponse(transferred, 200, file.getFileName().toString(), length);
                 completion = context.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
             }
             completion.addListener(future -> {
-                input.close();
-                if (deleteAfter) Files.deleteIfExists(file);
+                try { input.close(); }
+                finally { if (!future.isSuccess()) context.close(); }
             });
             if (!keepAlive) completion.addListener(io.netty.channel.ChannelFutureListener.CLOSE);
         } catch (Exception exception) {
-            throw new IllegalArgumentException("日志下载失败：" + exception.getMessage());
+            try { input.close(); }
+            catch (IOException closeFailure) { exception.addSuppressed(closeFailure); }
+            throw new IllegalArgumentException("文件下载失败：" + exception.getMessage());
         }
     }
 

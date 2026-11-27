@@ -24,6 +24,27 @@ const view = { available: true, configured: true, running: false, unavailableRea
     filePath: "/backup/hr3.dmp", logPath: "/backup/hr3.log", sizeBytes: 2048, startedAt: "2026-09-27T09:00:00Z",
     finishedAt: "2026-09-27T09:01:00Z", message: "数据库备份完成", command: "dexp ...", fileAvailable: true }] };
 
+test("opens the original history under the node grant and releases an interrupted download for retry", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  let interrupt!: (reason: Error) => void;
+  vi.mocked(api.downloadDatabaseBackup).mockImplementation(() => new Promise((_, reject) => { interrupt = reject; }));
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="grant" windowId="window" historyOnly />);
+  const button = await screen.findByRole("button", { name: "下载 hr3.dmp" });
+  expect(api.databaseBackup).toHaveBeenCalledWith("window", "grant");
+  expect(screen.getByRole("tab", { name: "备份记录" })).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("tab", { name: "模式备份" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "删除 hr3.dmp" })).toBeNull();
+  await user.click(button);
+  expect(screen.getByRole("status")).toHaveTextContent("正在下载 hr3.dmp");
+  expect(button).toBeDisabled();
+  await act(async () => interrupt(new TypeError("Failed to fetch")));
+  expect(screen.getByRole("alert")).toHaveTextContent("下载中断，请重试");
+  expect(button).toBeEnabled();
+  await user.click(button);
+  expect(api.downloadDatabaseBackup).toHaveBeenCalledTimes(2);
+});
+
 test.each([false, true])("keeps the inline header badge on the saved state until an explicit save: enabled=%s", async (enabled) => {
   const initial = { ...view, settings: { ...view.settings, scheduleEnabled: enabled } };
   const saved = { ...view, settings: { ...view.settings, scheduleEnabled: !enabled } };

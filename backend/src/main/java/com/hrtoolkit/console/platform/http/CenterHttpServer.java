@@ -139,7 +139,7 @@ public final class CenterHttpServer implements AutoCloseable {
         if ("GET".equals(method) && ("/".equals(route) || "/server/status".equals(route)
                 || "/server/environment".equals(route) || "/server/components".equals(route)
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
-                || "/operations/middleware".equals(route))) {
+                || "/operations/middleware".equals(route) || "/database/backup".equals(route))) {
             BrowserAssets.Asset asset = BrowserAssets.load("/", basePath);
             if (asset != null) {
                 send(request, 200, asset.type, asset.content);
@@ -213,16 +213,33 @@ public final class CenterHttpServer implements AutoCloseable {
                 responseStarted = true;
                 request.sendResponseHeaders(status, input == null || length == 0 ? -1 : Math.max(length, 0));
                 if (input == null || length == 0) return;
-                try (OutputStream output = request.getResponseBody()) {
-                    byte[] buffer = new byte[8192];
-                    int count;
-                    while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
-                }
+                forwardBody(request, input, length);
             }
         } catch (IOException | GeneralSecurityException failure) {
             if (!responseStarted) sendError(request, 502, "NODE_UNAVAILABLE", "无法连接所选服务器，请检查节点状态");
         } finally {
             if (upstream != null) upstream.disconnect();
+        }
+    }
+
+    static void forwardBody(HttpExchange request, InputStream input, long length) throws IOException {
+        try (OutputStream output = request.getResponseBody()) {
+            try {
+                byte[] buffer = new byte[8192];
+                long forwarded = 0;
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, count);
+                    forwarded += count;
+                }
+                if (length >= 0 && forwarded != length) {
+                    throw new IOException("Incomplete node response");
+                }
+            } catch (IOException interrupted) {
+                // Close the exchange first. Java 8 can leave an incomplete fixed-length response open otherwise.
+                request.close();
+                throw interrupted;
+            }
         }
     }
 

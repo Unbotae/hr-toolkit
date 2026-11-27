@@ -94,6 +94,34 @@ class NodeMaintenanceTest {
     }
 
     @Test
+    void resolvesOnlyRegisteredBackupArtifactsForAnAuthorizedWindow() throws Exception {
+        Fixture fixture = new Fixture();
+        Path backup = Files.createDirectory(fixture.work.resolve("database-backup"));
+        Path dmp = Files.write(backup.resolve("saved.dmp"), new byte[]{1, 2, 3});
+        Path log = Files.write(backup.resolve("saved.log"), new byte[]{4});
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.writeValue(backup.resolve("records.json").toFile(), mapper.createArrayNode()
+                .add(mapper.createObjectNode().put("id", "saved").put("status", "SUCCEEDED")
+                        .put("filePath", dmp.toString()).put("logPath", log.toString()).put("fileAvailable", true))
+                .add(mapper.createObjectNode().put("id", "deleted").put("status", "SUCCEEDED")
+                        .put("filePath", dmp.toString()).put("fileAvailable", false)));
+        try (NodeMaintenance maintenance = fixture.maintenance) {
+            String grant = maintenance.unlock(fixture.first, "a", Fixture.SECONDARY).getToken();
+            assertThat(maintenance.backupArtifact(fixture.first, "a", grant, "saved", false)).isEqualTo(dmp);
+            assertThat(maintenance.backupArtifact(fixture.first, "a", grant, "saved", true)).isEqualTo(log);
+            assertThatThrownBy(() -> maintenance.backupArtifact(fixture.first, "a", grant, "../saved", false))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> maintenance.backupArtifact(fixture.first, "a", grant, "unknown", false))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> maintenance.backupArtifact(fixture.first, "a", grant, "deleted", false))
+                    .isInstanceOf(IllegalArgumentException.class);
+            maintenance.lock(fixture.first, "a");
+            assertThatThrownBy(() -> maintenance.backupArtifact(fixture.first, "a", grant, "saved", false))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+        }
+    }
+
+    @Test
     void actualUseRenewsTheIdleWindowButStatusPollingDoesNot() throws Exception {
         Fixture fixture = new Fixture();
         try (NodeMaintenance maintenance = fixture.maintenance) {

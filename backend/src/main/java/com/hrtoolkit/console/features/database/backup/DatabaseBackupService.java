@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -119,6 +120,20 @@ public final class DatabaseBackupService implements AutoCloseable {
         boolean pending = Files.exists(root.resolve("active-operation.json"))
                 || Files.exists(root.resolve("automatic-running.json"));
         return backupView(config, pending, null, readHistory(root.resolve("records.json")), now);
+    }
+
+    public static Path registeredArtifact(Path workDirectory, String id, boolean log) throws IOException {
+        StoredRecord record = requireRecord(readHistory(workDirectory.resolve("database-backup/records.json")), id);
+        String registered = log ? record.logPath : record.filePath;
+        String error = log ? "备份日志不存在" : "备份文件不存在或已删除";
+        if (blank(registered) || (!log && (!record.fileAvailable || !"SUCCEEDED".equals(record.status)))) {
+            throw new IllegalArgumentException(error);
+        }
+        Path file = Paths.get(registered);
+        if (!file.isAbsolute() || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(file)) {
+            throw new IllegalArgumentException(error);
+        }
+        return file;
     }
 
     private static List<StoredRecord> readHistory(Path journal) throws IOException {
@@ -469,7 +484,14 @@ public final class DatabaseBackupService implements AutoCloseable {
     private void requireDm() { String type = text(config.getInitialization().getDatabaseType()) + " " + text(config.getInitialization().getDatabase().getType());
         if (!type.toLowerCase().contains("dm")) throw new IllegalArgumentException("数据库备份首版仅支持达梦数据库"); }
     private void requireIdle() { if (active != null && active.running() || automaticRetryPending) throw new IllegalArgumentException("已有数据库备份任务正在执行或等待重试"); }
-    private StoredRecord requireRecord(String id) { for (StoredRecord record : history) if (record.id.equals(id)) return record; throw new IllegalArgumentException("备份记录不存在"); }
+    private StoredRecord requireRecord(String id) { return requireRecord(history, id); }
+
+    private static StoredRecord requireRecord(List<StoredRecord> history, String id) {
+        for (StoredRecord record : history) {
+            if (id.equals(record.id)) return record;
+        }
+        throw new IllegalArgumentException("备份记录不存在");
+    }
     private void validateVerification(VerificationInput input) {
         if (blank(input.host) || blank(input.username) || blank(input.password)) throw new IllegalArgumentException("SSH 地址、用户名和密码不能为空");
         if (input.sshPort < 1 || input.sshPort > 65535) throw new IllegalArgumentException("SSH 端口无效");

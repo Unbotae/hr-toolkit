@@ -40,6 +40,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Node-owned child process with a loopback-only service and lifetime tied to its input pipe. */
@@ -49,6 +50,9 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final String LOOPBACK = "127.0.0.1";
     private static final String ROUTE = "/middleware";
     private static final String BACKUP = "/backup";
+    private static final String BACKUP_RECORDS = BACKUP + "/records/";
+    private static final String RECORD_ID = "[A-Za-z0-9_-]{1,160}";
+    private static final Pattern BACKUP_ARTIFACT = Pattern.compile(BACKUP_RECORDS + "(" + RECORD_ID + ")/(log|dmp)");
     private static final String REDIS_FLUSH = ROUTE + "/redis/flush";
     private static final String TOMCAT = ROUTE + "/tomcat/";
     private static final String ACTOR = "X-HR-Operator";
@@ -94,6 +98,11 @@ public final class MaintenanceProcess implements AutoCloseable {
 
     JsonNode backupHistory() throws IOException {
         return request(BACKUP, null);
+    }
+
+    JsonNode backupArtifact(String id, boolean log) throws IOException {
+        if (!id.matches(RECORD_ID)) throw new IllegalArgumentException("备份记录编号无效");
+        return request(BACKUP_RECORDS + id + (log ? "/log" : "/dmp"), null);
     }
 
     JsonNode startTomcat(String action, String operator) throws IOException {
@@ -233,12 +242,17 @@ public final class MaintenanceProcess implements AutoCloseable {
                 return;
             }
             String path = request.getRequestURI().getRawPath();
+            Matcher artifact = BACKUP_ARTIFACT.matcher(path);
+            boolean get = "GET".equals(request.getRequestMethod());
             if (request.getRequestURI().getRawQuery() != null) {
                 request.sendResponseHeaders(404, -1);
-            } else if (ROUTE.equals(path) && "GET".equals(request.getRequestMethod())) {
+            } else if (get && ROUTE.equals(path)) {
                 json(request, 200, middleware.view());
-            } else if (BACKUP.equals(path) && "GET".equals(request.getRequestMethod())) {
+            } else if (get && BACKUP.equals(path)) {
                 json(request, 200, DatabaseBackupService.historyView(configStore.load(), work, Instant.now()));
+            } else if (get && artifact.matches()) {
+                Path registered = DatabaseBackupService.registeredArtifact(work, artifact.group(1), "log".equals(artifact.group(2)));
+                json(request, 200, Collections.singletonMap("path", registered.toString()));
             } else if ("POST".equals(request.getRequestMethod()) && (REDIS_FLUSH.equals(path) || path.startsWith(TOMCAT))) {
                 String operator = operator(request);
                 Object result = REDIS_FLUSH.equals(path) ? middleware.flushRedis(operator)

@@ -4,13 +4,17 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.platform.auth.SessionService;
 import com.hrtoolkit.console.platform.transport.CenterNodeRegistry;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.InputStream;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -25,6 +29,37 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CenterHttpServerTest {
     @TempDir Path state;
     private static final ObjectMapper JSON = new ObjectMapper();
+
+    @Test
+    void closesTheBrowserConnectionWhenTheNodeResponseEndsEarly() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
+        server.createContext("/", request -> {
+            try {
+                request.sendResponseHeaders(200, 128);
+                CenterHttpServer.forwardBody(request, new ByteArrayInputStream(new byte[32]), 128);
+            } catch (IOException expected) {
+                // The browser has already received response headers and must see the connection end.
+            } finally {
+                request.close();
+            }
+        });
+        server.start();
+        try (Socket browser = new Socket("127.0.0.1", server.getAddress().getPort())) {
+            browser.setSoTimeout(2000);
+            browser.getOutputStream().write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            byte[] bytes = new byte[512];
+            int received = 0;
+            int count;
+            while ((count = browser.getInputStream().read(bytes, received, bytes.length - received)) > 0) received += count;
+            String response = new String(bytes, 0, received, StandardCharsets.ISO_8859_1);
+            int bodyStart = response.indexOf("\r\n\r\n") + 4;
+            assertTrue(bodyStart > 3);
+            assertEquals(-1, count);
+            assertEquals(32, received - bodyStart);
+        } finally {
+            server.stop(0);
+        }
+    }
 
     @Test
     void listsAndRegistersNodesOnlyForAnAuthenticatedSessionAndAllowsSafeLogout() throws Exception {
