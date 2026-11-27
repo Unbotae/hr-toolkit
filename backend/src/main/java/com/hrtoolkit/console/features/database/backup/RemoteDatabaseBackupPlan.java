@@ -55,7 +55,7 @@ public final class RemoteDatabaseBackupPlan {
             session = transport.keySession(connection);
             session.setTimeout(20_000);
             String scope = scope(database);
-            String directory = verifiedPlanDirectory(session, scope);
+            String directory = verifiedPlanDirectory(session, scope, null);
             String runner = directory + "/runner.jar";
             boolean exists = "present".equals(command(session, "if test -f " + shell(runner) + "; then printf present; fi"));
             if (!exists && change == null && !"present".equals(command(session,
@@ -114,12 +114,14 @@ public final class RemoteDatabaseBackupPlan {
         boolean complete = false;
         long began = System.nanoTime();
         long deadline = began + TimeUnit.MILLISECONDS.toNanos(DOWNLOAD_TIMEOUT);
+        BooleanSupplier receiving = () -> ScheduledBackupSpool.receiving(receiver);
         try {
+            if (!receiving.getAsBoolean()) throw new IOException("自动备份接收已取消");
             session = transport.keySession(connection);
             session.setTimeout(20_000);
-            String directory = verifiedPlanDirectory(session, scope(database));
-            String entry = readBundle(session, directory, began, () -> ScheduledBackupSpool.receiving(receiver));
-            if (!ScheduledBackupSpool.receiving(receiver)) throw new IOException("自动备份接收已取消");
+            String directory = verifiedPlanDirectory(session, scope(database), receiving);
+            String entry = readBundle(session, directory, began, receiving);
+            if (!receiving.getAsBoolean()) throw new IOException("自动备份接收已取消");
             ObjectNode request = JSON.createObjectNode().put("action", "artifact").put("id", id).put("log", log);
             channel = (ChannelExec) session.openChannel("exec");
             channel.setCommand(runnerCommand(directory, entry));
@@ -187,16 +189,16 @@ public final class RemoteDatabaseBackupPlan {
         }
     }
 
-    private static String verifiedPlanDirectory(Session session, String scope) throws Exception {
+    private static String verifiedPlanDirectory(Session session, String scope, BooleanSupplier receiving) throws Exception {
         String home = command(session, "account_home=$(getent passwd \"$(id -u)\" | cut -d: -f6); "
-                + "test -n \"$account_home\" && cd -P \"$account_home\" && pwd -P");
+                + "test -n \"$account_home\" && cd -P \"$account_home\" && pwd -P", receiving);
         if (!home.startsWith("/") || home.chars().anyMatch(Character::isISOControl)) {
             throw new IOException("数据库服务器备份账号目录无效");
         }
         String parent = home + "/.hr-toolkit-dm-schedules";
         String directory = parent + "/" + scope;
         command(session, "test ! -L " + shell(parent) + " && test ! -L " + shell(directory)
-                + " && test ! -L " + shell(directory + "/runner.jar"));
+                + " && test ! -L " + shell(directory + "/runner.jar"), receiving);
         return directory;
     }
 
@@ -274,7 +276,7 @@ public final class RemoteDatabaseBackupPlan {
         String parent = directory.substring(0, directory.lastIndexOf('/'));
         command(session, "set -e; umask 077; mkdir -p " + shell(directory) + "; chmod 700 " + shell(parent)
                 + " " + shell(directory) + "; command -v java >/dev/null; command -v sha256sum >/dev/null");
-        if (sha.equals(installedDigest(session, runner))) return;
+        if (sha.equals(installedDigest(session, runner, null))) return;
         String candidate = directory + "/.runner-" + UUID.randomUUID() + ".part";
         try {
             ChannelSftp upload = (ChannelSftp) session.openChannel("sftp");
@@ -299,7 +301,7 @@ public final class RemoteDatabaseBackupPlan {
 
     private static String readBundle(Session session, String directory, long began, BooleanSupplier receiving) throws Exception {
         String runner = directory + "/runner.jar";
-        String installed = installedDigest(session, runner);
+        String installed = installedDigest(session, runner, receiving);
         if (!installed.matches("[a-f0-9]{64}")) throw new IOException("数据库服务器上的计划运行包缺失");
         Path bundle = runtimeBundle();
         String sha = sha256(bundle);
@@ -313,24 +315,27 @@ public final class RemoteDatabaseBackupPlan {
                 + "; mkdir -p " + shell(readers) + "; " + requirePrivateDirectory(readers)
                 // Uploads expire in one minute. Sweep only this reader's abandoned staging files.
                 + "; find " + shell(readers) + " -maxdepth 1 -type f -name '.reader-????????-????-????-????-????????????.part'"
-                + " -mmin +10 -exec rm -f -- {} +");
-        if (sha.equals(installedDigest(session, reader))) return reader;
+                + " -mmin +10 -exec rm -f -- {} +", receiving);
+        if (sha.equals(installedDigest(session, reader, receiving))) return reader;
         String candidate = readers + "/.reader-" + UUID.randomUUID() + ".part";
         String stage = "set -e; umask 077; trap " + shell("rm -f -- " + shell(candidate))
                 + " EXIT; trap 'exit 1' HUP INT TERM; ";
         String promote = promoteBundle(candidate, reader, sha);
-        if (sha.equals(installed)) {
-            JschDmBackupRuntime.ExecResult copied = JschDmBackupRuntime.execStdout(session,
-                    stage + "test ! -L " + shell(runner) + "; cp " + shell(runner) + " " + shell(candidate) + "; " + promote,
-                    SHORT_TIMEOUT, null);
-            if (copied.exitCode == 0) return reader;
-        }
-        try (InputStream input = Files.newInputStream(bundle)) {
-            long remaining = 60_000 - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
-            if (remaining <= 0 || !receiving.getAsBoolean()) throw new IOException("自动备份读取程序传输已取消或超时");
-            JschDmBackupRuntime.ExecResult uploaded = JschDmBackupRuntime.execStdout(session,
-                    stage + "cat > " + shell(candidate) + "; " + promote, (int) remaining, input, receiving);
-            if (uploaded.exitCode != 0) throw new IOException("数据库服务器未确认自动备份读取程序已就绪");
+        try {
+            if (!receiving.getAsBoolean()) throw new IOException("自动备份接收已取消");
+            if (sha.equals(installed)) {
+                JschDmBackupRuntime.ExecResult copied = JschDmBackupRuntime.execStdout(session,
+                        stage + "test ! -L " + shell(runner) + "; cp " + shell(runner) + " " + shell(candidate) + "; " + promote,
+                        SHORT_TIMEOUT, null, receiving);
+                if (copied.exitCode == 0) return reader;
+            }
+            try (InputStream input = Files.newInputStream(bundle)) {
+                long remaining = 60_000 - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
+                if (remaining <= 0 || !receiving.getAsBoolean()) throw new IOException("自动备份读取程序传输已取消或超时");
+                JschDmBackupRuntime.ExecResult uploaded = JschDmBackupRuntime.execStdout(session,
+                        stage + "cat > " + shell(candidate) + "; " + promote, (int) remaining, input, receiving);
+                if (uploaded.exitCode != 0) throw new IOException("数据库服务器未确认自动备份读取程序已就绪");
+            }
         } catch (Exception failure) {
             try { command(session, "rm -f -- " + shell(candidate)); }
             catch (Exception ignored) { }
@@ -344,9 +349,9 @@ public final class RemoteDatabaseBackupPlan {
                 + "; test \"$(stat -c %u:%a " + shell(directory) + ")\" = \"$(id -u):700\"";
     }
 
-    private static String installedDigest(Session session, String path) throws Exception {
+    private static String installedDigest(Session session, String path, BooleanSupplier receiving) throws Exception {
         return command(session, "set -e; test ! -L " + shell(path) + "; if test -e " + shell(path)
-                + "; then test -f " + shell(path) + "; " + digestCommand(path) + "; fi");
+                + "; then test -f " + shell(path) + "; " + digestCommand(path) + "; fi", receiving);
     }
 
     private static String promoteBundle(String candidate, String destination, String sha) {
@@ -372,7 +377,12 @@ public final class RemoteDatabaseBackupPlan {
     }
 
     private static String command(Session session, String command) throws Exception {
-        JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session, command, SHORT_TIMEOUT, null);
+        return command(session, command, null);
+    }
+
+    private static String command(Session session, String command, BooleanSupplier receiving) throws Exception {
+        if (receiving != null && !receiving.getAsBoolean()) throw new IOException("自动备份接收已取消");
+        JschDmBackupRuntime.ExecResult result = JschDmBackupRuntime.execStdout(session, command, SHORT_TIMEOUT, null, receiving);
         if (result.exitCode != 0) throw new IOException("数据库服务器拒绝定时计划文件操作");
         return result.output.trim();
     }

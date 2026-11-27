@@ -31,6 +31,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -43,6 +47,7 @@ public final class CenterHttpServer implements AutoCloseable {
 
     private final HttpServer server;
     private final ExecutorService workers;
+    private final ExecutorService downloads;
     private final String basePath;
     private final String cookieName;
     private final SessionService sessions;
@@ -66,6 +71,8 @@ public final class CenterHttpServer implements AutoCloseable {
         this.nodeClient = nodeClient;
         server = HttpServer.create(address, 32);
         workers = Executors.newFixedThreadPool(4, runnable -> new Thread(runnable, "hr-toolkit-center-http"));
+        downloads = new ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
+                runnable -> new Thread(runnable, "hr-toolkit-center-download"));
         server.setExecutor(workers);
         server.createContext("/", this::handle);
     }
@@ -76,6 +83,24 @@ public final class CenterHttpServer implements AutoCloseable {
     }
 
     private void handle(HttpExchange request) {
+        // A waiting download must leave HTTP workers available for browser presence and other controls.
+        String raw = request.getRequestURI().getRawPath();
+        if ("GET".equals(request.getRequestMethod()) && raw.startsWith(basePath + "/nodes/")) {
+            Matcher scoped = SCOPED.matcher(raw.substring(basePath.length()));
+            if (scoped.matches() && scoped.group(2) != null && NodeRoutePolicy.isScheduledBackupDownload(scoped.group(2))
+                    && currentSession(request).isPresent()) {
+                try { downloads.execute(() -> serve(request)); }
+                catch (RejectedExecutionException busy) {
+                    try { sendError(request, 503, "DOWNLOAD_BUSY", "下载任务繁忙，请稍后重试"); }
+                    finally { request.close(); }
+                }
+                return;
+            }
+        }
+        serve(request);
+    }
+
+    private void serve(HttpExchange request) {
         try {
             request.getResponseHeaders().set("Cache-Control", "no-store");
             request.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
@@ -160,8 +185,9 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         Session operator = current.get();
-        boolean mutation = !"GET".equals(method);
-        if (mutation && !sessions.isValidCsrf(operator, request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
+        boolean presence = NodeRoutePolicy.isScheduledBackupPresence(method, route);
+        boolean mutation = !"GET".equals(method) && !presence;
+        if ((mutation || presence) && !sessions.isValidCsrf(operator, request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
             sendError(request, 403, "INVALID_CSRF", "请求校验失败");
             return;
         }
@@ -186,14 +212,22 @@ public final class CenterHttpServer implements AutoCloseable {
             if (NodeRoutePolicy.isMaintenance(method, route)) {
                 copyCredential(request, delegation, NodeRoutePolicy.WINDOW_HEADER, "[A-Za-z0-9_-]{1,128}");
                 copyCredential(request, delegation, NodeRoutePolicy.UNLOCK_HEADER, "[A-Za-z0-9_-]{43}");
+                if (NodeRoutePolicy.isScheduledBackupDownload(route)) {
+                    String download = request.getRequestHeaders().getFirst(NodeRoutePolicy.BACKUP_DOWNLOAD_HEADER);
+                    if (download != null && !download.matches(NodeRoutePolicy.BACKUP_DOWNLOAD_ID)) {
+                        sendError(request, 400, "INVALID_DOWNLOAD", "下载标识无效");
+                        return;
+                    }
+                    if (download != null) delegation.put(NodeRoutePolicy.BACKUP_DOWNLOAD_HEADER, download);
+                }
             }
             upstream = nodeClient.forward(endpoint.address(), endpoint.fingerprint(), method, route,
                     request.getRequestURI().getRawQuery(), payload, operator.getUsername(), delegation);
             int status = upstream.getResponseCode();
             if (status < 200 || status >= 600 || (status >= 300 && status < 400)) throw new IOException("Invalid node response");
-            if (status == 204) {
+            if (status == 204 || "HEAD".equals(method)) {
                 responseStarted = true;
-                request.sendResponseHeaders(204, -1);
+                request.sendResponseHeaders(status, -1);
                 return;
             }
             try (InputStream input = status >= 400 ? upstream.getErrorStream() : upstream.getInputStream()) {
@@ -359,6 +393,10 @@ public final class CenterHttpServer implements AutoCloseable {
 
     private static void send(HttpExchange request, int status, String mediaType, byte[] content) throws IOException {
         request.getResponseHeaders().set("Content-Type", mediaType);
+        if ("HEAD".equals(request.getRequestMethod())) {
+            request.sendResponseHeaders(status, -1);
+            return;
+        }
         request.sendResponseHeaders(status, content.length);
         request.getResponseBody().write(content);
     }
@@ -378,5 +416,6 @@ public final class CenterHttpServer implements AutoCloseable {
     public void close() {
         server.stop(0);
         workers.shutdownNow();
+        downloads.shutdownNow();
     }
 }

@@ -133,6 +133,10 @@ public final class NodeMaintenance implements AutoCloseable {
         return ScheduledBackupSpool.prepare(work);
     }
 
+    public boolean hasBackupDownloadGrant(Session session, String window, String token) {
+        return passwords.isUnlocked(session, window, token);
+    }
+
     public Path scheduledBackupArtifact(Session session, String window, String token, String id, boolean log,
                                         Path receiver) throws IOException {
         JsonNode reply = callWorker(session, window, token, true, false, true,

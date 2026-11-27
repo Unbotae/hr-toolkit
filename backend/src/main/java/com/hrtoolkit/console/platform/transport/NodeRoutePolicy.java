@@ -14,6 +14,8 @@ public final class NodeRoutePolicy {
     public static final String BACKUP_VERIFY = "/api/database/backup/verify";
     public static final String BACKUP_SCHEDULE = "/api/database/backup/schedule";
     public static final String BACKUP_AUTOMATIC_HISTORY = "/api/database/backup/automatic-records";
+    public static final String BACKUP_DOWNLOAD_HEADER = "X-Backup-Download";
+    public static final String BACKUP_DOWNLOAD_ID = "[a-f0-9]{32}";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
             "/api/middleware", "/api/database/backup", BACKUP_SCHEDULE, BACKUP_AUTOMATIC_HISTORY);
     private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
@@ -57,7 +59,12 @@ public final class NodeRoutePolicy {
         return ("GET".equals(method) && (MAINTENANCE_GET.contains(path) || BACKUP_DOWNLOAD.matcher(path).matches()
                 || isScheduledBackupDownload(path)))
                 || ("POST".equals(method) && MAINTENANCE_POST.contains(path))
+                || isScheduledBackupPresence(method, path)
                 || isBackupMutation(method, path);
+    }
+
+    public static boolean isScheduledBackupPresence(String method, String path) {
+        return "HEAD".equals(method) && isScheduledBackupDownload(path);
     }
 
     public static boolean isScheduledBackupDownload(String path) {

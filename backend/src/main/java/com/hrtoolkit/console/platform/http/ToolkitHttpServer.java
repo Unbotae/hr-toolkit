@@ -115,6 +115,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -162,6 +163,26 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final ThreadPoolExecutor relationsExecutor=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
             new SynchronousQueue<Runnable>(),runnable->{Thread worker=new Thread(runnable,"hr-toolkit-relations");worker.setDaemon(true);return worker;},new ThreadPoolExecutor.AbortPolicy());
     private final ConcurrentMap<String, SqlExecution> sqlExecutions = new ConcurrentHashMap<String, SqlExecution>();
+    private final ConcurrentMap<String, BackupDownloadPresence> backupDownloadPresence = new ConcurrentHashMap<>();
+
+    private static final class BackupDownloadPresence {
+        private static final long DEADLINE = TimeUnit.SECONDS.toNanos(9);
+        private long lastSeen = System.nanoTime();
+        private boolean completed;
+
+        synchronized boolean refresh() {
+            long now = System.nanoTime();
+            if (completed || now - lastSeen >= DEADLINE) return false;
+            lastSeen = now;
+            return true;
+        }
+
+        synchronized boolean finish(boolean expired) {
+            if (completed || (System.nanoTime() - lastSeen >= DEADLINE) != expired) return false;
+            completed = true;
+            return true;
+        }
+    }
     private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -447,8 +468,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 if (pending.size() >= 8) { context.close(); return; }
                 pending.add(request.retain()); return;
             }
-            if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(),
-                    new QueryStringDecoder(request.uri()).rawPath())) {
+            String path = new QueryStringDecoder(request.uri()).rawPath();
+            if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(), path)
+                    && !NodeRoutePolicy.isScheduledBackupPresence(request.method().name(), path)) {
                 handleNodeMaintenance(context, request);
                 return;
             }
@@ -994,6 +1016,21 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
             writeJson(context, HttpResponseStatus.OK, history, keepAlive, null); return;
         }
+        if (nodeMaintenance != null && NodeRoutePolicy.isScheduledBackupPresence(request.method().name(), path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+            String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+            if (!nodeMaintenance.hasBackupDownloadGrant(session.get(), window, token)) {
+                writeEmpty(context, HttpResponseStatus.FORBIDDEN, keepAlive, null);
+                return;
+            }
+            String key = backupDownloadKey(request, path, session.get(), window, token);
+            BackupDownloadPresence presence = key == null ? null : backupDownloadPresence.get(key);
+            writeEmpty(context, presence != null && presence.refresh()
+                    ? HttpResponseStatus.NO_CONTENT : HttpResponseStatus.GONE, keepAlive, null);
+            return;
+        }
         if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.isScheduledBackupDownload(path)) {
             Optional<Session> session = requireSession(context, request, keepAlive);
             if (!session.isPresent()) return;
@@ -1001,19 +1038,37 @@ public final class ToolkitHttpServer implements AutoCloseable {
             boolean log = suffix.endsWith("/log");
             String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
             String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+            String key = backupDownloadKey(request, path, session.get(), window, token);
             Path receiver = nodeMaintenance.prepareScheduledBackupDownload(session.get(), window, token);
             io.netty.channel.ChannelFutureListener disconnect =
                     future -> ScheduledBackupSpool.cancel(receiver);
             context.channel().closeFuture().addListener(disconnect);
             boolean handedOff = false;
+            BackupDownloadPresence presence = null;
+            ScheduledFuture<?> watcher = null;
             try {
+                if (key != null) {
+                    BackupDownloadPresence candidate = new BackupDownloadPresence();
+                    if (backupDownloadPresence.putIfAbsent(key, candidate) != null) {
+                        throw new IllegalArgumentException("该下载请求正在处理，请稍后重试");
+                    }
+                    presence = candidate;
+                    watcher = context.channel().eventLoop().scheduleAtFixedRate(() -> {
+                        if (candidate.finish(true)) ScheduledBackupSpool.cancel(receiver);
+                    }, 1, 1, TimeUnit.SECONDS);
+                }
                 Path file = nodeMaintenance.scheduledBackupArtifact(session.get(), window, token,
                         suffix.substring(0, suffix.length() - 4), log, receiver);
+                if (presence != null && !presence.finish(false)) {
+                    throw new IllegalArgumentException("下载连接已中断，请重新下载");
+                }
                 if (!context.channel().isActive()) return;
                 writeFileDownload(context, file, log ? "text/plain; charset=utf-8" : "application/octet-stream", keepAlive, true,
                         () -> ScheduledBackupSpool.release(file));
                 handedOff = true;
             } finally {
+                if (watcher != null) watcher.cancel(false);
+                if (presence != null) backupDownloadPresence.remove(key, presence);
                 context.channel().closeFuture().removeListener(disconnect);
                 if (!handedOff) ScheduledBackupSpool.discard(receiver);
             }
@@ -2159,6 +2214,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
             catch (IOException closeFailure) { exception.addSuppressed(closeFailure); }
             throw new IllegalArgumentException("文件下载失败：" + exception.getMessage());
         }
+    }
+
+    private static String backupDownloadKey(FullHttpRequest request, String path, Session session, String window, String token) {
+        String id = request.headers().get(NodeRoutePolicy.BACKUP_DOWNLOAD_HEADER);
+        if (id == null) return null;
+        if (!id.matches(NodeRoutePolicy.BACKUP_DOWNLOAD_ID)) throw new IllegalArgumentException("下载标识无效");
+        return session.getToken() + ":" + window + ":" + token + ":" + id + ":" + path;
     }
 
     private static String safeDownloadName(String fileName) {

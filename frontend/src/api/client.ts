@@ -662,9 +662,10 @@ async function packageUploadRequest<T>(path: string, init: RequestInit, timeoutM
   }
 }
 
-async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
+async function requestBlob(path: string, init?: RequestInit, onResponse?: () => void): Promise<Blob> {
   const response = await fetch(apiUrl(path), { credentials: "same-origin", ...init,
     headers: { Accept: "application/octet-stream", ...init?.headers } });
+  onResponse?.();
   if (!response.ok) {
     let message = "下载失败";
     try {
@@ -677,6 +678,44 @@ async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
     throw new Error(message);
   }
   return response.blob();
+}
+
+async function requestScheduledBackup(path: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Blob> {
+  if (!nodeScope()) return requestBlob(path, { headers, signal });
+  const id = Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  const requestHeaders = { ...headers, "X-Backup-Download": id };
+  // A separate cache key lets Chromium send HEAD while the GET is still waiting for headers.
+  const url = new URL(apiUrl(path));
+  url.searchParams.set("presence", "1");
+  let pending: AbortController | undefined;
+  let finished = false;
+  const pulse = async () => {
+    if (finished || signal?.aborted) return;
+    pending = new AbortController();
+    const timeout = window.setTimeout(() => pending?.abort(), 1_500);
+    try {
+      await fetch(url.toString(), { method: "HEAD", cache: "no-store", credentials: "same-origin",
+        headers: requestHeaders, signal: pending.signal });
+    } catch {
+      // Allow later presence checks to succeed after a transient network error.
+    } finally {
+      window.clearTimeout(timeout);
+      pending = undefined;
+      if (!finished && !signal?.aborted) clock = window.setTimeout(pulse, 2_000);
+    }
+  };
+  let clock = window.setTimeout(pulse, 2_000);
+  const stop = () => {
+    finished = true;
+    window.clearTimeout(clock);
+    pending?.abort();
+  };
+  try {
+    return await requestBlob(path, { headers: requestHeaders, signal }, stop);
+  } finally {
+    stop();
+  }
 }
 
 function riskHeaders(csrfToken: string, windowId: string, unlockToken: string) {
@@ -854,8 +893,8 @@ export const api = {
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/log`,
       { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }),
   downloadScheduledBackupFile: (id: string, log: boolean, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
-    requestBlob(`api/database/backup/automatic-records/${encodeURIComponent(id)}/${log ? "log" : "dmp"}`,
-      { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }),
+    requestScheduledBackup(`api/database/backup/automatic-records/${encodeURIComponent(id)}/${log ? "log" : "dmp"}`,
+      riskHeaders(csrfToken, windowId, unlockToken), signal),
   packageUpgrade: () => packageUploadRequest<PackageUpgradeView>("api/packages", {}, 10_000, "程序包状态读取超时，请刷新重试"),
   platformSettings: () => request<PlatformSettingsView>("api/settings/platform"),
   configurationDrift: () => request<ConfigurationDriftView>("api/settings/configuration"),
