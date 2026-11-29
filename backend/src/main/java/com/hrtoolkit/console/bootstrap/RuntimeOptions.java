@@ -32,6 +32,10 @@ public final class RuntimeOptions {
     }
 
     public static RuntimeOptions parse(String[] args, Path applicationDirectory) {
+        return parse(args, applicationDirectory, null);
+    }
+
+    static RuntimeOptions parse(String[] args, Path applicationDirectory, String releaseRole) {
         Map<String, String> values = new HashMap<String, String>();
         for (String argument : args) {
             if (!argument.startsWith("--") || argument.indexOf('=') < 3) {
@@ -49,7 +53,15 @@ public final class RuntimeOptions {
         if (host.isEmpty()) {
             throw new IllegalArgumentException("host must not be empty");
         }
-        Role role = parseRole(valueOrDefault(values, "role", "standalone"));
+        if (releaseRole != null && !"center".equals(releaseRole) && !"node".equals(releaseRole)) {
+            throw new IllegalArgumentException("invalid release role");
+        }
+        Role role = parseRole(valueOrDefault(values, "role", releaseRole == null ? "standalone" : releaseRole));
+        if (("center".equals(releaseRole) && role != Role.CENTER)
+                || ("node".equals(releaseRole) && role != Role.NODE && role != Role.NODE_RESET
+                    && role != Role.DATABASE_BACKUP_TICK && role != Role.DATABASE_BACKUP_PLAN)) {
+            throw new IllegalArgumentException("this " + releaseRole + " release does not support the requested runtime role");
+        }
         boolean databaseTick = role == Role.DATABASE_BACKUP_TICK || role == Role.DATABASE_BACKUP_PLAN;
         boolean node = role == Role.NODE || role == Role.NODE_RESET;
         int port = parsePort(valueOrDefault(values, "port", node ? "18443" : "18080"));

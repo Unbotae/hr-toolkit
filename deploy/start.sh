@@ -111,8 +111,7 @@ fi
 if [ "$ROLE" != standalone ]; then rm -f "$PID_FILE.launch"; fi
 : > "$LOG_DIR/bootstrap.log"
 if [ "$ROLE" != standalone ]; then chmod 600 "$LOG_DIR/bootstrap.log"; fi
-set -- --host="$HOST" --port="$PORT" --base-path="$BASE_PATH" --config="$CONFIG" --work-dir="$WORK_DIR"
-if [ "$ROLE" != standalone ]; then set -- "--role=$ROLE" "$@"; fi
+set -- --role="$ROLE" --host="$HOST" --port="$PORT" --base-path="$BASE_PATH" --config="$CONFIG" --work-dir="$WORK_DIR"
 if [ "$CENTER_SCHEME" = https ]; then
   set -- "$@" --https-keystore="$HTTPS_KEYSTORE" --https-password-file="$HTTPS_PASSWORD_FILE"
 fi

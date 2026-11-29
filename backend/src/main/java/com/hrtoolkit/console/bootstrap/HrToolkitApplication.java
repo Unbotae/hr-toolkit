@@ -66,7 +66,7 @@ public final class HrToolkitApplication {
             LinuxLauncher.run(Arrays.copyOfRange(args, 1, args.length));
             return;
         }
-        RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory());
+        RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory(), ReleaseRole.read());
         if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK
                 || options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_PLAN) {
             DatabaseServerBackupTick.checkPrivateWorkDirectory(options.getWorkDir());

@@ -10,6 +10,26 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RuntimeOptionsTest {
     @Test
+    void aReleaseArchiveDefaultsToItsRoleAndCannotStartAnUnrelatedService() {
+        Path base = Paths.get(".");
+        assertThat(RuntimeOptions.parse(new String[0], base, "center").getRole()).isEqualTo(RuntimeOptions.Role.CENTER);
+        assertThat(RuntimeOptions.parse(new String[0], base, "node").getRole()).isEqualTo(RuntimeOptions.Role.NODE);
+        for (String role : new String[]{"node-reset", "database-backup-tick", "database-backup-plan"}) {
+            assertThat(RuntimeOptions.parse(new String[]{"--role=" + role}, base, "node").getRole()).isNotNull();
+            assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=" + role}, base, "center"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("center");
+        }
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=standalone"}, base, "node"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("node");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=center"}, base, "node"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("node");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=node"}, base, "center"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("center");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[0], base, "standalone"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("release role");
+    }
+
+    @Test
     void parsesExplicitRuntimeOptionsAndNormalizesBasePath() {
         RuntimeOptions options = RuntimeOptions.parse(new String[]{
                 "--host=0.0.0.0",
