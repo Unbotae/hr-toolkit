@@ -104,7 +104,7 @@ public final class NodeEnrollmentServer implements AutoCloseable {
                             SslHandler ssl = new SslHandler(engine);
                             ssl.setHandshakeTimeoutMillis(8000L);
                             socket.pipeline().addLast(ssl, new ReadTimeoutHandler(12), new HttpServerCodec(),
-                                    new HttpObjectAggregator(64 * 1024), new ChunkedWriteHandler(),
+                                    new HttpObjectAggregator(NodeRoutePolicy.DATABASE_UPGRADE_CHUNK_BYTES), new ChunkedWriteHandler(),
                                     new Requests(workbench != null));
                             if (workbench != null) workbench.accept(socket.pipeline());
                         }
@@ -183,7 +183,11 @@ public final class NodeEnrollmentServer implements AutoCloseable {
                 return;
             }
             HttpResponseStatus status = HttpResponseStatus.NOT_FOUND;
-            if (!request.decoderResult().isSuccess()) {
+            String path = new QueryStringDecoder(request.uri()).rawPath();
+            String method = request.method().name();
+            if (request.content().readableBytes() > 64 * 1024 && !NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)) {
+                status = HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE;
+            } else if (!request.decoderResult().isSuccess()) {
                 status = HttpResponseStatus.BAD_REQUEST;
             } else if (ENROLL_PATH.equals(request.uri()) && HttpMethod.POST.equals(request.method())) {
                 if (request.content().readableBytes() != NodeEnrollmentCode.SECRET_LENGTH) {
@@ -202,7 +206,7 @@ public final class NodeEnrollmentServer implements AutoCloseable {
                 }
             } else if (STATUS_PATH.equals(request.uri()) && HttpMethod.GET.equals(request.method())) {
                 status = isRegistered(principal(context)) ? HttpResponseStatus.NO_CONTENT : HttpResponseStatus.FORBIDDEN;
-            } else if (workbench && NodeRoutePolicy.allows(request.method().name(), new QueryStringDecoder(request.uri()).rawPath())) {
+            } else if (workbench && NodeRoutePolicy.allows(method, path)) {
                 if (isRegistered(principal(context))) {
                     Session operator = operator(request.headers().get(NodeRoutePolicy.OPERATOR_HEADER),
                             request.headers().get(NodeRoutePolicy.DELEGATED_SESSION_HEADER));

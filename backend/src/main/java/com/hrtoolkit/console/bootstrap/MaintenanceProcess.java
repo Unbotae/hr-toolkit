@@ -71,6 +71,8 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final String TOMCAT = ROUTE + "/tomcat/";
     private static final String ACTOR = "X-HR-Operator";
     private static final String RECEIVER = "X-HR-Download-Receiver";
+    private static final String UPGRADE_OWNER = "X-HR-Upgrade-Owner";
+    private static final String REVOKE_UPGRADE = "upgrade ";
     private static final Pattern CAPABILITY = Pattern.compile("[A-Za-z0-9_-]{43}");
     private static final Pattern OBSERVER_SCOPE = Pattern.compile("[a-f0-9]{32}");
 
@@ -166,9 +168,18 @@ public final class MaintenanceProcess implements AutoCloseable {
 
     synchronized void discardSqlDebug(String owner) {
         if (draining || !OBSERVER_SCOPE.matcher(owner).matches()) return;
+        signalOwner(owner);
+    }
+
+    synchronized void discardUpgradeUpload(String owner) {
+        if (draining || !CAPABILITY.matcher(owner).matches()) return;
+        signalOwner(REVOKE_UPGRADE + owner);
+    }
+
+    private void signalOwner(String signal) {
         try {
             OutputStream input = process.getOutputStream();
-            input.write((owner + "\n").getBytes(StandardCharsets.US_ASCII));
+            input.write((signal + "\n").getBytes(StandardCharsets.US_ASCII));
             input.flush();
         } catch (IOException disconnected) {
             // A broken owner pipe ends the child's admission.
@@ -185,23 +196,46 @@ public final class MaintenanceProcess implements AutoCloseable {
     }
 
     private JsonNode request(String method, String route, String operator, byte[] body, String receiver) throws IOException {
+        return request(method, route, operator, body, receiver, null);
+    }
+
+    JsonNode databaseUpgrade(String method, String path, String query, String operator, String owner, byte[] body)
+            throws IOException {
+        if (!CAPABILITY.matcher(owner).matches() || !NodeRoutePolicy.isDatabaseUpgrade(method, path)
+                || query != null && (!NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)
+                || !query.matches("offset=[0-9]{1,10}"))) {
+            throw new IllegalArgumentException("数据库升级请求无效");
+        }
+        String route = query == null ? path : path + "?" + query;
+        return request(method, route, operator, body, null, owner);
+    }
+
+    private JsonNode request(String method, String route, String operator, byte[] body, String receiver, String upgradeOwner)
+            throws IOException {
         if (!process.isAlive()) throw new IOException("维护进程已停止");
         HttpURLConnection request = (HttpURLConnection) new URL(
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
-        request.setReadTimeout("/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
+        request.setReadTimeout(upgradeOwner != null ? 85_000 : "/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
                 ? 110_000 : SCHEDULED_ARTIFACT.matcher(route).matches()
                 ? RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 10_000
                 : "/backup/verify".equals(route) ? 90_000 : route.startsWith(RELATIONS) || SQL_DEBUG.equals(route)
                 ? 35_000 : 15_000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
         if (receiver != null) request.setRequestProperty(RECEIVER, receiver);
+        if (upgradeOwner != null) {
+            request.setRequestProperty(UPGRADE_OWNER, upgradeOwner);
+            request.setRequestProperty("Content-Type", route.contains("/chunk?")
+                    ? "application/octet-stream" : "application/json; charset=UTF-8");
+        }
         try {
+            request.setRequestMethod(method);
             if (operator != null) {
-                request.setRequestMethod(method);
                 request.setRequestProperty(ACTOR, Base64.getUrlEncoder().withoutPadding()
                         .encodeToString(operator.getBytes(StandardCharsets.UTF_8)));
+            }
+            if (body.length != 0 || "POST".equals(method) || "PUT".equals(method)) {
                 request.setDoOutput(true);
                 request.setFixedLengthStreamingMode(body.length); // Do not replay a disconnected operation.
                 try (OutputStream output = request.getOutputStream()) { output.write(body); }
@@ -301,9 +335,12 @@ public final class MaintenanceProcess implements AutoCloseable {
                     thread.setDaemon(true);
                     return thread;
                 });
+        ExecutorService upgradeRequests = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+                new SynchronousQueue<Runnable>());
         EmbeddedDatabaseTerminalRuntime runtime = new EmbeddedDatabaseTerminalRuntime(work.resolve("maintenance"));
         MaintenanceDatabaseRelations relations = new MaintenanceDatabaseRelations(configStore, runtime);
         try (MaintenanceSqlDebug observer = new MaintenanceSqlDebug(configStore, runtime, records);
+             MaintenanceDatabaseUpgrade upgrade = new MaintenanceDatabaseUpgrade(configStore, work, records, operations);
              MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
              MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
                 records, work.resolve("middleware"), operations, Instant::now)) {
@@ -313,6 +350,8 @@ public final class MaintenanceProcess implements AutoCloseable {
             server.createContext(BACKUP, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(RELATIONS, request -> dispatchRelations(request, authorization, relationReads, relations));
             server.createContext(SQL_DEBUG, request -> dispatchSqlDebug(request, authorization, sqlDebugReads, observer));
+            server.createContext(NodeRoutePolicy.DATABASE_UPGRADE,
+                    request -> dispatchDatabaseUpgrade(request, authorization, upgradeRequests, upgrade));
             server.createContext(AUTOMATIC_RECORDS, request -> {
                 try {
                     historyReads.execute(() -> {
@@ -332,6 +371,10 @@ public final class MaintenanceProcess implements AutoCloseable {
                 String revoked;
                 while ((revoked = owner.readLine()) != null) {
                     if (OBSERVER_SCOPE.matcher(revoked).matches()) observer.discard(revoked);
+                    if (revoked.startsWith(REVOKE_UPGRADE)) {
+                        String uploadOwner = revoked.substring(REVOKE_UPGRADE.length());
+                        if (CAPABILITY.matcher(uploadOwner).matches()) upgrade.revoke(uploadOwner);
+                    }
                 }
             } finally {
                 server.stop(0);
@@ -341,16 +384,60 @@ public final class MaintenanceProcess implements AutoCloseable {
                 relationReads.shutdownNow();
                 historyReads.shutdownNow();
                 finish(requests);
+                finish(upgradeRequests);
                 finish(historyReads);
                 finish(operations);
             }
         } finally {
             relationReads.shutdownNow();
             sqlDebugReads.shutdownNow();
+            upgradeRequests.shutdownNow();
             relations.close();
             Thread closeDrivers = new Thread(runtime::close, "hr-toolkit-maintenance-driver-close");
             closeDrivers.setDaemon(true);
             closeDrivers.start();
+        }
+    }
+
+    private static void dispatchDatabaseUpgrade(HttpExchange request, byte[] authorization, ExecutorService requests,
+                                                MaintenanceDatabaseUpgrade upgrade) throws IOException {
+        if (!authorized(request, authorization)) {
+            request.sendResponseHeaders(403, -1);
+            request.close();
+            return;
+        }
+        String method = request.getRequestMethod();
+        String path = request.getRequestURI().getRawPath();
+        if (!NodeRoutePolicy.isDatabaseUpgrade(method, path)) {
+            request.sendResponseHeaders(404, -1);
+            request.close();
+            return;
+        }
+        try {
+            requests.execute(() -> {
+                try {
+                    String owner = request.getRequestHeaders().getFirst(UPGRADE_OWNER);
+                    if (owner == null || !CAPABILITY.matcher(owner).matches()) {
+                        throw new IllegalArgumentException("数据库升级授权无效");
+                    }
+                    int limit = NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)
+                            ? NodeRoutePolicy.DATABASE_UPGRADE_CHUNK_BYTES : MAX_ACTION_BODY;
+                    io.netty.handler.codec.http.QueryStringDecoder uri =
+                            new io.netty.handler.codec.http.QueryStringDecoder(request.getRequestURI().toASCIIString());
+                    json(request, 200, upgrade.serve(method, uri, operator(request), owner, readBody(request, limit)));
+                } catch (IllegalArgumentException invalid) {
+                    try { json(request, 400, Collections.singletonMap("message", invalid.getMessage())); }
+                    catch (IOException disconnected) { /* The node stopped waiting. */ }
+                } catch (IOException | IllegalStateException failure) {
+                    try { json(request, 400, Collections.singletonMap("message", "数据库升级状态读取或保存失败，请查看执行记录")); }
+                    catch (IOException disconnected) { /* The node stopped waiting. */ }
+                } finally {
+                    request.close();
+                }
+            });
+        } catch (RejectedExecutionException busy) {
+            try { json(request, 400, Collections.singletonMap("message", "数据库升级正在处理请求，请稍后重试")); }
+            finally { request.close(); }
         }
     }
 
@@ -481,19 +568,24 @@ public final class MaintenanceProcess implements AutoCloseable {
     }
 
     private static JsonNode readAction(HttpExchange request) throws IOException {
+        byte[] payload = readBody(request, MAX_ACTION_BODY);
+        if (payload.length == 0) return JSON.createObjectNode();
+        JsonNode body = JSON.readTree(payload);
+        if (body == null || !body.isObject()) throw new IllegalArgumentException("备份操作请求格式有误");
+        return body;
+    }
+
+    private static byte[] readBody(HttpExchange request, int limit) throws IOException {
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         byte[] buffer = new byte[4096];
         int count;
         try (InputStream input = request.getRequestBody()) {
             while ((count = input.read(buffer)) != -1) {
-                if (payload.size() + count > MAX_ACTION_BODY) throw new IllegalArgumentException("备份操作请求过大");
+                if (payload.size() + count > limit) throw new IllegalArgumentException("维护操作请求过大");
                 payload.write(buffer, 0, count);
             }
         }
-        if (payload.size() == 0) return JSON.createObjectNode();
-        JsonNode body = JSON.readTree(payload.toByteArray());
-        if (body == null || !body.isObject()) throw new IllegalArgumentException("备份操作请求格式有误");
-        return body;
+        return payload.toByteArray();
     }
 
     private static String operator(HttpExchange request) {

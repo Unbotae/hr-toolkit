@@ -485,9 +485,9 @@ export type TerminalTicket = { ticket: string; expiresAt: string };
 
 export type DatabaseUpgradeGroup = { type: string; count: number; minDate: string | null; maxDate: string | null };
 export type DatabaseUpgradeJob = {
-  id: string; mode: "PREFLIGHT" | "EXECUTE"; status: "RUNNING" | "SUCCEEDED" | "FAILED";
+  id: string; mode: "PREFLIGHT" | "EXECUTE"; status: "RUNNING" | "SUCCEEDED" | "FAILED" | "INTERRUPTED";
   message: string; begin: string; end: string; startedAt: string; finishedAt: string | null;
-  currentScript: string | null; errorCategory: "TOOL" | "SCRIPT" | null; log: string; strategy: string;
+  currentScript: string | null; errorCategory: "TOOL" | "SCRIPT" | "INTERRUPTED" | null; log: string; strategy: string;
   candidateScripts: number; currentIndex: number; total: number; okCount: number; skippedCount: number;
   failedCount: number; failures: string[];
   stages: Array<{ key: string; status: string; message: string; updatedAt: string }>;
@@ -497,7 +497,7 @@ export type DatabaseUpgradeView = {
   file: { present: boolean; valid: boolean; name: string; path: string; sizeBytes: number; sha256: string;
     uploadedAt: string | null; scriptCount: number; minDate: string | null; maxDate: string | null;
     groups: DatabaseUpgradeGroup[]; error: string | null };
-  database: { verified: boolean; type: string; host: string; port: number; database: string; username: string };
+  database: { verified: boolean; type: string; host: string; port: number; database: string; username: string; bindingRevision?: string };
   job: DatabaseUpgradeJob | null;
   polledAt: string;
 };
@@ -796,19 +796,21 @@ export const api = {
   terminalTicket: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<TerminalTicket>("api/terminal/ticket", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
-  databaseUpgrade: () => request<DatabaseUpgradeView>("api/database/upgrade"),
-  beginDatabaseUpgradeUpload: (name: string, size: number, csrfToken: string, windowId: string, unlockToken: string) =>
+  databaseUpgrade: (csrfToken = "", windowId = "", unlockToken = "") =>
+    request<DatabaseUpgradeView>("api/database/upgrade", unlockToken ? { headers: riskHeaders(csrfToken, windowId, unlockToken) } : undefined),
+  beginDatabaseUpgradeUpload: (name: string, size: number, csrfToken: string, windowId: string, unlockToken: string,
+                              signal?: AbortSignal) =>
     request<DatabaseUpgradeUpload>("api/database/upgrade/upload/init", { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ name, size }) }),
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ name, size }), signal }),
   appendDatabaseUpgradeUpload: (id: string, offset: number, chunk: Blob, csrfToken: string,
-                                windowId: string, unlockToken: string) =>
+                                windowId: string, unlockToken: string, signal?: AbortSignal) =>
     request<DatabaseUpgradeUpload>(`api/database/upgrade/upload/${encodeURIComponent(id)}/chunk?offset=${offset}`, {
       method: "POST", headers: { ...riskHeaders(csrfToken, windowId, unlockToken),
-        "Content-Type": "application/octet-stream" }, body: chunk,
+        "Content-Type": "application/octet-stream" }, body: chunk, signal,
     }),
-  completeDatabaseUpgradeUpload: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
+  completeDatabaseUpgradeUpload: (id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
     request<DatabaseUpgradeView>(`api/database/upgrade/upload/${encodeURIComponent(id)}/complete`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}), signal }),
   cancelDatabaseUpgradeUpload: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseUpgradeUpload>(`api/database/upgrade/upload/${encodeURIComponent(id)}/cancel`, { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
@@ -816,11 +818,16 @@ export const api = {
     request<DatabaseUpgradeView>("api/database/upgrade/file", { method: "DELETE",
       headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   startDatabaseUpgrade: (mode: "PREFLIGHT" | "EXECUTE", begin: string, end: string,
-                         csrfToken: string, windowId: string, unlockToken: string) =>
+                         csrfToken: string, windowId: string, unlockToken: string, intentId?: string, bindingRevision?: string) =>
     request<DatabaseUpgradeView>("api/database/upgrade/start", { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ mode, begin: begin || null, end: end || null }) }),
-  downloadDatabaseUpgradeLog: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/log`),
-  downloadDatabaseUpgradeFailures: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/failures`),
+      headers: riskHeaders(csrfToken, windowId, unlockToken),
+      body: JSON.stringify({ mode, begin: begin || null, end: end || null, intentId, bindingRevision }) }),
+  downloadDatabaseUpgradeLog: (id: string, csrfToken = "", windowId = "", unlockToken = "") =>
+    requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/log`,
+      unlockToken ? { headers: riskHeaders(csrfToken, windowId, unlockToken) } : undefined),
+  downloadDatabaseUpgradeFailures: (id: string, csrfToken = "", windowId = "", unlockToken = "") =>
+    requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/failures`,
+      unlockToken ? { headers: riskHeaders(csrfToken, windowId, unlockToken) } : undefined),
   databaseTerminalStatus: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal", { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   databaseRelationsContext: (csrfToken:string,windowId:string,unlockToken:string) => request<{schema:string;bindingId:string;databaseType?:string}>("api/database/relations?query=",{headers:riskHeaders(csrfToken,windowId,unlockToken)}),

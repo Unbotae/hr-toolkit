@@ -170,6 +170,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 worker.setDaemon(true);
                 return worker;
             });
+    private final ThreadPoolExecutor nodeUpgradeExecutor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+            new SynchronousQueue<Runnable>(), runnable -> {
+                Thread worker = new Thread(runnable, "hr-toolkit-node-database-upgrade");
+                worker.setDaemon(true);
+                return worker;
+            });
     private final ConcurrentMap<String, SqlExecution> sqlExecutions = new ConcurrentHashMap<String, SqlExecution>();
     private final ConcurrentMap<String, BackupDownloadPresence> backupDownloadPresence = new ConcurrentHashMap<>();
 
@@ -360,6 +366,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
         closeResource("SQL executor admission", sqlExecutor::shutdown);
         closeResource("SQL observer admission", debugExecutor::shutdownNow);
         closeResource("Node observer admission", nodeObserverExecutor::shutdownNow);
+        closeResource("Node database upgrade admission", nodeUpgradeExecutor::shutdownNow);
         closeResource("Database relations admission", relationsExecutor::shutdownNow);
         if(databaseRelations!=null)closeResource("Database relations connections",databaseRelations::close);
         if(sqlDebug!=null)closeResource("SQL observer sampling",sqlDebug::close);
@@ -481,7 +488,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(), path)
                     && !NodeRoutePolicy.isScheduledBackupPresence(request.method().name(), path)) {
                 handleNodeMaintenance(context, request,
-                        NodeRoutePolicy.DATABASE_RELATIONS.equals(path) ? relationsExecutor
+                        NodeRoutePolicy.isDatabaseUpgrade(request.method().name(), path) ? nodeUpgradeExecutor
+                                : NodeRoutePolicy.DATABASE_RELATIONS.equals(path) ? relationsExecutor
                                 : NodeRoutePolicy.SQL_DEBUG.equals(path) ? nodeObserverExecutor : debugExecutor);
                 return;
             }
@@ -954,6 +962,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SHELL_OPEN);
             if (!session.isPresent()) return;
             writeJson(context, HttpResponseStatus.OK, terminal.issueTicket(session.get().getUsername()), keepAlive, null);
+            return;
+        }
+        if (nodeMaintenance != null && NodeRoutePolicy.isDatabaseUpgrade(request.method().name(), path)) {
+            routeNodeDatabaseUpgrade(context, request, decoder, path, keepAlive);
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/database/upgrade".equals(path)) {
@@ -2023,6 +2035,35 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
         }
         return session;
+    }
+
+    private void routeNodeDatabaseUpgrade(ChannelHandlerContext context, FullHttpRequest request,
+                                          QueryStringDecoder decoder, String path, boolean keepAlive) throws IOException {
+        String method = request.method().name();
+        Optional<Session> session;
+        if ("GET".equals(method)) session = requireSession(context, request, keepAlive);
+        else if (path.endsWith("/cancel")) session = requireMutationSession(context, request, keepAlive);
+        else session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
+        if (!session.isPresent()) return;
+        String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+        String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+        int size = request.content().readableBytes();
+        if (NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)) {
+            if (size <= 0 || size > NodeRoutePolicy.DATABASE_UPGRADE_CHUNK_BYTES
+                    || !"application/octet-stream".equalsIgnoreCase(request.headers().get(HttpHeaderNames.CONTENT_TYPE))) {
+                throw new IllegalArgumentException("升级文件分片无效");
+            }
+        }
+        byte[] body = new byte[size];
+        request.content().getBytes(request.content().readerIndex(), body);
+        JsonNode result = nodeMaintenance.databaseUpgrade(session.get(), window, token, method, path,
+                decoder.rawQuery().isEmpty() ? null : decoder.rawQuery(), body);
+        if (NodeRoutePolicy.isDatabaseUpgradeLog(path)) {
+            writeFileDownload(context, nodeMaintenance.databaseUpgradeLog(result, path.endsWith("/failures")),
+                    "text/plain; charset=UTF-8", keepAlive, true);
+        } else {
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
+        }
     }
 
     private Optional<Session> currentSession(ChannelHandlerContext context, FullHttpRequest request) {

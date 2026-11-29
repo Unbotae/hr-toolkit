@@ -126,6 +126,118 @@ class DatabaseUpgradeServiceTest {
     }
 
     @Test
+    void anAcceptedJobRetainsItsVerifiedTargetWhileWaitingForItsWorker() throws Exception {
+        ToolkitConfig config = configured();
+        FakeRuntime runtime = new FakeRuntime();
+        AtomicReference<Runnable> queued = new AtomicReference<>();
+        DatabaseUpgradeService service = new DatabaseUpgradeService(config, temporaryDirectory.resolve("bound-job"),
+                runtime, records(), queued::set, Instant::now);
+        uploadValidFile(service);
+        service.start("PREFLIGHT", "", "", "admin");
+        config.getInitialization().getDatabase().setUrl("jdbc:dm://other.invalid:5236/OTHER");
+        config.getInitialization().getDatabase().setDatabase("OTHER");
+        queued.get().run();
+        assertThat(runtime.lastRequest.getDatabase().getUrl()).isEqualTo("jdbc:dm://127.0.0.1:5236/HR3");
+        assertThat(service.view().getJob().getStatus()).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void aNewWorkerReadsTheLastCompletedResultAndItsOriginalLogs() throws Exception {
+        Path work = temporaryDirectory.resolve("reopened-job");
+        FakeRuntime runtime = new FakeRuntime();
+        DatabaseUpgradeService first = new DatabaseUpgradeService(configured(), work, runtime, records(), direct(), Instant::now);
+        uploadValidFile(first);
+        String id = first.start("PREFLIGHT", "", "", "admin").getJob().getId();
+        first.close();
+        DatabaseUpgradeService second = new DatabaseUpgradeService(configured(), work, new FakeRuntime(), records(), direct(), Instant::now);
+        assertThat(second.view().getJob()).isNotNull();
+        assertThat(second.view().getJob().getId()).isEqualTo(id);
+        assertThat(second.view().getJob().getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(new String(Files.readAllBytes(second.fullLog(id)), StandardCharsets.UTF_8)).contains("candidate scripts=2");
+    }
+
+    @Test
+    void revocationBeforePublishingLeavesThePreviouslyInspectedUpgradeFile() throws Exception {
+        Path work = temporaryDirectory.resolve("revoked-upload");
+        DatabaseUpgradeService service = new DatabaseUpgradeService(configured(), work, new FakeRuntime(),
+                records(), direct(), Instant::now);
+        uploadValidFile(service);
+        String previous = service.view().getFile().getSha256();
+        byte[] next = "another-layout".getBytes(StandardCharsets.UTF_8);
+        String id = service.beginUpload("UpdTabSql.db", next.length, "admin").getId();
+        service.appendUpload(id, 0, next);
+        assertThatThrownBy(() -> service.completeUpload(id, () -> false)).hasMessageContaining("授权");
+        assertThat(service.view().getFile().getSha256()).isEqualTo(previous);
+        assertThat(work.resolve("database-upgrade/data/.UpdTabSql.db.uploading")).doesNotExist();
+    }
+
+    @Test
+    void retainsAnUncertainNodeExecutionUntilItsResultCanBeReconciled() throws Exception {
+        Path work = temporaryDirectory.resolve("node-uncertain-execution");
+        FakeRuntime originalRuntime = new FakeRuntime();
+        DatabaseUpgradeService first = new DatabaseUpgradeService(configured(), work, originalRuntime,
+                records(), new HoldingExecutor(), Instant::now, true);
+        uploadValidFile(first);
+        String id = first.start("EXECUTE", "", "", "admin").getJob().getId();
+        assertThat(originalRuntime.lastRequest).isNull();
+        first.close();
+        FakeRuntime replacementRuntime = new FakeRuntime();
+        DatabaseUpgradeService second = new DatabaseUpgradeService(configured(), work, replacementRuntime,
+                records(), direct(), Instant::now, true);
+        assertThat(second.view().getJob().getId()).isEqualTo(id);
+        assertThat(second.view().getJob().getStatus()).isEqualTo("INTERRUPTED");
+        assertThatThrownBy(() -> second.start("EXECUTE", "", "", "admin")).hasMessageContaining("待核查");
+        assertThat(replacementRuntime.lastRequest).isNull();
+        assertThat(work.resolve("database-upgrade/active-job.json")).exists();
+    }
+
+    @Test
+    void refusesAnOldBindingAndNeverReplaysAnAcceptedIntentAfterRestart() throws Exception {
+        Path work = temporaryDirectory.resolve("node-intents");
+        ToolkitConfig config = configured();
+        FakeRuntime firstRuntime = new FakeRuntime();
+        DatabaseUpgradeService first = new DatabaseUpgradeService(config, work, firstRuntime,
+                records(), direct(), Instant::now, true);
+        uploadValidFile(first);
+        String revision = first.view().getDatabase().getBindingRevision();
+        String intent = "8e5450c7-d025-4b41-914a-a8d31a404ea5";
+        config.getInitialization().getDatabase().setDatabase("ANOTHER_BOUND_SCHEMA");
+        assertThatThrownBy(() -> first.start("EXECUTE", "", "", "admin", intent, revision))
+                .hasMessageContaining("绑定已变化");
+        assertThat(firstRuntime.lastRequest).isNull();
+        String currentRevision = first.view().getDatabase().getBindingRevision();
+        assertThat(first.start("EXECUTE", "", "", "admin", intent, currentRevision).getJob().getStatus())
+                .isEqualTo("SUCCEEDED");
+        first.close();
+        FakeRuntime replacementRuntime = new FakeRuntime();
+        DatabaseUpgradeService second = new DatabaseUpgradeService(config, work, replacementRuntime,
+                records(), direct(), Instant::now, true);
+        assertThat(second.start("EXECUTE", "", "", "admin", intent, currentRevision).getJob().getId()).isEqualTo(intent);
+        assertThat(replacementRuntime.lastRequest).isNull();
+        assertThat(records().query(null).getRecords()).singleElement().satisfies(record ->
+                assertThat(record.getId()).isEqualTo(intent));
+    }
+
+    @Test
+    void recoversTheKnownCompletionWhenOnlyTheAuditWriteWasInterrupted() throws Exception {
+        Path work = temporaryDirectory.resolve("audit-recovery");
+        Path index = temporaryDirectory.resolve("records");
+        DatabaseUpgradeService first = new DatabaseUpgradeService(configured(), work, new FakeRuntime(),
+                ExecutionRecordService.readSharedHistory(new JsonExecutionRecordRepository(index)), direct(), Instant::now, true);
+        uploadValidFile(first);
+        String id = first.start("PREFLIGHT", "", "", "admin").getJob().getId();
+        assertThat(first.view().getJob().getStatus()).isEqualTo("INTERRUPTED");
+        first.close();
+        DatabaseUpgradeService second = new DatabaseUpgradeService(configured(), work, new FakeRuntime(),
+                records(), direct(), Instant::now, true);
+        assertThat(second.view().getJob().getId()).isEqualTo(id);
+        assertThat(second.view().getJob().getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(records().query(null).getRecords()).singleElement().satisfies(record ->
+                assertThat(record.getResult()).isEqualTo("SUCCEEDED"));
+        assertThat(work.resolve("database-upgrade/active-job.json")).doesNotExist();
+    }
+
+    @Test
     void replacesAnUploadSessionAfterTenMinutesWithoutActivity() throws Exception {
         AtomicReference<Instant> clock = new AtomicReference<Instant>(Instant.parse("2026-09-27T01:00:00Z"));
         Path work = temporaryDirectory.resolve("work-stale-upload");

@@ -58,6 +58,7 @@ public final class CenterHttpServer implements AutoCloseable {
     private final ExecutorService downloads;
     private final ExecutorService relations;
     private final ExecutorService observers;
+    private final ExecutorService upgradeRequests;
     private final Semaphore loginSlots = new Semaphore(2);
     private final String basePath;
     private final String cookieName;
@@ -92,6 +93,8 @@ public final class CenterHttpServer implements AutoCloseable {
                 runnable -> new Thread(runnable, "hr-toolkit-center-relations"));
         observers = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
                 runnable -> new Thread(runnable, "hr-toolkit-center-sql-debug"));
+        upgradeRequests = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
+                runnable -> new Thread(runnable, "hr-toolkit-center-database-upgrade"));
         server.setExecutor(workers);
         server.createContext("/", this::handle);
     }
@@ -126,12 +129,15 @@ public final class CenterHttpServer implements AutoCloseable {
                 boolean relation = "GET".equals(method) && NodeRoutePolicy.DATABASE_RELATIONS.equals(route);
                 boolean observation = NodeRoutePolicy.SQL_DEBUG.equals(route) && NodeRoutePolicy.isMaintenance(method, route);
                 boolean download = "GET".equals(method) && NodeRoutePolicy.isScheduledBackupDownload(route);
-                if ((relation || observation || download) && currentSession(request).isPresent()) {
-                    try { (relation ? relations : observation ? observers : downloads).execute(() -> serve(request)); }
+                boolean upgrade = NodeRoutePolicy.isDatabaseUpgrade(method, route);
+                if ((relation || observation || download || upgrade) && currentSession(request).isPresent()) {
+                    ExecutorService pool = upgrade ? upgradeRequests : relation ? relations : observation ? observers : downloads;
+                    try { pool.execute(() -> serve(request)); }
                     catch (RejectedExecutionException busy) {
                         try {
                             if (relation) sendError(request, 503, "RELATIONS_BUSY", "关系查询繁忙，请稍后重试");
                             else if (observation) sendError(request, 503, "SQL_DEBUG_BUSY", "SQL 调试繁忙，请稍后重试");
+                            else if (upgrade) sendError(request, 503, "DATABASE_UPGRADE_BUSY", "数据库升级请求繁忙，请稍后重试");
                             else sendError(request, 503, "DOWNLOAD_BUSY", "下载任务繁忙，请稍后重试");
                         } finally { request.close(); }
                     }
@@ -211,7 +217,8 @@ public final class CenterHttpServer implements AutoCloseable {
                 || "/server/environment".equals(route) || "/server/components".equals(route)
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
                 || "/operations/middleware".equals(route) || "/database/backup".equals(route)
-                || "/database/relations".equals(route) || "/database/debug".equals(route) || "/settings".equals(route))) {
+                || "/database/relations".equals(route) || "/database/debug".equals(route)
+                || "/database/upgrade".equals(route) || "/settings".equals(route))) {
             if (administrator.sessions() == null) {
                 request.getResponseHeaders().set("Location", basePath + "/");
                 request.sendResponseHeaders(303, -1);
@@ -249,7 +256,16 @@ public final class CenterHttpServer implements AutoCloseable {
             sendError(request, 404, "NODE_NOT_REGISTERED", "服务器尚未完成登记");
             return;
         }
-        byte[] payload = mutation ? readJsonRequest(request, 64 * 1024) : null;
+        byte[] payload = null;
+        if (NodeRoutePolicy.isDatabaseUpgradeChunk(method, route)) {
+            requireContentType(request, "application/octet-stream", "升级文件分片格式不正确");
+            payload = readBody(request, NodeRoutePolicy.DATABASE_UPGRADE_CHUNK_BYTES);
+            if (payload.length == 0) throw new IllegalArgumentException("升级文件分片为空");
+        } else if ("DELETE".equals(method) && (NodeRoutePolicy.DATABASE_UPGRADE + "/file").equals(route)) {
+            readBody(request, 0);
+        } else if (mutation) {
+            payload = readJsonRequest(request, 64 * 1024);
+        }
         forward(request, endpoint, operator, id, method, route, payload, bootstrap);
     }
 
@@ -294,7 +310,8 @@ public final class CenterHttpServer implements AutoCloseable {
                     sendJson(request, 200, state);
                     return;
                 }
-                if (status == 200 && (NodeRoutePolicy.DATABASE_RELATIONS.equals(route) || NodeRoutePolicy.SQL_DEBUG.equals(route))
+                if (status == 200 && (NodeRoutePolicy.DATABASE_RELATIONS.equals(route) || NodeRoutePolicy.SQL_DEBUG.equals(route)
+                        || NodeRoutePolicy.isDatabaseUpgrade(method, route))
                         && !administrator.sessions().find(operator.getToken()).isPresent()) {
                     sendError(request, 401, "AUTH_REQUIRED", "请先登录");
                     return;
@@ -462,13 +479,21 @@ public final class CenterHttpServer implements AutoCloseable {
     }
 
     private static byte[] readJsonRequest(HttpExchange request, int limit) throws IOException {
+        requireContentType(request, "application/json", "请求必须使用 JSON");
+        return readBody(request, limit);
+    }
+
+    private static void requireContentType(HttpExchange request, String expected, String message) {
         String contentType = request.getRequestHeaders().getFirst("Content-Type");
-        if (contentType == null || !contentType.split(";", 2)[0].trim().equalsIgnoreCase("application/json")) {
-            throw new IllegalArgumentException("请求必须使用 JSON");
+        if (contentType == null || !contentType.split(";", 2)[0].trim().equalsIgnoreCase(expected)) {
+            throw new IllegalArgumentException(message);
         }
+    }
+
+    private static byte[] readBody(HttpExchange request, int limit) throws IOException {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         try (InputStream input = request.getRequestBody()) {
-            byte[] buffer = new byte[1024];
+            byte[] buffer = new byte[8192];
             int count;
             while ((count = input.read(buffer)) != -1) {
                 if (output.size() + count > limit) throw new IllegalArgumentException("请求内容过长");
@@ -515,5 +540,6 @@ public final class CenterHttpServer implements AutoCloseable {
         downloads.shutdownNow();
         relations.shutdownNow();
         observers.shutdownNow();
+        upgradeRequests.shutdownNow();
     }
 }

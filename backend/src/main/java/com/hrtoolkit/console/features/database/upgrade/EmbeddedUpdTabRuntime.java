@@ -18,6 +18,7 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,6 +29,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.GZIPInputStream;
 
 public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
@@ -44,8 +48,30 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
         List<String> command = baseCommand(runtime);
         command.add("--db"); command.add(file.toAbsolutePath().normalize().toString()); command.add("--inspect");
         Process process = new ProcessBuilder(command).directory(runtimeRoot.getParent().toFile()).redirectErrorStream(true).start();
-        List<String> lines = readLines(process.getInputStream(), null);
-        if (!process.waitFor(60L, TimeUnit.SECONDS)) { process.destroyForcibly(); throw new IOException("升级文件检测超时"); }
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        ScheduledExecutorService deadline = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread timer = new Thread(task, "hr-toolkit-upgrade-inspection-deadline");
+            timer.setDaemon(true);
+            return timer;
+        });
+        deadline.schedule(() -> {
+            if (process.isAlive()) {
+                timedOut.set(true);
+                process.destroyForcibly();
+            }
+        }, 60L, TimeUnit.SECONDS);
+        List<String> lines;
+        try {
+            lines = readLines(process.getInputStream(), null);
+            process.waitFor();
+        } catch (IOException failure) {
+            if (timedOut.get()) throw new IOException("升级文件检测超时", failure);
+            throw failure;
+        } finally {
+            deadline.shutdownNow();
+            closeRunner(process);
+        }
+        if (timedOut.get()) throw new IOException("升级文件检测超时");
         if (process.exitValue() != 0) throw new IOException(join(lines));
         List<ScriptGroup> groups = new ArrayList<ScriptGroup>();
         for (String line : lines) {
@@ -61,8 +87,8 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
     @Override public RunResult run(RunRequest request, LineListener listener) throws Exception {
         Path runtime = ensureRuntime(); Files.createDirectories(request.getJobDirectory());
         Path config = request.getJobDirectory().resolve("runner-database.json");
-        writeDatabaseConfig(config, request.getDatabase());
         try {
+            writeDatabaseConfig(config, request.getDatabase());
             List<String> command = baseCommand(runtime);
             command.add("--db"); command.add(request.getUpdTabFile().toAbsolutePath().normalize().toString());
             command.add("--config"); command.add(config.toAbsolutePath().normalize().toString());
@@ -73,10 +99,14 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
             else { command.add("--ignore-existing-object-errors"); command.add("--continue-on-error"); }
             Process process = new ProcessBuilder(command).directory(request.getJobDirectory().toFile())
                     .redirectErrorStream(true).start();
-            readLines(process.getInputStream(), listener);
-            int exit = process.waitFor();
-            Path failure = request.getJobDirectory().resolve("DBUpdateLog.txt");
-            return new RunResult(exit, Files.isRegularFile(failure) ? failure : null);
+            try {
+                readLines(process.getInputStream(), listener);
+                int exit = process.waitFor();
+                Path failure = request.getJobDirectory().resolve("DBUpdateLog.txt");
+                return new RunResult(exit, Files.isRegularFile(failure) ? failure : null);
+            } finally {
+                closeRunner(process);
+            }
         } finally {
             Files.deleteIfExists(config);
         }
@@ -101,13 +131,20 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
         return runtimeRoot;
     }
 
-    private static List<String> baseCommand(Path runtime) {
+    private static List<String> baseCommand(Path runtime) throws Exception {
         String executable = System.getProperty("java.home") + java.io.File.separator + "bin" + java.io.File.separator
                 + (System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java");
+        String owner = java.nio.file.Paths.get(OwnedUpdTabRunner.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI()).toString();
         String classpath = runtime.resolve("app").resolve("updtab-runner.jar") + java.io.File.pathSeparator
-                + runtime.resolve("lib").resolve("*");
+                + runtime.resolve("lib").resolve("*") + java.io.File.pathSeparator + owner;
         return new ArrayList<String>(Arrays.asList(executable, "-Dfile.encoding=UTF-8", "-cp", classpath,
-                "com.longshine.updtab.UpdTabRunner"));
+                OwnedUpdTabRunner.class.getName()));
+    }
+
+    private static void closeRunner(Process process) throws IOException {
+        if (process.isAlive()) process.destroyForcibly();
+        process.getOutputStream().close();
     }
 
     private static void writeDatabaseConfig(Path file, ToolkitConfig.Database database) throws IOException {
@@ -118,9 +155,13 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
                 ? "com.mysql.cj.jdbc.Driver" : "dm.jdbc.driver.DmDriver");
         Map<String, Object> spring = new LinkedHashMap<String, Object>(); spring.put("datasource", datasource);
         Map<String, Object> root = new LinkedHashMap<String, Object>(); root.put("spring", spring);
+        try {
+            Files.createFile(file, PosixFilePermissions.asFileAttribute(
+                    EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)));
+        } catch (UnsupportedOperationException ignored) {
+            Files.createFile(file);
+        }
         Files.write(file, JSON.writeValueAsBytes(root));
-        try { Files.setPosixFilePermissions(file, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)); }
-        catch (UnsupportedOperationException ignored) { }
     }
 
     private static List<String> readLines(InputStream source, LineListener listener) throws IOException {

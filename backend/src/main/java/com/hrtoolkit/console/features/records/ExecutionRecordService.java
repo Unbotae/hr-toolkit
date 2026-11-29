@@ -45,12 +45,25 @@ public final class ExecutionRecordService {
     }
 
     public synchronized ExecutionRecord record(ExecutionRecordInput input) {
+        return recordWithId(UUID.randomUUID().toString(), input);
+    }
+
+    public synchronized ExecutionRecord recordOnce(String id, ExecutionRecordInput input) {
+        requireWriter();
+        if (id == null || !id.matches("[A-Za-z0-9_-]{1,160}")) throw new IllegalArgumentException("执行记录编号无效");
+        for (ExecutionRecord record : records) {
+            if (id.equals(record.getId())) return record;
+        }
+        return recordWithId(id, input);
+    }
+
+    private ExecutionRecord recordWithId(String id, ExecutionRecordInput input) {
         requireWriter();
         if (input == null || input.startedAt == null || input.finishedAt == null) {
             throw new IllegalArgumentException("执行记录内容不完整");
         }
         ExecutionRecord record = new ExecutionRecord();
-        record.setId(UUID.randomUUID().toString());
+        record.setId(id);
         record.setStartedAt(input.startedAt.toString());
         record.setFinishedAt(input.finishedAt.toString());
         record.setModule(text(input.module)); record.setFeature(text(input.feature));

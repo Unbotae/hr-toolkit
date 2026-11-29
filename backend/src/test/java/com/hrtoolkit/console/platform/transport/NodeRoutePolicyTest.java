@@ -7,6 +7,25 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NodeRoutePolicyTest {
     @Test
+    void allowsOnlyTheOriginalDatabaseUpgradeRoutesUnderMaintenance() {
+        String route = "/api/database/upgrade";
+        String id = "386c7358-9110-4304-a3b9-7e3fb943ce11";
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", route));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", route + "/upload/init"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", route + "/upload/" + id + "/chunk"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", route + "/upload/" + id + "/complete"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", route + "/upload/" + id + "/cancel"));
+        assertTrue(NodeRoutePolicy.isMaintenance("DELETE", route + "/file"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", route + "/start"));
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", route + "/jobs/" + id + "/log"));
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", route + "/jobs/" + id + "/failures"));
+        assertFalse(NodeRoutePolicy.allows("GET", route + "/jobs/" + id + "/runner-database.json"));
+        assertFalse(NodeRoutePolicy.allows("POST", route + "/upload/../chunk"));
+        assertFalse(NodeRoutePolicy.allows("GET", route + "/upload/" + id + "/chunk"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/database/terminal/execute"));
+    }
+
+    @Test
     void sqlObservationUsesOnlyTheExactMaintenanceRoutes() {
         assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/database/debug"));
         assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/database/debug"));

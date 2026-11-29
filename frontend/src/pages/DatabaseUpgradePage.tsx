@@ -19,8 +19,9 @@ function download(blob: Blob, name: string) {
 }
 
 export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken = "", windowId = "",
-  onRequireUnlock = () => undefined }: {
+  onRequireUnlock = () => undefined, nodeScoped = false }: {
   csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
+  nodeScoped?: boolean;
 }) {
   const [data, setData] = useState<DatabaseUpgradeView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -31,14 +32,37 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const [executeError, setExecuteError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const uploadId = useRef<string | null>(null);
+  const uploadController = useRef<AbortController | null>(null);
+  const intentStorageKey = "hr-toolkit:database-upgrade:" + window.location.pathname + ":" + windowId;
+
+  const showStatus = useCallback((status: DatabaseUpgradeView) => {
+    if (nodeScoped && status.job && window.sessionStorage.getItem(intentStorageKey)?.startsWith(status.job.id + "|")) {
+      window.sessionStorage.removeItem(intentStorageKey);
+    }
+    setData(status);
+  }, [intentStorageKey, nodeScoped]);
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true); setError(null);
-    try { setData(await api.databaseUpgrade()); }
+    try { showStatus(await api.databaseUpgrade(csrfToken, windowId, unlockToken)); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "数据库升级状态读取失败"); }
     finally { if (!quiet) setLoading(false); }
-  }, []);
+  }, [csrfToken, windowId, unlockToken, showStatus]);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    if (!nodeScoped) return;
+    const abandonUpload = () => {
+      uploadController.current?.abort();
+      const id = uploadId.current;
+      uploadId.current = null;
+      if (id) void api.cancelDatabaseUpgradeUpload(id, csrfToken, windowId, unlockToken).catch(() => undefined);
+    };
+    window.addEventListener("pagehide", abandonUpload);
+    return () => {
+      window.removeEventListener("pagehide", abandonUpload);
+      abandonUpload();
+    };
+  }, [csrfToken, nodeScoped, unlockToken, windowId]);
   useEffect(() => {
     if (data?.job?.status !== "RUNNING") return;
     const timer = window.setInterval(() => void load(true), 1000); return () => window.clearInterval(timer);
@@ -47,17 +71,25 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const requireRisk = (operation: () => void) => { if (!unlocked) onRequireUnlock(); else operation(); };
   const chooseFile = async (file: File) => {
     if (!unlocked) { onRequireUnlock(); return; }
+    if (uploadController.current) return;
+    const controller = nodeScoped ? new AbortController() : null;
+    uploadController.current = controller;
+    const signal = controller?.signal;
     setError(null);
     try {
-      const started = await api.beginDatabaseUpgradeUpload(file.name, file.size, csrfToken, windowId, unlockToken);
+      const started = await api.beginDatabaseUpgradeUpload(file.name, file.size, csrfToken, windowId, unlockToken, signal);
+      if (signal?.aborted) {
+        await api.cancelDatabaseUpgradeUpload(started.id, csrfToken, windowId, unlockToken);
+        return;
+      }
       uploadId.current = started.id; setUpload(started);
       let offset = 0;
       while (offset < file.size) {
         const chunk = file.slice(offset, Math.min(offset + CHUNK_BYTES, file.size));
-        const state = await api.appendDatabaseUpgradeUpload(started.id, offset, chunk, csrfToken, windowId, unlockToken);
+        const state = await api.appendDatabaseUpgradeUpload(started.id, offset, chunk, csrfToken, windowId, unlockToken, signal);
         offset += chunk.size; setUpload(state);
       }
-      setData(await api.completeDatabaseUpgradeUpload(started.id, csrfToken, windowId, unlockToken));
+      setData(await api.completeDatabaseUpgradeUpload(started.id, csrfToken, windowId, unlockToken, signal));
       setUpload(null); uploadId.current = null;
     } catch (reason) {
       const failedUploadId = uploadId.current;
@@ -66,14 +98,35 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
         catch { /* The original upload error is more useful; backend cleanup also runs on process close. */ }
       }
       uploadId.current = null;
-      setError(reason instanceof Error ? reason.message : "升级文件上传失败"); setUpload(null);
+      if (!signal?.aborted) { setError(reason instanceof Error ? reason.message : "升级文件上传失败"); setUpload(null); }
+    } finally {
+      if (uploadController.current === controller) uploadController.current = null;
     }
   };
   const start = async (mode: "PREFLIGHT" | "EXECUTE") => {
     setSubmitting(true); setError(null); if (mode === "EXECUTE") setExecuteError(null);
-    try { setData(await api.startDatabaseUpgrade(mode, begin, end, csrfToken, windowId, unlockToken));
+    try {
+      let view: DatabaseUpgradeView;
+      if (nodeScoped) {
+        const previous = window.sessionStorage.getItem(intentStorageKey);
+        const binding = data?.database.bindingRevision;
+        if (!binding) throw new Error("请刷新并核对当前数据库连接");
+        const parameters = [mode, begin, end, binding].join("|");
+        if (previous && !previous.endsWith("|" + parameters)) {
+          throw new Error("上一次升级请求仍待确认，请先刷新查看任务状态");
+        }
+        const intentId = previous?.split("|", 1)[0] ?? window.crypto.randomUUID();
+        window.sessionStorage.setItem(intentStorageKey, intentId + "|" + parameters);
+        const current = previous ? await api.databaseUpgrade(csrfToken, windowId, unlockToken) : null;
+        view = current?.job?.id === intentId ? current
+          : await api.startDatabaseUpgrade(mode, begin, end, csrfToken, windowId, unlockToken, intentId, binding);
+        window.sessionStorage.removeItem(intentStorageKey);
+      } else view = await api.startDatabaseUpgrade(mode, begin, end, csrfToken, windowId, unlockToken);
+      showStatus(view);
       setConfirmExecute(false); }
     catch (reason) { const message = reason instanceof Error ? reason.message : "数据库升级启动失败";
+      if (nodeScoped && typeof reason === "object" && reason !== null && "status" in reason
+          && reason.status === 400) window.sessionStorage.removeItem(intentStorageKey);
       setError(message); if (mode === "EXECUTE") setExecuteError(message); }
     finally { setSubmitting(false); }
   };
@@ -84,7 +137,8 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const downloadArtifact = async (kind: "full" | "failures", id: string) => {
     setError(null);
     try {
-      const blob = kind === "full" ? await api.downloadDatabaseUpgradeLog(id) : await api.downloadDatabaseUpgradeFailures(id);
+      const blob = kind === "full" ? await api.downloadDatabaseUpgradeLog(id, csrfToken, windowId, unlockToken)
+        : await api.downloadDatabaseUpgradeFailures(id, csrfToken, windowId, unlockToken);
       download(blob, kind === "full" ? `DBUpgrade-${id}.log` : `DBUpdateLog-${id}.txt`);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "升级结果下载失败"); }
   };
@@ -93,7 +147,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const usable = Boolean(data?.file.valid && data.database.verified && !busy);
   const progress = job?.total ? Math.min(100, Math.round(job.currentIndex / job.total * 100)) : 0;
   const scriptWarning = Boolean(job?.finishedAt && job.status === "FAILED" && job.errorCategory === "SCRIPT" && job.failedCount > 0);
-  const resultClass = scriptWarning ? "warning" : job?.status.toLowerCase();
+  const resultClass = scriptWarning || job?.status === "INTERRUPTED" ? "warning" : job?.status.toLowerCase();
   const resultMessage = scriptWarning ? `执行结束 · ${job!.failedCount} 条失败` : job?.message;
 
   return <div className="db-upgrade-page">
@@ -135,7 +189,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
       </section>
       <section className="db-job-pane">
         <header><strong>执行状态</strong>{job && <span role="status" className={`db-job-status is-${resultClass}`}>
-          {scriptWarning ? <AlertTriangle size={15} /> : job.status === "FAILED" ? <AlertCircle size={15} /> : null}{resultMessage}</span>}</header>
+          {resultClass === "warning" ? <AlertTriangle size={15} /> : job.status === "FAILED" ? <AlertCircle size={15} /> : null}{resultMessage}</span>}</header>
         {!job ? <div className="db-job-empty">暂无执行任务</div> : <div className="db-job-content">
           <div className="db-stage-list">{stages.map((item) => { const state = job.stages.find((value) => value.key === item.key);
             const status = state?.status ?? "WAITING";

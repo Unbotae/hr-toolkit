@@ -16,6 +16,8 @@ public final class NodeRoutePolicy {
     public static final String BACKUP_AUTOMATIC_HISTORY = "/api/database/backup/automatic-records";
     public static final String DATABASE_RELATIONS = "/api/database/relations";
     public static final String SQL_DEBUG = "/api/database/debug";
+    public static final String DATABASE_UPGRADE = "/api/database/upgrade";
+    public static final int DATABASE_UPGRADE_CHUNK_BYTES = 512 * 1024;
     public static final String BACKUP_DOWNLOAD_HEADER = "X-Backup-Download";
     public static final String BACKUP_DOWNLOAD_ID = "[a-f0-9]{32}";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
@@ -36,6 +38,10 @@ public final class NodeRoutePolicy {
             "/api/init/modules/complete", "/api/init/complete");
     private static final String ID = "[A-Za-z0-9_-]{1,160}";
     public static final String SCHEDULED_BACKUP_ID = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+    private static final Pattern DATABASE_UPGRADE_UPLOAD = Pattern.compile(DATABASE_UPGRADE
+            + "/upload/" + SCHEDULED_BACKUP_ID + "/(?:chunk|complete|cancel)");
+    private static final Pattern DATABASE_UPGRADE_LOG = Pattern.compile(DATABASE_UPGRADE
+            + "/jobs/" + SCHEDULED_BACKUP_ID + "/(?:log|failures)");
     private static final Pattern BACKUP_DOWNLOAD = Pattern.compile("/api/database/backup/records/" + ID + "/(?:dmp|log)");
     private static final Pattern SCHEDULED_BACKUP_DOWNLOAD = Pattern.compile(BACKUP_AUTOMATIC_HISTORY + "/" + SCHEDULED_BACKUP_ID + "/(?:dmp|log)");
     private static final Pattern BACKUP_RECORD_WRITE = Pattern.compile("/api/database/backup/records/" + ID + "(/restore)?");
@@ -62,7 +68,26 @@ public final class NodeRoutePolicy {
                 || isScheduledBackupDownload(path)))
                 || ("POST".equals(method) && MAINTENANCE_POST.contains(path))
                 || isScheduledBackupPresence(method, path)
+                || isDatabaseUpgrade(method, path)
                 || isBackupMutation(method, path);
+    }
+
+    public static boolean isDatabaseUpgrade(String method, String path) {
+        switch (method) {
+            case "GET": return DATABASE_UPGRADE.equals(path) || isDatabaseUpgradeLog(path);
+            case "POST": return (DATABASE_UPGRADE + "/start").equals(path)
+                    || (DATABASE_UPGRADE + "/upload/init").equals(path) || DATABASE_UPGRADE_UPLOAD.matcher(path).matches();
+            case "DELETE": return (DATABASE_UPGRADE + "/file").equals(path);
+            default: return false;
+        }
+    }
+
+    public static boolean isDatabaseUpgradeChunk(String method, String path) {
+        return "POST".equals(method) && path.endsWith("/chunk") && DATABASE_UPGRADE_UPLOAD.matcher(path).matches();
+    }
+
+    public static boolean isDatabaseUpgradeLog(String path) {
+        return DATABASE_UPGRADE_LOG.matcher(path).matches();
     }
 
     public static boolean isScheduledBackupPresence(String method, String path) {

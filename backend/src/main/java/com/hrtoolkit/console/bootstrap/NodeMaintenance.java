@@ -12,6 +12,8 @@ import com.hrtoolkit.console.platform.config.YamlConfigStore;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
@@ -23,6 +25,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import java.util.function.BooleanSupplier;
+import com.hrtoolkit.console.platform.transport.NodeRoutePolicy;
 
 public final class NodeMaintenance implements AutoCloseable {
     private static final long IDLE_NANOS = Duration.ofMinutes(30).toNanos();
@@ -216,6 +219,34 @@ public final class NodeMaintenance implements AutoCloseable {
         return java.nio.file.Paths.get(artifact.path("path").asText());
     }
 
+    public JsonNode databaseUpgrade(Session session, String window, String token, String method, String path,
+                                    String query, byte[] body) throws IOException {
+        return callWorker(session, window, token, !"GET".equals(method) || NodeRoutePolicy.isDatabaseUpgradeLog(path),
+                process -> {
+                    if ((NodeRoutePolicy.DATABASE_UPGRADE + "/upload/init").equals(path)) {
+                        synchronized (this) {
+                            if (!isUnlocked(session, window, token)) throw observerAuthorizationRequired();
+                            leases.get(token).upgradeUploadRequested = true;
+                        }
+                    }
+                    JsonNode result = process.databaseUpgrade(method, path, query, session.getUsername(), token, body);
+                    if (!isUnlocked(session, window, token)) throw observerAuthorizationRequired();
+                    return result;
+                });
+    }
+
+    public Path databaseUpgradeLog(JsonNode result, boolean failures) throws IOException {
+        Path jobs = work.resolve("database-upgrade").resolve("jobs").toRealPath();
+        Path file = Paths.get(result.path("path").asText()).toAbsolutePath().normalize();
+        Path directory = file.getParent();
+        if (directory == null || !jobs.equals(directory.getParent()) || Files.isSymbolicLink(directory)
+                || !file.getFileName().toString().equals(failures ? "DBUpdateLog.txt" : "output.log")
+                || !Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("升级日志不在节点记录目录中");
+        }
+        return file;
+    }
+
     public JsonNode startTomcat(Session session, String window, String token, String action) throws IOException {
         return callWorker(session, window, token, process -> process.startTomcat(action, session.getUsername()));
     }
@@ -287,6 +318,7 @@ public final class NodeMaintenance implements AutoCloseable {
             }
             passwords.lock(lease.session, lease.window);
             discardObserver(lease);
+            discardUpgradeUpload(entry.getKey(), lease);
             return true;
         });
         if (leases.isEmpty() && activeCalls == 0 && !scheduledHistoryInProgress) {
@@ -310,6 +342,7 @@ public final class NodeMaintenance implements AutoCloseable {
         leases.forEach((token, lease) -> {
             passwords.lock(lease.session, lease.window);
             discardObserver(lease);
+            discardUpgradeUpload(token, lease);
         });
         leases.clear();
     }
@@ -319,6 +352,7 @@ public final class NodeMaintenance implements AutoCloseable {
             Lease lease = entry.getValue();
             if (!lease.matches(session, window)) return false;
             discardObserver(lease);
+            discardUpgradeUpload(entry.getKey(), lease);
             return true;
         });
     }
@@ -329,6 +363,10 @@ public final class NodeMaintenance implements AutoCloseable {
         }
         lease.observerScope = null;
         lease.observing = false;
+    }
+
+    private void discardUpgradeUpload(String token, Lease lease) {
+        if (lease.upgradeUploadRequested && worker != null && worker.isAlive()) worker.discardUpgradeUpload(token);
     }
 
     private void stopWorker() {
@@ -348,6 +386,7 @@ public final class NodeMaintenance implements AutoCloseable {
         private final String window;
         private long lastUsed;
         private boolean observing;
+        private boolean upgradeUploadRequested;
         private String observerScope;
         private long lastObserverContact;
 
