@@ -83,7 +83,7 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
                 connection.setReadTimeout(RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 20_000);
             } else if (NodeRoutePolicy.BACKUP_VERIFY.equals(path)) {
                 connection.setReadTimeout(100_000);
-            } else if (NodeRoutePolicy.DATABASE_RELATIONS.equals(path)) {
+            } else if (NodeRoutePolicy.DATABASE_RELATIONS.equals(path) || NodeRoutePolicy.SQL_DEBUG.equals(path)) {
                 connection.setReadTimeout(45_000);
             } else if (NodeRoutePolicy.isMaintenance(method, path)) {
                 connection.setReadTimeout(25000);

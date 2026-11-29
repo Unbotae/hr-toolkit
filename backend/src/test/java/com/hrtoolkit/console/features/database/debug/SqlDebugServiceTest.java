@@ -64,9 +64,29 @@ class SqlDebugServiceTest {
         assertEquals(false,service.view("one","stop",null).get("running"));
         int before=queries.size();assertEquals(1,service.view("one","view",null).get("total"));assertEquals(before,queries.size());
     }
+    @Test void revokingAnObserverDiscardsOnlyThatWindowsCapturedRows() {
+        SqlDebugService service=service();
+        Set<String> permitted=new HashSet<>(Arrays.asList("first","other"));
+        service.setCaptureAuthorization(permitted::contains);
+        service.view("first","start",null);
+        service.view("other","start",null);
+        permitted.remove("first");
+        service.discard("first");
+        int before=queries.size();
+        assertThrows(IllegalArgumentException.class,()->service.view("first","start",null));
+        assertEquals(before,queries.size());
+        permitted.add("first");
+        assertEquals(0,service.view("first","view",null).get("total"));
+        assertEquals(1,service.view("other","view",null).get("total"));
+    }
     @Test void refusesToEnableMonitoringAndNeverExecutesWrites() {
         SqlDebugService service=service();monitor=false;
         assertTrue(assertThrows(IllegalArgumentException.class,()->service.view("one","start",null)).getMessage().contains("不会自动修改"));
+    }
+    @Test void theNonblockingObserverViewPreservesTheOriginalDatabaseTypeCheck() {
+        SqlDebugService service=service();
+        config.getInitialization().getDatabase().setType("mysql");
+        assertThrows(IllegalArgumentException.class,()->service.latest("one",null));
     }
     @Test void stopsWhenBindingChanges() {
         SqlDebugService service=service();service.view("one","start",null);config.getInitialization().getDatabase().setDatabase("DIFFERENT");
@@ -114,14 +134,25 @@ class SqlDebugServiceTest {
     }
     @Test void samplesWithoutBrowserRequestsAndClosesItsScheduler() throws Exception {
         service();java.util.concurrent.CountDownLatch later=new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release=new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.atomic.AtomicInteger reads=new java.util.concurrent.atomic.AtomicInteger();
         SqlDebugService service=new SqlDebugService(config,(db,user,password)->proxy(Connection.class,(method,args)->{
             if(method.equals("createStatement"))return statement(null);
-            if(method.equals("prepareStatement")){if(((String)args[0]).contains("FROM V$SQL_HISTORY H")&&reads.incrementAndGet()>1)later.countDown();return statement((String)args[0]);}
+            if(method.equals("prepareStatement")){
+                if(((String)args[0]).contains("FROM V$SQL_HISTORY H")&&reads.incrementAndGet()>1){
+                    later.countDown();release.await(5,java.util.concurrent.TimeUnit.SECONDS);
+                }
+                return statement((String)args[0]);
+            }
             return null;
         }),time::get,true);
-        try{service.view("one","start",null);assertTrue(later.await(6,java.util.concurrent.TimeUnit.SECONDS));}
-        finally{service.close();}
+        service.enablePublishedSnapshots();
+        try{
+            service.view("one","start",null);assertTrue(later.await(6,java.util.concurrent.TimeUnit.SECONDS));
+            assertTimeoutPreemptively(java.time.Duration.ofMillis(500),
+                    ()->assertEquals(1,((List<?>)service.latest("one","2222").get("rows")).size()));
+        }
+        finally{release.countDown();service.close();}
         assertThrows(IllegalArgumentException.class,()->service.view("one","view",null));
     }
     @Test void aBlockedConnectionDoesNotHoldTheServiceWideCaptureLock() throws Exception {
@@ -137,9 +168,9 @@ class SqlDebugServiceTest {
     @Test @SuppressWarnings("unchecked") void stopAlsoCancelsPublishedButNotYetInitializedCaptures() throws Exception {
         SqlDebugService service=service();
         Class<?> type=Class.forName(SqlDebugService.class.getName()+"$Capture");
-        java.lang.reflect.Constructor<?> constructor=type.getDeclaredConstructor(long.class);constructor.setAccessible(true);
+        java.lang.reflect.Constructor<?> constructor=type.getDeclaredConstructor(long.class,String.class);constructor.setAccessible(true);
         java.lang.reflect.Field field=SqlDebugService.class.getDeclaredField("captures");field.setAccessible(true);
-        ((Map<String,Object>)field.get(service)).put("pending",constructor.newInstance(time.get()));
+        ((Map<String,Object>)field.get(service)).put("pending",constructor.newInstance(time.get(),"pending"));
         assertEquals(false,service.view("pending","stop",null).get("running"));assertTrue(queries.isEmpty());
     }
     private interface Handler {Object call(String method,Object[] args)throws Throwable;}

@@ -7,19 +7,16 @@ import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
 
 import java.io.IOException;
-import java.nio.file.Path;
 import java.util.Map;
 
 final class MaintenanceDatabaseRelations implements AutoCloseable {
     private final YamlConfigStore store;
     private final ToolkitConfig binding = new ToolkitConfig();
-    private final EmbeddedDatabaseTerminalRuntime runtime;
     private final DatabaseRelationsService relations;
     private volatile boolean closed;
 
-    MaintenanceDatabaseRelations(YamlConfigStore store, Path work) {
+    MaintenanceDatabaseRelations(YamlConfigStore store, EmbeddedDatabaseTerminalRuntime runtime) {
         this.store = store;
-        runtime = new EmbeddedDatabaseTerminalRuntime(work.resolve("maintenance"));
         relations = new DatabaseRelationsService(binding, runtime);
     }
 
@@ -49,10 +46,7 @@ final class MaintenanceDatabaseRelations implements AutoCloseable {
     @Override public void close() {
         stopAccepting();
         // Driver close is best-effort during child exit, just like an interrupted read.
-        Thread cleanup = new Thread(() -> {
-            try { relations.close(); }
-            finally { runtime.close(); }
-        }, "hr-toolkit-relations-close");
+        Thread cleanup = new Thread(relations::close, "hr-toolkit-relations-close");
         cleanup.setDaemon(true);
         cleanup.start();
     }

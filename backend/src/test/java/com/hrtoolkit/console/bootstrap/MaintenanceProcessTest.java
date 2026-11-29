@@ -33,6 +33,36 @@ class MaintenanceProcessTest {
     @TempDir Path directory;
 
     @Test
+    void wakesTheObserverToRevokeOneWindowWhileTheWorkerStaysAvailable() throws Exception {
+        Path config = directory.resolve("observer.yml");
+        ToolkitConfig fixture = ToolkitConfig.defaults();
+        fixture.setInitializationState("READY");
+        fixture.getInitialization().setDatabaseVerified(true);
+        fixture.getInitialization().getDatabase().setType("DM");
+        new YamlConfigStore(config).save(fixture);
+        Path work = Files.createDirectory(directory.resolve("observer-work"));
+        String revoked = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        String other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        try (MaintenanceProcess worker = MaintenanceProcess.start(config, work)) {
+            assertThat(worker.sqlDebug(revoked, "fixture-operator", "view", null).path("total").asInt()).isZero();
+            worker.discardSqlDebug(revoked);
+            IllegalArgumentException rejection = null;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (rejection == null && System.nanoTime() < deadline) {
+                try {
+                    worker.sqlDebug(revoked, "fixture-operator", "view", null);
+                    Thread.sleep(25);
+                } catch (IllegalArgumentException denied) {
+                    rejection = denied;
+                }
+            }
+            assertThat(rejection).hasMessageContaining("授权");
+            assertThat(worker.sqlDebug(other, "fixture-operator", "view", null).path("total").asInt()).isZero();
+            assertThat(worker.isAlive()).isTrue();
+        }
+    }
+
+    @Test
     void startsASeparateWorkerAndCallsTheOriginalMiddlewareService() throws Exception {
         Path config = directory.resolve("toolkit.yml");
         ToolkitConfig fixture = ToolkitConfig.defaults();

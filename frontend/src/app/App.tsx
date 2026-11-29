@@ -148,8 +148,8 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
     () => buildNavigation({ unlocked, capabilities, capabilityStatus }).flatMap((group) => {
       if (!node || group.id !== "operate") return [group];
       if (!unlocked) return [];
-      const items = group.items.filter((item) => ["middleware", "database-backup", "database-relations"].includes(item.id))
-        .map((item) => item.id === "database-relations" ? item : ({
+      const items = group.items.filter((item) => ["middleware", "database-backup", "database-relations", "sql-debug"].includes(item.id))
+        .map((item) => ["database-relations", "sql-debug"].includes(item.id) ? item : ({
         ...item, disabled: false, disabledReason: undefined,
         }));
       return [{ ...group, items }];
@@ -275,7 +275,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
           <Route path="/database/relations" element={riskPage("数据库关系", <DatabaseRelationsPage csrfToken={csrfToken} windowId={browserWindowId()} unlockToken={storedUnlockToken()??""} />, true)} />
-          <Route path="/database/debug" element={riskPage("SQL 调试", <SqlDebugPage csrfToken={csrfToken} windowId={browserWindowId()} unlockToken={storedUnlockToken()??""} />)} />
+          <Route path="/database/debug" element={riskPage("SQL 调试", <SqlDebugPage csrfToken={csrfToken} windowId={browserWindowId()} unlockToken={storedUnlockToken()??""} />, true)} />
           <Route path="/database/backup" element={riskPage("数据库备份", <DatabaseBackupPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} nodeScoped={Boolean(node)} />, true)} />

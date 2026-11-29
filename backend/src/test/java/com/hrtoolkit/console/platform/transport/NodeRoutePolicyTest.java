@@ -7,6 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NodeRoutePolicyTest {
     @Test
+    void sqlObservationUsesOnlyTheExactMaintenanceRoutes() {
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/database/debug"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/database/debug"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/database/debug/start"));
+        assertFalse(NodeRoutePolicy.allows("DELETE", "/api/database/debug"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/database/terminal/execute"));
+    }
+
+    @Test
     void databaseRelationsUsesTheMaintenanceChannelWithoutOpeningTheDatabaseTerminal() {
         assertTrue(NodeRoutePolicy.allows("GET", "/api/database/relations"));
         assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/database/relations"));

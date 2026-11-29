@@ -26,6 +26,33 @@ class NodeMaintenanceTest {
     @TempDir Path directory;
 
     @Test
+    void pollsSqlObservationWithoutRenewingItsScopedGrant() throws Exception {
+        Fixture fixture = new Fixture();
+        YamlConfigStore store = new YamlConfigStore(directory.resolve("toolkit.yml"));
+        ToolkitConfig config = store.load();
+        config.setInitializationState("READY");
+        config.getInitialization().setDatabaseVerified(true);
+        config.getInitialization().getDatabase().setType("DM");
+        config.getInitialization().getDatabase().setDatabase("FIXTURE_SCHEMA");
+        store.save(config);
+        try (NodeMaintenance maintenance = fixture.maintenance) {
+            assertThatThrownBy(() -> maintenance.sqlDebug(fixture.first, "one", null, "view", null))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            String grant = maintenance.unlock(fixture.first, "one", Fixture.SECONDARY).getToken();
+            assertThatThrownBy(() -> maintenance.sqlDebug(fixture.first, "two", grant, "view", null))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            fixture.nanoClock.set(Duration.ofMinutes(29).toNanos());
+            JsonNode snapshot = maintenance.sqlDebug(fixture.first, "one", grant, "view", null);
+            assertThat(snapshot.path("running").asBoolean()).isFalse();
+            assertThat(snapshot.path("total").asInt()).isZero();
+            assertThat(snapshot.path("database").asText()).isEqualTo("FIXTURE_SCHEMA");
+            fixture.nanoClock.set(Duration.ofMinutes(31).toNanos());
+            assertThatThrownBy(() -> maintenance.sqlDebug(fixture.first, "one", grant, "view", null))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+        }
+    }
+
+    @Test
     void readsTheCurrentVerifiedRelationsBindingOnlyInTheGrantedWindow() throws Exception {
         Fixture fixture = new Fixture();
         YamlConfigStore store = new YamlConfigStore(directory.resolve("toolkit.yml"));

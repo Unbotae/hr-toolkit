@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.features.database.relations.DatabaseRelationsQuery;
+import com.hrtoolkit.console.features.database.terminal.EmbeddedDatabaseTerminalRuntime;
 import com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan;
 import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.middleware.LinuxMiddlewareRuntime;
@@ -58,6 +59,7 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final String ROUTE = "/middleware";
     private static final String BACKUP = "/backup";
     private static final String RELATIONS = "/database-relations";
+    private static final String SQL_DEBUG = "/sql-debug";
     private static final String BACKUP_RECORDS = BACKUP + "/records/";
     private static final String AUTOMATIC_RECORDS = BACKUP + "/automatic-records";
     private static final String RECORD_ID = "[A-Za-z0-9_-]{1,160}";
@@ -70,6 +72,7 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final String ACTOR = "X-HR-Operator";
     private static final String RECEIVER = "X-HR-Download-Receiver";
     private static final Pattern CAPABILITY = Pattern.compile("[A-Za-z0-9_-]{43}");
+    private static final Pattern OBSERVER_SCOPE = Pattern.compile("[a-f0-9]{32}");
 
     private final Process process;
     private final int port;
@@ -153,6 +156,26 @@ public final class MaintenanceProcess implements AutoCloseable {
         return request(RELATIONS + (query == null || query.isEmpty() ? "" : "?" + query), null);
     }
 
+    JsonNode sqlDebug(String owner, String operator, String action, String query) throws IOException {
+        if (!OBSERVER_SCOPE.matcher(owner).matches() || query != null && query.length() > 2048) {
+            throw new IllegalArgumentException("观察请求无效或搜索文字过长");
+        }
+        return request("POST", SQL_DEBUG, operator, JSON.writeValueAsBytes(
+                JSON.createObjectNode().put("owner", owner).put("action", action).put("query", query)));
+    }
+
+    synchronized void discardSqlDebug(String owner) {
+        if (draining || !OBSERVER_SCOPE.matcher(owner).matches()) return;
+        try {
+            OutputStream input = process.getOutputStream();
+            input.write((owner + "\n").getBytes(StandardCharsets.US_ASCII));
+            input.flush();
+        } catch (IOException disconnected) {
+            // A broken owner pipe ends the child's admission.
+            drain();
+        }
+    }
+
     private JsonNode request(String route, String operator) throws IOException {
         return request(operator == null ? "GET" : "POST", route, operator, new byte[0]);
     }
@@ -170,7 +193,8 @@ public final class MaintenanceProcess implements AutoCloseable {
         request.setReadTimeout("/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
                 ? 110_000 : SCHEDULED_ARTIFACT.matcher(route).matches()
                 ? RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 10_000
-                : "/backup/verify".equals(route) ? 90_000 : route.startsWith(RELATIONS) ? 35_000 : 15_000);
+                : "/backup/verify".equals(route) ? 90_000 : route.startsWith(RELATIONS) || SQL_DEBUG.equals(route)
+                ? 35_000 : 15_000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
         if (receiver != null) request.setRequestProperty(RECEIVER, receiver);
         try {
@@ -271,8 +295,16 @@ public final class MaintenanceProcess implements AutoCloseable {
                     thread.setDaemon(true);
                     return thread;
                 });
-        MaintenanceDatabaseRelations relations = new MaintenanceDatabaseRelations(configStore, work);
-        try (MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
+        ExecutorService sqlDebugReads = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+                new SynchronousQueue<Runnable>(), runnable -> {
+                    Thread thread = new Thread(runnable, "hr-toolkit-maintenance-sql-debug");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        EmbeddedDatabaseTerminalRuntime runtime = new EmbeddedDatabaseTerminalRuntime(work.resolve("maintenance"));
+        MaintenanceDatabaseRelations relations = new MaintenanceDatabaseRelations(configStore, runtime);
+        try (MaintenanceSqlDebug observer = new MaintenanceSqlDebug(configStore, runtime, records);
+             MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
              MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
                 records, work.resolve("middleware"), operations, Instant::now)) {
             HttpServer server = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 16);
@@ -280,6 +312,7 @@ public final class MaintenanceProcess implements AutoCloseable {
             server.createContext(ROUTE, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(BACKUP, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(RELATIONS, request -> dispatchRelations(request, authorization, relationReads, relations));
+            server.createContext(SQL_DEBUG, request -> dispatchSqlDebug(request, authorization, sqlDebugReads, observer));
             server.createContext(AUTOMATIC_RECORDS, request -> {
                 try {
                     historyReads.execute(() -> {
@@ -296,12 +329,15 @@ public final class MaintenanceProcess implements AutoCloseable {
                 server.start();
                 System.out.println("READY " + server.getAddress().getPort());
                 System.out.flush();
-                while (owner.read() != -1) {
-                    // EOF ends admission. Accepted work is allowed to reach its persisted terminal state.
+                String revoked;
+                while ((revoked = owner.readLine()) != null) {
+                    if (OBSERVER_SCOPE.matcher(revoked).matches()) observer.discard(revoked);
                 }
             } finally {
                 server.stop(0);
                 relations.stopAccepting();
+                observer.close();
+                sqlDebugReads.shutdownNow();
                 relationReads.shutdownNow();
                 historyReads.shutdownNow();
                 finish(requests);
@@ -310,7 +346,49 @@ public final class MaintenanceProcess implements AutoCloseable {
             }
         } finally {
             relationReads.shutdownNow();
+            sqlDebugReads.shutdownNow();
             relations.close();
+            Thread closeDrivers = new Thread(runtime::close, "hr-toolkit-maintenance-driver-close");
+            closeDrivers.setDaemon(true);
+            closeDrivers.start();
+        }
+    }
+
+    private static void dispatchSqlDebug(HttpExchange request, byte[] authorization,
+                                         ExecutorService reads, MaintenanceSqlDebug observer) throws IOException {
+        if (!authorized(request, authorization)) {
+            request.sendResponseHeaders(403, -1);
+            request.close();
+            return;
+        }
+        if (!"POST".equals(request.getRequestMethod()) || !SQL_DEBUG.equals(request.getRequestURI().toASCIIString())) {
+            request.sendResponseHeaders(404, -1);
+            request.close();
+            return;
+        }
+        try {
+            reads.execute(() -> {
+                try {
+                    JsonNode body = readAction(request);
+                    String owner = body.path("owner").asText("");
+                    String action = body.path("action").asText("");
+                    if (!OBSERVER_SCOPE.matcher(owner).matches()
+                            || !("view".equals(action) || "start".equals(action) || "stop".equals(action))) {
+                        throw new IllegalArgumentException("观察请求无效");
+                    }
+                    json(request, 200, observer.observe(owner, operator(request), action, body.path("query").asText("")));
+                } catch (IllegalArgumentException invalid) {
+                    try { json(request, 400, Collections.singletonMap("message", invalid.getMessage())); }
+                    catch (IOException disconnected) { /* The parent stopped waiting. */ }
+                } catch (IOException disconnected) {
+                    // No successful result may be delivered after an incomplete read.
+                } finally {
+                    request.close();
+                }
+            });
+        } catch (RejectedExecutionException busy) {
+            try { json(request, 400, Collections.singletonMap("message", "SQL 调试正在读取监控记录，请稍后重试")); }
+            finally { request.close(); }
         }
     }
 

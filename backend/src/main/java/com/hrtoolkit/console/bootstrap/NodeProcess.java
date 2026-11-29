@@ -81,7 +81,8 @@ final class NodeProcess {
                 new ApplicationComponentsService(config, new RuntimeComponentProbe(work), Instant::now), notifications,
                 new LogCenterService(config, usage, false),
                 ExecutionRecordService.readSharedHistory(new JsonExecutionRecordRepository(work.resolve("records"))), drift,
-                new NodeMaintenance(config, store, configuration, work, System::nanoTime));
+                new NodeMaintenance(config, store, configuration, work, System::nanoTime,
+                        () -> !drift.isAffected("DATABASE")));
         workbench.setUsageJournal(usage);
         try {
             drift.checkNow();

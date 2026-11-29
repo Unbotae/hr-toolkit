@@ -16,13 +16,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
+import java.util.function.BooleanSupplier;
 
 public final class NodeMaintenance implements AutoCloseable {
     private static final long IDLE_NANOS = Duration.ofMinutes(30).toNanos();
+    private static final long OBSERVER_PRESENCE_NANOS = Duration.ofSeconds(40).toNanos();
 
     private final SecondaryUnlockService passwords;
     private final SecondaryPasswordRecoveryService recovery;
@@ -30,6 +34,7 @@ public final class NodeMaintenance implements AutoCloseable {
     private final Path work;
     private final LongSupplier nanoClock;
     private final ScheduledExecutorService collector;
+    private final BooleanSupplier observerAvailable;
     private final Map<String, Lease> leases = new HashMap<>();
     private MaintenanceProcess worker;
     private int activeCalls;
@@ -38,12 +43,18 @@ public final class NodeMaintenance implements AutoCloseable {
     private boolean closed;
 
     NodeMaintenance(ToolkitConfig config, YamlConfigStore store, Path configuration, Path work, LongSupplier nanoClock) {
+        this(config, store, configuration, work, nanoClock, () -> true);
+    }
+
+    NodeMaintenance(ToolkitConfig config, YamlConfigStore store, Path configuration, Path work,
+                    LongSupplier nanoClock, BooleanSupplier observerAvailable) {
         SecretHasher hasher = new SecretHasher();
         this.passwords = new SecondaryUnlockService(config.getInitialization().getSecurity(), hasher, Instant::now);
         this.recovery = new SecondaryPasswordRecoveryService(config, store, hasher, passwords, Instant::now);
         this.configuration = configuration;
         this.work = work;
         this.nanoClock = nanoClock;
+        this.observerAvailable = observerAvailable;
         collector = Executors.newSingleThreadScheduledExecutor(task -> {
             Thread thread = new Thread(task, "hr-toolkit-maintenance-idle");
             thread.setDaemon(true);
@@ -62,7 +73,7 @@ public final class NodeMaintenance implements AutoCloseable {
         }
         collectIdle();
         SecondaryUnlockService.UnlockGrant grant = passwords.unlock(session, window, password);
-        leases.values().removeIf(lease -> lease.matches(session, window));
+        removeWindow(session, window);
         if (worker != null && worker.isDraining()) {
             if (!worker.awaitExit(1)) {
                 passwords.lock(session, window);
@@ -90,7 +101,7 @@ public final class NodeMaintenance implements AutoCloseable {
     public synchronized void lock(Session session, String window) {
         if (session != null && window != null) {
             passwords.lock(session, window);
-            leases.values().removeIf(lease -> lease.matches(session, window));
+            removeWindow(session, window);
         }
         collectIdle();
     }
@@ -102,7 +113,7 @@ public final class NodeMaintenance implements AutoCloseable {
     public synchronized void resetPassword(Session session, String answer, String password, String confirmation) {
         recovery.reset(session, answer, password, confirmation);
         passwords.revokeAll();
-        leases.clear();
+        clearLeases();
         collectIdle();
     }
 
@@ -119,6 +130,39 @@ public final class NodeMaintenance implements AutoCloseable {
             }
             return result;
         });
+    }
+
+    public JsonNode sqlDebug(Session session, String window, String token, String action, String query) throws IOException {
+        MaintenanceProcess process;
+        String scope;
+        synchronized (this) {
+            if (!isUnlocked(session, window, token)) throw observerAuthorizationRequired();
+            Lease lease = leases.get(token);
+            if (!"view".equals(action)) lease.lastUsed = nanoClock.getAsLong();
+            if (lease.observerScope == null) lease.observerScope = UUID.randomUUID().toString().replace("-", "");
+            if ("start".equals(action)) lease.observing = true;
+            if (lease.observing) lease.lastObserverContact = nanoClock.getAsLong();
+            scope = lease.observerScope;
+            process = worker;
+        }
+        JsonNode result = process.sqlDebug(scope, session.getUsername(), action, query);
+        synchronized (this) {
+            if (!isUnlocked(session, window, token) || !Objects.equals(scope, leases.get(token).observerScope)) {
+                throw observerAuthorizationRequired();
+            }
+        }
+        return result;
+    }
+
+    public synchronized boolean windowStatus(Session session, String window, String token) {
+        if (!isUnlocked(session, window, token)) return false;
+        Lease lease = leases.get(token);
+        if (lease.observing) lease.lastObserverContact = nanoClock.getAsLong();
+        return true;
+    }
+
+    private static RiskOperationDeniedException observerAuthorizationRequired() {
+        return new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
     }
 
     public JsonNode backupHistory(Session session, String window, String token) throws IOException {
@@ -232,11 +276,17 @@ public final class NodeMaintenance implements AutoCloseable {
             return;
         }
         long now = nanoClock.getAsLong();
-        leases.values().removeIf(lease -> {
+        leases.entrySet().removeIf(entry -> {
+            Lease lease = entry.getValue();
+            if (lease.observing && (!observerAvailable.getAsBoolean()
+                    || now - lease.lastObserverContact >= OBSERVER_PRESENCE_NANOS)) {
+                discardObserver(lease);
+            }
             if (now - lease.lastUsed < IDLE_NANOS) {
                 return false;
             }
             passwords.lock(lease.session, lease.window);
+            discardObserver(lease);
             return true;
         });
         if (leases.isEmpty() && activeCalls == 0 && !scheduledHistoryInProgress) {
@@ -257,8 +307,28 @@ public final class NodeMaintenance implements AutoCloseable {
     }
 
     private void clearLeases() {
-        leases.values().forEach(lease -> passwords.lock(lease.session, lease.window));
+        leases.forEach((token, lease) -> {
+            passwords.lock(lease.session, lease.window);
+            discardObserver(lease);
+        });
         leases.clear();
+    }
+
+    private void removeWindow(Session session, String window) {
+        leases.entrySet().removeIf(entry -> {
+            Lease lease = entry.getValue();
+            if (!lease.matches(session, window)) return false;
+            discardObserver(lease);
+            return true;
+        });
+    }
+
+    private void discardObserver(Lease lease) {
+        if (worker != null && worker.isAlive() && lease.observerScope != null) {
+            worker.discardSqlDebug(lease.observerScope);
+        }
+        lease.observerScope = null;
+        lease.observing = false;
     }
 
     private void stopWorker() {
@@ -277,6 +347,9 @@ public final class NodeMaintenance implements AutoCloseable {
         private final Session session;
         private final String window;
         private long lastUsed;
+        private boolean observing;
+        private String observerScope;
+        private long lastObserverContact;
 
         private Lease(Session session, String window, long lastUsed) {
             this.session = session;

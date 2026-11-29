@@ -57,6 +57,7 @@ public final class CenterHttpServer implements AutoCloseable {
     private final ExecutorService workers;
     private final ExecutorService downloads;
     private final ExecutorService relations;
+    private final ExecutorService observers;
     private final Semaphore loginSlots = new Semaphore(2);
     private final String basePath;
     private final String cookieName;
@@ -89,6 +90,8 @@ public final class CenterHttpServer implements AutoCloseable {
                 runnable -> new Thread(runnable, "hr-toolkit-center-download"));
         relations = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
                 runnable -> new Thread(runnable, "hr-toolkit-center-relations"));
+        observers = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
+                runnable -> new Thread(runnable, "hr-toolkit-center-sql-debug"));
         server.setExecutor(workers);
         server.createContext("/", this::handle);
     }
@@ -115,16 +118,20 @@ public final class CenterHttpServer implements AutoCloseable {
     private void handle(HttpExchange request) {
         // A waiting download must leave HTTP workers available for browser presence and other controls.
         String raw = request.getRequestURI().getRawPath();
-        if ("GET".equals(request.getRequestMethod()) && raw.startsWith(basePath + "/nodes/")) {
+        String method = request.getRequestMethod();
+        if (raw.startsWith(basePath + "/nodes/")) {
             Matcher scoped = SCOPED.matcher(raw.substring(basePath.length()));
             if (scoped.matches() && scoped.group(2) != null) {
                 String route = scoped.group(2);
-                boolean relation = NodeRoutePolicy.DATABASE_RELATIONS.equals(route);
-                if ((relation || NodeRoutePolicy.isScheduledBackupDownload(route)) && currentSession(request).isPresent()) {
-                    try { (relation ? relations : downloads).execute(() -> serve(request)); }
+                boolean relation = "GET".equals(method) && NodeRoutePolicy.DATABASE_RELATIONS.equals(route);
+                boolean observation = NodeRoutePolicy.SQL_DEBUG.equals(route) && NodeRoutePolicy.isMaintenance(method, route);
+                boolean download = "GET".equals(method) && NodeRoutePolicy.isScheduledBackupDownload(route);
+                if ((relation || observation || download) && currentSession(request).isPresent()) {
+                    try { (relation ? relations : observation ? observers : downloads).execute(() -> serve(request)); }
                     catch (RejectedExecutionException busy) {
                         try {
                             if (relation) sendError(request, 503, "RELATIONS_BUSY", "关系查询繁忙，请稍后重试");
+                            else if (observation) sendError(request, 503, "SQL_DEBUG_BUSY", "SQL 调试繁忙，请稍后重试");
                             else sendError(request, 503, "DOWNLOAD_BUSY", "下载任务繁忙，请稍后重试");
                         } finally { request.close(); }
                     }
@@ -204,7 +211,7 @@ public final class CenterHttpServer implements AutoCloseable {
                 || "/server/environment".equals(route) || "/server/components".equals(route)
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
                 || "/operations/middleware".equals(route) || "/database/backup".equals(route)
-                || "/database/relations".equals(route) || "/settings".equals(route))) {
+                || "/database/relations".equals(route) || "/database/debug".equals(route) || "/settings".equals(route))) {
             if (administrator.sessions() == null) {
                 request.getResponseHeaders().set("Location", basePath + "/");
                 request.sendResponseHeaders(303, -1);
@@ -287,7 +294,7 @@ public final class CenterHttpServer implements AutoCloseable {
                     sendJson(request, 200, state);
                     return;
                 }
-                if (status == 200 && NodeRoutePolicy.DATABASE_RELATIONS.equals(route)
+                if (status == 200 && (NodeRoutePolicy.DATABASE_RELATIONS.equals(route) || NodeRoutePolicy.SQL_DEBUG.equals(route))
                         && !administrator.sessions().find(operator.getToken()).isPresent()) {
                     sendError(request, 401, "AUTH_REQUIRED", "请先登录");
                     return;
@@ -507,5 +514,6 @@ public final class CenterHttpServer implements AutoCloseable {
         workers.shutdownNow();
         downloads.shutdownNow();
         relations.shutdownNow();
+        observers.shutdownNow();
     }
 }

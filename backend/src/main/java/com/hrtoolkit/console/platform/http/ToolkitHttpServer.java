@@ -164,6 +164,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final AtomicBoolean closing = new AtomicBoolean();
     private final ThreadPoolExecutor relationsExecutor=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
             new SynchronousQueue<Runnable>(),runnable->{Thread worker=new Thread(runnable,"hr-toolkit-relations");worker.setDaemon(true);return worker;},new ThreadPoolExecutor.AbortPolicy());
+    private final ThreadPoolExecutor nodeObserverExecutor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+            new SynchronousQueue<Runnable>(), runnable -> {
+                Thread worker = new Thread(runnable, "hr-toolkit-node-sql-observer");
+                worker.setDaemon(true);
+                return worker;
+            });
     private final ConcurrentMap<String, SqlExecution> sqlExecutions = new ConcurrentHashMap<String, SqlExecution>();
     private final ConcurrentMap<String, BackupDownloadPresence> backupDownloadPresence = new ConcurrentHashMap<>();
 
@@ -353,6 +359,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!closing.compareAndSet(false, true)) return;
         closeResource("SQL executor admission", sqlExecutor::shutdown);
         closeResource("SQL observer admission", debugExecutor::shutdownNow);
+        closeResource("Node observer admission", nodeObserverExecutor::shutdownNow);
         closeResource("Database relations admission", relationsExecutor::shutdownNow);
         if(databaseRelations!=null)closeResource("Database relations connections",databaseRelations::close);
         if(sqlDebug!=null)closeResource("SQL observer sampling",sqlDebug::close);
@@ -423,8 +430,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
         return view;
     }
     private void recordSqlDebugAction(Session session,String action,String outcome,String message) {
-        java.time.Instant at=java.time.Instant.now();
-        records.record(new ExecutionRecordInput("DATABASE_DEBUG","SQL调试",action,config.getInitialization().getDatabase().getDatabase(),session.getUsername(),outcome,message,null,Collections.<String,String>emptyMap(),Collections.<String,String>emptyMap(),Collections.<ExecutionStep>emptyList(),"",Collections.<String>emptyList(),Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),at,at));
+        com.hrtoolkit.console.features.database.debug.SqlDebugActionHistory.record(records,
+                config.getInitialization().getDatabase().getDatabase(), session.getUsername(), action, outcome, message);
     }
 
     public void setLoginPasswordRecovery(LoginPasswordRecoveryService service) { this.loginRecovery = service; }
@@ -474,7 +481,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(), path)
                     && !NodeRoutePolicy.isScheduledBackupPresence(request.method().name(), path)) {
                 handleNodeMaintenance(context, request,
-                        NodeRoutePolicy.DATABASE_RELATIONS.equals(path) ? relationsExecutor : debugExecutor);
+                        NodeRoutePolicy.DATABASE_RELATIONS.equals(path) ? relationsExecutor
+                                : NodeRoutePolicy.SQL_DEBUG.equals(path) ? nodeObserverExecutor : debugExecutor);
                 return;
             }
             handleRequest(context, request);
@@ -537,6 +545,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             try {
                 QueryStringDecoder decoder = new QueryStringDecoder(request.uri());
                 String path = decoder.path();
+                if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && belongsToBasePath(path)
+                        && NodeRoutePolicy.SQL_DEBUG.equals(stripBasePath(path))) {
+                    return UsageRequestTracker.activate(null);
+                }
                 if (HttpMethod.GET.equals(request.method()) && belongsToBasePath(path)
                         && "/api/database/relations".equals(stripBasePath(path))) {
                     String query = firstQueryParameter(decoder.parameters(), "query");
@@ -1280,10 +1292,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), DatabaseRelationsQuery.parse(decoder.parameters()),keepAlive);
             return;
         }
-        if (path.equals("/api/database/debug")) {
+        if (NodeRoutePolicy.SQL_DEBUG.equals(path)) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
             if(!session.isPresent())return;
-            if(sqlDebug==null)throw new IllegalArgumentException("SQL调试服务未启用");
             String debugWindow=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
             String action="view";
             if(HttpMethod.POST.equals(request.method())) {
@@ -1291,6 +1302,20 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 action=String.valueOf(input.get("action"));
                 if(!"start".equals(action)&&!"stop".equals(action))throw new IllegalArgumentException("调试操作无效");
             } else if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
+            if (nodeMaintenance != null) {
+                String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+                JsonNode result = nodeMaintenance.sqlDebug(session.get(), debugWindow, token, action,
+                        firstQueryParameter(decoder.parameters(), "q"));
+                byte[] response = JSON.writeValueAsBytes(result);
+                CapabilityDecision decision = capabilities.decision(CapabilityKey.DB_TERMINAL);
+                if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
+                if (!nodeMaintenance.isUnlocked(session.get(), debugWindow, token)) {
+                    throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+                }
+                writeBytes(context, HttpResponseStatus.OK, response, "application/json; charset=UTF-8", keepAlive);
+                return;
+            }
+            if(sqlDebug==null)throw new IllegalArgumentException("SQL调试服务未启用");
             ((RequestHandler)context.handler()).observeSql(context,session.get().getToken(),debugWindow,
                     request.headers().get("X-Unlock-Token"),action,firstQueryParameter(decoder.parameters(),"q"),keepAlive);return;
         }
@@ -1816,7 +1841,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             String windowId = firstQueryParameter(decoder.parameters(), "windowId");
             String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
             boolean unlocked = nodeMaintenance == null ? unlocks.isUnlocked(session.get(), windowId, token)
-                    : nodeMaintenance.isUnlocked(session.get(), windowId, token);
+                    : nodeMaintenance.windowStatus(session.get(), windowId, token);
             writeJson(context, HttpResponseStatus.OK,
                     Collections.<String, Object>singletonMap("unlocked", unlocked), keepAlive, null);
             return;

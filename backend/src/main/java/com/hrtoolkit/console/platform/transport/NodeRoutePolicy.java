@@ -15,13 +15,14 @@ public final class NodeRoutePolicy {
     public static final String BACKUP_SCHEDULE = "/api/database/backup/schedule";
     public static final String BACKUP_AUTOMATIC_HISTORY = "/api/database/backup/automatic-records";
     public static final String DATABASE_RELATIONS = "/api/database/relations";
+    public static final String SQL_DEBUG = "/api/database/debug";
     public static final String BACKUP_DOWNLOAD_HEADER = "X-Backup-Download";
     public static final String BACKUP_DOWNLOAD_ID = "[a-f0-9]{32}";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
-            "/api/middleware", "/api/database/backup", BACKUP_SCHEDULE, BACKUP_AUTOMATIC_HISTORY, DATABASE_RELATIONS);
+            "/api/middleware", "/api/database/backup", BACKUP_SCHEDULE, BACKUP_AUTOMATIC_HISTORY, DATABASE_RELATIONS, SQL_DEBUG);
     private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
             "/api/middleware/tomcat/start", "/api/middleware/tomcat/stop", "/api/middleware/tomcat/restart",
-            "/api/middleware/redis/flush");
+            "/api/middleware/redis/flush", SQL_DEBUG);
     private static final Set<String> GET = paths("/api/bootstrap", "/api/capabilities", "/api/metrics",
             "/api/host/environment", "/api/components", "/api/notifications",
             "/api/settings/configuration",

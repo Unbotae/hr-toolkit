@@ -11,6 +11,12 @@ final class DmHistoryReader {
 
     static void enrich(Connection connection,Map<String,Map<String,Object>> rows,Timestamp start,Timestamp end,
                        boolean bindings,boolean methods,boolean errors,Set<String> coverage,java.util.function.BooleanSupplier allowed) throws SQLException {
+        enrich(connection,rows,start,end,bindings,methods,errors,coverage,allowed,statement->{});
+    }
+
+    static void enrich(Connection connection,Map<String,Map<String,Object>> rows,Timestamp start,Timestamp end,
+                       boolean bindings,boolean methods,boolean errors,Set<String> coverage,java.util.function.BooleanSupplier allowed,
+                       java.util.function.Consumer<Statement> active) throws SQLException {
         Map<String,List<Map<String,Object>>> executions=new LinkedHashMap<String,List<Map<String,Object>>>();
         int retained=0;
         for(Map<String,Object> row:rows.values()) {
@@ -26,11 +32,13 @@ final class DmHistoryReader {
             if(!allowed.getAsBoolean()){coverage.add("本次采样达到时间预算或已停止，部分明细未采集");break;}
             List<String> batch=ids.subList(offset,Math.min(offset+100,ids.size()));
             String placeholders=String.join(",",Collections.nCopies(batch.size(),"?"));
-            if(bindings)readBindings(connection,executions,batch,placeholders,coverage,allowed);
+            if(bindings)readBindings(connection,executions,batch,placeholders,coverage,allowed,active);
             if(!allowed.getAsBoolean())break;
             if(methods) {
                 String sql=PREFIX+"D.EXEC_ID,D.TYPE$,D.SEQ,D.LEVEL,D.CALLER,D.METHOD,D.EXEC_CNT,D.TIME_USED,D.SQL_TEXT,D.LINE_NO,D.FIRST_START_TIME FROM V$DMSQL_EXEC_TIME D WHERE D.EXEC_ID IN ("+placeholders+") AND D.FIRST_START_TIME>=? AND D.FIRST_START_TIME<? ORDER BY D.EXEC_ID,D.LEVEL,D.SEQ";
                 try(PreparedStatement statement=connection.prepareStatement(sql)) {
+                    active.accept(statement);
+                    if(!allowed.getAsBoolean())break;
                     statement.setQueryTimeout(5);statement.setMaxRows(MAX_NODES+1);bind(statement,batch);
                     statement.setTimestamp(batch.size()+1,start);statement.setTimestamp(batch.size()+2,end);
                     int read=0;
@@ -55,6 +63,8 @@ final class DmHistoryReader {
             if(errors&&allowed.getAsBoolean()) {
                 String sql=PREFIX+"E.EXEC_ID,E.SESS_ID,E.SESS_SEQ,E.ECPT_CODE,E.ECPT_DESC,E.SQL_TEXT,E.ERR_TIME FROM V$RUNTIME_ERR_HISTORY E WHERE E.EXEC_ID IN ("+placeholders+") AND E.ERR_TIME>=? AND E.ERR_TIME<?";
                 try(PreparedStatement statement=connection.prepareStatement(sql)) {
+                    active.accept(statement);
+                    if(!allowed.getAsBoolean())break;
                     statement.setQueryTimeout(5);statement.setMaxRows(1001);bind(statement,batch);statement.setTimestamp(batch.size()+1,start);statement.setTimestamp(batch.size()+2,end);
                     int count=0;
                     try(ResultSet r=statement.executeQuery()){while(r.next()) {
@@ -73,9 +83,11 @@ final class DmHistoryReader {
         }
         for(Map<String,Object> root:rows.values())root.put("nodes",DmCallHistory.nodes(root,new ArrayList<Map<String,Object>>(frames(root).values())));
     }
-    private static void readBindings(Connection connection,Map<String,List<Map<String,Object>>> executions,List<String> batch,String placeholders,Set<String> coverage,java.util.function.BooleanSupplier allowed) {
+    private static void readBindings(Connection connection,Map<String,List<Map<String,Object>>> executions,List<String> batch,String placeholders,Set<String> coverage,java.util.function.BooleanSupplier allowed,java.util.function.Consumer<Statement> active) {
         String sql=PREFIX+"B.EXEC_ID,B.BINDDATA FROM V$SQL_BINDDATA_HISTORY B WHERE B.EXEC_ID IN ("+placeholders+")";
         try(PreparedStatement statement=connection.prepareStatement(sql)) {
+            active.accept(statement);
+            if(!allowed.getAsBoolean())return;
             statement.setQueryTimeout(5);statement.setMaxRows(1000);bind(statement,batch);
             try(ResultSet r=statement.executeQuery()){while(r.next()&&allowed.getAsBoolean()) {
                 List<Map<String,Object>> roots=executions.getOrDefault(r.getString(1),Collections.emptyList());
