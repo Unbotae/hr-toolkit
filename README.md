@@ -7,6 +7,7 @@
 ## 安装与验收
 
 - [安装与升级](docs/official-2.0-install.md)涵盖启动主控和节点、首次登记、初始化、排查及待核查任务的证据。
+- [人工复测](docs/official-2.0-human-acceptance.md)列出从首次登记到只读浏览、运维功能及链路中断的页面检查。
 - [正式 2.0 实施计划](docs/superpowers/plans/2026-11-27-official-2.0.md)记录产品基线和实测覆盖。
 - [第三方组件说明](THIRD-PARTY-NOTICES.md)列出运行依赖和许可证。
 
