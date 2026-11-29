@@ -7,6 +7,7 @@ import java.nio.file.Path;
 public interface InterfacePackageRuntime {
     Status status(ToolkitConfig.InterfacePackage config);
     void stop(ToolkitConfig.InterfacePackage config, LineListener listener) throws Exception;
+    default void validateStartup(ToolkitConfig.InterfacePackage config) { }
     void start(ToolkitConfig.InterfacePackage config, Path workingDirectory, LineListener listener) throws Exception;
     interface LineListener { void onLine(String line); }
     final class Status {

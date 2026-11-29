@@ -103,4 +103,26 @@ class NodeRoutePolicyTest {
         assertFalse(NodeRoutePolicy.allows("POST", "/api/logs/search/a/../../cleanup/app/run"));
         assertFalse(NodeRoutePolicy.allows("POST", "/api/metrics"));
     }
+    @Test
+    void limitsPackageOperationsToTheOriginalMaintenanceRoutes() {
+        String id = "12345678-1234-1234-1234-123456789abc";
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/packages"));
+        assertTrue(NodeRoutePolicy.isMaintenance("PUT", "/api/packages/interface/settings"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/packages/interface/settings"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/upload/init"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/upload/" + id + "/chunk"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/upload/" + id + "/complete"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/upload/" + id + "/acknowledge"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/upload/" + id + "/cancel"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/FRONTEND/start"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/records/" + id + "/rollback"));
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/packages/records/" + id + "/log"));
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/packages/injected/download"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/packages/other/start"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/packages/upload/" + id + "/chunk"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/packages/records/%2e%2e/log"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/packages/records/" + id + "/log"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/packages/injected/download/extra"));
+    }
+
 }

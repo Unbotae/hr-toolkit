@@ -30,10 +30,11 @@ public final class PackageUpgradeView {
         public boolean isEnabled(){return enabled;}public boolean isVerified(){return verified;}public String getJarPath(){return jarPath;}public String getConfigPath(){return configPath;}public String getStartCommand(){return startCommand;}public Integer getPort(){return port;}public String getHealthUrl(){return healthUrl;}
     }
     public static final class PackageState{
-        private final String kind,label,currentPath,currentVersion,versionSource,uploadedName,uploadedVersion,uploadedAt,error;
+        private final String kind,label,currentPath,currentVersion,versionSource,uploadedName,uploadedVersion,uploadedAt,error,uploadedRevision;
         private final boolean available,uploadedValid;
         public PackageState(String kind,String label,boolean available,String currentPath,String currentVersion,String versionSource,
-                            String uploadedName,String uploadedVersion,String uploadedAt,boolean uploadedValid,String error){this.kind=kind;this.label=label;this.available=available;this.currentPath=currentPath;this.currentVersion=currentVersion;this.versionSource=versionSource;this.uploadedName=uploadedName;this.uploadedVersion=uploadedVersion;this.uploadedAt=uploadedAt;this.uploadedValid=uploadedValid;this.error=error;}
+                            String uploadedName,String uploadedVersion,String uploadedAt,boolean uploadedValid,String error,String uploadedRevision){this.kind=kind;this.label=label;this.available=available;this.currentPath=currentPath;this.currentVersion=currentVersion;this.versionSource=versionSource;this.uploadedName=uploadedName;this.uploadedVersion=uploadedVersion;this.uploadedAt=uploadedAt;this.uploadedValid=uploadedValid;this.error=error;this.uploadedRevision=uploadedRevision;}
+        public String getUploadedRevision() { return uploadedRevision; }
         public String getKind(){return kind;}public String getLabel(){return label;}public boolean isAvailable(){return available;}public String getCurrentPath(){return currentPath;}public String getCurrentVersion(){return currentVersion;}public String getVersionSource(){return versionSource;}public String getUploadedName(){return uploadedName;}public String getUploadedVersion(){return uploadedVersion;}public String getUploadedAt(){return uploadedAt;}public boolean isUploadedValid(){return uploadedValid;}public String getError(){return error;}
     }
     public static final class Job{

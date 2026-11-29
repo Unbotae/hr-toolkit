@@ -17,7 +17,10 @@ public final class NodeRoutePolicy {
     public static final String DATABASE_RELATIONS = "/api/database/relations";
     public static final String SQL_DEBUG = "/api/database/debug";
     public static final String DATABASE_UPGRADE = "/api/database/upgrade";
-    public static final int DATABASE_UPGRADE_CHUNK_BYTES = 512 * 1024;
+    public static final String PACKAGES = "/api/packages";
+    public static final String INTERFACE_PACKAGE_SETTINGS = PACKAGES + "/interface/settings";
+    public static final String INJECTED_WAR = PACKAGES + "/injected/download";
+    public static final int UPGRADE_CHUNK_BYTES = 512 * 1024;
     public static final String BACKUP_DOWNLOAD_HEADER = "X-Backup-Download";
     public static final String BACKUP_DOWNLOAD_ID = "[a-f0-9]{32}";
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
@@ -38,6 +41,11 @@ public final class NodeRoutePolicy {
             "/api/init/modules/complete", "/api/init/complete");
     private static final String ID = "[A-Za-z0-9_-]{1,160}";
     public static final String SCHEDULED_BACKUP_ID = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+    private static final Pattern PACKAGE_UPLOAD = Pattern.compile(PACKAGES
+            + "/upload/" + SCHEDULED_BACKUP_ID + "/(?:chunk|complete|acknowledge|cancel)");
+    private static final Pattern PACKAGE_START = Pattern.compile(PACKAGES + "/(?:FRONTEND|WAR|INTERFACE|INJECT)/start");
+    private static final Pattern PACKAGE_ROLLBACK = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/rollback");
+    private static final Pattern PACKAGE_LOG = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/log");
     private static final Pattern DATABASE_UPGRADE_UPLOAD = Pattern.compile(DATABASE_UPGRADE
             + "/upload/" + SCHEDULED_BACKUP_ID + "/(?:chunk|complete|cancel)");
     private static final Pattern DATABASE_UPGRADE_LOG = Pattern.compile(DATABASE_UPGRADE
@@ -68,8 +76,28 @@ public final class NodeRoutePolicy {
                 || isScheduledBackupDownload(path)))
                 || ("POST".equals(method) && MAINTENANCE_POST.contains(path))
                 || isScheduledBackupPresence(method, path)
-                || isDatabaseUpgrade(method, path)
+                || ("PUT".equals(method) && INTERFACE_PACKAGE_SETTINGS.equals(path))
+                || isUpgrade(method, path)
                 || isBackupMutation(method, path);
+    }
+
+    public static boolean isUpgrade(String method, String path) {
+        return isDatabaseUpgrade(method, path) || isPackageUpgrade(method, path);
+    }
+
+    public static boolean isUpgradeChunk(String method, String path) {
+        return isDatabaseUpgradeChunk(method, path)
+                || "POST".equals(method) && PACKAGE_UPLOAD.matcher(path).matches() && path.endsWith("/chunk");
+    }
+
+    public static boolean isPackageUpgrade(String method, String path) {
+        if ("GET".equals(method)) return PACKAGES.equals(path) || isPackageArtifact(path);
+        return "POST".equals(method) && ((PACKAGES + "/upload/init").equals(path) || PACKAGE_START.matcher(path).matches()
+                || PACKAGE_ROLLBACK.matcher(path).matches() || PACKAGE_UPLOAD.matcher(path).matches());
+    }
+
+    public static boolean isPackageArtifact(String path) {
+        return PACKAGE_LOG.matcher(path).matches() || INJECTED_WAR.equals(path);
     }
 
     public static boolean isDatabaseUpgrade(String method, String path) {

@@ -210,6 +210,18 @@ public final class MaintenanceProcess implements AutoCloseable {
         return request(method, route, operator, body, null, owner);
     }
 
+    JsonNode packageUpgrade(String method, String path, String query, String operator, String owner, byte[] body)
+            throws IOException {
+        boolean upload = path.startsWith(NodeRoutePolicy.PACKAGES + "/upload/") && !path.endsWith("/init");
+        String kind = "kind=(?:FRONTEND|WAR|INTERFACE|INJECT)";
+        if (!CAPABILITY.matcher(owner).matches() || !NodeRoutePolicy.isPackageUpgrade(method, path)
+                || (upload ? query == null || !query.matches(kind + (path.endsWith("/chunk") ? "&offset=[0-9]{1,10}" : ""))
+                        : query != null)) {
+            throw new IllegalArgumentException("程序包升级请求无效");
+        }
+        return request(method, query == null ? path : path + "?" + query, operator, body, null, owner);
+    }
+
     private JsonNode request(String method, String route, String operator, byte[] body, String receiver, String upgradeOwner)
             throws IOException {
         if (!process.isAlive()) throw new IOException("维护进程已停止");
@@ -217,7 +229,7 @@ public final class MaintenanceProcess implements AutoCloseable {
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
-        request.setReadTimeout(upgradeOwner != null ? 85_000 : "/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
+        request.setReadTimeout(upgradeOwner != null ? (route.startsWith(NodeRoutePolicy.PACKAGES) ? 112_000 : 85_000) : "/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
                 ? 110_000 : SCHEDULED_ARTIFACT.matcher(route).matches()
                 ? RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 10_000
                 : "/backup/verify".equals(route) ? 90_000 : route.startsWith(RELATIONS) || SQL_DEBUG.equals(route)
@@ -337,10 +349,13 @@ public final class MaintenanceProcess implements AutoCloseable {
                 });
         ExecutorService upgradeRequests = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
                 new SynchronousQueue<Runnable>());
+        ExecutorService packageRequests = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+                new SynchronousQueue<Runnable>());
         EmbeddedDatabaseTerminalRuntime runtime = new EmbeddedDatabaseTerminalRuntime(work.resolve("maintenance"));
         MaintenanceDatabaseRelations relations = new MaintenanceDatabaseRelations(configStore, runtime);
         try (MaintenanceSqlDebug observer = new MaintenanceSqlDebug(configStore, runtime, records);
              MaintenanceDatabaseUpgrade upgrade = new MaintenanceDatabaseUpgrade(configStore, work, records, operations);
+             MaintenancePackageUpgrade packages = new MaintenancePackageUpgrade(configStore, work, records, operations::execute);
              MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
              MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
                 records, work.resolve("middleware"), operations, Instant::now)) {
@@ -351,7 +366,9 @@ public final class MaintenanceProcess implements AutoCloseable {
             server.createContext(RELATIONS, request -> dispatchRelations(request, authorization, relationReads, relations));
             server.createContext(SQL_DEBUG, request -> dispatchSqlDebug(request, authorization, sqlDebugReads, observer));
             server.createContext(NodeRoutePolicy.DATABASE_UPGRADE,
-                    request -> dispatchDatabaseUpgrade(request, authorization, upgradeRequests, upgrade));
+                    request -> dispatchUpgrade(request, authorization, upgradeRequests, upgrade::serve));
+            server.createContext(NodeRoutePolicy.PACKAGES,
+                    request -> dispatchUpgrade(request, authorization, packageRequests, packages::serve));
             server.createContext(AUTOMATIC_RECORDS, request -> {
                 try {
                     historyReads.execute(() -> {
@@ -373,7 +390,10 @@ public final class MaintenanceProcess implements AutoCloseable {
                     if (OBSERVER_SCOPE.matcher(revoked).matches()) observer.discard(revoked);
                     if (revoked.startsWith(REVOKE_UPGRADE)) {
                         String uploadOwner = revoked.substring(REVOKE_UPGRADE.length());
-                        if (CAPABILITY.matcher(uploadOwner).matches()) upgrade.revoke(uploadOwner);
+                        if (CAPABILITY.matcher(uploadOwner).matches()) {
+                            upgrade.revoke(uploadOwner);
+                            packages.revoke(uploadOwner);
+                        }
                     }
                 }
             } finally {
@@ -385,6 +405,7 @@ public final class MaintenanceProcess implements AutoCloseable {
                 historyReads.shutdownNow();
                 finish(requests);
                 finish(upgradeRequests);
+                finish(packageRequests);
                 finish(historyReads);
                 finish(operations);
             }
@@ -392,6 +413,7 @@ public final class MaintenanceProcess implements AutoCloseable {
             relationReads.shutdownNow();
             sqlDebugReads.shutdownNow();
             upgradeRequests.shutdownNow();
+            packageRequests.shutdownNow();
             relations.close();
             Thread closeDrivers = new Thread(runtime::close, "hr-toolkit-maintenance-driver-close");
             closeDrivers.setDaemon(true);
@@ -399,8 +421,13 @@ public final class MaintenanceProcess implements AutoCloseable {
         }
     }
 
-    private static void dispatchDatabaseUpgrade(HttpExchange request, byte[] authorization, ExecutorService requests,
-                                                MaintenanceDatabaseUpgrade upgrade) throws IOException {
+    private interface UpgradeAction {
+        Object serve(String method, io.netty.handler.codec.http.QueryStringDecoder uri, String actor,
+                     String owner, byte[] body) throws IOException;
+    }
+
+    private static void dispatchUpgrade(HttpExchange request, byte[] authorization, ExecutorService requests,
+                                        UpgradeAction upgrade) throws IOException {
         if (!authorized(request, authorization)) {
             request.sendResponseHeaders(403, -1);
             request.close();
@@ -408,7 +435,7 @@ public final class MaintenanceProcess implements AutoCloseable {
         }
         String method = request.getRequestMethod();
         String path = request.getRequestURI().getRawPath();
-        if (!NodeRoutePolicy.isDatabaseUpgrade(method, path)) {
+        if (!NodeRoutePolicy.isUpgrade(method, path)) {
             request.sendResponseHeaders(404, -1);
             request.close();
             return;
@@ -418,10 +445,10 @@ public final class MaintenanceProcess implements AutoCloseable {
                 try {
                     String owner = request.getRequestHeaders().getFirst(UPGRADE_OWNER);
                     if (owner == null || !CAPABILITY.matcher(owner).matches()) {
-                        throw new IllegalArgumentException("数据库升级授权无效");
+                        throw new IllegalArgumentException("升级操作授权无效");
                     }
-                    int limit = NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)
-                            ? NodeRoutePolicy.DATABASE_UPGRADE_CHUNK_BYTES : MAX_ACTION_BODY;
+                    int limit = NodeRoutePolicy.isUpgradeChunk(method, path)
+                            ? NodeRoutePolicy.UPGRADE_CHUNK_BYTES : MAX_ACTION_BODY;
                     io.netty.handler.codec.http.QueryStringDecoder uri =
                             new io.netty.handler.codec.http.QueryStringDecoder(request.getRequestURI().toASCIIString());
                     json(request, 200, upgrade.serve(method, uri, operator(request), owner, readBody(request, limit)));
@@ -429,14 +456,14 @@ public final class MaintenanceProcess implements AutoCloseable {
                     try { json(request, 400, Collections.singletonMap("message", invalid.getMessage())); }
                     catch (IOException disconnected) { /* The node stopped waiting. */ }
                 } catch (IOException | IllegalStateException failure) {
-                    try { json(request, 400, Collections.singletonMap("message", "数据库升级状态读取或保存失败，请查看执行记录")); }
+                    try { json(request, 500, Collections.singletonMap("message", "升级状态读取或保存失败，请查看执行记录")); }
                     catch (IOException disconnected) { /* The node stopped waiting. */ }
                 } finally {
                     request.close();
                 }
             });
         } catch (RejectedExecutionException busy) {
-            try { json(request, 400, Collections.singletonMap("message", "数据库升级正在处理请求，请稍后重试")); }
+            try { json(request, 503, Collections.singletonMap("message", "升级正在处理请求，请稍后重试")); }
             finally { request.close(); }
         }
     }

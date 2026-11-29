@@ -148,8 +148,8 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
     () => buildNavigation({ unlocked, capabilities, capabilityStatus }).flatMap((group) => {
       if (!node || group.id !== "operate") return [group];
       if (!unlocked) return [];
-      const items = group.items.filter((item) => ["middleware", "database-backup", "database-relations", "sql-debug", "database-upgrade"].includes(item.id))
-        .map((item) => ["database-relations", "sql-debug", "database-upgrade"].includes(item.id) ? item : ({
+      const items = group.items.filter((item) => ["middleware", "database-backup", "database-relations", "sql-debug", "database-upgrade", "package-upgrade"].includes(item.id))
+        .map((item) => ["database-relations", "sql-debug", "database-upgrade", "package-upgrade"].includes(item.id) ? item : ({
         ...item, disabled: false, disabledReason: undefined,
         }));
       return [{ ...group, items }];
@@ -281,10 +281,10 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
             onRequireUnlock={() => setUnlockOpen(true)} nodeScoped={Boolean(node)} />, true)} />
           <Route path="/packages" element={riskPage("程序包升级", <PackageUpgradePage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} />)} />
+            onRequireUnlock={() => setUnlockOpen(true)} nodeScoped={Boolean(node)} />, true)} />
           <Route path="/settings" element={node && !unlocked ? riskPage("设置", null, true) : <SettingsPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} nodeBackupOnly={Boolean(node)} />} />
+            onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} nodeScoped={Boolean(node)} />} />
           {[...groups.flatMap((group) => group.items), referenceItem]
             .filter((item) => !["/server/status", "/server/environment", "/server/components", "/logs", "/records", "/reference/linux", "/operations/middleware", "/files", "/terminal", "/database/upgrade", "/database/terminal", "/database/backup", "/packages"].includes(item.path))
             .map((item) => <Route key={item.path} path={item.path} element={<PlaceholderPage title={routeTitles.get(item.path) ?? item.label} />} />)}

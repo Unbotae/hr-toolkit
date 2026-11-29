@@ -104,7 +104,7 @@ public final class NodeEnrollmentServer implements AutoCloseable {
                             SslHandler ssl = new SslHandler(engine);
                             ssl.setHandshakeTimeoutMillis(8000L);
                             socket.pipeline().addLast(ssl, new ReadTimeoutHandler(12), new HttpServerCodec(),
-                                    new HttpObjectAggregator(NodeRoutePolicy.DATABASE_UPGRADE_CHUNK_BYTES), new ChunkedWriteHandler(),
+                                    new HttpObjectAggregator(NodeRoutePolicy.UPGRADE_CHUNK_BYTES), new ChunkedWriteHandler(),
                                     new Requests(workbench != null));
                             if (workbench != null) workbench.accept(socket.pipeline());
                         }
@@ -185,7 +185,7 @@ public final class NodeEnrollmentServer implements AutoCloseable {
             HttpResponseStatus status = HttpResponseStatus.NOT_FOUND;
             String path = new QueryStringDecoder(request.uri()).rawPath();
             String method = request.method().name();
-            if (request.content().readableBytes() > 64 * 1024 && !NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)) {
+            if (request.content().readableBytes() > 64 * 1024 && !NodeRoutePolicy.isUpgradeChunk(method, path)) {
                 status = HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE;
             } else if (!request.decoderResult().isSuccess()) {
                 status = HttpResponseStatus.BAD_REQUEST;

@@ -12,13 +12,13 @@ const empty: DatabaseBackupVerification = { host: "", sshPort: 22, username: "dm
   dexpPath: "", dimpPath: "", remoteDirectory: "", localDirectory: "" };
 
 export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onRequireUnlock = () => undefined,
-  onCapabilitiesChanged = () => undefined, nodeBackupOnly = false }: {
+  onCapabilitiesChanged = () => undefined, nodeScoped = false }: {
   csrfToken: string; unlocked: boolean; unlockToken: string; windowId: string; onRequireUnlock?: () => void;
   onCapabilitiesChanged?: () => void;
-  nodeBackupOnly?: boolean;
+  nodeScoped?: boolean;
 }) {
   const [view, setView] = useState<DatabaseBackupView | null>(null);
-  const [section, setSection] = useState<"core" | "thresholds" | "retention" | "backup" | "interface">(nodeBackupOnly ? "backup" : "core");
+  const [section, setSection] = useState<"core" | "thresholds" | "retention" | "backup" | "interface">(nodeScoped ? "backup" : "core");
   const [platform, setPlatform] = useState<PlatformSettingsView | null>(null);
   const [drift, setDrift] = useState<ConfigurationDriftView | null>(null);
   const [initialization, setInitialization] = useState<InitializationView | null>(null);
@@ -35,23 +35,33 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
       username: result.settings.username || "dmdba", password: "", dexpPath: result.settings.dexpPath,
       dimpPath: result.settings.dimpPath || result.settings.dexpPath.replace(/dexp$/, "dimp"),
       remoteDirectory: result.settings.remoteDirectory, localDirectory: result.settings.localDirectory,
-      ...(nodeBackupOnly ? { sshHostFingerprint: result.settings.sshHostFingerprint || "",
+      ...(nodeScoped ? { sshHostFingerprint: result.settings.sshHostFingerprint || "",
         sshHostKeyType: result.settings.sshHostKeyType || "" } : {}) });
   };
+  const loadInterface = (packages: Awaited<ReturnType<typeof api.packageUpgrade>>) => {
+    const settings = packages.interfaceSettings;
+    setInterfaceForm({ enabled: settings.enabled, jarPath: settings.jarPath || "", configPath: settings.configPath || "",
+      startCommand: settings.startCommand || "", port: settings.port, healthUrl: settings.healthUrl || "",
+      startupTimeoutSeconds: settings.startupTimeoutSeconds ?? 600 });
+    setInterfaceVerified(settings.verified);
+  };
+  const readNodeInterface = async () => {
+    setLoading(true); setError(null);
+    try { loadInterface(await api.packageUpgrade(windowId, unlockToken)); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "接口包设置读取失败"); }
+    finally { setLoading(false); }
+  };
   const load = async () => { setLoading(true); setError(null); try {
-    if (nodeBackupOnly) {
-      loadBackup(await api.databaseBackup(windowId, unlockToken));
+    if (nodeScoped) {
+      if (section === "interface") await readNodeInterface();
+      else loadBackup(await api.databaseBackup(windowId, unlockToken));
       return;
     }
     const [result, packages, platformSettings, configuration, initializationView] = await Promise.all([
       api.databaseBackup(), api.packageUpgrade(), api.platformSettings(), api.configurationDrift(),
       api.initializationDraft().catch(() => null),
     ]); loadBackup(result); setPlatform(platformSettings); setDrift(configuration); setInitialization(initializationView);
-    setInterfaceForm({ enabled: packages.interfaceSettings.enabled, jarPath: packages.interfaceSettings.jarPath || "",
-      configPath: packages.interfaceSettings.configPath || "", startCommand: packages.interfaceSettings.startCommand || "",
-      port: packages.interfaceSettings.port, healthUrl: packages.interfaceSettings.healthUrl || "",
-      startupTimeoutSeconds: packages.interfaceSettings.startupTimeoutSeconds ?? 600 });
-    setInterfaceVerified(packages.interfaceSettings.verified);
+    loadInterface(packages);
   } catch (reason) { setError(reason instanceof Error ? reason.message : "设置读取失败"); } finally { setLoading(false); } };
   useEffect(() => { void load(); }, []);
   const update = (key: keyof DatabaseBackupVerification, value: string | number) => setForm((current) => ({ ...current, [key]: value }));
@@ -65,7 +75,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   };
   const saveInterface = async () => { if (!unlocked) { onRequireUnlock(); return; } setSaving(true); setError(null); setNotice(null);
     try { const result = await api.saveInterfacePackageSettings(interfaceForm, csrfToken, windowId, unlockToken);
-      setInterfaceVerified(result.interfaceSettings.verified); setNotice(interfaceForm.enabled ? "接口包运行配置已验证并保存" : "接口包功能已关闭"); }
+      setInterfaceVerified(result.interfaceSettings.verified); if (nodeScoped) onCapabilitiesChanged(); setNotice(interfaceForm.enabled ? "接口包运行配置已验证并保存" : "接口包功能已关闭"); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "接口包设置保存失败"); } finally { setSaving(false); } };
   const checkedAction = async (action: () => Promise<void>, success: string) => {
     setSaving(true); setError(null); setNotice(null);
@@ -90,18 +100,20 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const saveRetention = () => requireUnlock(() => checkedAction(async () => {
     if (platform) setPlatform(await api.saveRetentionSettings(platform.retention, csrfToken, windowId, unlockToken));
   }, "保留设置已保存"));
-  return <div className={nodeBackupOnly ? "settings-page settings-page--node-backup" : "settings-page"}>
+  return <div className={nodeScoped ? "settings-page settings-page--node-backup" : "settings-page"}>
     <header className="page-heading"><div><h1>设置</h1></div><button className="icon-command" aria-label="重新读取设置" onClick={() => void load()}>
       <RotateCcw size={15} className={loading ? "is-spinning" : undefined} /></button></header>
     <div className="settings-layout">
       <aside>
-        {!nodeBackupOnly && <>
+        {!nodeScoped && <>
         <button className={section === "core" ? "is-active" : ""} type="button" onClick={() => setSection("core")}><Settings2 size={16} />核心配置</button>
         <button className={section === "thresholds" ? "is-active" : ""} type="button" onClick={() => setSection("thresholds")}><Activity size={16} />资源阈值</button>
         <button className={section === "retention" ? "is-active" : ""} type="button" onClick={() => setSection("retention")}><FileClock size={16} />记录保留</button>
         </>}
         <button className={section === "backup" ? "is-active" : ""} type="button" onClick={() => setSection("backup")}><KeyRound size={16} />数据库备份</button>
-        {!nodeBackupOnly && <button className={section === "interface" ? "is-active" : ""} type="button" onClick={() => setSection("interface")}><Cable size={16} />接口包</button>}
+        <button className={section === "interface" ? "is-active" : ""} type="button" onClick={() => {
+          setSection("interface"); if (nodeScoped) void readNodeInterface();
+        }}><Cable size={16} />接口包</button>
       </aside>
       <div className="settings-content">
       {error && <div className="settings-message is-error" role="alert"><AlertCircle size={14} />{error}</div>}
@@ -125,7 +137,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
             <label><span>运行用户</span><input value={form.username} onChange={(e) => update("username", e.target.value)} placeholder="dmdba" /></label>
             <label><span>SSH 密码</span><input aria-label="SSH 密码" type="password" value={form.password} onChange={(e) => update("password", e.target.value)} autoComplete="new-password" /><small>密码仅用于本次验证，不保存</small></label>
           </div>
-          {nodeBackupOnly && <div className="settings-grid">
+          {nodeScoped && <div className="settings-grid">
             <label><span>SSH 主机指纹</span><input aria-label="SSH 主机指纹" required
               value={form.sshHostFingerprint || ""} onChange={(e) => update("sshHostFingerprint", e.target.value)} placeholder="SHA256:…" />
               <small>请向数据库服务器管理员确认 SSH 主机公钥的 SHA-256 指纹</small></label>

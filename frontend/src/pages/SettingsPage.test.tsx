@@ -86,7 +86,7 @@ test("verifies the database host from the original settings under the node grant
   vi.mocked(api.databaseBackup).mockClear();
   vi.mocked(api.packageUpgrade).mockClear();
   vi.mocked(api.verifyDatabaseBackup).mockResolvedValue({ ...view, settings: { ...view.settings, verified: true } });
-  render(<SettingsPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" nodeBackupOnly />);
+  render(<SettingsPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" nodeScoped />);
 
   const fingerprint = await screen.findByLabelText("SSH 主机指纹");
   expect(api.databaseBackup).toHaveBeenCalledWith("window", "unlock");

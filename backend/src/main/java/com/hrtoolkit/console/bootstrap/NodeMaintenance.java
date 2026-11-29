@@ -247,6 +247,43 @@ public final class NodeMaintenance implements AutoCloseable {
         return file;
     }
 
+    public JsonNode packageUpgrade(Session session, String window, String token, String method, String path,
+                                   String query, byte[] body) throws IOException {
+        return callWorker(session, window, token, !"GET".equals(method) || NodeRoutePolicy.isPackageArtifact(path),
+                process -> {
+                    if (!"GET".equals(method)) {
+                        synchronized (this) {
+                            if (!isUnlocked(session, window, token)) throw observerAuthorizationRequired();
+                            leases.get(token).upgradeUploadRequested = true;
+                        }
+                    }
+                    JsonNode result = process.packageUpgrade(method, path, query, session.getUsername(), token, body);
+                    if (!isUnlocked(session, window, token)) throw observerAuthorizationRequired();
+                    return result;
+                });
+    }
+
+    public Path packageArtifact(JsonNode result, boolean injection) throws IOException {
+        Path file = Paths.get(result.path("path").asText()).toAbsolutePath().normalize();
+        if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("程序包产物不可用");
+        }
+        if (injection) {
+            String binding = new YamlConfigStore(configuration).load().getInitialization().getPaths().getInjectionDirectory();
+            if (binding == null || binding.trim().isEmpty()
+                    || !file.equals(Paths.get(binding).toAbsolutePath().normalize().resolve("longshine.war"))) {
+                throw new IOException("注入后的 WAR 不在当前配置的输出目录中");
+            }
+        } else {
+            Path logs = work.resolve("package-upgrade/jobs").toAbsolutePath().normalize();
+            if (!logs.equals(file.getParent()) || Files.isSymbolicLink(logs)
+                    || !file.getFileName().toString().matches(NodeRoutePolicy.SCHEDULED_BACKUP_ID + "\\.log")) {
+                throw new IOException("操作日志不在节点记录目录中");
+            }
+        }
+        return file;
+    }
+
     public JsonNode startTomcat(Session session, String window, String token, String action) throws IOException {
         return callWorker(session, window, token, process -> process.startTomcat(action, session.getUsername()));
     }

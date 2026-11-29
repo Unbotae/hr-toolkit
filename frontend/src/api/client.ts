@@ -559,7 +559,7 @@ export type PackageUpgradeView = {
   activeUpload?: (PackageUpload & { kind: PackageKind; name: string }) | null;
   packages: Record<PackageKind, { kind: PackageKind; label: string; available: boolean; currentPath: string;
     currentVersion: string; versionSource: string; uploadedName: string | null; uploadedVersion: string | null;
-    uploadedAt: string | null; uploadedValid: boolean; error: string | null }>;
+    uploadedAt: string | null; uploadedValid: boolean; error: string | null; uploadedRevision?: string | null }>;
   activeJob: null | { id: string; kind: PackageKind; operation: string; status: string; message: string;
     log: string; startedAt: string; finishedAt: string | null;
     stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
@@ -905,7 +905,8 @@ export const api = {
   downloadScheduledBackupFile: (id: string, log: boolean, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
     requestScheduledBackup(`api/database/backup/automatic-records/${encodeURIComponent(id)}/${log ? "log" : "dmp"}`,
       riskHeaders(csrfToken, windowId, unlockToken), signal),
-  packageUpgrade: () => packageUploadRequest<PackageUpgradeView>("api/packages", {}, 10_000, "程序包状态读取超时，请刷新重试"),
+  packageUpgrade: (windowId?: string, unlockToken?: string) => packageUploadRequest<PackageUpgradeView>("api/packages",
+    windowId && unlockToken ? { headers: riskHeaders("", windowId, unlockToken) } : {}, 10_000, "程序包状态读取超时，请刷新重试"),
   platformSettings: () => request<PlatformSettingsView>("api/settings/platform"),
   configurationDrift: () => request<ConfigurationDriftView>("api/settings/configuration"),
   checkConfigurationDrift: (csrfToken: string) => request<ConfigurationDriftView>("api/settings/configuration/check", {
@@ -923,7 +924,7 @@ export const api = {
     request<PlatformSettingsView>("api/settings/retention", { method: "PUT",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),
   saveInterfacePackageSettings: (input: InterfacePackageSettings, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<PackageUpgradeView>("api/packages/interface/settings", { method: "PUT",
+    request<Pick<PackageUpgradeView, "interfaceSettings">>("api/packages/interface/settings", { method: "PUT",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),
   beginPackageUpload: (kind: PackageKind, name: string, size: number, csrfToken: string, windowId: string, unlockToken: string,
                        options?: { signal?: AbortSignal; uploadId?: string }) =>
@@ -942,13 +943,15 @@ export const api = {
   cancelPackageUpload: (kind: PackageKind, id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     packageUploadRequest<PackageUpload>(`api/packages/upload/${encodeURIComponent(id)}/cancel?kind=${kind}`, { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}), keepalive: true }, 10_000),
-  startPackageUpgrade: (kind: PackageKind, clearRedis: boolean, csrfToken: string, windowId: string, unlockToken: string) =>
+  startPackageUpgrade: (kind: PackageKind, clearRedis: boolean, csrfToken: string, windowId: string, unlockToken: string, requestId?: string, uploadRevision?: string) =>
     request<PackageUpgradeView>(`api/packages/${kind}/start`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ clearRedis }) }),
-  rollbackPackage: (id: string, kind: PackageKind, csrfToken: string, windowId: string, unlockToken: string) =>
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ clearRedis, requestId, uploadRevision }) }),
+  rollbackPackage: (id: string, kind: PackageKind, csrfToken: string, windowId: string, unlockToken: string, requestId?: string) =>
     request<PackageUpgradeView>(`api/packages/records/${encodeURIComponent(id)}/rollback`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ kind }) }),
-  downloadPackageLog: (id: string) => requestBlob(`api/packages/records/${encodeURIComponent(id)}/log`),
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ kind, requestId }) }),
+  downloadPackageLog: (id: string, windowId?: string, unlockToken?: string) =>
+    requestBlob(`api/packages/records/${encodeURIComponent(id)}/log`,
+      windowId && unlockToken ? { headers: riskHeaders("", windowId, unlockToken) } : undefined),
   downloadInjectedWar: (csrfToken: string, windowId: string, unlockToken: string) =>
     requestBlob("api/packages/injected/download", { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   operateTomcat: (action: "start" | "stop" | "restart", csrfToken: string,

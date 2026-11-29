@@ -34,8 +34,8 @@ type UploadTask = {
   cancel: () => Promise<unknown>;
 };
 
-export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = "", windowId = "", onRequireUnlock = () => undefined }: {
-  csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
+export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = "", windowId = "", onRequireUnlock = () => undefined, nodeScoped = false }: {
+  csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void; nodeScoped?: boolean;
 }) {
   const [view, setView] = useState<PackageUpgradeView | null>(null); const [requestedKind, setKind] = useState<PackageKind>("FRONTEND");
   const [middleware, setMiddleware] = useState<MiddlewareDiscovery>({ status: "LOADING" });
@@ -53,20 +53,27 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
   const viewGeneration = useRef(0);
   const [cancelBusy, setCancelBusy] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
-  const load = useCallback(async (quiet = false) => {
+    const requestKey = "hr-toolkit:package-operation:" + window.location.pathname + ":" + windowId;
+    const readPackages = useCallback(() => nodeScoped ? api.packageUpgrade(windowId, unlockToken) : api.packageUpgrade(),
+      [nodeScoped, unlockToken, windowId]);
+    const load = useCallback(async (quiet = false) => {
     const generation = ++viewGeneration.current;
     if (!quiet) setLoading(true);
     try {
-      const result = await api.packageUpgrade();
+      const result = await readPackages();
       if (mounted.current && generation === viewGeneration.current) {
         setView(result);
+        const prior = nodeScoped ? sessionStorage.getItem(requestKey)?.split("|", 1)[0] : undefined;
+        if (prior && (result.activeJob?.id === prior || result.records.some((record) => record.id === prior))) {
+          sessionStorage.removeItem(requestKey);
+        }
         if (!quiet) setError(null);
       }
     } catch (reason) {
       if (mounted.current && generation === viewGeneration.current)
         setError(reason instanceof Error ? reason.message : "程序包状态读取失败");
     } finally { if (mounted.current && !quiet) setLoading(false); }
-  }, []);
+  }, [nodeScoped, readPackages, requestKey]);
   useEffect(() => {
     mounted.current = true;
     const interrupt = () => {
@@ -156,7 +163,7 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
       }
       if (mounted.current) {
         try {
-          const result = await api.packageUpgrade();
+          const result = await readPackages();
           if (mounted.current) { viewGeneration.current++; setView(result); }
         } catch { /* Preserve the upload failure when the connection remains unavailable. */ }
         if (mounted.current) {
@@ -186,33 +193,71 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
     setCancelBusy(true); setError(null); setUploadNotice("");
     try {
       await api.cancelPackageUpload(pending.kind, pending.id, csrfToken, windowId, unlockToken);
-      const result = await api.packageUpgrade();
+      const result = await readPackages();
       if (mounted.current) { viewGeneration.current++; setView(result); setUploadNotice("旧上传已取消，请重新选择程序包"); }
     } catch (reason) {
       if (mounted.current) setError(reason instanceof Error ? reason.message : "取消失败，请重试");
     } finally { if (mounted.current) setCancelBusy(false); }
   };
-  const run = async () => { if (!requireUnlock()) return; setBusy(true); setError(null); try {
-    setView(await api.startPackageUpgrade(kind, kind === "WAR" && clearRedis, csrfToken, windowId, unlockToken));
-  } catch (reason) { setError(reason instanceof Error ? reason.message : "程序包操作启动失败"); } finally { setBusy(false); } };
-  const rollback = async (id: string, recordKind: PackageKind) => { if (!requireUnlock()) return;
-    if (!window.confirm("将以该版本覆盖当前版本并重新执行部署流程，是否继续？")) return;
-    setBusy(true); try { setView(await api.rollbackPackage(id, recordKind, csrfToken, windowId, unlockToken)); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "版本回滚启动失败"); } finally { setBusy(false); } };
+  const submitOperation = async (parameters: string, action: (requestId?: string) => Promise<PackageUpgradeView>) => {
+    if (!nodeScoped) { setView(await action()); return; }
+    const pending = sessionStorage.getItem(requestKey);
+    if (pending && !pending.endsWith("|" + parameters)) {
+      throw new Error("上次操作仍待确认，请刷新状态或再次提交同一操作");
+    }
+    const requestId = pending?.split("|", 1)[0] ?? newUploadId();
+    sessionStorage.setItem(requestKey, requestId + "|" + parameters);
+    try {
+      const current = pending ? await readPackages() : null;
+      setView(current?.activeJob?.id === requestId || current?.records.some((record) => record.id === requestId)
+        ? current : await action(requestId));
+      sessionStorage.removeItem(requestKey);
+    } catch (reason) {
+      if (typeof reason === "object" && reason !== null && "status" in reason && reason.status === 400) {
+        sessionStorage.removeItem(requestKey);
+      }
+      throw reason;
+    }
+  };
+  const run = async () => {
+    if (!requireUnlock()) return;
+    const clear = kind === "WAR" && clearRedis;
+    setBusy(true); setError(null);
+    try {
+      const revision = view?.packages[kind].uploadedRevision ?? undefined;
+      if (nodeScoped && !revision) throw new Error("请刷新并确认待升级程序包");
+      await submitOperation(["upgrade", kind, clear, revision].join(":"), (requestId) => nodeScoped
+        ? api.startPackageUpgrade(kind, clear, csrfToken, windowId, unlockToken, requestId, revision)
+        : api.startPackageUpgrade(kind, clear, csrfToken, windowId, unlockToken));
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "程序包操作启动失败"); }
+    finally { setBusy(false); }
+  };
+  const rollback = async (id: string, recordKind: PackageKind) => {
+    if (!requireUnlock() || !window.confirm("将以该版本覆盖当前版本并重新执行部署流程，是否继续？")) return;
+    setBusy(true); setError(null);
+    try {
+      await submitOperation(["rollback", recordKind, id].join(":"), (requestId) => nodeScoped
+        ? api.rollbackPackage(id, recordKind, csrfToken, windowId, unlockToken, requestId)
+        : api.rollbackPackage(id, recordKind, csrfToken, windowId, unlockToken));
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "版本回滚启动失败"); }
+    finally { setBusy(false); }
+  };
+  const readLog = (id: string) => nodeScoped
+    ? api.downloadPackageLog(id, windowId, unlockToken) : api.downloadPackageLog(id);
   const openDetail = async (record: PackageUpgradeView["records"][number]) => {
     setDetail(record); setDetailLog(""); setDetailError(null); setDetailLoading(true);
-    try { setDetailLog(await (await api.downloadPackageLog(record.id)).text()); }
+    try { setDetailLog(await (await readLog(record.id)).text()); }
     catch (reason) { setDetailError(reason instanceof Error ? reason.message : "操作日志读取失败"); }
     finally { setDetailLoading(false); }
   };
   const downloadLog = async (id: string) => {
     setError(null);
-    try { save(await api.downloadPackageLog(id), `${kind.toLowerCase()}-${id}.log`); }
+    try { save(await readLog(id), `${kind.toLowerCase()}-${id}.log`); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "操作日志下载失败"); }
   };
   const downloadDetailLog = async (id: string) => {
     setDetailError(null);
-    try { save(await api.downloadPackageLog(id), `${detail?.kind.toLowerCase() ?? "package"}-${id}.log`); }
+    try { save(await readLog(id), `${detail?.kind.toLowerCase() ?? "package"}-${id}.log`); }
     catch (reason) { setDetailError(reason instanceof Error ? reason.message : "操作日志下载失败"); }
   };
   const downloadInjectedWar = async () => {

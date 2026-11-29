@@ -129,7 +129,7 @@ public final class CenterHttpServer implements AutoCloseable {
                 boolean relation = "GET".equals(method) && NodeRoutePolicy.DATABASE_RELATIONS.equals(route);
                 boolean observation = NodeRoutePolicy.SQL_DEBUG.equals(route) && NodeRoutePolicy.isMaintenance(method, route);
                 boolean download = "GET".equals(method) && NodeRoutePolicy.isScheduledBackupDownload(route);
-                boolean upgrade = NodeRoutePolicy.isDatabaseUpgrade(method, route);
+                boolean upgrade = NodeRoutePolicy.isUpgrade(method, route);
                 if ((relation || observation || download || upgrade) && currentSession(request).isPresent()) {
                     ExecutorService pool = upgrade ? upgradeRequests : relation ? relations : observation ? observers : downloads;
                     try { pool.execute(() -> serve(request)); }
@@ -137,7 +137,7 @@ public final class CenterHttpServer implements AutoCloseable {
                         try {
                             if (relation) sendError(request, 503, "RELATIONS_BUSY", "关系查询繁忙，请稍后重试");
                             else if (observation) sendError(request, 503, "SQL_DEBUG_BUSY", "SQL 调试繁忙，请稍后重试");
-                            else if (upgrade) sendError(request, 503, "DATABASE_UPGRADE_BUSY", "数据库升级请求繁忙，请稍后重试");
+                            else if (upgrade) sendError(request, 503, "UPGRADE_BUSY", "升级请求繁忙，请稍后重试");
                             else sendError(request, 503, "DOWNLOAD_BUSY", "下载任务繁忙，请稍后重试");
                         } finally { request.close(); }
                     }
@@ -218,7 +218,7 @@ public final class CenterHttpServer implements AutoCloseable {
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
                 || "/operations/middleware".equals(route) || "/database/backup".equals(route)
                 || "/database/relations".equals(route) || "/database/debug".equals(route)
-                || "/database/upgrade".equals(route) || "/settings".equals(route))) {
+                || "/database/upgrade".equals(route) || "/packages".equals(route) || "/settings".equals(route))) {
             if (administrator.sessions() == null) {
                 request.getResponseHeaders().set("Location", basePath + "/");
                 request.sendResponseHeaders(303, -1);
@@ -257,9 +257,9 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         byte[] payload = null;
-        if (NodeRoutePolicy.isDatabaseUpgradeChunk(method, route)) {
+        if (NodeRoutePolicy.isUpgradeChunk(method, route)) {
             requireContentType(request, "application/octet-stream", "升级文件分片格式不正确");
-            payload = readBody(request, NodeRoutePolicy.DATABASE_UPGRADE_CHUNK_BYTES);
+            payload = readBody(request, NodeRoutePolicy.UPGRADE_CHUNK_BYTES);
             if (payload.length == 0) throw new IllegalArgumentException("升级文件分片为空");
         } else if ("DELETE".equals(method) && (NodeRoutePolicy.DATABASE_UPGRADE + "/file").equals(route)) {
             readBody(request, 0);
@@ -311,7 +311,7 @@ public final class CenterHttpServer implements AutoCloseable {
                     return;
                 }
                 if (status == 200 && (NodeRoutePolicy.DATABASE_RELATIONS.equals(route) || NodeRoutePolicy.SQL_DEBUG.equals(route)
-                        || NodeRoutePolicy.isDatabaseUpgrade(method, route))
+                        || NodeRoutePolicy.isUpgrade(method, route))
                         && !administrator.sessions().find(operator.getToken()).isPresent()) {
                     sendError(request, 401, "AUTH_REQUIRED", "请先登录");
                     return;

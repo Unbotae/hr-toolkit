@@ -142,6 +142,9 @@ public final class PackageUpgradeService implements AutoCloseable {
             throw new IllegalArgumentException("上传会话编号无效");
         pruneCanceledUploads();
         if (canceledUploadIds.containsKey(id)) throw new IllegalArgumentException("该上传已取消，请重新选择程序包");
+        if (ready.values().stream().anyMatch(upload -> id.equals(upload.uploadId))) {
+            throw new IllegalArgumentException("上传会话编号已使用，请重新选择程序包");
+        }
         validateName(kind, name);
         if (size <= 0 || size > MAX_UPLOAD) throw new IllegalArgumentException("文件为空或超过 1.5 GB");
         Path temp = uploads.resolve(kind.toLowerCase() + ".uploading");
@@ -199,9 +202,17 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     public synchronized PackageUpgradeView acknowledgeUpload(String id) {
+        return acknowledgeUpload(id, () -> true);
+    }
+
+    public synchronized PackageUpgradeView acknowledgeUpload(String id, java.util.function.BooleanSupplier authorized) {
         cleanupExpiredUpload();
         for (Uploaded upload : ready.values()) {
             if (id.equals(upload.uploadId) && !upload.canceled) {
+                if (!authorized.getAsBoolean()) {
+                    cancelUpload(id);
+                    throw new IllegalArgumentException("程序包上传授权已收回");
+                }
                 upload.confirmed = true;
                 return view();
             }
@@ -325,8 +336,14 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     public synchronized PackageUpgradeView start(String rawKind, boolean clearRedis, String executorName, String requestId) {
+        return start(rawKind, clearRedis, executorName, requestId, null, () -> { });
+    }
+
+    public synchronized PackageUpgradeView start(String rawKind, boolean clearRedis, String executorName, String requestId,
+                                                 String expectedRevision, Runnable beforeAdmission) {
         String kind = kind(rawKind);
-        String signature = "UPGRADE:" + kind + ":" + clearRedis;
+        String signature = "UPGRADE:" + kind + ":" + clearRedis
+                + (expectedRevision == null ? "" : ":" + expectedRevision);
         PackageUpgradeView retry = previousRequest(requestId, signature);
         if (retry != null) return retry;
         requireReady(kind);
@@ -334,8 +351,13 @@ public final class PackageUpgradeService implements AutoCloseable {
         requireAvailable(kind, target);
         requireIdle();
         Uploaded upload = ready.get(kind);
+        if (expectedRevision != null && !expectedRevision.equals(upload.sha256)) {
+            throw new IllegalArgumentException("待升级程序包已变更，请刷新并重新确认");
+        }
+        beforeAdmission.run();
         submit(requestId, signature, kind, "UPGRADE", executorName, target, upload.path, clearRedis);
         upload.uploadId = null;
+        if (retainInterrupted && expectedRevision != null) ready.remove(kind);
         return view();
     }
 
@@ -345,6 +367,11 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     public synchronized PackageUpgradeView rollback(String recordId, String rawKind, String executorName, String requestId) {
+        return rollback(recordId, rawKind, executorName, requestId, () -> { });
+    }
+
+    public synchronized PackageUpgradeView rollback(String recordId, String rawKind, String executorName, String requestId,
+                                                    Runnable beforeAdmission) {
         String kind = kind(rawKind);
         String signature = "ROLLBACK:" + kind + ":" + recordId;
         PackageUpgradeView retry = previousRequest(requestId, signature);
@@ -359,6 +386,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         ToolkitConfig target = snapshotBinding();
         requireAvailable(kind, target);
         requireIdle();
+        beforeAdmission.run();
         submit(requestId, signature, kind, "ROLLBACK", executorName, target, artifact, false);
         return view();
     }
@@ -433,19 +461,39 @@ public final class PackageUpgradeService implements AutoCloseable {
             if (!regular(file)) throw new IllegalArgumentException("注入后的 WAR 不存在");
             return file;
         }
+        return path(injectedArtifact().get("path"));
+    }
+
+    public synchronized Map<String, String> injectedArtifact() {
+        ToolkitConfig binding = snapshotBinding();
         requireAvailable("INJECT", binding);
+        Path file = injectTarget(binding);
         Path application = path(binding.getInitialization().getApplicationConfigPath());
         for (StoredRecord record : history) {
             if (!"INJECT".equals(record.kind)) continue;
             if ("SUCCEEDED".equals(record.status) && file != null && file.equals(path(record.injectedPath))
                     && application.equals(path(record.injectedConfig))
-                    && Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                    && record.injectedSize == size(file) && modified(file).toString().equals(record.injectedModified)) {
-                return file;
+                    && record.injectedIdentity != null) {
+                try {
+                    if (record.injectedIdentity.equals(artifactIdentity(file))) {
+                        Map<String, String> download = new LinkedHashMap<>();
+                        download.put("path", file.toString());
+                        download.put("identity", record.injectedIdentity);
+                        return download;
+                    }
+                } catch (IOException unavailable) {
+                    // The last generated output can have been removed or replaced.
+                }
             }
             break;
         }
         throw new IllegalArgumentException("当前绑定没有可下载的已生成 WAR，请重新执行配置注入");
+    }
+
+    public static String artifactIdentity(Path file) throws IOException {
+        BasicFileAttributes data = Files.readAttributes(file, BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (!data.isRegularFile()) throw new IOException("程序包产物不可用");
+        return String.valueOf(data.fileKey()) + ":" + data.size() + ":" + data.lastModifiedTime();
     }
 
     private void run(MutableJob job, ToolkitConfig target, Path source, boolean clearRedis) {
@@ -727,6 +775,7 @@ public final class PackageUpgradeService implements AutoCloseable {
 
     private void deployInterface(MutableJob job, ToolkitConfig binding, Path source) throws Exception {
         ToolkitConfig.InterfacePackage cfg = binding.getInitialization().getInterfacePackage();
+        interfaceRuntime.validateStartup(cfg);
         Path target = path(cfg.getJarPath());
         Files.createDirectories(target.getParent());
         job.stage("UPLOAD", "SUCCEEDED", "JAR 包已上传", clock.get());
@@ -757,15 +806,18 @@ public final class PackageUpgradeService implements AutoCloseable {
 
     private MiddlewareRuntime.OperationListener stopListener(final MutableJob job){return new MiddlewareRuntime.OperationListener(){@Override public void onStage(String key,String status,String message){job.line(message);}@Override public void onLog(String line){job.line(line);}};}
     private MiddlewareRuntime.OperationListener listener(final MutableJob job){return new MiddlewareRuntime.OperationListener(){@Override public void onStage(String key,String status,String message){job.stage("RUNTIME_"+key,status,message,clock.get());}@Override public void onLog(String line){job.line(line);}};}
-    private PackageUpgradeView.PackageState state(String kind,String label,boolean available,Path current){Uploaded upload=ready.get(kind);if(upload!=null&&(upload.canceled||!upload.confirmed))upload=null;String version=current!=null&&Files.exists(current)?VERSION.format(modified(current)):"-";return new PackageUpgradeView.PackageState(kind,label,available,current==null?"":current.toString(),version,current!=null&&Files.exists(current)?"文件时间":"未识别",upload==null?null:upload.name,upload==null?null:upload.version,upload==null?null:upload.at.toString(),upload!=null,null);}
+    private PackageUpgradeView.PackageState state(String kind,String label,boolean available,Path current){Uploaded upload=ready.get(kind);if(upload!=null&&(upload.canceled||!upload.confirmed))upload=null;String version=current!=null&&Files.exists(current)?VERSION.format(modified(current)):"-";return new PackageUpgradeView.PackageState(kind,label,available,current==null?"":current.toString(),version,current!=null&&Files.exists(current)?"文件时间":"未识别",upload==null?null:upload.name,upload==null?null:upload.version,upload==null?null:upload.at.toString(),upload!=null,null,upload==null?null:upload.sha256);}
     private void store(MutableJob job, Path source, Path retained) { Path log = jobs.resolve(job.id + ".log");
         StoredRecord record=new StoredRecord();record.id=job.id;record.kind=job.kind;record.operation=job.operation;record.status=job.status;record.version=version(source);record.startedAt=job.startedAt.toString();record.finishedAt=job.finishedAt==null?null:job.finishedAt.toString();record.message=job.message;record.logPath=log.toString();record.sizeBytes=size(source);record.stages=job.view().getStages();record.requestSignature=job.signature;
         if (retained != null) record.packagePath = retained.toString();
         if (job.injectedPath != null && "SUCCEEDED".equals(job.status)) {
             record.injectedPath = job.injectedPath.toString();
             record.injectedConfig = job.injectedConfig.toString();
-            record.injectedSize = size(job.injectedPath);
-            record.injectedModified = modified(job.injectedPath).toString();
+            try {
+                record.injectedIdentity = artifactIdentity(job.injectedPath);
+            } catch (IOException failure) {
+                throw new IllegalStateException("无法登记注入后的 WAR 文件", failure);
+            }
         }
         history.add(0, record);
         if("INJECT".equals(job.kind))for(StoredRecord previous:history)if("INJECT".equals(previous.kind))previous.packagePath=null;
@@ -1004,7 +1056,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             return new PackageUpgradeView.Upload(id, state, message, uploaded, total, kind, name);
         }
     }
-    public static final class StoredRecord{public String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;public long sizeBytes, injectedSize;public String requestSignature, injectedPath, injectedConfig, injectedModified;public List<PackageUpgradeView.Stage> stages;public StoredRecord(){}PackageUpgradeView.Record view(){return new PackageUpgradeView.Record(id,kind,operation,status,version,packagePath,logPath,sizeBytes,startedAt,finishedAt,message);}}
+    public static final class StoredRecord{public String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;public long sizeBytes;public String requestSignature, injectedPath, injectedConfig, injectedIdentity;public List<PackageUpgradeView.Stage> stages;public StoredRecord(){}PackageUpgradeView.Record view(){return new PackageUpgradeView.Record(id,kind,operation,status,version,packagePath,logPath,sizeBytes,startedAt,finishedAt,message);}}
     private static final class MutableJob {
         final String id, signature, kind, operation, executor;
         final Instant startedAt;

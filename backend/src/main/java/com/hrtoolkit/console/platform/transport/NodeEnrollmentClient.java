@@ -85,15 +85,15 @@ public final class NodeEnrollmentClient implements CenterNodeRegistry.Transport 
                 connection.setReadTimeout(100_000);
             } else if (NodeRoutePolicy.DATABASE_RELATIONS.equals(path) || NodeRoutePolicy.SQL_DEBUG.equals(path)) {
                 connection.setReadTimeout(45_000);
-            } else if (NodeRoutePolicy.isDatabaseUpgrade(method, path)) {
-                connection.setReadTimeout(95_000);
+            } else if (NodeRoutePolicy.isUpgrade(method, path)) {
+                connection.setReadTimeout(NodeRoutePolicy.isPackageUpgrade(method, path) ? 118_000 : 95_000);
             } else if (NodeRoutePolicy.isMaintenance(method, path)) {
                 connection.setReadTimeout(25000);
             }
             if (body != null) {
                 connection.setDoOutput(true);
                 connection.setFixedLengthStreamingMode(body.length);
-                connection.setRequestProperty("Content-Type", NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)
+                connection.setRequestProperty("Content-Type", NodeRoutePolicy.isUpgradeChunk(method, path)
                         ? "application/octet-stream" : "application/json; charset=UTF-8");
                 try (OutputStream output = connection.getOutputStream()) { output.write(body); }
             }
