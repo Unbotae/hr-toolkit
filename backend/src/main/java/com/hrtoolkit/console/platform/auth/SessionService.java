@@ -9,29 +9,39 @@ import java.util.Base64;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public final class SessionService {
     private final String configuredUsername;
-    private byte[] configuredPassword;
+    private Predicate<String> passwordVerifier;
     private final Duration idleTimeout;
     private final Supplier<Instant> clock;
     private final SecureRandom random = new SecureRandom();
     private final ConcurrentMap<String, Session> sessions = new ConcurrentHashMap<String, Session>();
 
     public SessionService(String username, String password, Duration idleTimeout, Supplier<Instant> clock) {
+        this(username, plainPassword(password), idleTimeout, clock);
+    }
+
+    static SessionService withPasswordVerifier(String username, Predicate<String> verifier,
+                                               Duration idleTimeout, Supplier<Instant> clock) {
+        return new SessionService(username, verifier, idleTimeout, clock);
+    }
+
+    private SessionService(String username, Predicate<String> verifier, Duration idleTimeout, Supplier<Instant> clock) {
         if (idleTimeout == null || idleTimeout.isZero() || idleTimeout.isNegative()) {
             throw new IllegalArgumentException("idleTimeout must be positive");
         }
         this.configuredUsername = username;
-        this.configuredPassword = bytes(password);
+        this.passwordVerifier = verifier;
         this.idleTimeout = idleTimeout;
         this.clock = clock;
     }
 
     public synchronized Optional<Session> login(String username, String password) {
         boolean usernameMatches = constantTimeEquals(bytes(configuredUsername), bytes(username));
-        boolean passwordMatches = constantTimeEquals(configuredPassword, bytes(password));
+        boolean passwordMatches = passwordVerifier.test(password);
         if (!usernameMatches || !passwordMatches) {
             return Optional.empty();
         }
@@ -64,7 +74,7 @@ public final class SessionService {
     }
 
     public synchronized void replacePassword(String password) {
-        configuredPassword = bytes(password);
+        passwordVerifier = plainPassword(password);
         sessions.clear();
     }
 
@@ -80,6 +90,11 @@ public final class SessionService {
 
     private static byte[] bytes(String value) {
         return (value == null ? "" : value).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static Predicate<String> plainPassword(String password) {
+        byte[] configured = bytes(password);
+        return provided -> constantTimeEquals(configured, bytes(provided));
     }
 
     private static boolean constantTimeEquals(byte[] left, byte[] right) {

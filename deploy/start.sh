@@ -43,6 +43,11 @@ fi
 if [ "$ROLE" != node ] && [ "$CENTER_SCHEME" = http ] && command -v curl >/dev/null 2>&1; then HAS_CURL=true; fi
 HEALTH_ADDRESS=127.0.0.1
 if [ "$ROLE" = center ]; then HEALTH_ADDRESS=$HOST_ADDRESS; fi
+show_center_setup_code() {
+  if [ "$ROLE" = center ] && [ ! -e "$WORK_DIR/center-admin.json" ]; then
+    awk '/^主控首次设置码 / { print; exit }' "$LOG_DIR/bootstrap.log"
+  fi
+}
 mkdir -p "$WORK_DIR" "$LOG_DIR"
 toolkit_identity_init
 case "$ROLE" in
@@ -96,6 +101,7 @@ if [ -f "$PID_FILE" ]; then
   else
     echo "进程已运行，未安装curl，未验证HTTP（PID=$TOOLKIT_PID）"
   fi
+  show_center_setup_code
   exit 0
 fi
 
@@ -161,6 +167,7 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
     else
       echo "进程已启动，未安装curl，未验证HTTP（PID=$PID）"
     fi
+    show_center_setup_code
     exit 0
   fi
   REMAINING=$((DEADLINE - $(awk '{print int($1)}' /proc/uptime)))
@@ -173,6 +180,7 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
     toolkit_pid_file_unchanged "$PID"
     [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ] || break
     echo "工作台已启动: http://$HOST_ADDRESS:$PORT$BASE_PATH/"
+    show_center_setup_code
     exit 0
   fi
   sleep 1

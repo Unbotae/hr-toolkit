@@ -53,6 +53,8 @@ export function RootApp() {
 
   if (!state.bootstrap.authenticated) {
     return <LoginPage allowRecovery={!state.bootstrap.mode}
+      onCenterSetup={state.bootstrap.mode === "center" && state.bootstrap.initializationState === "UNINITIALIZED"
+        ? () => void loadBootstrap() : undefined}
       onAuthenticated={(bootstrap) => nodeScope() ? void loadBootstrap() : setState({ kind: "ready", bootstrap })} />;
   }
 

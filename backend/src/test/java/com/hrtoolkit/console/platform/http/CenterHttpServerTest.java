@@ -2,8 +2,12 @@ package com.hrtoolkit.console.platform.http;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hrtoolkit.console.platform.auth.CenterAdministrator;
 import com.hrtoolkit.console.platform.auth.SessionService;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.transport.CenterNodeRegistry;
+import com.hrtoolkit.console.platform.transport.NodeEnrollmentClient;
+import com.hrtoolkit.console.platform.transport.PeerIdentity;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,13 +21,21 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CenterHttpServerTest {
@@ -62,6 +74,99 @@ class CenterHttpServerTest {
     }
 
     @Test
+    void requiresTheLocalSetupCodeAndKeepsTheHashedAdministratorOnRestart() throws Exception {
+        ToolkitConfig settings = new ToolkitConfig();
+        CenterAdministrator firstBoot = CenterAdministrator.open(state, settings);
+        String code = firstBoot.setupCode();
+        assertEquals(32, code.length());
+        String api = "/hr-toolkit/api";
+        String login = "{\"username\":\"operator\",\"password\":\"local-fixture-password\"}";
+        String setup = login.substring(0, login.length() - 1) + ",\"code\":\"" + code + "\"}";
+        String node = "/hr-toolkit/nodes/00000000-0000-0000-0000-000000000001";
+        NodeEnrollmentClient nodeClient = new NodeEnrollmentClient(PeerIdentity.loadOrCreate(state.resolve("machine-channel")));
+        try (CenterHttpServer center = new CenterHttpServer(new InetSocketAddress("127.0.0.1", 0),
+                "/hr-toolkit", "fixture", firstBoot, null, nodeClient, null)) {
+            int port = center.start();
+            Reply bootstrap = request(port, api + "/bootstrap", null, null, null);
+            assertEquals("UNINITIALIZED", bootstrap.body.path("initializationState").asText());
+            assertFalse(bootstrap.body.toString().contains(code));
+            assertEquals("center", request(port, node + "/api/bootstrap", null, null, null).body.path("mode").asText());
+            assertEquals(401, request(port, node + "/api/metrics", null, null, null).status);
+            assertEquals(409, request(port, api + "/auth/login", null, null, login).status);
+            assertEquals(401, request(port, api + "/center/nodes", null, null, null).status);
+            assertEquals(403, request(port, api + "/center/setup", null, null, setup.replace(code, "wrong")).status);
+            assertEquals(400, request(port, api + "/center/setup", null, null, setup.replace("local-fixture-password", "admin")).status);
+            assertFalse(Files.exists(state.resolve("center-admin.json")));
+            Reply completed = request(port, api + "/center/setup", null, null, setup);
+            assertEquals(204, completed.status);
+            assertNull(completed.cookie);
+            assertNull(firstBoot.setupCode());
+            assertEquals(409, request(port, api + "/center/setup", null, null, setup).status);
+            assertEquals("node", request(port, node + "/api/bootstrap", null, null, null).body.path("mode").asText());
+            assertEquals(200, request(port, api + "/auth/login", null, null, login).status);
+        }
+        String account = new String(Files.readAllBytes(state.resolve("center-admin.json")), StandardCharsets.UTF_8);
+        assertFalse(account.contains("local-fixture-password"));
+        assertFalse(account.contains(code));
+        CenterAdministrator afterRestart = CenterAdministrator.open(state, settings);
+        assertNull(afterRestart.setupCode());
+        assertFalse(afterRestart.sessions().login("admin", "admin").isPresent());
+        assertTrue(afterRestart.sessions().login("operator", "local-fixture-password").isPresent());
+    }
+
+    @Test
+    void concurrentFirstSetupSelectsOnlyOneAdministrator() throws Exception {
+        CenterAdministrator firstBoot = CenterAdministrator.open(state, new ToolkitConfig());
+        ExecutorService browsers = Executors.newFixedThreadPool(2);
+        try (CenterHttpServer center = new CenterHttpServer(new InetSocketAddress("127.0.0.1", 0),
+                "/hr-toolkit", "fixture", firstBoot, null, null, null)) {
+            int port = center.start();
+            String path = "/hr-toolkit/api/center/setup";
+            String body = "{\"username\":\"%s\",\"password\":\"fixture-password\",\"code\":\"" + firstBoot.setupCode() + "\"}";
+            CountDownLatch start = new CountDownLatch(1);
+            Future<Reply> first = browsers.submit(() -> {
+                start.await();
+                return request(port, path, null, null, String.format(body, "first"));
+            });
+            Future<Reply> second = browsers.submit(() -> {
+                start.await();
+                return request(port, path, null, null, String.format(body, "second"));
+            });
+            start.countDown();
+            int firstStatus = first.get(8, TimeUnit.SECONDS).status;
+            int secondStatus = second.get(8, TimeUnit.SECONDS).status;
+            assertTrue((firstStatus == 204 && secondStatus == 409) || (firstStatus == 409 && secondStatus == 204));
+            SessionService persisted = CenterAdministrator.open(state, new ToolkitConfig()).sessions();
+            assertTrue(persisted.login(firstStatus == 204 ? "first" : "second", "fixture-password").isPresent());
+            assertFalse(persisted.login(firstStatus == 204 ? "second" : "first", "fixture-password").isPresent());
+        } finally {
+            browsers.shutdownNow();
+        }
+    }
+
+    @Test
+    void retainsTheUnusedCodeWhenSavingTheAdministratorFails() throws Exception {
+        CenterAdministrator account = CenterAdministrator.open(state, new ToolkitConfig());
+        String code = account.setupCode();
+        Path destination = Files.createDirectory(state.resolve("center-admin.json"));
+        assertThrows(IOException.class, () -> account.setup(code, "operator", "fixture-password"));
+        assertNull(account.sessions());
+        assertEquals(code, account.setupCode());
+        Files.delete(destination);
+        assertEquals(CenterAdministrator.SetupResult.COMPLETED, account.setup(code, "operator", "fixture-password"));
+    }
+
+    @Test
+    void rejectsCorruptSavedAdministratorAndInvalidatesUnredeemedCodeOnRestart() throws Exception {
+        ToolkitConfig settings = new ToolkitConfig();
+        String previousCode = CenterAdministrator.open(state, settings).setupCode();
+        CenterAdministrator restarted = CenterAdministrator.open(state, settings);
+        assertEquals(CenterAdministrator.SetupResult.INVALID_CODE, restarted.setup(previousCode, "operator", "fixture-password"));
+        Files.write(state.resolve("center-admin.json"), "{}".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IOException.class, () -> CenterAdministrator.open(state, settings));
+    }
+
+    @Test
     void listsAndRegistersNodesOnlyForAnAuthenticatedSessionAndAllowsSafeLogout() throws Exception {
         SessionService sessions = new SessionService("operator", "fixture-password", Duration.ofMinutes(30), Instant::now);
         CenterNodeRegistry registry = new CenterNodeRegistry(state.resolve("nodes.json"), new CenterNodeRegistry.Transport() {
@@ -77,6 +182,8 @@ class CenterHttpServerTest {
             assertFalse(bootstrap.body.get("authenticated").asBoolean());
             assertEquals(401, request(port, path + "/center/nodes", null, null, null).status);
             assertEquals(404, request(port, "/api/center/nodes", null, null, null).status);
+            assertEquals(409, request(port, path + "/center/setup", null, null,
+                    "{\"code\":\"fixture-code\",\"username\":\"other\",\"password\":\"other-password\"}").status);
 
             Reply login = request(port, path + "/auth/login", null, null,
                     "{\"username\":\"operator\",\"password\":\"fixture-password\"}");

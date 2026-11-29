@@ -2,14 +2,16 @@ import { FormEvent, useRef, useState } from "react";
 import { CircleAlert, Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { api, type BootstrapState } from "../api/client";
 import { LoginPasswordRecovery } from "./LoginPasswordRecovery";
+import { CenterSetupForm } from "./CenterSetupForm";
 import "./login.css";
 
 const logo = new URL("../assets/login/company-logo.png", import.meta.url).href;
 const workbench = new URL("../assets/login/workbench-square.webp", import.meta.url).href;
 
-export function LoginPage({ onAuthenticated, allowRecovery = true }: {
+export function LoginPage({ onAuthenticated, allowRecovery = true, onCenterSetup }: {
   onAuthenticated: (state: BootstrapState) => void;
   allowRecovery?: boolean;
+  onCenterSetup?: () => void;
 }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -52,7 +54,7 @@ export function LoginPage({ onAuthenticated, allowRecovery = true }: {
       <main className="login-shell">
         <div className="login-visual" aria-hidden="true"><img className="login-workbench" src={workbench} alt="" decoding="sync" /></div>
         <section className="login-entry" aria-labelledby="login-title"><div className="login-entry-inner">
-          {recovering ? <LoginPasswordRecovery initialAccount={username} onBack={(account, completed) => {
+          {onCenterSetup ? <CenterSetupForm onCompleted={onCenterSetup} /> : recovering ? <LoginPasswordRecovery initialAccount={username} onBack={(account, completed) => {
             setUsername(account); setPassword(""); setVisible(false); clearError();
             setNotice(completed ? "密码已重置，请登录" : ""); setRecovering(false);
           }} /> : <>

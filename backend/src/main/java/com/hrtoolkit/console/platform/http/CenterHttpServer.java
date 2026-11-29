@@ -3,6 +3,7 @@ package com.hrtoolkit.console.platform.http;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hrtoolkit.console.platform.auth.CenterAdministrator;
 import com.hrtoolkit.console.platform.auth.Session;
 import com.hrtoolkit.console.platform.auth.SessionService;
 import com.hrtoolkit.console.platform.transport.CenterNodeRegistry;
@@ -38,6 +39,7 @@ import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -54,24 +56,20 @@ public final class CenterHttpServer implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService workers;
     private final ExecutorService downloads;
+    private final Semaphore loginSlots = new Semaphore(2);
     private final String basePath;
     private final String cookieName;
-    private final SessionService sessions;
+    private final CenterAdministrator administrator;
     private final CenterNodeRegistry registry;
     private final NodeEnrollmentClient nodeClient;
     private final boolean https;
 
     public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
                             CenterNodeRegistry registry) throws IOException {
-        this(address, basePath, identity, sessions, registry, null);
+        this(address, basePath, identity, CenterAdministrator.existing(sessions), registry, null, null);
     }
 
-    public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
-                            CenterNodeRegistry registry, NodeEnrollmentClient nodeClient) throws IOException {
-        this(address, basePath, identity, sessions, registry, nodeClient, null);
-    }
-
-    public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
+    public CenterHttpServer(InetSocketAddress address, String basePath, String identity, CenterAdministrator administrator,
                             CenterNodeRegistry registry, NodeEnrollmentClient nodeClient, SSLContext browserTls)
             throws IOException {
         if (address.isUnresolved()) throw new IllegalArgumentException("无法解析主控监听地址");
@@ -80,7 +78,7 @@ public final class CenterHttpServer implements AutoCloseable {
         }
         this.basePath = basePath;
         this.cookieName = "HR_TOOLKIT_CENTER_" + identity.replace("-", "");
-        this.sessions = sessions;
+        this.administrator = administrator;
         this.registry = registry;
         this.nodeClient = nodeClient;
         https = browserTls != null;
@@ -167,6 +165,10 @@ public final class CenterHttpServer implements AutoCloseable {
             login(request);
             return;
         }
+        if ("POST".equals(method) && "/api/center/setup".equals(path)) {
+            setupAdministrator(request);
+            return;
+        }
         if (NODES.equals(path) || (NODES + "/recover").equals(path) || "/api/auth/logout".equals(path)) {
             authenticatedRoute(request, method, path);
             return;
@@ -194,6 +196,11 @@ public final class CenterHttpServer implements AutoCloseable {
                 || "/server/environment".equals(route) || "/server/components".equals(route)
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
                 || "/operations/middleware".equals(route) || "/database/backup".equals(route) || "/settings".equals(route))) {
+            if (administrator.sessions() == null) {
+                request.getResponseHeaders().set("Location", basePath + "/");
+                request.sendResponseHeaders(303, -1);
+                return;
+            }
             BrowserAssets.Asset asset = BrowserAssets.load("/", basePath);
             if (asset != null) {
                 send(request, 200, asset.type, asset.content);
@@ -208,7 +215,7 @@ public final class CenterHttpServer implements AutoCloseable {
         if (!current.isPresent()) {
             if (bootstrap) {
                 Map<String, Object> state = bootstrap(current);
-                state.put("mode", "node");
+                if ("READY".equals(state.get("initializationState"))) state.put("mode", "node");
                 sendJson(request, 200, state);
             } else sendError(request, 401, "AUTH_REQUIRED", "请先登录");
             return;
@@ -216,7 +223,8 @@ public final class CenterHttpServer implements AutoCloseable {
         Session operator = current.get();
         boolean presence = NodeRoutePolicy.isScheduledBackupPresence(method, route);
         boolean mutation = !"GET".equals(method) && !presence;
-        if ((mutation || presence) && !sessions.isValidCsrf(operator, request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
+        if ((mutation || presence) && !administrator.sessions().isValidCsrf(operator,
+                request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
             sendError(request, 403, "INVALID_CSRF", "请求校验失败");
             return;
         }
@@ -331,6 +339,7 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         Session session = current.get();
+        SessionService sessions = administrator.sessions();
         if (!sessions.isValidCsrf(session, request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
             sendError(request, 403, "INVALID_CSRF", "请求校验失败");
             return;
@@ -348,8 +357,22 @@ public final class CenterHttpServer implements AutoCloseable {
     }
 
     private void login(HttpExchange request) throws IOException {
+        SessionService sessions = administrator.sessions();
+        if (sessions == null) {
+            sendError(request, 409, "CENTER_SETUP_REQUIRED", "请先设置主控管理员");
+            return;
+        }
         JsonNode values = body(request);
-        Optional<Session> session = sessions.login(text(values, "username"), text(values, "password"));
+        if (!loginSlots.tryAcquire()) {
+            sendError(request, 429, "LOGIN_BUSY", "登录暂忙，请稍后重试");
+            return;
+        }
+        Optional<Session> session;
+        try {
+            session = sessions.login(text(values, "username"), text(values, "password"));
+        } finally {
+            loginSlots.release();
+        }
         if (!session.isPresent()) {
             sendError(request, 401, "INVALID_CREDENTIALS", "用户名或密码错误");
             return;
@@ -359,11 +382,32 @@ public final class CenterHttpServer implements AutoCloseable {
         sendJson(request, 200, bootstrap(session));
     }
 
+    private void setupAdministrator(HttpExchange request) throws IOException {
+        if (administrator.sessions() != null) {
+            sendError(request, 409, "CENTER_ALREADY_CONFIGURED", "主控管理员已设置，请登录");
+            return;
+        }
+        JsonNode values = body(request);
+        switch (administrator.setup(text(values, "code"), text(values, "username"), text(values, "password"))) {
+            case COMPLETED:
+                request.sendResponseHeaders(204, -1);
+                break;
+            case INVALID_CODE:
+                sendError(request, 403, "INVALID_SETUP_CODE", "设置码不正确，请核对主控当前启动时显示的设置码");
+                break;
+            case ALREADY_CONFIGURED:
+                sendError(request, 409, "CENTER_ALREADY_CONFIGURED", "主控管理员已设置，请登录");
+                break;
+            default:
+                throw new IllegalStateException("Unknown administrator setup result");
+        }
+    }
+
     private Map<String, Object> bootstrap(Optional<Session> session) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("mode", "center");
         result.put("authenticated", session.isPresent());
-        result.put("initializationState", "READY");
+        result.put("initializationState", administrator.sessions() == null ? "UNINITIALIZED" : "READY");
         session.ifPresent(value -> {
             result.put("username", value.getUsername());
             result.put("csrfToken", value.getCsrfToken());
@@ -372,6 +416,8 @@ public final class CenterHttpServer implements AutoCloseable {
     }
 
     private Optional<Session> currentSession(HttpExchange request) {
+        SessionService sessions = administrator.sessions();
+        if (sessions == null) return Optional.empty();
         List<String> cookies = request.getRequestHeaders().getOrDefault("Cookie", Collections.emptyList());
         String prefix = cookieName + "=";
         for (String header : cookies) {

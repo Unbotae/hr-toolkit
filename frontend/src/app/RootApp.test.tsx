@@ -23,6 +23,31 @@ describe("RootApp", () => {
     expect(screen.queryByText("资源使用情况")).not.toBeInTheDocument();
   });
 
+  it("sets up a fresh center administrator before showing the ordinary login", async () => {
+    let configured = false;
+    vi.spyOn(window, "fetch").mockImplementation((input, init) => {
+      if (String(input).endsWith("api/bootstrap")) {
+        return jsonResponse({ mode: "center", authenticated: false, initializationState: configured ? "READY" : "UNINITIALIZED" });
+      }
+      if (String(input).endsWith("api/center/setup") && init?.method === "POST") {
+        expect(JSON.parse(String(init.body))).toEqual({ code: "test-code", username: "operator", password: "fixture-password" });
+        configured = true;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      throw new Error("Unexpected request " + String(input));
+    });
+    const user = userEvent.setup();
+    render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><RootApp /></MemoryRouter>);
+    expect(await screen.findByRole("heading", { name: "设置主控管理员" })).toBeInTheDocument();
+    await user.type(screen.getByLabelText("首次设置码"), "test-code");
+    await user.type(screen.getByLabelText("用户名"), "operator");
+    await user.type(screen.getByLabelText("密码", { exact: true }), "fixture-password");
+    await user.type(screen.getByLabelText("确认密码", { exact: true }), "fixture-password");
+    await user.click(screen.getByRole("button", { name: "保存并前往登录" }));
+    expect(await screen.findByRole("heading", { name: "登录工作台" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "服务器清单" })).not.toBeInTheDocument();
+  });
+
   it("opens the application binding step after login", async () => {
     const fetchMock = vi.spyOn(window, "fetch")
       .mockReturnValueOnce(jsonResponse({ authenticated: false, initializationState: "UNINITIALIZED" }))

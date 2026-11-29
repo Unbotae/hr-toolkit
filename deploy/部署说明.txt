@@ -6,7 +6,8 @@
 
 同一份 hr-toolkit-console.jar 可运行主控和节点。两者可以放在同一目录启动，各自使用独立的工作目录、日志目录和 PID 文件。
 
-1. 当前主控候选版从程序目录下的 center.yml 读取 login.username 和 login.password。用启动账号可以读取的私有文件保存该配置，填写自定义密码。
+1. 全新主控可以直接启动。首次启动时终端会显示“主控首次设置码”。打开主控页面，填入设置码、用户名和自定密码，保存后回到原登录页。未完成设置时，再运行一次 sh deploy/center.sh 可以查看当前设置码。设置码成功使用一次后失效，未使用的旧码在主控重启后失效。
+   管理员凭据的验证数据存于 center-work/center-admin.json。更新工具箱时保留原工作目录。已有 center.yml 登录账号可继续使用。
 2. 在 deploy/center.sh 中修改主控端口后执行 sh deploy/center.sh。本机可用默认回环 HTTP 入口。要从其他实施电脑访问，在同一个脚本设置 HR_TOOLKIT_HOST 为主控的内网监听地址，并设置下面两项。
    HR_TOOLKIT_HTTPS_KEYSTORE 填 PKCS#12 服务器证书库路径，库中包含服务器私钥和证书链。使用实施电脑信任的证书。
    HR_TOOLKIT_HTTPS_PASSWORD_FILE 填密码文件路径，由启动账号私有读取。文件中写一行 UTF-8 密码。两个路径都可以写绝对路径，或相对于 JAR 所在目录。

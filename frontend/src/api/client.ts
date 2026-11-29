@@ -735,6 +735,9 @@ function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: s
 export const api = {
   bootstrap: () => request<BootstrapState>("api/bootstrap"),
   centerNodes: () => request<CenterNode[]>("api/center/nodes"),
+  setupCenter: (code: string, username: string, password: string) => request<void>("api/center/setup", {
+    method: "POST", body: JSON.stringify({ code, username, password }),
+  }),
   registerCenterNode: (node: { name: string; address: string; code: string }, csrfToken: string) =>
     request<CenterNode>("api/center/nodes", {
       method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify(node),

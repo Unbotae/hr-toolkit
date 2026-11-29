@@ -23,6 +23,7 @@
 .login-entry-inner{width:312px;max-width:100%;padding-bottom:5px}
 .login-entry h1{font-size:28px;line-height:1.5;font-weight:600;margin-bottom:32px;color:var(--login-ink)}
 .login-root form{margin:0;display:block}
+.center-setup .login-field{margin-bottom:14px}
 .login-field{margin-bottom:0}
 .login-field label{display:block;font-size:14px;font-weight:500;color:#39465c;margin-bottom:10px}
 .login-field input{height:46px;width:100%;min-width:0;border:1px solid var(--login-line);border-radius:6px;background:#f8fafc;color:var(--login-ink);padding:0 15px;outline:none;transition:border-color .16s,background-color .16s,box-shadow .16s;font-size:15px;caret-color:var(--login-blue)}
