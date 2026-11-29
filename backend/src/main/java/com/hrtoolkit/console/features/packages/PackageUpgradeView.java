@@ -1,5 +1,8 @@
 package com.hrtoolkit.console.features.packages;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import java.util.List;
 import java.util.Map;
 
@@ -38,7 +41,27 @@ public final class PackageUpgradeView {
         public Job(String id,String kind,String operation,String status,String message,String log,String startedAt,String finishedAt,List<Stage> stages){this.id=id;this.kind=kind;this.operation=operation;this.status=status;this.message=message;this.log=log;this.startedAt=startedAt;this.finishedAt=finishedAt;this.stages=stages;}
         public String getId(){return id;}public String getKind(){return kind;}public String getOperation(){return operation;}public String getStatus(){return status;}public String getMessage(){return message;}public String getLog(){return log;}public String getStartedAt(){return startedAt;}public String getFinishedAt(){return finishedAt;}public List<Stage> getStages(){return stages;}
     }
-    public static final class Stage{private final String key,label,status,message,updatedAt;public Stage(String key,String label,String status,String message,String updatedAt){this.key=key;this.label=label;this.status=status;this.message=message;this.updatedAt=updatedAt;}public String getKey(){return key;}public String getLabel(){return label;}public String getStatus(){return status;}public String getMessage(){return message;}public String getUpdatedAt(){return updatedAt;}}
+    public static final class Stage {
+        private final String key, label, status, message, updatedAt;
+
+        @JsonCreator
+        public Stage(@JsonProperty("key") String key, @JsonProperty("label") String label,
+                     @JsonProperty("status") String status, @JsonProperty("message") String message,
+                     @JsonProperty("updatedAt") String updatedAt) {
+            this.key = key;
+            this.label = label;
+            this.status = status;
+            this.message = message;
+            this.updatedAt = updatedAt;
+        }
+
+        public String getKey() { return key; }
+        public String getLabel() { return label; }
+        public String getStatus() { return status; }
+        public String getMessage() { return message; }
+        public String getUpdatedAt() { return updatedAt; }
+    }
+
     public static final class Record{private final String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;private final long sizeBytes;public Record(String id,String kind,String operation,String status,String version,String packagePath,String logPath,long sizeBytes,String startedAt,String finishedAt,String message){this.id=id;this.kind=kind;this.operation=operation;this.status=status;this.version=version;this.packagePath=packagePath;this.logPath=logPath;this.sizeBytes=sizeBytes;this.startedAt=startedAt;this.finishedAt=finishedAt;this.message=message;}public String getId(){return id;}public String getKind(){return kind;}public String getOperation(){return operation;}public String getStatus(){return status;}public String getVersion(){return version;}public String getPackagePath(){return packagePath;}public String getLogPath(){return logPath;}public long getSizeBytes(){return sizeBytes;}public String getStartedAt(){return startedAt;}public String getFinishedAt(){return finishedAt;}public String getMessage(){return message;}}
     public static final class Upload {
         private final String id, state, message, kind, name;

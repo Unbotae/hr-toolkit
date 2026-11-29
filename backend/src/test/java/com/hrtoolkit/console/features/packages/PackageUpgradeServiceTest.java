@@ -224,6 +224,267 @@ class PackageUpgradeServiceTest {
 
     
 
+    @Test
+    void queuedFrontendUpgradeKeepsItsAdmittedDirectory() throws Exception {
+        Path original = Files.createDirectory(temporaryDirectory.resolve("original-site"));
+        Path rebound = Files.createDirectory(temporaryDirectory.resolve("rebound-site"));
+        Files.write(original.resolve("old.txt"), new byte[] {1});
+        Files.write(rebound.resolve("untouched.txt"), new byte[] {2});
+        ToolkitConfig config = frontendConfig(original);
+        java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        Path work = temporaryDirectory.resolve("queued-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                records, queue::add, Instant::now)) {
+            uploadFrontend(service, zip("webapp/current.txt", "deployed"));
+            service.start("FRONTEND", false, "tester");
+            config.getInitialization().getPaths().setFrontendDirectory(rebound.toString());
+            queue.removeFirst().run();
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(original.resolve("current.txt")).hasContent("deployed");
+            assertThat(rebound.resolve("untouched.txt")).hasBinaryContent(new byte[] {2});
+            assertThat(rebound.resolve("current.txt")).doesNotExist();
+        }
+    }
+
+    @Test
+    void exposesCompletedJobAndOriginalLogAfterRestart() throws Exception {
+        Path site = Files.createDirectory(temporaryDirectory.resolve("restart-site"));
+        Files.write(site.resolve("old.txt"), new byte[] {1});
+        ToolkitConfig config = frontendConfig(site);
+        Path work = temporaryDirectory.resolve("restart-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        PackageUpgradeView.Job completed;
+        try (PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now)) {
+            uploadFrontend(service, zip("webapp/current.txt", "deployed"));
+            completed = service.start("FRONTEND", false, "tester").getActiveJob();
+        }
+        try (PackageUpgradeService reopened = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now)) {
+            PackageUpgradeView.Job recovered = reopened.view().getActiveJob();
+            assertThat(recovered).isNotNull();
+            assertThat(recovered.getId()).isEqualTo(completed.getId());
+            assertThat(recovered.getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(recovered.getLog()).isEqualTo(completed.getLog());
+            assertThat(recovered.getStages()).usingRecursiveComparison().isEqualTo(completed.getStages());
+        }
+    }
+
+    @Test
+    void retriesTheSameRequestWithoutReapplyingPackagesAcrossRestart() throws Exception {
+        Path site = Files.createDirectory(temporaryDirectory.resolve("retry-site"));
+        Files.write(site.resolve("old.txt"), new byte[] {1});
+        ToolkitConfig config = frontendConfig(site);
+        Path work = temporaryDirectory.resolve("retry-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        String request = java.util.UUID.randomUUID().toString();
+        try (PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now)) {
+            uploadFrontend(service, zip("webapp/current.txt", "deployed"));
+            assertThat(service.start("FRONTEND", false, "tester", request).getActiveJob().getId()).isEqualTo(request);
+        }
+        Files.write(site.resolve("later-change.txt"), new byte[] {2});
+        try (PackageUpgradeService reopened = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now)) {
+            PackageUpgradeView retried = reopened.start("FRONTEND", false, "tester", request);
+            assertThat(retried.getActiveJob().getId()).isEqualTo(request);
+            assertThat(retried.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(retried.getRecords()).filteredOn(row -> "UPGRADE".equals(row.getOperation())).hasSize(1);
+            assertThat(site.resolve("later-change.txt")).hasBinaryContent(new byte[] {2});
+            assertThatThrownBy(() -> reopened.start("WAR", true, "tester", request)).hasMessageContaining("请求编号");
+        }
+    }
+
+    @Test
+    void interruptedNodeJobRetainsItsOperationFenceAndExistingLog() throws Exception {
+        Path site = Files.createDirectory(temporaryDirectory.resolve("interrupted-site"));
+        Files.write(site.resolve("old.txt"), new byte[] {1});
+        ToolkitConfig config = frontendConfig(site);
+        Path work = temporaryDirectory.resolve("interrupted-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        String request = java.util.UUID.randomUUID().toString();
+        Path marker = work.resolve("package-upgrade/active-job.json");
+        java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        try (PackageUpgradeService service = new PackageUpgradeService(config, null, work, new FakeMiddleware(), new FakeInterface(),
+                records, queue::add, Instant::now, true)) {
+            uploadFrontend(service, zip("webapp/current.txt", "deployed"));
+            service.start("FRONTEND", false, "tester", request);
+            assertThat(marker).isRegularFile();
+            assertThat(queue).hasSize(1);
+            Files.write(work.resolve("package-upgrade/jobs").resolve(request + ".log"),
+                    "STOP observed before shutdown\n".getBytes(StandardCharsets.UTF_8));
+        }
+        for (int restart = 0; restart < 2; restart++) {
+            try (PackageUpgradeService reopened = new PackageUpgradeService(config, null, work, new FakeMiddleware(), new FakeInterface(),
+                    records, Runnable::run, Instant::now, true)) {
+                PackageUpgradeView retried = reopened.start("FRONTEND", false, "tester", request);
+                assertThat(retried.getActiveJob().getStatus()).isEqualTo("INTERRUPTED");
+                assertThat(retried.getActiveJob().getLog()).contains("STOP observed before shutdown");
+                assertThat(retried.getRecords()).filteredOn(row -> request.equals(row.getId())).hasSize(1);
+                assertThat(marker).isRegularFile();
+                assertThatThrownBy(() -> reopened.beginUpload("FRONTEND", "new.zip", 10)).hasMessageContaining("待核查");
+            }
+        }
+    }
+
+    @Test
+    void refusesRollbackFromAnOutsideHistoryArtifactAndDoesNotDeleteIt() throws Exception {
+        Path site = Files.createDirectory(temporaryDirectory.resolve("stale-site"));
+        ToolkitConfig config = frontendConfig(site);
+        Path work = temporaryDirectory.resolve("stale-work");
+        Path outside = zip("unrelated.txt", "private data");
+        Path history = work.resolve("package-upgrade/records.json");
+        Files.createDirectories(history.getParent());
+        java.util.Map<String, Object> record = new java.util.LinkedHashMap<>();
+        String id = java.util.UUID.randomUUID().toString();
+        record.put("id", id);
+        record.put("kind", "FRONTEND");
+        record.put("operation", "BASELINE");
+        record.put("status", "SUCCEEDED");
+        record.put("packagePath", outside.toString());
+        record.put("finishedAt", "2000-01-01T00:00:00Z");
+        new com.fasterxml.jackson.databind.ObjectMapper().writeValue(history.toFile(), java.util.Collections.singletonList(record));
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now)) {
+            assertThatThrownBy(() -> service.rollback(id, "tester")).hasMessageContaining("备份包");
+            uploadFrontend(service, zip("webapp/current.txt", "deployed"));
+            service.start("FRONTEND", false, "tester");
+            uploadFrontend(service, zip("webapp/current.txt", "deployed again"));
+            service.start("FRONTEND", false, "tester");
+            assertThat(outside).isRegularFile();
+            assertThat(site.resolve("unrelated.txt")).doesNotExist();
+        }
+    }
+
+    @Test
+    void nodeAdmissionUsesTheVerifiedPersistedBinding() throws Exception {
+        Path site = Files.createDirectory(temporaryDirectory.resolve("persisted-site"));
+        Path stale = Files.createDirectory(temporaryDirectory.resolve("stale-binding"));
+        ToolkitConfig config = frontendConfig(stale);
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(false);
+        Path work = temporaryDirectory.resolve("persisted-work");
+        com.hrtoolkit.console.platform.config.YamlConfigStore configStore =
+                new com.hrtoolkit.console.platform.config.YamlConfigStore(work.resolve("toolkit.yml"));
+        configStore.save(frontendConfig(site));
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (PackageUpgradeService service = new PackageUpgradeService(config, configStore, work, new FakeMiddleware(),
+                new FakeInterface(), records, Runnable::run, Instant::now, true)) {
+            uploadFrontend(service, zip("webapp/current.txt", "deployed"));
+            service.start("FRONTEND", false, "tester");
+            assertThat(site.resolve("current.txt")).hasContent("deployed");
+            assertThat(stale.resolve("current.txt")).doesNotExist();
+        }
+    }
+
+    @Test
+    void nodeDownloadRequiresTheInjectedArtifactFromTheCurrentBinding() throws Exception {
+        Path site = Files.createDirectory(temporaryDirectory.resolve("inject-site"));
+        Path original = Files.createDirectory(temporaryDirectory.resolve("inject-original"));
+        Path unrelated = Files.createDirectory(temporaryDirectory.resolve("inject-unrelated"));
+        Path configFile = Files.write(site.resolve("application.yml"), new byte[] {1});
+        ToolkitConfig config = frontendConfig(site);
+        config.getInitialization().setApplicationConfigPath(configFile.toString());
+        config.getInitialization().getPaths().setInjectionDirectory(original.toString());
+        Path work = temporaryDirectory.resolve("inject-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (PackageUpgradeService service = new PackageUpgradeService(config, null, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now, true)) {
+            Path replacement = zip("WEB-INF/classes/resource.txt", "test");
+            byte[] bytes = Files.readAllBytes(replacement);
+            String id = service.beginUpload("INJECT", "test.war", bytes.length).getId();
+            service.appendUpload(id, 0, bytes);
+            service.completeUpload(id);
+            assertThat(service.start("INJECT", false, "tester").getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(service.injectedWar()).isEqualTo(original.resolve("longshine.war"));
+            Files.write(unrelated.resolve("longshine.war"), new byte[] {2});
+            config.getInitialization().getPaths().setInjectionDirectory(unrelated.toString());
+            assertThatThrownBy(service::injectedWar).hasMessageContaining("当前绑定");
+        }
+        config.getInitialization().getPaths().setInjectionDirectory(original.toString());
+        try (PackageUpgradeService reopened = new PackageUpgradeService(config, null, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now, true)) {
+            assertThat(reopened.injectedWar()).isEqualTo(original.resolve("longshine.war"));
+        }
+    }
+
+    @Test
+    void terminalResultWinsWhenAnOldOperationMarkerRemains() throws Exception {
+        Path site = Files.createDirectory(temporaryDirectory.resolve("terminal-site"));
+        ToolkitConfig config = frontendConfig(site);
+        Path work = temporaryDirectory.resolve("terminal-work");
+        Path marker = work.resolve("package-upgrade/active-job.json");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        PackageUpgradeView.Job finished;
+        try (PackageUpgradeService service = new PackageUpgradeService(config, null, work, new FakeMiddleware(), new FakeInterface(),
+                records, queue::add, Instant::now, true)) {
+            uploadFrontend(service, zip("webapp/current.txt", "deployed"));
+            service.start("FRONTEND", false, "tester");
+            byte[] pending = Files.readAllBytes(marker);
+            queue.removeFirst().run();
+            finished = service.view().getActiveJob();
+            Files.write(marker, pending);
+        }
+        try (PackageUpgradeService reopened = new PackageUpgradeService(config, null, work, new FakeMiddleware(), new FakeInterface(),
+                records, Runnable::run, Instant::now, true)) {
+            assertThat(reopened.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(reopened.view().getActiveJob().getLog()).isEqualTo(finished.getLog());
+            assertThat(reopened.view().getRecords()).filteredOn(record -> finished.getId().equals(record.getId())).hasSize(1);
+            assertThat(marker).doesNotExist();
+        }
+    }
+
+    @Test
+    void nodeRetainsTheMarkerWhenAnAcceptedTomcatOperationIsInterrupted() throws Exception {
+        Path tomcat = Files.createDirectory(temporaryDirectory.resolve("interrupted-tomcat"));
+        Path webapps = Files.createDirectory(tomcat.resolve("webapps"));
+        Path currentWar = Files.write(webapps.resolve("longshine.war"), new byte[] {1});
+        ToolkitConfig config = frontendConfig(tomcat);
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        Path work = temporaryDirectory.resolve("interrupted-tomcat-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        FakeMiddleware runtime = new FakeMiddleware() {
+            @Override
+            public TomcatOperation bindTomcat(ToolkitConfig binding) {
+                return (action, listener) -> { throw new InterruptedException("stop was interrupted"); };
+            }
+        };
+        try (PackageUpgradeService service = new PackageUpgradeService(config, null, work, runtime, new FakeInterface(),
+                records, queue::add, Instant::now, true)) {
+            String id = service.beginUpload("WAR", "new.war", 1).getId();
+            service.appendUpload(id, 0, new byte[] {2});
+            service.completeUpload(id);
+            service.start("WAR", false, "tester");
+            Thread worker = new Thread(queue.removeFirst());
+            worker.start();
+            worker.join(5000);
+            assertThat(worker.isAlive()).isFalse();
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("INTERRUPTED");
+            assertThat(work.resolve("package-upgrade/active-job.json")).isRegularFile();
+            assertThat(currentWar).hasBinaryContent(new byte[] {1});
+        }
+    }
+
+    private ToolkitConfig frontendConfig(Path site) {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.setInitializationState("READY");
+        config.getInitialization().getPaths().setFrontendDirectory(site.toString());
+        config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
+        return config;
+    }
+
+    private void uploadFrontend(PackageUpgradeService service, Path archive) throws Exception {
+        byte[] bytes = Files.readAllBytes(archive);
+        String id = service.beginUpload("FRONTEND", "webapp.zip", bytes.length).getId();
+        service.appendUpload(id, 0, bytes);
+        service.completeUpload(id);
+    }
+
     private PackageUpgradeService service(Path frontend) throws Exception {
         Files.createDirectories(frontend); ToolkitConfig config = ToolkitConfig.defaults(); config.setInitializationState("READY");
         config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
