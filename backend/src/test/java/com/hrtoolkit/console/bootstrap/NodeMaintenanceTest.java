@@ -26,6 +26,48 @@ class NodeMaintenanceTest {
     @TempDir Path directory;
 
     @Test
+    void readsTheCurrentVerifiedRelationsBindingOnlyInTheGrantedWindow() throws Exception {
+        Fixture fixture = new Fixture();
+        YamlConfigStore store = new YamlConfigStore(directory.resolve("toolkit.yml"));
+        ToolkitConfig config = store.load();
+        config.setInitializationState("READY");
+        config.getInitialization().setDatabaseVerified(true);
+        config.getInitialization().getDatabase().setType("DM");
+        config.getInitialization().getDatabase().setUsername("FIXTURE_SCHEMA");
+        store.save(config);
+        try (NodeMaintenance maintenance = fixture.maintenance) {
+            assertThatThrownBy(() -> maintenance.databaseRelations(fixture.first, "a", null, "query=", false))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            String grant = maintenance.unlock(fixture.first, "a", Fixture.SECONDARY).getToken();
+            JsonNode context = maintenance.databaseRelations(fixture.first, "a", grant, "query=&analysis=update", false);
+            assertThat(context.path("schema").asText()).isEqualTo("FIXTURE_SCHEMA");
+            assertThat(context.path("analysis").asText()).isEqualTo("update");
+            assertThatThrownBy(() -> maintenance.databaseRelations(fixture.first, "b", grant, "query=", false))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            assertThatThrownBy(() -> maintenance.databaseRelations(fixture.second, "a", grant, "query=", false))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+            assertThatThrownBy(() -> maintenance.databaseRelations(fixture.first, "a", grant, "depth=9", false))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("层数");
+            config.getInitialization().getDatabase().setUsername("REBOUND_SCHEMA");
+            store.save(config);
+            JsonNode rebound = maintenance.databaseRelations(fixture.first, "a", grant, "query=", false);
+            assertThat(rebound.path("schema").asText()).isEqualTo("REBOUND_SCHEMA");
+            assertThat(rebound.path("bindingId").asText()).isNotEqualTo(context.path("bindingId").asText());
+            config.getInitialization().setDatabaseVerified(false);
+            store.save(config);
+            assertThatThrownBy(() -> maintenance.databaseRelations(fixture.first, "a", grant, "query=", false))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("验证");
+            fixture.nanoClock.set(Duration.ofMinutes(29).toNanos());
+            config.getInitialization().setDatabaseVerified(true);
+            store.save(config);
+            maintenance.databaseRelations(fixture.first, "a", grant, "query=", false);
+            fixture.nanoClock.set(Duration.ofMinutes(31).toNanos());
+            assertThatThrownBy(() -> maintenance.databaseRelations(fixture.first, "a", grant, "query=", false))
+                    .isInstanceOf(RiskOperationDeniedException.class);
+        }
+    }
+
+    @Test
     void requiresPasswordAndKeepsEachWindowAndSessionSeparateUntilTheLastOneLocks() throws Exception {
         Fixture fixture = new Fixture();
         try (NodeMaintenance maintenance = fixture.maintenance) {

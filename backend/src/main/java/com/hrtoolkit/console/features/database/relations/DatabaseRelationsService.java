@@ -52,6 +52,11 @@ public final class DatabaseRelationsService implements AutoCloseable {
         }
     }
     @Override public void close() { closed = true; connector.close(); }
+
+    public boolean matchesBinding(ToolkitConfig current) {
+        return bindingKey(config.getInitialization().getDatabase())
+                .equals(bindingKey(current, current.getInitialization().getDatabase()));
+    }
     private static void require(BooleanSupplier authorized) {
         if (authorized == null || !authorized.getAsBoolean()) throw new IllegalArgumentException("关系查询授权已失效，请重新验证");
     }
@@ -131,6 +136,10 @@ public final class DatabaseRelationsService implements AutoCloseable {
     }
 
     private List<Object> bindingKey(ToolkitConfig.Database db) {
+        return bindingKey(config, db);
+    }
+
+    private static List<Object> bindingKey(ToolkitConfig config, ToolkitConfig.Database db) {
         return Arrays.<Object>asList(db.getType(), db.getUrl(), db.getHost(), db.getPort(), db.getDatabase(),
                 db.getUsername(), db.getPassword(), config.getInitialization().getDatabaseType(),
                 config.getInitialization().getApplicationConfigFingerprint());

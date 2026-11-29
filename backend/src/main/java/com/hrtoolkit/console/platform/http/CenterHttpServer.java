@@ -56,6 +56,7 @@ public final class CenterHttpServer implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService workers;
     private final ExecutorService downloads;
+    private final ExecutorService relations;
     private final Semaphore loginSlots = new Semaphore(2);
     private final String basePath;
     private final String cookieName;
@@ -86,6 +87,8 @@ public final class CenterHttpServer implements AutoCloseable {
         workers = Executors.newFixedThreadPool(4, runnable -> new Thread(runnable, "hr-toolkit-center-http"));
         downloads = new ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
                 runnable -> new Thread(runnable, "hr-toolkit-center-download"));
+        relations = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
+                runnable -> new Thread(runnable, "hr-toolkit-center-relations"));
         server.setExecutor(workers);
         server.createContext("/", this::handle);
     }
@@ -114,14 +117,19 @@ public final class CenterHttpServer implements AutoCloseable {
         String raw = request.getRequestURI().getRawPath();
         if ("GET".equals(request.getRequestMethod()) && raw.startsWith(basePath + "/nodes/")) {
             Matcher scoped = SCOPED.matcher(raw.substring(basePath.length()));
-            if (scoped.matches() && scoped.group(2) != null && NodeRoutePolicy.isScheduledBackupDownload(scoped.group(2))
-                    && currentSession(request).isPresent()) {
-                try { downloads.execute(() -> serve(request)); }
-                catch (RejectedExecutionException busy) {
-                    try { sendError(request, 503, "DOWNLOAD_BUSY", "下载任务繁忙，请稍后重试"); }
-                    finally { request.close(); }
+            if (scoped.matches() && scoped.group(2) != null) {
+                String route = scoped.group(2);
+                boolean relation = NodeRoutePolicy.DATABASE_RELATIONS.equals(route);
+                if ((relation || NodeRoutePolicy.isScheduledBackupDownload(route)) && currentSession(request).isPresent()) {
+                    try { (relation ? relations : downloads).execute(() -> serve(request)); }
+                    catch (RejectedExecutionException busy) {
+                        try {
+                            if (relation) sendError(request, 503, "RELATIONS_BUSY", "关系查询繁忙，请稍后重试");
+                            else sendError(request, 503, "DOWNLOAD_BUSY", "下载任务繁忙，请稍后重试");
+                        } finally { request.close(); }
+                    }
+                    return;
                 }
-                return;
             }
         }
         serve(request);
@@ -195,7 +203,8 @@ public final class CenterHttpServer implements AutoCloseable {
         if ("GET".equals(method) && ("/".equals(route) || "/server/status".equals(route)
                 || "/server/environment".equals(route) || "/server/components".equals(route)
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
-                || "/operations/middleware".equals(route) || "/database/backup".equals(route) || "/settings".equals(route))) {
+                || "/operations/middleware".equals(route) || "/database/backup".equals(route)
+                || "/database/relations".equals(route) || "/settings".equals(route))) {
             if (administrator.sessions() == null) {
                 request.getResponseHeaders().set("Location", basePath + "/");
                 request.sendResponseHeaders(303, -1);
@@ -276,6 +285,11 @@ public final class CenterHttpServer implements AutoCloseable {
                     state.put("nodeName", endpoint.name());
                     responseStarted = true;
                     sendJson(request, 200, state);
+                    return;
+                }
+                if (status == 200 && NodeRoutePolicy.DATABASE_RELATIONS.equals(route)
+                        && !administrator.sessions().find(operator.getToken()).isPresent()) {
+                    sendError(request, 401, "AUTH_REQUIRED", "请先登录");
                     return;
                 }
                 forwardHeader(request, upstream, "Content-Type");
@@ -492,5 +506,6 @@ public final class CenterHttpServer implements AutoCloseable {
         server.stop(0);
         workers.shutdownNow();
         downloads.shutdownNow();
+        relations.shutdownNow();
     }
 }

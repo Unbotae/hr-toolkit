@@ -7,6 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NodeRoutePolicyTest {
     @Test
+    void databaseRelationsUsesTheMaintenanceChannelWithoutOpeningTheDatabaseTerminal() {
+        assertTrue(NodeRoutePolicy.allows("GET", "/api/database/relations"));
+        assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/database/relations"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/database/relations"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/database/relations/other"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/database/terminal/objects"));
+    }
+
+    @Test
     void scopesBothMethodAndRawPath() {
         assertTrue(NodeRoutePolicy.allows("GET", "/api/metrics"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/settings/configuration"));

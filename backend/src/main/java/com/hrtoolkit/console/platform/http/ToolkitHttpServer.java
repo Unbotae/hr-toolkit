@@ -28,6 +28,7 @@ import com.hrtoolkit.console.features.logs.LogCleanupService;
 import com.hrtoolkit.console.features.logs.LogSearchRequest;
 import com.hrtoolkit.console.features.notifications.NotificationService;
 import com.hrtoolkit.console.features.packages.PackageUpgradeService;
+import com.hrtoolkit.console.features.database.relations.DatabaseRelationsQuery;
 import com.hrtoolkit.console.features.records.ExecutionRecordFilter;
 import com.hrtoolkit.console.features.records.ExecutionRecordInput;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
@@ -111,6 +112,7 @@ import java.util.ArrayDeque;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -471,16 +473,17 @@ public final class ToolkitHttpServer implements AutoCloseable {
             String path = new QueryStringDecoder(request.uri()).rawPath();
             if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(), path)
                     && !NodeRoutePolicy.isScheduledBackupPresence(request.method().name(), path)) {
-                handleNodeMaintenance(context, request);
+                handleNodeMaintenance(context, request,
+                        NodeRoutePolicy.DATABASE_RELATIONS.equals(path) ? relationsExecutor : debugExecutor);
                 return;
             }
             handleRequest(context, request);
         }
 
-        private void handleNodeMaintenance(ChannelHandlerContext context, FullHttpRequest request) {
+        private void handleNodeMaintenance(ChannelHandlerContext context, FullHttpRequest request, Executor executor) {
             request.retain();
             try {
-                debugExecutor.execute(() -> {
+                executor.execute(() -> {
                     try {
                         if (!closing.get() && context.channel().isActive()) handleRequest(context, request);
                     } finally {
@@ -583,7 +586,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             });}catch(RejectedExecutionException error){completeSql(context,keepAlive,null,error);}
         }
 
-        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,String query,String direction,int depth,boolean refresh,boolean candidates,String analysis,boolean keepAlive) {
+        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,
+                                      DatabaseRelationsQuery query,boolean keepAlive) {
             UsageRequestTracker.Scope scope=UsageRequestTracker.current();
             java.util.function.BooleanSupplier allowed=()->{
                 if(closing.get()||!context.channel().isActive())return false;
@@ -599,7 +603,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     Session session=sessions.find(sessionId).orElse(null);
                     riskOperations.require(session,windowId,unlockToken,CapabilityKey.DB_TERMINAL);
                     if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new RiskOperationDeniedException("CONFIG_DRIFT_DETECTED","数据库配置已变更，请重新验证");
-                    result=databaseRelations.inspect(query,direction,depth,refresh,candidates,analysis,allowed);
+                    result=query.inspect(databaseRelations,allowed);
                 }catch(Throwable error){failure=error;}
                 final Object response=result;final Throwable error=failure;
                 try {context.executor().execute(()->{
@@ -1250,21 +1254,31 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT).isPresent()) return;
             writeFileDownload(context, packageUpgrade.injectedWar(), "application/java-archive", keepAlive); return;
         }
-        if (path.equals("/api/database/relations")) {
+        if (NodeRoutePolicy.DATABASE_RELATIONS.equals(path)) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
             if(!session.isPresent())return;
             if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
-            if(databaseRelations==null)throw new IllegalArgumentException("数据库关系服务未启用");
             String window=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
-            String analysis=firstQueryParameter(decoder.parameters(),"analysis");if(analysis==null)analysis="references";
-            if(!java.util.Arrays.asList("references","update").contains(analysis))throw new IllegalArgumentException("关系分析方式无效");
-            String rawDepth=firstQueryParameter(decoder.parameters(),"depth");int depth="update".equals(analysis)?4:1;
-            int maxDepth="update".equals(analysis)?6:3;
-            if(rawDepth!=null){try{depth=Integer.parseInt(rawDepth);}catch(NumberFormatException invalid){throw new IllegalArgumentException("关系层数必须为有效整数");}}
-            if(depth<1||depth>maxDepth)throw new IllegalArgumentException("关系层数超出允许范围");
-            boolean refresh=relationsBoolean(firstQueryParameter(decoder.parameters(),"refresh"),false);
-            boolean candidates=relationsBoolean(firstQueryParameter(decoder.parameters(),"candidates"),true);
-            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,request.headers().get("X-Unlock-Token"),firstQueryParameter(decoder.parameters(),"query"),firstQueryParameter(decoder.parameters(),"direction"),depth,refresh,candidates,analysis,keepAlive);return;
+            if (nodeMaintenance != null) {
+                String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+                String term = firstQueryParameter(decoder.parameters(), "query");
+                // The original page rechecks its binding periodically with an empty query.
+                JsonNode result = nodeMaintenance.databaseRelations(session.get(), window, token, decoder.rawQuery(),
+                        term != null && !term.trim().isEmpty());
+                byte[] response = JSON.writeValueAsBytes(result);
+                CapabilityDecision decision = capabilities.decision(CapabilityKey.DB_TERMINAL);
+                if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
+                if (!nodeMaintenance.isUnlocked(session.get(), window, token)) {
+                    throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+                }
+                UsageRequestTracker.responseBody(result);
+                writeBytes(context, HttpResponseStatus.OK, response, "application/json; charset=UTF-8", keepAlive);
+                return;
+            }
+            if(databaseRelations==null)throw new IllegalArgumentException("数据库关系服务未启用");
+            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), DatabaseRelationsQuery.parse(decoder.parameters()),keepAlive);
+            return;
         }
         if (path.equals("/api/database/debug")) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
@@ -2006,13 +2020,6 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private static String firstQueryParameter(Map<String, List<String>> parameters, String name) {
         List<String> values = parameters.get(name);
         return values == null || values.isEmpty() ? null : values.get(0);
-    }
-
-    private static boolean relationsBoolean(String value,boolean fallback) {
-        if(value==null)return fallback;
-        if("true".equals(value))return true;
-        if("false".equals(value))return false;
-        throw new IllegalArgumentException("关系查询开关参数必须是true或false");
     }
 
     private static String requiredQueryParameter(Map<String, List<String>> parameters, String name, String message) {

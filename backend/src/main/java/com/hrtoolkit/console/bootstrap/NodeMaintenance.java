@@ -110,6 +110,17 @@ public final class NodeMaintenance implements AutoCloseable {
         return callWorker(session, window, token, MaintenanceProcess::middlewareStatus);
     }
 
+    public JsonNode databaseRelations(Session session, String window, String token, String query,
+                                      boolean interactive) throws IOException {
+        return callWorker(session, window, token, interactive, process -> {
+            JsonNode result = process.databaseRelations(query);
+            if (!isUnlocked(session, window, token)) {
+                throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+            }
+            return result;
+        });
+    }
+
     public JsonNode backupHistory(Session session, String window, String token) throws IOException {
         return backupHistory(session, window, token, false);
     }

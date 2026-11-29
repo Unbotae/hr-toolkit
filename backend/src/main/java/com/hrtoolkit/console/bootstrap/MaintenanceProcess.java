@@ -3,6 +3,7 @@ package com.hrtoolkit.console.bootstrap;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
+import com.hrtoolkit.console.features.database.relations.DatabaseRelationsQuery;
 import com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan;
 import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.middleware.LinuxMiddlewareRuntime;
@@ -56,6 +57,7 @@ public final class MaintenanceProcess implements AutoCloseable {
     private static final String LOOPBACK = "127.0.0.1";
     private static final String ROUTE = "/middleware";
     private static final String BACKUP = "/backup";
+    private static final String RELATIONS = "/database-relations";
     private static final String BACKUP_RECORDS = BACKUP + "/records/";
     private static final String AUTOMATIC_RECORDS = BACKUP + "/automatic-records";
     private static final String RECORD_ID = "[A-Za-z0-9_-]{1,160}";
@@ -144,6 +146,13 @@ public final class MaintenanceProcess implements AutoCloseable {
         return request(REDIS_FLUSH, operator);
     }
 
+    JsonNode databaseRelations(String query) throws IOException {
+        if (query != null && (query.length() > 4096 || query.chars().anyMatch(Character::isISOControl))) {
+            throw new IllegalArgumentException("关系查询参数过长或包含无效字符");
+        }
+        return request(RELATIONS + (query == null || query.isEmpty() ? "" : "?" + query), null);
+    }
+
     private JsonNode request(String route, String operator) throws IOException {
         return request(operator == null ? "GET" : "POST", route, operator, new byte[0]);
     }
@@ -161,7 +170,7 @@ public final class MaintenanceProcess implements AutoCloseable {
         request.setReadTimeout("/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
                 ? 110_000 : SCHEDULED_ARTIFACT.matcher(route).matches()
                 ? RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 10_000
-                : "/backup/verify".equals(route) ? 90_000 : 15_000);
+                : "/backup/verify".equals(route) ? 90_000 : route.startsWith(RELATIONS) ? 35_000 : 15_000);
         request.setRequestProperty("Authorization", "Bearer " + capability);
         if (receiver != null) request.setRequestProperty(RECEIVER, receiver);
         try {
@@ -256,6 +265,13 @@ public final class MaintenanceProcess implements AutoCloseable {
                 new ArrayBlockingQueue<Runnable>(8));
         ExecutorService historyReads = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                 new SynchronousQueue<Runnable>());
+        ExecutorService relationReads = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new SynchronousQueue<Runnable>(), runnable -> {
+                    Thread thread = new Thread(runnable, "hr-toolkit-maintenance-relations");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        MaintenanceDatabaseRelations relations = new MaintenanceDatabaseRelations(configStore, work);
         try (MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
              MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
                 records, work.resolve("middleware"), operations, Instant::now)) {
@@ -263,6 +279,7 @@ public final class MaintenanceProcess implements AutoCloseable {
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
             server.createContext(ROUTE, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(BACKUP, request -> serve(request, authorization, middleware, backup, work));
+            server.createContext(RELATIONS, request -> dispatchRelations(request, authorization, relationReads, relations));
             server.createContext(AUTOMATIC_RECORDS, request -> {
                 try {
                     historyReads.execute(() -> {
@@ -284,19 +301,62 @@ public final class MaintenanceProcess implements AutoCloseable {
                 }
             } finally {
                 server.stop(0);
+                relations.stopAccepting();
+                relationReads.shutdownNow();
                 historyReads.shutdownNow();
                 finish(requests);
                 finish(historyReads);
                 finish(operations);
             }
+        } finally {
+            relationReads.shutdownNow();
+            relations.close();
         }
+    }
+
+    private static void dispatchRelations(HttpExchange request, byte[] authorization,
+                                          ExecutorService reads, MaintenanceDatabaseRelations relations) throws IOException {
+        if (!authorized(request, authorization)) {
+            request.sendResponseHeaders(403, -1);
+            request.close();
+            return;
+        }
+        if (!"GET".equals(request.getRequestMethod()) || !RELATIONS.equals(request.getRequestURI().getRawPath())) {
+            request.sendResponseHeaders(404, -1);
+            request.close();
+            return;
+        }
+        try {
+            reads.execute(() -> {
+                try {
+                    try {
+                        io.netty.handler.codec.http.QueryStringDecoder decoder =
+                                new io.netty.handler.codec.http.QueryStringDecoder(request.getRequestURI().toASCIIString());
+                        json(request, 200, relations.inspect(DatabaseRelationsQuery.parse(decoder.parameters())));
+                    } catch (IllegalArgumentException invalid) {
+                        json(request, 400, Collections.singletonMap("message", invalid.getMessage()));
+                    }
+                } catch (IOException failure) {
+                    request.close();
+                } finally {
+                    request.close();
+                }
+            });
+        } catch (RejectedExecutionException busy) {
+            try { json(request, 400, Collections.singletonMap("message", "关系查询正在读取元数据，请稍后重试")); }
+            finally { request.close(); }
+        }
+    }
+
+    private static boolean authorized(HttpExchange request, byte[] authorization) {
+        String seen = request.getRequestHeaders().getFirst("Authorization");
+        return seen != null && MessageDigest.isEqual(authorization, seen.getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void serve(HttpExchange request, byte[] authorization, MiddlewareControlService middleware,
                               MaintenanceBackup backup, Path work) throws IOException {
         try {
-            String seen = request.getRequestHeaders().getFirst("Authorization");
-            if (seen == null || !MessageDigest.isEqual(authorization, seen.getBytes(StandardCharsets.US_ASCII))) {
+            if (!authorized(request, authorization)) {
                 request.sendResponseHeaders(403, -1);
                 return;
             }
