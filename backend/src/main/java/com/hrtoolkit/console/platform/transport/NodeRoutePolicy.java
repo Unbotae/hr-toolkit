@@ -26,6 +26,7 @@ public final class NodeRoutePolicy {
     private static final Set<String> MAINTENANCE_GET = paths("/api/security/unlock", "/api/security/recovery-question",
             "/api/middleware", "/api/database/backup", BACKUP_SCHEDULE, BACKUP_AUTOMATIC_HISTORY, DATABASE_RELATIONS, SQL_DEBUG);
     private static final Set<String> MAINTENANCE_POST = paths("/api/security/unlock", "/api/security/lock", "/api/security/reset",
+            "/api/settings/initialization/modules/DATABASE/verify",
             "/api/middleware/tomcat/start", "/api/middleware/tomcat/stop", "/api/middleware/tomcat/restart",
             "/api/middleware/redis/flush", SQL_DEBUG);
     private static final Set<String> GET = paths("/api/bootstrap", "/api/capabilities", "/api/metrics",

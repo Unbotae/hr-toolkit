@@ -6,6 +6,7 @@ import {
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  Server,
   Settings,
   ShieldCheck,
   ShieldOff,
@@ -83,6 +84,11 @@ export function AppShell(props: AppShellProps) {
               </section>
             ))}
           </div>
+          {props.node && <div className="nav-return">
+            <a className="nav-item" href={props.node.home} title="返回服务器清单" aria-label="返回服务器清单">
+              <Server size={18} /><span>返回服务器清单</span>
+            </a>
+          </div>}
           <div className="nav-footer">
             <NavigationLink item={props.referenceItem} collapsed={props.collapsed} onUnavailable={props.onUnavailable} />
             <button className="sidebar-toggle" type="button" aria-label={props.collapsed ? "展开侧栏" : "折叠侧栏"} title={props.collapsed ? "展开侧栏" : "折叠侧栏"} onClick={props.onToggleCollapsed}>
@@ -101,15 +107,20 @@ export function AppShell(props: AppShellProps) {
             <span className="topbar__current">{currentLabel}</span>
           </div>
           <div className="topbar__actions">
-            {props.node && <a className="button button--secondary" href={props.node.home} title={props.node.name}>返回服务器清单</a>}
             <button className={`icon-button notification-button${props.notificationSeverity === "REMINDER" ? " notification-button--reminder" : ""}`}
               type="button" aria-label={`查看提醒，${props.notificationUnreadCount ? `${props.notificationUnreadCount} 条未读` : "无未读"}`}
               title="提醒" onClick={props.onOpenAlerts}><Bell size={18} />
               {props.notificationUnreadCount > 0 ? <span>{props.notificationUnreadCount > 99 ? "99+" : props.notificationUnreadCount}</span> : null}</button>
             {props.unlocked ? (
-              <button className="security-button security-button--unlocked" type="button" aria-label="二级功能已解锁，点击锁定" onClick={props.onLock}><ShieldCheck size={17} /><span>已解锁</span></button>
+              <button className="security-button security-button--unlocked" type="button"
+                aria-label={props.node ? "运维包已启用，点击关闭本窗口运维" : "二级功能已解锁，点击锁定"}
+                title={props.node ? "关闭本窗口运维" : undefined}
+                onClick={props.onLock}><ShieldCheck size={17} /><span>{props.node ? "运维包已启用" : "已解锁"}</span></button>
             ) : (
-              <button ref={props.unlockTriggerRef} className="security-button" type="button" aria-label="二级功能未解锁" onClick={props.onUnlock}><ShieldOff size={17} /><span>二级功能</span></button>
+              <button ref={props.unlockTriggerRef} className="security-button" type="button"
+                aria-label={props.node ? "启用运维包" : "二级功能未解锁"} onClick={props.onUnlock}>
+                <ShieldOff size={17} /><span>{props.node ? "启用运维包" : "二级功能"}</span>
+              </button>
             )}
             <span className="topbar__divider" />
             {(!props.node || props.unlocked) && <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>}

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { AlertCircle, Check, CheckCheck, ChevronRight, FileText, Minus, X } from "lucide-react";
+import { AlertCircle, Check, CheckCheck, ChevronRight, FileText, Minus, Server, X } from "lucide-react";
 import type { InitializationModule, InitializationModuleStatus } from "../api/client";
 import { initializationGroups, initializationLabels } from "./initializationContent";
 
@@ -12,10 +12,11 @@ export function InitializationStatusIcon({ status }: { status: InitializationMod
     : status === "SKIPPED" ? <Minus size={15} /> : <i className="init-pending-dot" />;
 }
 
-export function InitializationNavigation({ modules, currentIndex, isBinding, bindingVerified, available, allResolved, busy, onOpen, onBinding, onSummary, onClose }: {
+export function InitializationNavigation({ modules, currentIndex, isBinding, bindingVerified, available, allResolved, busy, onOpen, onBinding, onSummary, onClose, home }: {
   modules: InitializationModule[]; currentIndex: number; isBinding: boolean; bindingVerified: boolean;
   available: Set<number>; allResolved: boolean; busy: boolean; onOpen: (index: number) => void;
   onBinding: () => void; onSummary: () => void; onClose: () => void;
+  home?: string;
 }) {
   const list = useRef<HTMLElement>(null);
   const passed = modules.filter(module => module.status === "PASSED").length;
@@ -40,6 +41,7 @@ export function InitializationNavigation({ modules, currentIndex, isBinding, bin
       })}</section>)}
     </nav>
     <div className="init-nav-bottom"><button type="button" className={`init-summary-link ${currentIndex >= modules.length && !isBinding ? "is-current" : ""}`} disabled={!bindingVerified || !allResolved || busy} onClick={onSummary}><CheckCheck size={18} /><span>验证摘要</span><ChevronRight size={15} /></button>
+      {home && <a className="init-summary-link" href={home}><Server size={18} /><span>返回服务器清单</span></a>}
       <div className="init-progress"><span>{passed} / {modules.length} 已验证</span><progress aria-label="模块验证进度" max={modules.length} value={passed} /></div>
     </div>
   </aside>;

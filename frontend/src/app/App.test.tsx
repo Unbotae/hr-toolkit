@@ -11,7 +11,7 @@ const capabilitySnapshot = {
   "db.update": { key: "db.update", available: true, reasonCode: "AVAILABLE", reason: "可用", lastVerifiedAt: null, dependencies: [] },
 };
 
-function renderApp(initialEntry = "/server/status") {
+function renderApp(initialEntry = "/server/status", node?: { name: string; home: string; operator: string }) {
   vi.spyOn(api, "initializationDraft").mockResolvedValue({
     state: "READY",
     project: { applicationName: "HR2", middlewareType: "TOMCAT", databaseType: "DM", redisEnabled: true, interfaceEnabled: false },
@@ -35,7 +35,7 @@ function renderApp(initialEntry = "/server/status") {
   vi.spyOn(api, "notifications").mockResolvedValue({ unreadCount: 0, events: [], storageError: null });
   return render(
     <MemoryRouter initialEntries={[initialEntry]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-      <App csrfToken="csrf-token" />
+      <App csrfToken="csrf-token" node={node} />
     </MemoryRouter>,
   );
 }
@@ -48,6 +48,15 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 describe("App", () => {
+  it("places the node return link in the sidebar and explains how to enable the maintenance package", async () => {
+    const user = userEvent.setup();
+    renderApp("/server/status", { name: "验收节点", home: "/hr-toolkit/", operator: "administrator" });
+    expect(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("link", { name: "返回服务器清单" }))
+      .toHaveAttribute("href", "/hr-toolkit/");
+    await user.click(screen.getByRole("button", { name: "启用运维包" }));
+    const dialog = screen.getByRole("dialog", { name: "启用运维包" });
+    expect(within(dialog).getByText(/启动本节点的临时运维进程/)).toBeInTheDocument();
+  });
   it("uses the company brand and original scroll log icon in the application shell", async () => {
     renderApp();
     expect(screen.getByRole("img", { name: "新人力" })).toBeInTheDocument();

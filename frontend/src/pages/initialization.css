@@ -39,6 +39,7 @@
 .init-state-passed{color:#079b78}.init-state-failed{color:#c73e46}.init-state-skipped{color:#8c98aa}.init-state-unverified{color:#9ba6b7}
 .init-pending-dot{display:block;width:4px;height:4px;background:currentColor;border-radius:50%}
 .init-nav-bottom{border-top:1px solid var(--init-line);padding:12px 14px 16px;flex-shrink:0}
+.init-nav-bottom a.init-summary-link{text-decoration:none}
 .init-progress{display:flex;align-items:center;gap:12px;font-size:11px;color:var(--init-secondary);margin:12px 10px 0}
 .init-progress>span{white-space:nowrap}
 .init-progress progress{width:100%;height:3px;border:0;border-radius:2px;background:#edf1f7;appearance:none}

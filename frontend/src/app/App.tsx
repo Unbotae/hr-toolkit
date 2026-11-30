@@ -88,7 +88,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
         if (active && storedUnlockToken() === token && !state.unlocked) {
           clearUnlockToken();
           setUnlocked(false);
-          setToast("运维操作已锁定");
+          setToast("当前窗口的运维包权限已关闭");
         }
       }).catch(() => undefined);
     }, 10_000);
@@ -166,7 +166,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
     setUnlocked(true);
     setUnlockStatus("ready");
     setUnlockOpen(false);
-    setToast("运维操作已在当前窗口解锁");
+    setToast(node ? "运维包已在当前窗口启用" : "运维操作已在当前窗口解锁");
   };
   const lock = async () => {
     const token = storedUnlockToken();
@@ -182,7 +182,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
     }
     clearUnlockToken();
     setUnlocked(false);
-    setToast("运维操作已锁定");
+    setToast(node ? "已关闭当前窗口运维权限" : "运维操作已锁定");
   };
   const loadRecoveryQuestion = () => {
     setRecoveryQuestion(null);
@@ -247,7 +247,13 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
         onOpenSettings={() => navigate("/settings")}
         onLogout={() => { void api.logout(csrfToken).then(() => { clearUnlockToken(); onLoggedOut(); })
           .catch((reason) => setToast(reason instanceof Error ? reason.message : "退出失败")); }}
-        onUnavailable={(message, requiresUnlock, target) => { if (requiresUnlock) { setUnlockRequiredTarget(target ?? ""); setUnlockRequired(true); } else setToast(message); }}
+        onUnavailable={(message, requiresUnlock, target) => {
+          if (requiresUnlock) { setUnlockRequiredTarget(target ?? ""); setUnlockRequired(true); }
+          else if (node && (target === "数据库升级" || target === "SQL 调试" || target === "数据库关系")
+            && capabilities?.[target === "数据库升级" ? "db.update" : "db.terminal"]?.dependencies.includes("initialization.database")) {
+            navigate("/settings");
+          } else setToast(message);
+        }}
       >
         <Routes>
           <Route path="/" element={<Navigate to="/server/status" replace />} />
@@ -296,7 +302,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
         onMarkAllRead={() => void updateNotifications(() => api.markAllNotificationsRead(csrfToken))}
         onMarkRead={(id) => void updateNotifications(() => api.markNotificationRead(id, csrfToken))}
         onHandle={(id) => void updateNotifications(() => api.handleNotification(id, csrfToken))} />
-      <UnlockDialog open={unlockOpen} onClose={closeUnlock} onUnlock={unlock} onForgotPassword={openRecovery} />
+      <UnlockDialog open={unlockOpen} nodeScoped={Boolean(node)} onClose={closeUnlock} onUnlock={unlock} onForgotPassword={openRecovery} />
       <UnlockRequiredDialog open={unlockRequired} target={unlockRequiredTarget} onClose={() => setUnlockRequired(false)} onUnlock={() => { setUnlockRequired(false); setUnlockOpen(true); }} />
       <PasswordResetDialog
         open={recoveryOpen}

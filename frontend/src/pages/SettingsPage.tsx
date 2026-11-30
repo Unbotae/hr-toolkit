@@ -29,6 +29,8 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const [form, setForm] = useState<DatabaseBackupVerification>(empty);
   const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null); const [notice, setNotice] = useState<string | null>(null);
+  const database = initialization?.modules?.find((module) => module.key === "DATABASE");
+  const application = initialization?.applicationConfig;
   const loadBackup = (result: DatabaseBackupView) => {
     setView(result);
     setForm({ host: result.settings.host, sshPort: result.settings.sshPort || 22,
@@ -54,7 +56,14 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const load = async () => { setLoading(true); setError(null); try {
     if (nodeScoped) {
       if (section === "interface") await readNodeInterface();
-      else loadBackup(await api.databaseBackup(windowId, unlockToken));
+      else {
+        const [backup, draft] = await Promise.all([
+          api.databaseBackup(windowId, unlockToken),
+          api.initializationDraft().catch(() => null),
+        ]);
+        loadBackup(backup);
+        setInitialization(draft);
+      }
       return;
     }
     const [result, packages, platformSettings, configuration, initializationView] = await Promise.all([
@@ -65,6 +74,17 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   } catch (reason) { setError(reason instanceof Error ? reason.message : "设置读取失败"); } finally { setLoading(false); } };
   useEffect(() => { void load(); }, []);
   const update = (key: keyof DatabaseBackupVerification, value: string | number) => setForm((current) => ({ ...current, [key]: value }));
+  const verifyDatabase = async () => {
+    if (!unlocked) { onRequireUnlock(); return; }
+    setSaving(true); setError(null); setNotice(null);
+    try {
+      const result = await api.initializationVerify("DATABASE", {}, csrfToken, true, windowId, unlockToken);
+      setInitialization(result);
+      onCapabilitiesChanged();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "业务数据库验证失败");
+    } finally { setSaving(false); }
+  };
   const verify = async () => {
     if (!unlocked) { onRequireUnlock(); return; }
     setSaving(true); setError(null); setNotice(null);
@@ -127,9 +147,21 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
       {section === "retention" && <SettingsRetentionPanel value={platform?.retention ?? null} saving={saving}
         onChange={(retention) => setPlatform((current) => current ? { ...current, retention } : current)} onSave={saveRetention} />}
       {section === "backup" && <section className="settings-panel" aria-label="数据库备份环境设置">
+        {nodeScoped && <div className="settings-database-binding">
+          <div>
+            <strong>{database?.status === "PASSED" ? "业务数据库已验证" : database?.status === "SKIPPED" ? "业务数据库已跳过"
+              : database?.status === "FAILED" ? "业务数据库验证失败" : "业务数据库未验证"}</strong>
+            {application?.databaseHost && <span>{application.databaseHost}{application.databasePort ? `:${application.databasePort}` : ""} · {application.databaseUsername}</span>}
+            {database?.status !== "PASSED" && <span>{database?.status === "FAILED" && database.message
+              ? database.message : "验证当前应用绑定的数据库后，即可使用数据库升级。备份还需要验证下方的 SSH 连接。"}</span>}
+          </div>
+          <button className="button button--secondary" type="button" disabled={saving || loading || !initialization?.bindingVerified}
+            onClick={() => void verifyDatabase()}>验证业务数据库</button>
+        </div>}
         <header><div><h2>数据库服务器连接</h2><span>用于远端执行 dexp 并将备份传回应用服务器</span></div>
           <span className={`settings-state ${view?.settings.verified ? "is-ok" : ""}`}>
-            {view?.settings.verified ? <><CheckCircle2 size={14} />已验证</> : "未验证"}</span></header>
+            {view?.settings.verified ? <><CheckCircle2 size={14} />{nodeScoped ? "SSH 已验证" : "已验证"}</>
+              : nodeScoped ? "SSH 未验证" : "未验证"}</span></header>
         {loading && !view ? <div className="settings-loading"><LoaderCircle className="is-spinning" size={18} />正在读取</div> : <form onSubmit={(event) => { event.preventDefault(); void verify(); }}>
           <div className="settings-grid settings-grid--server">
             <label><span>服务器地址</span><input value={form.host} onChange={(e) => update("host", e.target.value)} placeholder="192.168.1.20" /></label>
@@ -155,7 +187,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
             <label><span>应用服务器数据库备份保存路径</span><input value={form.localDirectory} onChange={(e) => update("localDirectory", e.target.value)} placeholder="/home/hr-toolkit/backups" /></label>
           </div>
           <footer><span>{view?.settings.verifiedAt ? `上次验证 ${new Date(view.settings.verifiedAt).toLocaleString()}` : ""}</span>
-            <button className="button button--primary" disabled={saving} type="submit">{saving ? <LoaderCircle size={15} className="is-spinning" /> : <Save size={15} />}{saving ? "正在验证" : "验证并保存"}</button></footer>
+            <button className="button button--primary" disabled={saving || Boolean(nodeScoped && database && database.status !== "PASSED")} type="submit">{saving ? <LoaderCircle size={15} className="is-spinning" /> : <Save size={15} />}{saving ? "正在验证" : "验证并保存"}</button></footer>
         </form>}
       </section>}
       {section === "interface" && <section className="settings-panel" aria-label="接口包运行设置">

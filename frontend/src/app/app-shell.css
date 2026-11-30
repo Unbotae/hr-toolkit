@@ -19,6 +19,7 @@
 .nav-item--disabled:hover { color: var(--color-sidebar-text); background: var(--color-sidebar-hover); }
 .nav-item__lock { margin-left: auto; color: #c3cad4; font-size: 20px; }
 .nav-footer { padding: 9px 10px 10px; border-top: 1px solid var(--color-sidebar-border); }
+.nav-return { padding: 0 10px 6px; }
 .sidebar-toggle { width: 100%; height: 36px; padding: 0 10px; display: flex; align-items: center; gap: 10px; border: 0; border-radius: 6px; color: var(--color-sidebar-muted); background: transparent; white-space: nowrap; }
 .sidebar-toggle:hover { color: var(--color-text); background: var(--color-sidebar-hover); }
 .sidebar-toggle svg { flex: 0 0 18px; }
@@ -27,7 +28,7 @@
 .app-shell--collapsed .brand__logo, .app-shell--collapsed .brand__separator, .app-shell--collapsed .brand__title { display: none; }
 .app-shell--collapsed .brand__symbol { display: block; }
 .app-shell--collapsed .nav-group h2, .app-shell--collapsed .nav-item > span, .app-shell--collapsed .sidebar-toggle span { width: 0; opacity: 0; pointer-events: none; }
-.app-shell--collapsed .nav-scroll, .app-shell--collapsed .nav-footer { padding-left: 8px; padding-right: 8px; }
+.app-shell--collapsed .nav-scroll, .app-shell--collapsed .nav-return, .app-shell--collapsed .nav-footer { padding-left: 8px; padding-right: 8px; }
 .app-shell--collapsed .nav-item, .app-shell--collapsed .sidebar-toggle { padding: 0; justify-content: center; }
 
 .workspace { min-width: 0; }

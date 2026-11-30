@@ -4,12 +4,14 @@ import { AccessDialog } from "./AccessDialog";
 
 type UnlockDialogProps = {
   open: boolean;
+  nodeScoped?: boolean;
   onClose: () => void;
   onUnlock: (password: string) => Promise<void>;
   onForgotPassword: () => void;
 };
 
-export function UnlockDialog({ open, onClose, onUnlock, onForgotPassword }: UnlockDialogProps) {
+export function UnlockDialog({ open, nodeScoped = false, onClose, onUnlock, onForgotPassword }: UnlockDialogProps) {
+  const title = nodeScoped ? "启用运维包" : "解锁运维操作";
   const inputRef = useRef<HTMLInputElement>(null);
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -44,11 +46,13 @@ export function UnlockDialog({ open, onClose, onUnlock, onForgotPassword }: Unlo
     <AccessDialog open={open} labelledBy="unlock-title" initialFocus={inputRef} onClose={onClose}>
         <div className="unlock-dialog__header">
           <span className="unlock-dialog__icon"><LockKeyhole size={20} /></span>
-          <div><h2 id="unlock-title">解锁运维操作</h2><span>仅在当前浏览器窗口生效</span></div>
+          <div><h2 id="unlock-title">{title}</h2><span>仅在当前浏览器窗口生效</span></div>
           <button className="icon-button" type="button" aria-label="关闭解锁窗口" title="关闭" onClick={onClose}><X size={18} /></button>
         </div>
         <form onSubmit={submit}>
-          <p className="unlock-dialog__warning">解锁后，你将可以执行会影响服务器运行状态的操作，包括服务启停、数据库更新、配置修改、缓存清理等。部分操作可能导致服务中断、数据变更或配置立即生效。请确认操作目标和影响范围无误后继续。</p>
+          <p className="unlock-dialog__warning">{nodeScoped
+            ? "验证二级密码后会启动本节点的临时运维进程，开放升级、备份等页面。当前窗口 30 分钟没有运维操作后将自动锁定。"
+            : "解锁后，你将可以执行会影响服务器运行状态的操作，包括服务启停、数据库更新、配置修改、缓存清理等。部分操作可能导致服务中断、数据变更或配置立即生效。请确认操作目标和影响范围无误后继续。"}</p>
           <label htmlFor="secondary-password">二级密码</label>
           <input
             ref={inputRef}
@@ -67,7 +71,7 @@ export function UnlockDialog({ open, onClose, onUnlock, onForgotPassword }: Unlo
             <span />
             <button className="button button--secondary" type="button" onClick={onClose} disabled={submitting}>取消</button>
             <button className="button button--primary" type="submit" disabled={!password.trim() || submitting}>
-              {submitting ? "正在校验" : "解锁运维操作"}
+              {submitting ? "正在校验" : title}
             </button>
           </div>
         </form>

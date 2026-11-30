@@ -8,10 +8,11 @@ vi.mock("../api/client", async () => {
   return { ...actual, api: { ...actual.api, databaseBackup: vi.fn(), packageUpgrade: vi.fn(),
     verifyDatabaseBackup: vi.fn(), platformSettings: vi.fn(), configurationDrift: vi.fn(),
     checkConfigurationDrift: vi.fn(), revalidateConfiguration: vi.fn(), saveResourceThresholds: vi.fn(),
-    saveRetentionSettings: vi.fn() } };
+    saveRetentionSettings: vi.fn(), initializationDraft: vi.fn(), initializationVerify: vi.fn() } };
 });
 
 beforeEach(() => {
+  vi.mocked(api.initializationDraft).mockRejectedValue(new Error("初始化详情不可用"));
   vi.mocked(api.databaseBackup).mockResolvedValue({ available: false, configured: false, running: false,
     unavailableReason: "请先验证数据库服务器 SSH 和备份目录", database: "HR3", schema: "HR3",
     databaseHost: "127.0.0.1", databasePort: 5236, databaseUsername: "HR3", polledAt: "now",
@@ -100,4 +101,27 @@ test("verifies the database host from the original settings under the node grant
   expect(api.verifyDatabaseBackup).toHaveBeenCalledWith(expect.objectContaining({ sshHostFingerprint: pin,
     host: "10.0.0.8", username: "dmdba", password: "test-only", dexpPath: "/dm/bin/dexp" }), "csrf", "window", "unlock");
   expect(screen.getByLabelText("SSH 密码")).toHaveValue("");
+});
+
+test("revalidates a skipped node database separately from backup SSH", async () => {
+  const draft = {
+    state: "READY", bindingVerified: true,
+    project: { applicationName: "HR2", middlewareType: "TOMCAT", databaseType: "DM", redisEnabled: false, interfaceEnabled: false },
+    applicationConfig: { path: "/app/hr2/application.yml", databaseHost: "127.0.0.1", databasePort: 5236, databaseUsername: "HR2" },
+    paths: { uploadDirectory: "", backupDirectory: "", packageDirectory: "", injectionDirectory: "" },
+  } as const;
+  const module = { key: "DATABASE", label: "数据库", detail: null, verifiedAt: null, features: [] } as const;
+  const databaseModule = { ...module, features: [] };
+  vi.mocked(api.initializationDraft).mockResolvedValue({ ...draft,
+    modules: [{ ...databaseModule, status: "SKIPPED", message: "已跳过此模块" }] });
+  vi.mocked(api.initializationVerify).mockResolvedValue({ ...draft,
+    modules: [{ ...databaseModule, status: "PASSED", message: "数据库连接已验证" }] });
+  const changed = vi.fn();
+  render(<SettingsPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" nodeScoped onCapabilitiesChanged={changed} />);
+
+  expect(await screen.findByText("业务数据库已跳过")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "验证业务数据库" }));
+  expect(await screen.findByText("业务数据库已验证")).toBeInTheDocument();
+  expect(api.initializationVerify).toHaveBeenCalledWith("DATABASE", {}, "csrf", true, "window", "unlock");
+  expect(changed).toHaveBeenCalled();
 });

@@ -49,6 +49,11 @@ class NodeRoutePolicyTest {
         assertTrue(NodeRoutePolicy.allows("GET", "/api/settings/configuration"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/settings/configuration/check"));
         assertFalse(NodeRoutePolicy.allows("POST", "/api/settings/configuration/revalidate"));
+        String verifyDatabase = "/api/settings/initialization/modules/DATABASE/verify";
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", verifyDatabase));
+        assertFalse(NodeRoutePolicy.allows("GET", verifyDatabase));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/settings/initialization/bind"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/settings/initialization/modules/DATABASE/skip"));
         assertTrue(NodeRoutePolicy.allows("POST", "/api/metrics/refresh"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/logs/history/download"));
         assertTrue(NodeRoutePolicy.allows("GET", "/api/records/abc-123/log"));
