@@ -21,6 +21,8 @@ const companySymbol = new URL("../assets/login/company-favicon.svg", import.meta
 type AppShellProps = {
   children: ReactNode;
   applicationName: string;
+  centerHome?: string;
+  username?:string;
   groups: NavigationGroup[];
   referenceItem: NavigationItem;
   collapsed: boolean;
@@ -94,6 +96,7 @@ export function AppShell(props: AppShellProps) {
         <header className="topbar">
           <div className="topbar__context">
             <button className="icon-button topbar__menu" type="button" aria-label="打开导航" onClick={props.onToggleMobile}><Menu size={19} /></button>
+            {props.centerHome && <a className="center-scope-link" href={props.centerHome}>现场工作台</a>}
             <div><strong>{props.applicationName}</strong></div>
             <ChevronRight size={15} aria-hidden="true" />
             <span className="topbar__current">{currentLabel}</span>
@@ -110,7 +113,7 @@ export function AppShell(props: AppShellProps) {
             )}
             <span className="topbar__divider" />
             <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>
-            <button className="user-button" type="button" aria-label="当前用户 admin"><span>A</span><b>admin</b></button>
+            <button className="user-button" type="button" aria-label={"当前用户 "+(props.username||"admin")}><span>{(props.username||"admin").slice(0,1).toUpperCase()}</span><b>{props.username||"admin"}</b></button>
             <button className="icon-button" type="button" aria-label="退出登录" title="退出" onClick={props.onLogout}><LogOut size={18} /></button>
           </div>
         </header>

@@ -1,6 +1,9 @@
 package com.hrtoolkit.console.bootstrap;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.hrtoolkit.console.features.logs.LogCleanupService;
+import com.hrtoolkit.console.features.notifications.NotificationService;
+import com.hrtoolkit.console.platform.capability.CapabilityService;
 import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
@@ -40,6 +43,9 @@ public final class NodeMaintenance implements AutoCloseable {
     private final BooleanSupplier observerAvailable;
     private final Map<String, Lease> leases = new HashMap<>();
     private MaintenanceProcess worker;
+    private CapabilityService cleanupCapabilities;
+    private NotificationService cleanupNotifications;
+    private ScheduledExecutorService cleanupTimer;
     private int activeCalls;
     private boolean backupVerificationInProgress;
     private boolean scheduledHistoryInProgress;
@@ -118,6 +124,51 @@ public final class NodeMaintenance implements AutoCloseable {
         passwords.revokeAll();
         clearLeases();
         collectIdle();
+    }
+
+    synchronized void startLogCleanup(CapabilityService capabilities,NotificationService notifications) {
+        cleanupCapabilities = capabilities;
+        cleanupNotifications = notifications;
+        cleanupTimer = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task,"hr-node-log-cleanup-timer"); thread.setDaemon(true); return thread;
+        });
+        cleanupTimer.scheduleWithFixedDelay(this::runScheduledCleanup,10,60,TimeUnit.SECONDS);
+    }
+
+    public LogCleanupService cleanupSnapshot() throws IOException {
+        return LogCleanupService.snapshot(new YamlConfigStore(configuration).load(),work,
+                scope -> cleanupCapabilities.decision(MaintenanceLogCleanup.capability(scope)).isAvailable());
+    }
+
+    public JsonNode changeLogCleanup(Session session,String window,String token,String scope,String action,String body) throws IOException {
+        JsonNode result = callWorker(session,window,token,p -> p.logCleanup(scope,action,session.getUsername(),body));
+        reportCleanupFailure(scope,result);
+        return result;
+    }
+
+    private void runScheduledCleanup() {
+        try (LogCleanupService snapshot = cleanupSnapshot()) {
+            for (String scope : new String[]{"app","tomcat"}) {
+                if (!snapshot.isDue(scope)) continue;
+                MaintenanceProcess selected;
+                synchronized(this) {
+                    if (closed || backupVerificationInProgress) return;
+                    if (worker == null || !worker.isAlive()) worker = MaintenanceProcess.start(configuration,work);
+                    selected = worker; activeCalls++;
+                }
+                try {
+                    if (cleanupCapabilities.decision(MaintenanceLogCleanup.capability(scope)).isAvailable())
+                        reportCleanupFailure(scope,selected.logCleanup(scope,"scheduled","system","{}"));
+                } finally { synchronized(this) {activeCalls--; } }
+            }
+        } catch (IOException | RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(NodeMaintenance.class).warn("自动清理检查失败",failure);
+        }
+    }
+
+    private void reportCleanupFailure(String scope, JsonNode result) {
+        if (cleanupNotifications!=null && result!=null && "FAILED".equals(result.path("status").asText()))
+            cleanupNotifications.publishWarning("LOG_CLEANUP:"+scope,"日志清理","app".equals(scope)?"应用日志清理失败":"Tomcat 日志清理失败");
     }
 
     public JsonNode middlewareStatus(Session session, String window, String token) throws IOException {
@@ -366,6 +417,7 @@ public final class NodeMaintenance implements AutoCloseable {
     @Override
     public synchronized void close() {
         closed = true;
+        if (cleanupTimer!=null) cleanupTimer.shutdownNow();
         collector.shutdownNow();
         clearLeases();
         passwords.revokeAll();

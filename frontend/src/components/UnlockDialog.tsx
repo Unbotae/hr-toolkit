@@ -6,7 +6,7 @@ type UnlockDialogProps = {
   open: boolean;
   onClose: () => void;
   onUnlock: (password: string) => Promise<void>;
-  onForgotPassword: () => void;
+  onForgotPassword?: () => void;
 };
 
 export function UnlockDialog({ open, onClose, onUnlock, onForgotPassword }: UnlockDialogProps) {
@@ -63,7 +63,7 @@ export function UnlockDialog({ open, onClose, onUnlock, onForgotPassword }: Unlo
           />
           {error ? <p className="unlock-dialog__error" id="secondary-password-error" role="alert">{error}</p> : null}
           <div className="unlock-dialog__actions">
-            <button className="text-button" type="button" disabled={submitting} onClick={onForgotPassword}>忘记密码</button>
+            {onForgotPassword && <button className="text-button" type="button" disabled={submitting} onClick={onForgotPassword}>忘记密码</button>}
             <span />
             <button className="button button--secondary" type="button" onClick={onClose} disabled={submitting}>取消</button>
             <button className="button button--primary" type="submit" disabled={!password.trim() || submitting}>

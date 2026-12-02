@@ -76,17 +76,19 @@ final class NodeProcess {
                 new MetricHistoryRepository(work.resolve("metrics")),
                 new LogUsageHistoryRepository(work.resolve("metrics").resolve("logs")), host, config, Instant::now, notifications);
         UsageJournal usage = new UsageJournal(work.resolve("logs").resolve("usage"), config);
+        CapabilityService capabilities = new CapabilityService(config, configuration, drift);
+        NodeMaintenance maintenance = new NodeMaintenance(config,store,configuration,work,System::nanoTime,() -> !drift.isAffected("DATABASE"));
         ToolkitHttpServer workbench = ToolkitHttpServer.nodeReadOnly(config, host, initialization,
-                new CapabilityService(config, configuration, drift), metrics, new HostEnvironmentService(),
+                capabilities, metrics, new HostEnvironmentService(),
                 new ApplicationComponentsService(config, new RuntimeComponentProbe(work), Instant::now), notifications,
                 new LogCenterService(config, usage, false),
                 ExecutionRecordService.readSharedHistory(new JsonExecutionRecordRepository(work.resolve("records"))), drift,
-                new NodeMaintenance(config, store, configuration, work, System::nanoTime,
-                        () -> !drift.isAffected("DATABASE")));
+                maintenance);
         workbench.setUsageJournal(usage);
         try {
             drift.checkNow();
             drift.start();
+            maintenance.startLogCleanup(capabilities,notifications);
             metrics.start();
             return workbench;
         } catch (Exception failure) {

@@ -303,3 +303,13 @@ test("reports a failed backup download instead of leaving an unhandled rejection
 
   expect(await screen.findByRole("alert")).toHaveTextContent("备份文件不存在");
 });
+
+test("locks the automatic plan owned by another system", async()=>{
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  vi.spyOn(api,"automaticBackupHistory").mockResolvedValue({records:[],limited:false,activeMarker:false});
+  vi.spyOn(api,"databaseBackupSchedule").mockResolvedValue({...view,ownerNodeId:"pc-a",ownerNodeName:"PC 系统 A"});
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked nodeId="pc-b"/>);
+  await userEvent.click(await screen.findByRole("tab",{name:"自动备份"}));
+  expect(await screen.findByText(/该计划由 PC 系统 A 管理/)).toBeInTheDocument();
+  expect(screen.getByRole("switch")).toBeDisabled();
+});

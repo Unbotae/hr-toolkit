@@ -67,6 +67,15 @@ public final class LogCleanupService implements AutoCloseable {
     public LogCleanupService(ToolkitConfig config, YamlConfigStore configStore, Path workDir,
                              Supplier<Instant> clock, NotificationService notifications,
                              ExecutionRecordService records, Predicate<String> scheduledAllowed) {
+        this(config,configStore,workDir,clock,notifications,records,scheduledAllowed,true);
+    }
+
+    public static LogCleanupService snapshot(ToolkitConfig config, Path work, Predicate<String> allowed) {
+        return new LogCleanupService(config,null,work,Instant::now,null,null,allowed,false);
+    }
+
+    private LogCleanupService(ToolkitConfig config, YamlConfigStore configStore, Path workDir, Supplier<Instant> clock,
+                              NotificationService notifications, ExecutionRecordService records, Predicate<String> scheduledAllowed, boolean recover) {
         this.config = config;
         this.configStore = configStore;
         this.stateFile = workDir.toAbsolutePath().normalize().resolve("log-cleanup").resolve("runs.json");
@@ -76,7 +85,7 @@ public final class LogCleanupService implements AutoCloseable {
         this.records = records;
         this.scheduledAllowed = java.util.Objects.requireNonNull(scheduledAllowed, "scheduledAllowed");
         loadRuns();
-        recoverInterruptedRun();
+        if (recover) recoverInterruptedRun();
     }
 
     public synchronized LogCleanupPreview preview(String scope, int retentionDays) {
@@ -147,8 +156,11 @@ public final class LogCleanupService implements AutoCloseable {
             try {
                 Path file = Paths.get(candidate.getPath()).toAbsolutePath().normalize();
                 Path root = root(scope).toRealPath();
-                if (Files.isSymbolicLink(file) || !file.toRealPath().startsWith(root)) {
-                    throw new IOException("目标文件已离开清理目录");
+                if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                        || !file.toRealPath().startsWith(root) || isActive(scope,file.getFileName().toString())
+                        || Files.size(file) != candidate.getSizeBytes()
+                        || !candidate.getEffectiveDate().equals(String.valueOf(effectiveDate(file)))) {
+                    throw new IOException("候选文件已变化或离开清理目录");
                 }
                 Files.delete(file);
                 deleted++;
@@ -255,6 +267,33 @@ public final class LogCleanupService implements AutoCloseable {
         return view();
     }
 
+    public synchronized LogCleanupView saveRuleAndRecord(String scope, LogCleanupRule body, String operator, ExecutionRecordService audit) {
+        java.time.Instant started = java.time.Instant.now();
+        LogCleanupView saved = saveRule(scope, body);
+        java.util.Map<String, String> parameters = new java.util.LinkedHashMap<String, String>();
+        parameters.put("enabled", String.valueOf(body.isEnabled()));
+        parameters.put("retentionDays", String.valueOf(body.getRetentionDays()));
+        parameters.put("dailyTime", body.getDailyTime());
+        audit.record(new ExecutionRecordInput("LOGS", "日志清理", "保存清理设置",
+                "app".equals(scope) ? "应用日志" : "Tomcat 日志", operator,
+                "SUCCEEDED", body.isEnabled() ? "自动清理已开启" : "自动清理已关闭", null,
+                parameters, Collections.<String, String>emptyMap(),
+                Collections.singletonList(new ExecutionStep("保存设置", "SUCCEEDED",
+                java.time.Instant.now().toString(), "配置已写入")),
+                "scope=" + scope + "\nenabled=" + body.isEnabled() + "\nretentionDays="
+                + body.getRetentionDays() + "\ndailyTime=" + body.getDailyTime() + "\n",
+                Collections.<String>emptyList(),
+                Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),
+                started, java.time.Instant.now()));
+        return saved;
+    }
+
+    public synchronized LogCleanupRun runScheduledScope(String scope) {
+        if (!isDue(scope)) return null;
+        runDue(scope,configRule(scope));
+        return recentRuns.isEmpty() ? null : recentRuns.get(0);
+    }
+
     public synchronized LogCleanupView view() {
         return new LogCleanupView(toRule(config.getLogCleanup().getApplication()),
                 toRule(config.getLogCleanup().getTomcat()), rootText("app"), rootText("tomcat"),
@@ -285,17 +324,7 @@ public final class LogCleanupService implements AutoCloseable {
     }
 
     private void runDue(String scope, ToolkitConfig.CleanupRule rule) {
-        if (!rule.isEnabled() || !scheduledRunAllowed(scope)) return;
-        LocalDateTime now = LocalDateTime.ofInstant(clock.get(), ZoneId.systemDefault());
-        if (now.toLocalTime().isBefore(parseTime(rule.getDailyTime()))) return;
-        for (LogCleanupRun run : recentRuns) {
-            if (scope.equals(run.getScope()) && "SCHEDULED".equals(run.getTrigger())) {
-                LocalDate runDate = LocalDateTime.ofInstant(Instant.parse(run.getStartedAt()), ZoneId.systemDefault())
-                        .toLocalDate();
-                if (runDate.equals(now.toLocalDate())) return;
-                break;
-            }
-        }
+        if (!isDue(scope)) return;
         try {
             runNow(scope, rule.getRetentionDays(), "SCHEDULED");
         } catch (RuntimeException exception) {
@@ -309,6 +338,19 @@ public final class LogCleanupService implements AutoCloseable {
                         ("app".equals(scope) ? "应用日志" : "Tomcat 日志") + "清理失败");
             }
         }
+    }
+
+    public synchronized boolean isDue(String scope) {
+        ToolkitConfig.CleanupRule rule = configRule(scope);
+        if (!scheduledRunAllowed(scope)) return false;
+        LocalDateTime now = LocalDateTime.ofInstant(clock.get(), ZoneId.systemDefault());
+        if (now.toLocalTime().isBefore(parseTime(rule.getDailyTime()))) return false;
+        for (LogCleanupRun run : recentRuns) {
+            if (scope.equals(run.getScope()) && "SCHEDULED".equals(run.getTrigger())) {
+                return !LocalDateTime.ofInstant(Instant.parse(run.getStartedAt()), ZoneId.systemDefault()).toLocalDate().equals(now.toLocalDate());
+            }
+        }
+        return true;
     }
 
     private boolean scheduledRunAllowed(String scope) {

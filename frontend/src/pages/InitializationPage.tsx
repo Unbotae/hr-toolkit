@@ -6,6 +6,7 @@ import "./initialization.css";
 import { InitializationNavigation } from "./InitializationNavigation";
 import { InitializationHelp } from "./InitializationHelp";
 import { initializationDescriptions, initializationLabels } from "./initializationContent";
+import {browserScope} from "../features/center/scope";
 import { InitializationModuleForm as ModuleForm, InitializationChoice as ChoiceField, InitializationInput, type InitializationFormState as FormState } from "./InitializationForms";
 
 export type InitializationPageMode = "initialization" | "settings";
@@ -64,6 +65,7 @@ function createForm(detection: ApplicationDetection | null, draft: Initializatio
       startCommand: savedInterface?.startCommand ?? "java -jar interface.jar", port: savedInterface?.port ?? null,
       healthUrl: savedInterface?.healthUrl ?? "", startupTimeoutSeconds: savedInterface?.startupTimeoutSeconds ?? 600 },
     backup: {
+      ...(browserScope().nodeId ? {sshHostFingerprint:savedBackup?.sshHostFingerprint || "",sshHostKeyType:savedBackup?.sshHostKeyType || ""} : {}),
       host: savedBackup?.host ?? db?.host ?? draft?.applicationConfig.databaseHost ?? "",
       sshPort: savedBackup?.sshPort ?? 22, username: savedBackup?.username ?? "dmdba", password: "",
       installationDirectory: savedBackup?.installationDirectory ?? "", dexpPath: savedBackup?.dexpPath ?? "",
@@ -76,6 +78,7 @@ function createForm(detection: ApplicationDetection | null, draft: Initializatio
 export function InitializationPage({
   csrfToken,
   mode = "initialization",
+  centerManaged = Boolean(browserScope().nodeId),
   onCompleted = () => undefined,
   initialView,
   windowId = "",
@@ -83,6 +86,7 @@ export function InitializationPage({
 }: {
   csrfToken: string;
   mode?: InitializationPageMode;
+  centerManaged?: boolean;
   onCompleted?: () => void;
   initialView?: InitializationView;
   windowId?: string;
@@ -124,13 +128,14 @@ export function InitializationPage({
   const current = currentIndex >= 0 ? modules[currentIndex] : null;
   const isBinding = !view || !view.bindingVerified || currentIndex < 0;
   const isSummary = currentIndex >= modules.length;
+  const sealed = centerManaged && (current?.key === "FILES" || current?.key === "TERMINAL");
   const backupUnsupported = current?.key === "BACKUP" && view?.project.databaseType !== "DM";
   const candidates = detection?.databases ?? [];
   const needsCandidate = Boolean(detection && candidates.length > 1 && !view?.bindingVerified);
   const unavailable = modules.filter((item) => item.status === "FAILED" || item.status === "SKIPPED");
   const allResolved = modules.every((item) => item.status !== "UNVERIFIED");
   const accessibleModules = new Set([...visited, ...modules.flatMap((module, index) => settingsMode || module.status !== "UNVERIFIED" ? [index] : [])]);
-  const securityReady = settingsMode || (completion.secondaryPassword.length >= 8 && completion.secondaryPassword === completion.secondaryPasswordConfirmation && Boolean(completion.securityQuestion.trim()) && completion.securityAnswer.trim().length >= 2);
+  const securityReady = settingsMode || centerManaged || (completion.secondaryPassword.length >= 8 && completion.secondaryPassword === completion.secondaryPasswordConfirmation && Boolean(completion.securityQuestion.trim()) && completion.securityAnswer.trim().length >= 2);
 
   useEffect(() => {
     setHelpTopic(isBinding ? "BIND" : isSummary ? "SUMMARY" : current?.key ?? "BIND");
@@ -224,7 +229,7 @@ export function InitializationPage({
   };
 
   const verify = async () => {
-    if (!current || backupUnsupported) return;
+    if (!current || backupUnsupported || sealed) return;
     const key = current.key, generation = moduleEdits.current.get(key), binding = bindingGeneration.current;
     setLoading(true); setError(null);
     const paths = ["WORKSPACE", "LOGS", "MIDDLEWARE", "FRONTEND", "INJECTION", "FILES", "WAR"].includes(current.key) ? form.paths : undefined;
@@ -306,7 +311,7 @@ export function InitializationPage({
     if (!securityReady) { setError("请填写有效的二级密码和安全问题答案"); return; }
     if (unavailable.length && !completion.acceptUnavailable) { setError("请确认失败或跳过的功能当前不可用"); return; }
     setLoading(true); setError(null);
-    const body = settingsMode
+    const body = settingsMode || centerManaged
       ? { acceptUnavailable: Boolean(unavailable.length) || Boolean(completion.acceptUnavailable) }
       : { ...completion, acceptUnavailable: Boolean(unavailable.length) && Boolean(completion.acceptUnavailable) };
     try {
@@ -333,10 +338,10 @@ export function InitializationPage({
       }}>
         {isBinding && <BindingPanel path={path} applicationName={applicationName} middleware={bindMiddleware} database={bindDatabase} interfaceEnabled={bindInterfaceEnabled} setPath={(value) => { bindingGeneration.current += 1; setPath(value); setDetection(null); setCandidateId(""); setView((previous) => previous ? { ...previous, bindingVerified: false } : previous); }} setApplicationName={setApplicationName} setMiddleware={setBindMiddleware} setDatabase={setBindDatabase} setInterfaceEnabled={setBindInterfaceEnabled} detection={detection} candidateId={candidateId} setCandidateId={setCandidateId} needsCandidate={needsCandidate} onBind={() => void bind()} onSelect={() => void selectCandidate()} loading={loading} />}
         {!isBinding && <>
-          {isSummary ? <SummaryPanel modules={modules} unavailable={unavailable} settingsMode={settingsMode} completion={completion} setCompletion={setCompletion} acceptUnavailable={completion.acceptUnavailable ?? false} setAcceptUnavailable={(value) => setCompletion((previous) => ({ ...previous, acceptUnavailable: value }))} onRetry={(index) => { if (!loading) { setCurrentIndex(index); setError(null); } }} /> : current && <>
+          {isSummary ? <SummaryPanel modules={modules} unavailable={unavailable} settingsMode={settingsMode || centerManaged} completion={completion} setCompletion={setCompletion} acceptUnavailable={completion.acceptUnavailable ?? false} setAcceptUnavailable={(value) => setCompletion((previous) => ({ ...previous, acceptUnavailable: value }))} onRetry={(index) => { if (!loading) { setCurrentIndex(index); setError(null); } }} /> : current && <>
             <div className="setup-title module-title"><div><h1>{initializationLabels[current.key]}</h1><p>{initializationDescriptions[current.key]}</p></div><StatusPill status={current.status} /></div>
             <section className="module-panel">
-              {backupUnsupported ? <div className="field-note">当前数据库类型不支持达梦备份</div> : <ModuleForm module={current} form={form} detection={detection} config={view?.applicationConfig} displayDatabase={displayDatabase} host={host} onPaths={updatePaths} onInterface={updateInterface} onBackup={updateBackup} onMiddleware={(value) => { setForm((previous) => ({ ...previous, middlewareType: value })); markDirty(); }} />}
+              {sealed ? <div className="field-note">此通用功能已封存，请跳过该模块。</div> : backupUnsupported ? <div className="field-note">当前数据库类型不支持达梦备份</div> : <ModuleForm fingerprintRead={browserScope().nodeId?()=>api.backupFingerprint(settingsMode?"settings":"init",{host:form.backup.host,sshPort:form.backup.sshPort,sshHostKeyType:form.backup.sshHostKeyType},csrfToken,windowId,unlockToken):undefined} module={current} form={form} detection={detection} config={view?.applicationConfig} displayDatabase={displayDatabase} host={host} onPaths={updatePaths} onInterface={updateInterface} onBackup={updateBackup} onMiddleware={(value) => { setForm((previous) => ({ ...previous, middlewareType: value })); markDirty(); }} />}
               {current.status === "FAILED" && <div className="module-result failed" role="alert"><AlertCircle size={17} /><div><strong>验证失败</strong><span>{current.message || current.detail || "后端未通过此项检查"}</span>{current.detail && current.message && current.detail !== current.message && <details className="initialization-technical"><summary>技术详情</summary><pre>{current.detail}</pre></details>}</div></div>}
               {current.status === "PASSED" && <div className="module-result passed" role="status"><Check size={17} /><div><strong>验证成功</strong><span>{current.detail || current.message || "当前模块可用"}</span></div></div>}
             </section>
@@ -346,7 +351,7 @@ export function InitializationPage({
       </div>{showHelp && <InitializationHelp topic={helpTopic} applicationName={view?.project.applicationName || applicationName} configPath={view?.bindingVerified ? view.applicationConfig.path || "" : ""} />}</div></div>
       <footer className="setup-footer initialization-footer">
         {isBinding ? <span>{loading ? "正在读取配置" : "绑定后逐项验证可用功能"}</span> : <button className="secondary-action" type="button" onClick={() => setCurrentIndex((value) => Math.max(0, value - 1))} disabled={currentIndex <= 0 || loading}> <ChevronLeft size={16} />上一步</button>}
-        {!isBinding && !isSummary && <div className="footer-actions">{current?.status === "FAILED" ? <><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading || backupUnsupported}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}重新验证</button><button className="primary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块，下一步</button></> : <><button className="secondary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块</button><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading || backupUnsupported}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}开始验证</button><button className="primary-action" type="button" onClick={next} disabled={loading}>下一步<ChevronRight size={16} /></button></>}</div>}
+        {!isBinding && !isSummary && <div className="footer-actions">{current?.status === "FAILED" ? <><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading || backupUnsupported || sealed}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}重新验证</button><button className="primary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块，下一步</button></> : <><button className="secondary-action" type="button" onClick={() => void skip()} disabled={loading}>跳过该模块</button><button className="secondary-action" type="button" onClick={() => void verify()} disabled={loading || backupUnsupported || sealed}>{loading ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}开始验证</button><button className="primary-action" type="button" onClick={next} disabled={loading}>下一步<ChevronRight size={16} /></button></>}</div>}
         {!isBinding && isSummary && <div className="footer-actions"><button className="secondary-action" type="button" onClick={() => setCurrentIndex(modules.length - 1)} disabled={loading}>返回最后模块</button><button className="primary-action" type="button" onClick={() => void complete()} disabled={loading || !allResolved}>{loading ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}{settingsMode ? "保存验证结果" : "完成初始化"}</button></div>}
       </footer>
     </section>

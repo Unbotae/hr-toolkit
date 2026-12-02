@@ -1,3 +1,5 @@
+import {BackupFingerprint,type Fingerprint} from "../features/center/BackupFingerprint";
+import {browserScope} from "../features/center/scope";
 import { useId, useState, type ReactNode } from "react";
 import { Database, Eye, EyeOff, Folder, Server, Waypoints } from "lucide-react";
 import type { ApplicationDetection, DatabaseBackupVerification, InitializationModule, InitializationPaths, InitializationView, InterfacePackageSettings } from "../api/client";
@@ -30,7 +32,8 @@ export function InitializationChoice({ label, value, choices, onChange }: { labe
   return <fieldset className="choice-field"><legend>{label}</legend><div className="choice-row">{choices.map(([key, text]) => <button key={key} type="button" aria-pressed={value === key} onClick={() => onChange(key)}>{text}</button>)}</div></fieldset>;
 }
 
-export function InitializationModuleForm({ module, form, detection, config, displayDatabase, host, onPaths, onInterface, onBackup, onMiddleware }: {
+export function InitializationModuleForm({ fingerprintRead,module, form, detection, config, displayDatabase, host, onPaths, onInterface, onBackup, onMiddleware }: {
+  fingerprintRead?:()=>Promise<Fingerprint>;
   module: InitializationModule; form: InitializationFormState; detection: ApplicationDetection | null; config?: InitializationView["applicationConfig"];
   displayDatabase?: ApplicationDetection["databases"][number]; host: { hostname?: string; currentUser?: string } | null;
   onPaths: (patch: Partial<InitializationPaths>) => void; onInterface: (patch: Partial<InterfacePackageSettings>) => void;
@@ -58,6 +61,8 @@ export function InitializationModuleForm({ module, form, detection, config, disp
     <h2 className="init-section-title">数据库服务器</h2><div className="form-grid">
       <InitializationInput label="数据库服务器地址" value={form.backup.host} onChange={value => onBackup({ host: value })} />
       <InitializationInput label="数据库服务器SSH端口" value={form.backup.sshPort} type="number" min={1} max={65535} onChange={value => onBackup({ sshPort: Number(value) || 22 })} topic="sshPort" hint="默认22，不是数据库的5236端口。" />
+      {browserScope().nodeId && <><InitializationInput label="SSH 主机指纹" value={form.backup.sshHostFingerprint} onChange={value=>onBackup({sshHostFingerprint:value.trim()})} placeholder="SHA256:…" hint="填写数据库服务器的 SSH 主机公钥指纹。"/><label className="field">SSH 主机密钥类型<select value={form.backup.sshHostKeyType || ""} onChange={e=>onBackup({sshHostKeyType:e.target.value})}><option value="">自动匹配</option>{["ED25519","ECDSA","RSA"].map(t=><option key={t}>{t}</option>)}</select></label></>}
+      {fingerprintRead && <BackupFingerprint key={JSON.stringify([form.backup.host,form.backup.sshPort,form.backup.sshHostKeyType])} host={form.backup.host} port={form.backup.sshPort} read={fingerprintRead} onAccept={onBackup}/>}
       <InitializationInput label="数据库服务器系统用户名" value={form.backup.username} onChange={value => onBackup({ username: value })} topic="sshUser" hint="如dmdba，不是数据库模式账号。" />
       <InitializationInput label="数据库服务器系统用户密码" value={form.backup.password} onChange={value => onBackup({ password: value })} topic="sshUser" password placeholder="填写该系统账号的登录密码" hint="仅用于本次验证，不以明文保存。" />
       <InitializationInput label="数据库服务器DM安装目录" value={form.backup.installationDirectory} onChange={value => onBackup({ installationDirectory: value })} topic="dmHome" placeholder="例：/home/dmdba/dmdbms" hint="填写包含bin文件夹的安装根目录，自动查找dexp、dimp。" />

@@ -2,6 +2,8 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { LoaderCircle, LockKeyhole } from "lucide-react";
+import {browserScope} from "../features/center/scope";
+import CenterPackagesPage from "../features/packages/CenterPackagesPage";
 import { AppShell } from "./AppShell";
 import { buildNavigation, referenceItem, routeTitles } from "./navigation";
 import { ServerStatusPage } from "../pages/ServerStatusPage";
@@ -31,7 +33,7 @@ import type { CapabilitySnapshot, NotificationView } from "../api/client";
 import { browserWindowId, clearUnlockToken, storedUnlockToken, storeUnlockToken } from "./unlockSession";
 import "./app-shell.css";
 
-export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: string; onLoggedOut?: () => void }) {
+export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefined }: { csrfToken: string; username?: string;nodeName?: string; onLoggedOut?: () => void }) {
   const location = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(() => window.localStorage.getItem("hr-shell-collapsed") === "true");
@@ -124,8 +126,8 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   }, [toast]);
 
   const groups = useMemo(
-    () => buildNavigation({ unlocked, capabilities, capabilityStatus }),
-    [unlocked, capabilities, capabilityStatus],
+    () => buildNavigation({ unlocked, capabilities, capabilityStatus, centerManaged: Boolean(nodeName) }),
+    [unlocked, capabilities, capabilityStatus,nodeName],
   );
   const closeUnlock = useCallback(() => {
     setUnlockOpen(false);
@@ -188,7 +190,9 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
   return (
     <>
       <AppShell
-        applicationName={applicationName}
+        username={username}
+        centerHome={nodeName ? new URL("#/site/systems",browserScope().base).href : undefined}
+        applicationName={nodeName || applicationName}
         groups={groups}
         referenceItem={referenceItem}
         collapsed={collapsed}
@@ -213,26 +217,27 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
           <Route path="/server/status" element={<ServerStatusPage csrfToken={csrfToken} />} />
           <Route path="/server/environment" element={<HostEnvironmentPage csrfToken={csrfToken} />} />
           <Route path="/server/components" element={<ApplicationComponentsPage csrfToken={csrfToken} />} />
-          <Route path="/logs" element={<LogsPage csrfToken={csrfToken} unlocked={unlocked}
+          <Route path="/logs" element={nodeName && !capabilities?.["logs.read"]?.available ? <section className="log-empty"><h1>日志中心</h1><p>{capabilityStatus==="loading"?"正在核对日志模块":capabilities?.["logs.read"]?.reason || "日志模块未验证"}</p><button onClick={()=>navigate("/settings")}>前往节点设置</button></section> : <LogsPage csrfToken={csrfToken} unlocked={unlocked}
             unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />} />
+          {nodeName && <Route path="/upgrades" element={<CenterPackagesPage page="upgrades" nodes={[]} csrfToken={csrfToken}/>}/>}
           <Route path="/records" element={<ExecutionRecordsPage />} />
           <Route path="/reference/linux" element={<LinuxReferencePage />} />
           <Route path="/operations/middleware" element={riskPage("中间件控制", <MiddlewareControlPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
-          <Route path="/files" element={riskPage("文件传输", <FileTransferPage csrfToken={csrfToken}
+          {!nodeName && <Route path="/files" element={riskPage("文件传输", <FileTransferPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} />)} />
-          <Route path="/terminal" element={riskPage("命令行终端", <CommandTerminalPage csrfToken={csrfToken}
+            onRequireUnlock={() => setUnlockOpen(true)} />)} />}
+          {!nodeName && <Route path="/terminal" element={riskPage("命令行终端", <CommandTerminalPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} />)} />
+            onRequireUnlock={() => setUnlockOpen(true)} />)} />}
           <Route path="/database/upgrade" element={riskPage("数据库升级", <DatabaseUpgradePage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
-          <Route path="/database/terminal" element={riskPage("数据库终端", <DatabaseTerminalPage csrfToken={csrfToken}
+          {!nodeName && <Route path="/database/terminal" element={riskPage("数据库终端", <DatabaseTerminalPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} />)} />
+            onRequireUnlock={() => setUnlockOpen(true)} />)} />}
           <Route path="/database/relations" element={riskPage("数据库关系", <DatabaseRelationsPage csrfToken={csrfToken} windowId={browserWindowId()} unlockToken={storedUnlockToken()??""} />)} />
           <Route path="/database/debug" element={riskPage("SQL 调试", <SqlDebugPage csrfToken={csrfToken} windowId={browserWindowId()} unlockToken={storedUnlockToken()??""} />)} />
           <Route path="/database/backup" element={riskPage("数据库备份", <DatabaseBackupPage csrfToken={csrfToken}
@@ -245,7 +250,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} />} />
           {[...groups.flatMap((group) => group.items), referenceItem]
-            .filter((item) => !["/server/status", "/server/environment", "/server/components", "/logs", "/records", "/reference/linux", "/operations/middleware", "/files", "/terminal", "/database/upgrade", "/database/terminal", "/database/backup", "/packages"].includes(item.path))
+            .filter((item) => !["/upgrades", "/server/status", "/server/environment", "/server/components", "/logs", "/records", "/reference/linux", "/operations/middleware", "/files", "/terminal", "/database/upgrade", "/database/terminal", "/database/backup", "/packages"].includes(item.path))
             .map((item) => <Route key={item.path} path={item.path} element={<PlaceholderPage title={routeTitles.get(item.path) ?? item.label} />} />)}
           <Route path="*" element={<Navigate to="/server/status" replace />} />
         </Routes>
@@ -255,7 +260,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined }: { csrfToken: s
         onMarkAllRead={() => void updateNotifications(() => api.markAllNotificationsRead(csrfToken))}
         onMarkRead={(id) => void updateNotifications(() => api.markNotificationRead(id, csrfToken))}
         onHandle={(id) => void updateNotifications(() => api.handleNotification(id, csrfToken))} />
-      <UnlockDialog open={unlockOpen} onClose={closeUnlock} onUnlock={unlock} onForgotPassword={openRecovery} />
+      <UnlockDialog open={unlockOpen} onClose={closeUnlock} onUnlock={unlock} onForgotPassword={nodeName?undefined:openRecovery} />
       <UnlockRequiredDialog open={unlockRequired} target={unlockRequiredTarget} onClose={() => setUnlockRequired(false)} onUnlock={() => { setUnlockRequired(false); setUnlockOpen(true); }} />
       <PasswordResetDialog
         open={recoveryOpen}

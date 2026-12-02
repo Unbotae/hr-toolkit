@@ -1,5 +1,6 @@
+import {browserScope} from "../features/center/scope";
 const WINDOW_ID_KEY = "hr-browser-window-id";
-const UNLOCK_TOKEN_KEY = "hr-unlock-token";
+function tokenKey(){const id=browserScope().nodeId;return id?"hr-unlock-token:"+id:"hr-unlock-token";}
 
 function randomWindowId() {
   const bytes = new Uint8Array(16);
@@ -16,13 +17,13 @@ export function browserWindowId() {
 }
 
 export function storedUnlockToken() {
-  return window.sessionStorage.getItem(UNLOCK_TOKEN_KEY);
+  return window.sessionStorage.getItem(tokenKey());
 }
 
 export function storeUnlockToken(token: string) {
-  window.sessionStorage.setItem(UNLOCK_TOKEN_KEY, token);
+  window.sessionStorage.setItem(tokenKey(), token);
 }
 
 export function clearUnlockToken() {
-  window.sessionStorage.removeItem(UNLOCK_TOKEN_KEY);
+  window.sessionStorage.removeItem(tokenKey());
 }

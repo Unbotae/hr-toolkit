@@ -1457,6 +1457,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, notifications.view(), keepAlive, null);
             return;
         }
+        if (context.channel().attr(NodeEnrollmentServer.OPERATOR).get() != null && path.startsWith("/api/logs/")
+                && !path.startsWith("/api/logs/cleanup") && !(path.startsWith("/api/logs/search/") && path.endsWith("/stop"))) {
+            CapabilityDecision decision = capabilities.decision(CapabilityKey.LOGS_READ);
+            if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
+        }
         if (HttpMethod.GET.equals(request.method()) && "/api/logs/sources".equals(path)) {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
             Map<String, Object> body = new LinkedHashMap<String, Object>();
@@ -1561,7 +1566,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/logs/cleanup".equals(path)) {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
-            writeJson(context, HttpResponseStatus.OK, logCleanup.view(), keepAlive, null);
+            writeJson(context, HttpResponseStatus.OK, (nodeMaintenance == null ? logCleanup : nodeMaintenance.cleanupSnapshot()).view(), keepAlive, null);
             return;
         }
         if (path.startsWith("/api/logs/cleanup/")) {
@@ -1577,34 +1582,26 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                         new TypeReference<Map<String, Object>>() { });
                 writeJson(context, HttpResponseStatus.OK,
-                        logCleanup.preview(scope, requiredInt(body, "retentionDays", "保留天数无效")),
+                        (nodeMaintenance == null ? logCleanup : nodeMaintenance.cleanupSnapshot()).preview(scope, requiredInt(body, "retentionDays", "保留天数无效")),
                         keepAlive, null);
                 return;
             }
             CapabilityKey capability = "app".equals(scope)
                     ? CapabilityKey.LOGS_CLEANUP_APP : CapabilityKey.LOGS_CLEANUP_TOMCAT;
+            if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(), path)) {
+                Optional<Session> session = requireRiskOperation(context, request, keepAlive, capability);
+                if (!session.isPresent()) return;
+                JsonNode result = nodeMaintenance.changeLogCleanup(session.get(),request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                        request.headers().get(NodeRoutePolicy.UNLOCK_HEADER),scope,action,request.content().toString(StandardCharsets.UTF_8));
+                writeJson(context,HttpResponseStatus.OK,result,keepAlive,null);
+                return;
+            }
             if ("rule".equals(action) && HttpMethod.PUT.equals(request.method())) {
                 Optional<Session> session = requireRiskOperation(context, request, keepAlive, capability);
                 if (!session.isPresent()) return;
                 LogCleanupRule body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                         LogCleanupRule.class);
-                java.time.Instant started = java.time.Instant.now();
-                Object saved = logCleanup.saveRule(scope, body);
-                Map<String, String> parameters = new LinkedHashMap<String, String>();
-                parameters.put("enabled", String.valueOf(body.isEnabled()));
-                parameters.put("retentionDays", String.valueOf(body.getRetentionDays()));
-                parameters.put("dailyTime", body.getDailyTime());
-                records.record(new ExecutionRecordInput("LOGS", "日志清理", "保存清理设置",
-                        "app".equals(scope) ? "应用日志" : "Tomcat 日志", session.get().getUsername(),
-                        "SUCCEEDED", body.isEnabled() ? "自动清理已开启" : "自动清理已关闭", null,
-                        parameters, Collections.<String, String>emptyMap(),
-                        Collections.singletonList(new ExecutionStep("保存设置", "SUCCEEDED",
-                                java.time.Instant.now().toString(), "配置已写入")),
-                        "scope=" + scope + "\nenabled=" + body.isEnabled() + "\nretentionDays="
-                                + body.getRetentionDays() + "\ndailyTime=" + body.getDailyTime() + "\n",
-                        Collections.<String>emptyList(),
-                        Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),
-                        started, java.time.Instant.now()));
+                Object saved = logCleanup.saveRuleAndRecord(scope,body,session.get().getUsername(),records);
                 writeJson(context, HttpResponseStatus.OK, saved, keepAlive, null);
                 return;
             }

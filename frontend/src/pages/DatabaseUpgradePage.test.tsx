@@ -17,6 +17,12 @@ const readyView: DatabaseUpgradeView = {
 describe("DatabaseUpgradePage", () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it("names the node responsible for the shared database upgrade", async()=>{
+    vi.spyOn(api,"databaseUpgrade").mockResolvedValue({...readyView,sharedResult:{nodeId:"a",nodeName:"PC 系统 A",id:"x",mode:"EXECUTE",status:"SUCCEEDED",startedAt:"2026-12-01T12:00:00Z",finishedAt:"2026-12-01T12:01:00Z",okCount:2,skippedCount:1,failedCount:0,total:3}});
+    render(<DatabaseUpgradePage csrfToken="csrf" unlocked/>);
+    expect(await screen.findByText("PC 系统 A")).toBeInTheDocument();
+  });
+
   it("sends date-only bounds for backend normalization and hides file hashes and date ranges", async () => {
     vi.spyOn(api, "databaseUpgrade").mockResolvedValue(readyView);
     const start = vi.spyOn(api, "startDatabaseUpgrade").mockResolvedValue(readyView);

@@ -16,6 +16,7 @@ import type { CapabilitySnapshot } from "../api/client";
 
 export type NavigationCapabilities = {
   unlocked: boolean;
+  centerManaged?: boolean;
   capabilities: CapabilitySnapshot | null;
   capabilityStatus?: "loading" | "ready" | "error";
 };
@@ -95,6 +96,12 @@ export function buildNavigation(capabilities: NavigationCapabilities): Navigatio
     return { ...item, disabled: false };
   };
 
+  if (capabilities.centerManaged) {
+    const byId = new Map([...safeItems,...operationItems].map(item=>[item.id,item]));
+    byId.set("upgrades",{id:"upgrades",label:"升级记录",path:"/upgrades",icon:FileClock});
+    const group=(id:string,label:string,ids:string[])=>({id,label,items:ids.map(key=>resolve(byId.get(key)!))});
+    return [group("observe","日常查看",["server-status","logs"]),group("application","应用运维",["package-upgrade","middleware"]),group("database","数据库运维",["database-upgrade","database-backup","sql-debug","database-relations"]),group("records","记录",["upgrades","execution-records"])];
+  }
   return [
     { id: "observe", label: "信息查看", items: safeItems.map(resolve) },
     { id: "operate", label: "运维操作", items: operationItems.map(resolve) },

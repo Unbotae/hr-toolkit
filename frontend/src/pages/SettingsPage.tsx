@@ -1,5 +1,7 @@
-import { Activity, AlertCircle, Cable, CheckCircle2, FileClock, KeyRound, LoaderCircle, RotateCcw, Save, Settings2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import {BackupFingerprint} from "../features/center/BackupFingerprint";
+import {browserScope} from "../features/center/scope";
+import { Activity, AlertCircle, ShieldCheck, Cable, CheckCircle2, FileClock, KeyRound, LoaderCircle, RotateCcw, Save, Settings2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { api, type ConfigurationDriftView, type DatabaseBackupVerification, type DatabaseBackupView,
   type InitializationView, type InterfacePackageSettings, type PlatformSettingsView } from "../api/client";
 import { InitializationPage } from "./InitializationPage";
@@ -17,7 +19,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   onCapabilitiesChanged?: () => void;
 }) {
   const [view, setView] = useState<DatabaseBackupView | null>(null);
-  const [section, setSection] = useState<"core" | "thresholds" | "retention" | "backup" | "interface">("core");
+  const [section, setSection] = useState<"core" | "drift" | "thresholds" | "retention" | "backup" | "interface">("core");
   const [platform, setPlatform] = useState<PlatformSettingsView | null>(null);
   const [drift, setDrift] = useState<ConfigurationDriftView | null>(null);
   const [initialization, setInitialization] = useState<InitializationView | null>(null);
@@ -28,21 +30,24 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const [form, setForm] = useState<DatabaseBackupVerification>(empty);
   const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null); const [notice, setNotice] = useState<string | null>(null);
-  const load = async () => { setLoading(true); setError(null); try {
+  const readSequence=useRef(0);
+  const node=Boolean(browserScope().nodeId);
+  const load = async () => { const seq=++readSequence.current;setLoading(true); setError(null); try {
     const [result, packages, platformSettings, configuration, initializationView] = await Promise.all([
-      api.databaseBackup(), api.packageUpgrade(), api.platformSettings(), api.configurationDrift(),
+      node && (!unlocked || section!=="backup") ? null : api.databaseBackup(), node && (!unlocked || section!=="interface") ? null : api.packageUpgrade(), api.platformSettings(), api.configurationDrift(),
       api.initializationDraft().catch(() => null),
-    ]); setView(result); setPlatform(platformSettings); setDrift(configuration); setInitialization(initializationView); setForm({ host: result.settings.host,
+    ]); if(seq!==readSequence.current)return;setView(result); setPlatform(platformSettings); setDrift(configuration); setInitialization(initializationView); if(result)setForm({ host: result.settings.host,
+      ...(browserScope().nodeId?{sshHostFingerprint:initializationView?.backup?.sshHostFingerprint || result.settings.sshHostFingerprint || "",sshHostKeyType:initializationView?.backup?.sshHostKeyType || result.settings.sshHostKeyType || "",installationDirectory:initializationView?.backup?.installationDirectory || result.settings.installationDirectory || ""}:{}),
       sshPort: result.settings.sshPort || 22, username: result.settings.username || "dmdba", password: "",
       dexpPath: result.settings.dexpPath, dimpPath: result.settings.dexpPath.replace(/dexp$/, "dimp"),
       remoteDirectory: result.settings.remoteDirectory, localDirectory: result.settings.localDirectory });
-    setInterfaceForm({ enabled: packages.interfaceSettings.enabled, jarPath: packages.interfaceSettings.jarPath || "",
+    if(packages){setInterfaceForm({ enabled: packages.interfaceSettings.enabled, jarPath: packages.interfaceSettings.jarPath || "",
       configPath: packages.interfaceSettings.configPath || "", startCommand: packages.interfaceSettings.startCommand || "",
       port: packages.interfaceSettings.port, healthUrl: packages.interfaceSettings.healthUrl || "",
       startupTimeoutSeconds: packages.interfaceSettings.startupTimeoutSeconds ?? 600 });
-    setInterfaceVerified(packages.interfaceSettings.verified);
-  } catch (reason) { setError(reason instanceof Error ? reason.message : "设置读取失败"); } finally { setLoading(false); } };
-  useEffect(() => { void load(); }, []);
+    setInterfaceVerified(packages.interfaceSettings.verified);}
+  } catch (reason) { if(seq===readSequence.current)setError(reason instanceof Error ? reason.message : "设置读取失败"); } finally { if(seq===readSequence.current)setLoading(false); } };
+  useEffect(() => { void load();return ()=>{++readSequence.current;}; }, [node && unlocked,node ? section : ""]);
   const update = (key: keyof DatabaseBackupVerification, value: string | number) => setForm((current) => ({ ...current, [key]: value }));
   const verify = async () => {
     if (!unlocked) { onRequireUnlock(); return; }
@@ -69,8 +74,8 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   const checkConfiguration = () => void checkedAction(async () => {
     setDrift(await api.checkConfigurationDrift(csrfToken));
   }, "配置检查完成");
-  const revalidateConfiguration = () => requireUnlock(() => checkedAction(async () => {
-    setDrift(await api.revalidateConfiguration(csrfToken, windowId, unlockToken));
+  const revalidateConfiguration = (component?:ConfigurationDriftView["components"][number]["key"]) => requireUnlock(() => checkedAction(async () => {
+    setDrift(component ? await api.revalidateConfiguration(csrfToken, windowId, unlockToken, component) : await api.revalidateConfiguration(csrfToken, windowId, unlockToken));
     onCapabilitiesChanged();
   }, "核心配置已重新验证"));
   const saveThresholds = () => requireUnlock(() => checkedAction(async () => {
@@ -85,6 +90,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
     <div className="settings-layout">
       <aside>
         <button className={section === "core" ? "is-active" : ""} type="button" onClick={() => setSection("core")}><Settings2 size={16} />核心配置</button>
+        {node && <button className={section === "drift" ? "is-active" : ""} type="button" onClick={()=>setSection("drift")}><ShieldCheck size={16}/>配置变更</button>}
         <button className={section === "thresholds" ? "is-active" : ""} type="button" onClick={() => setSection("thresholds")}><Activity size={16} />资源阈值</button>
         <button className={section === "retention" ? "is-active" : ""} type="button" onClick={() => setSection("retention")}><FileClock size={16} />记录保留</button>
         <button className={section === "backup" ? "is-active" : ""} type="button" onClick={() => setSection("backup")}><KeyRound size={16} />数据库备份</button>
@@ -93,10 +99,12 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
       <div className="settings-content">
       {error && <div className="settings-message is-error" role="alert"><AlertCircle size={14} />{error}</div>}
       {notice && <div className="settings-message is-success"><CheckCircle2 size={14} />{notice}</div>}
+      {node && !unlocked && <button type="button" className="settings-save" onClick={onRequireUnlock}>输入二级密码以修改节点设置</button>}
       {section === "core" && (initialization ? <InitializationPage mode="settings" initialView={initialization}
         csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}
         onCompleted={() => { void load(); onCapabilitiesChanged(); }} /> : <SettingsCorePanel view={drift} loading={loading} saving={saving}
         onCheck={checkConfiguration} onRevalidate={revalidateConfiguration} />)}
+      {section === "drift" && <SettingsCorePanel byComponent view={drift} loading={loading} saving={saving} onCheck={checkConfiguration} onRevalidate={revalidateConfiguration}/>}
       {section === "thresholds" && <SettingsThresholdPanel value={platform?.thresholds ?? null} saving={saving}
         onChange={(thresholds) => setPlatform((current) => current ? { ...current, thresholds } : current)} onSave={saveThresholds} />}
       {section === "retention" && <SettingsRetentionPanel value={platform?.retention ?? null} saving={saving}
@@ -109,11 +117,14 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
           <div className="settings-grid settings-grid--server">
             <label><span>服务器地址</span><input value={form.host} onChange={(e) => update("host", e.target.value)} placeholder="192.168.1.20" /></label>
             <label><span>SSH 端口</span><input type="number" min={1} max={65535} value={form.sshPort} onChange={(e) => update("sshPort", Number(e.target.value))} /></label>
+            {browserScope().nodeId && <><label>SSH 主机指纹<input value={form.sshHostFingerprint || ""} onChange={e=>update("sshHostFingerprint",e.target.value.trim())} placeholder="SHA256:…"/></label><label>SSH 主机密钥类型<select value={form.sshHostKeyType || ""} onChange={e=>update("sshHostKeyType",e.target.value)}><option value="">自动匹配</option>{["ED25519","ECDSA","RSA"].map(t=><option key={t}>{t}</option>)}</select></label></>}
+            {node && <BackupFingerprint key={JSON.stringify([form.host,form.sshPort,form.sshHostKeyType])} host={form.host} port={form.sshPort} read={()=>{if(!unlocked){onRequireUnlock();return Promise.reject(new Error("请先解锁节点设置"));}return api.backupFingerprint("backup",{host:form.host,sshPort:form.sshPort,sshHostKeyType:form.sshHostKeyType},csrfToken,windowId,unlockToken);}} onAccept={value=>setForm(f=>({...f,...value}))}/>}
             <label><span>运行用户</span><input value={form.username} onChange={(e) => update("username", e.target.value)} placeholder="dmdba" /></label>
             <label><span>SSH 密码</span><input aria-label="SSH 密码" type="password" value={form.password} onChange={(e) => update("password", e.target.value)} autoComplete="new-password" /><small>密码仅用于本次验证，不保存</small></label>
           </div>
           <div className="settings-divider" />
           <div className="settings-grid">
+            {browserScope().nodeId && <label>数据库服务器 DM 安装目录<input value={form.installationDirectory || ""} onChange={e=>update("installationDirectory",e.target.value)} placeholder="/home/dmdba/dmdbms"/></label>}
             <label><span>dexp 路径</span><input value={form.dexpPath} onChange={(e) => update("dexpPath", e.target.value)} placeholder="/home/dmdba/dmdbms/bin/dexp" /></label>
             <label><span>dimp 路径</span><input value={form.dimpPath} onChange={(e) => update("dimpPath", e.target.value)} placeholder="/home/dmdba/dmdbms/bin/dimp" /></label>
             <label><span>数据库服务器临时目录</span><input value={form.remoteDirectory} onChange={(e) => update("remoteDirectory", e.target.value)} placeholder="/home/dmdba/hr-toolkit-backup" /></label>

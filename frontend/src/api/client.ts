@@ -1,5 +1,9 @@
+import {browserWindowId,storedUnlockToken} from "../app/unlockSession";
+import {browserScope,serviceUrl} from "../features/center/scope";
 export type BootstrapState = {
   authenticated: boolean;
+  mode?: "center" | "node";
+  nodeName?: string;
   initializationState: string;
   username?: string;
   csrfToken?: string;
@@ -83,6 +87,7 @@ export type InitializationView = {
     port?: number | null; healthUrl?: string | null; startupTimeoutSeconds?: number | null;
   } | null;
   backup?: {
+    sshHostFingerprint?: string | null; sshHostKeyType?: string | null;
     host?: string | null; sshPort?: number | null; username?: string | null;
     installationDirectory?: string | null; dexpPath?: string | null; dimpPath?: string | null;
     remoteDirectory?: string | null; localDirectory?: string | null;
@@ -483,6 +488,7 @@ export type DatabaseUpgradeJob = {
   fullLogAvailable: boolean; failureLogAvailable: boolean;
 };
 export type DatabaseUpgradeView = {
+  sharedResult?: null | {nodeId:string;nodeName:string;id:string;mode:string;status:string;startedAt:string;finishedAt:string;okCount:number;skippedCount:number;failedCount:number;total:number};
   file: { present: boolean; valid: boolean; name: string; path: string; sizeBytes: number; sha256: string;
     uploadedAt: string | null; scriptCount: number; minDate: string | null; maxDate: string | null;
     groups: DatabaseUpgradeGroup[]; error: string | null };
@@ -514,9 +520,10 @@ export type DatabaseObjectTree = {
 };
 
 export type DatabaseBackupView = {
+  ownerNodeId?: string | null; ownerNodeName?: string | null;
   available: boolean; configured: boolean; running: boolean; unavailableReason: string | null;
   database: string; schema: string; databaseHost: string; databasePort: number; databaseUsername: string; polledAt: string;
-  settings: { verified: boolean; host: string; sshPort: number; username: string; dexpPath: string;
+  settings: { sshHostFingerprint?:string;sshHostKeyType?:string;installationDirectory?:string; scheduleTargetId?:string; verified: boolean; host: string; sshPort: number; username: string; dexpPath: string;
     remoteDirectory: string; localDirectory: string; verifiedAt: string | null; scheduleEnabled: boolean;
     cycle: string; weekday: number; hour: number; retentionCopies: number; retentionDays: number;
     fileVersion: string; nextRunAt: string | null; lastRunAt: string | null };
@@ -527,6 +534,7 @@ export type DatabaseBackupView = {
 };
 
 export type DatabaseBackupVerification = {
+  sshHostFingerprint?:string;sshHostKeyType?:string;
   host: string; sshPort: number; username: string; password: string; installationDirectory?: string; dexpPath?: string; dimpPath?: string;
   remoteDirectory: string; localDirectory: string;
 };
@@ -577,11 +585,7 @@ function notifyExpiredSession(status: number, body: ApiErrorBody) {
   if (status === 401 && body.error?.code === "AUTH_REQUIRED") window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
 }
 
-function apiUrl(path: string) {
-  const base = new URL(document.baseURI);
-  const normalized = path.replace(/^\//, "");
-  return new URL(normalized, base).toString();
-}
+const apiUrl = serviceUrl;
 
 export function terminalWebSocketUrl(ticket: string, columns: number, rows: number) {
   const url = new URL(`api/terminal/ws?ticket=${encodeURIComponent(ticket)}&columns=${columns}&rows=${rows}`,
@@ -590,12 +594,18 @@ export function terminalWebSocketUrl(ticket: string, columns: number, rows: numb
   return url.toString();
 }
 
+function nodeGrantHeaders(path:string):Record<string,string> {
+  if(!browserScope().nodeId || !/^api\/(middleware|packages|database|settings)(?:[/?]|$)/.test(path)) return {};
+  const token=storedUnlockToken();return token?{"X-Browser-Window-Id":browserWindowId(),"X-Unlock-Token":token}:{};
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiUrl(path), {
     credentials: "same-origin",
     ...init,
     headers: {
       Accept: "application/json",
+      ...nodeGrantHeaders(path),
       ...(init?.body ? { "Content-Type": "application/json; charset=UTF-8" } : {}),
       ...init?.headers,
     },
@@ -641,7 +651,7 @@ async function packageUploadRequest<T>(path: string, init: RequestInit, timeoutM
 
 async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
   const response = await fetch(apiUrl(path), { credentials: "same-origin", ...init,
-    headers: { Accept: "application/octet-stream", ...init?.headers } });
+    headers: { Accept: "application/octet-stream", ...nodeGrantHeaders(path), ...init?.headers } });
   if (!response.ok) {
     let message = "下载失败";
     try {
@@ -787,7 +797,12 @@ export const api = {
   rollbackDatabaseTransaction: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal/rollback", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
+  automaticBackupHistory:()=>request<{records:DatabaseBackupView["records"];limited:boolean;activeMarker:boolean}>("api/database/backup/automatic-records"),
+  automaticBackupArtifact:(id:string,log:boolean,csrf:string,window:string,token:string)=>requestBlob("api/database/backup/automatic-records/"+encodeURIComponent(id)+(log?"/log":"/dmp"),{headers:riskHeaders(csrf,window,token)}),
+  databaseBackupSchedule: () => request<DatabaseBackupView>("api/database/backup/schedule"),
   databaseBackup: () => request<DatabaseBackupView>("api/database/backup"),
+  backupFingerprint: (scope:"init"|"settings"|"backup",input:Pick<DatabaseBackupVerification,"host"|"sshPort"|"sshHostKeyType">,csrf:string,window:string,token:string) =>
+    request<{sshHostFingerprint:string;sshHostKeyType:string}>((scope==="init"?"api/init/modules/BACKUP":scope==="settings"?"api/settings/initialization/modules/BACKUP":"api/database/backup")+"/fingerprint",{method:"POST",headers:operationHeaders(csrf,scope!=="init",window,token),body:JSON.stringify(input)}),
   verifyDatabaseBackup: (input: DatabaseBackupVerification, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/verify", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),
@@ -797,7 +812,7 @@ export const api = {
   startTableBackup: (table: string, fileVersion: string, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/table", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ table, fileVersion }) }),
-  saveDatabaseBackupSchedule: (input: { enabled: boolean; cycle: string; weekday: number; hour: number;
+  saveDatabaseBackupSchedule: (input: { targetId?:string; enabled: boolean; cycle: string; weekday: number; hour: number;
     retentionCopies: number; retentionDays: number; fileVersion: string }, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/schedule", { method: "PUT",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),
@@ -819,9 +834,9 @@ export const api = {
   checkConfigurationDrift: (csrfToken: string) => request<ConfigurationDriftView>("api/settings/configuration/check", {
     method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({}),
   }),
-  revalidateConfiguration: (csrfToken: string, windowId: string, unlockToken: string) =>
+  revalidateConfiguration: (csrfToken: string, windowId: string, unlockToken: string, component?:ConfigurationDriftView["components"][number]["key"]) =>
     request<ConfigurationDriftView>("api/settings/configuration/revalidate", { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(component?{component}:{}) }),
   saveResourceThresholds: (input: PlatformSettingsView["thresholds"], csrfToken: string,
                            windowId: string, unlockToken: string) =>
     request<PlatformSettingsView>("api/settings/thresholds", { method: "PUT",

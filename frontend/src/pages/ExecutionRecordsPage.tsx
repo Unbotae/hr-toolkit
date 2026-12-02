@@ -30,6 +30,7 @@ export function ExecutionRecordsPage() {
     catch (reason) { setError(reason instanceof Error ? reason.message : "执行记录详情读取失败"); }
     finally { setDetailLoading(false); }
   };
+  useEffect(()=>{const id=new URLSearchParams(window.location.search).get("record");if(!id)return;let active=true;setDetailLoading(true);api.executionRecord(id).then(result=>{if(active)setDetail(result);},e=>{if(active)setError(e.message);}).finally(()=>{if(active)setDetailLoading(false);});return()=>{active=false;};},[]);
   const downloadBlob = (blob: Blob, name: string) => {
     const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
     anchor.href = url; anchor.download = name; anchor.click(); URL.revokeObjectURL(url);

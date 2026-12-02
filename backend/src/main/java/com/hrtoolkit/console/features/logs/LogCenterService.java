@@ -18,6 +18,8 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -43,7 +45,7 @@ public final class LogCenterService implements AutoCloseable {
     private static final int MAX_SEARCH_RESULTS = 500;
     private final ToolkitConfig config;
     private final UsageJournal usage;
-    private final boolean allowCustomSources;
+    private final boolean allowExternalCustomSources;
     private final Map<String, LogSearchJob> searchJobs = new ConcurrentHashMap<String, LogSearchJob>();
     private final ExecutorService searchExecutor = Executors.newFixedThreadPool(2, new ThreadFactory() {
         private int sequence;
@@ -62,10 +64,10 @@ public final class LogCenterService implements AutoCloseable {
         this(config, usage, true);
     }
 
-    public LogCenterService(ToolkitConfig config, UsageJournal usage, boolean allowCustomSources) {
+    public LogCenterService(ToolkitConfig config, UsageJournal usage, boolean allowExternalCustomSources) {
         this.config = config;
         this.usage = usage;
-        this.allowCustomSources = allowCustomSources;
+        this.allowExternalCustomSources = allowExternalCustomSources;
     }
 
     public List<LogSource> sources() {
@@ -90,11 +92,11 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     public LogSource validateCustom(Path requested) {
-        if (!allowCustomSources) throw new IllegalArgumentException("主控工作台仅查看节点已配置的日志");
         if (requested == null || !requested.isAbsolute()) {
             throw new IllegalArgumentException("自定义日志必须填写绝对文件路径");
         }
         Path normalized = requested.normalize();
+        if (!allowExternalCustomSources && !isManagedPath(normalized)) throw new IllegalArgumentException("自定义日志必须在该节点已验证的日志目录内");
         if (Files.isSymbolicLink(normalized)) throw new IllegalArgumentException("自定义日志不能是符号链接");
         if (!Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("自定义日志必须是普通文件");
@@ -203,12 +205,27 @@ public final class LogCenterService implements AutoCloseable {
                 discoverHistoryDirectory(logs, "Tomcat", result, false);
             }
         }
+        if (!allowExternalCustomSources) includeManagedLiveFiles(result);
         Collections.sort(result, Comparator.comparingInt((HistoryLogFile file) -> groupOrder(file.getGroup()))
                 .thenComparing(HistoryLogFile::getType)
                 .thenComparing(HistoryLogFile::isCurrent, Comparator.reverseOrder())
                 .thenComparing(HistoryLogFile::getLogDate, Comparator.nullsFirst(Comparator.reverseOrder()))
                 .thenComparing(HistoryLogFile::getSegment, Comparator.nullsFirst(Comparator.reverseOrder())));
         return result;
+    }
+
+    // The node workbench must open every managed live search hit in the same historical viewer.
+    private void includeManagedLiveFiles(List<HistoryLogFile> result) {
+        Set<String> listed = new HashSet<String>();
+        for (HistoryLogFile file : result) listed.add(file.getId());
+        for (LogSource live : sources()) {
+            if (!listed.add(live.getId())) continue;
+            String label = live.getLabel();
+            int separator = label.indexOf(" / ");
+            String type = separator < 0 ? label : label.substring(0, separator);
+            result.add(new HistoryLogFile(live.getId(), live.getGroup(), type, live.getFileName(), live.getPath(),
+                    null, null, live.getSizeBytes(), live.getModifiedAt(), true));
+        }
     }
 
     public HistoryLogChunk readHistory(String fileId, long requestedOffset) {
@@ -530,6 +547,10 @@ public final class LogCenterService implements AutoCloseable {
                 && (name.endsWith(".out") || name.endsWith(".log"))) {
             type = "tomcat";
             current = "catalina.out".equalsIgnoreCase(name);
+            if (name.matches("catalina\\.\\d{4}-\\d{2}-\\d{2}\\.log")) {
+                try { date = LocalDate.parse(name.substring(9, 19)).toString(); }
+                catch (java.time.format.DateTimeParseException ignored) { return; }
+            }
         } else {
             return;
         }

@@ -30,7 +30,7 @@ export function LogSearchPanel({ csrfToken, onOpenContext }: Props) {
       const dates = response.files.map((file) => file.logDate).filter((value): value is string => Boolean(value)).sort();
       setType((current) => current || [...new Set(response.files.map((file) => file.type))].sort()[0] || "");
       setDateFrom((current) => current || dates[0] || localDate());
-      setDateTo((current) => current || dates[dates.length - 1] || localDate());
+      setDateTo((current) => current || localDate());
       setError(null);
     }).catch((reason) => {
       if (active) setError(reason instanceof Error ? reason.message : "日志类型读取失败");

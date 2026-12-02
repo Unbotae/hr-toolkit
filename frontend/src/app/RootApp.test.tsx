@@ -14,6 +14,13 @@ function jsonResponse(body: unknown, status = 200) {
 describe("RootApp", () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it("offers the center administrator setup before login", async () => {
+    vi.spyOn(window,"fetch").mockReturnValue(jsonResponse({mode:"center",authenticated:false,initializationState:"UNINITIALIZED"}));
+    render(<MemoryRouter><RootApp /></MemoryRouter>);
+    expect(await screen.findByRole("heading",{name:"设置主控管理员"})).toBeInTheDocument();
+    expect(screen.getByLabelText("二级密码")).toBeInTheDocument();
+  });
+
   it("shows login before exposing the console", async () => {
     vi.spyOn(window, "fetch").mockReturnValue(jsonResponse({ authenticated: false, initializationState: "UNINITIALIZED" }));
 

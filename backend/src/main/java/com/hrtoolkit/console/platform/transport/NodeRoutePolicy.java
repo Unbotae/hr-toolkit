@@ -40,6 +40,10 @@ public final class NodeRoutePolicy {
             "/api/settings/configuration/check",
             "/api/init/bind", "/api/init/application/detect", "/api/init/application/select", "/api/init/select",
             "/api/init/modules/complete", "/api/init/complete");
+    public static final String LOG_CLEANUP = "/api/logs/cleanup";
+    private static final Pattern LOG_PREVIEW = Pattern.compile(LOG_CLEANUP + "/(?:app|tomcat)/preview");
+    private static final Pattern LOG_RULE = Pattern.compile(LOG_CLEANUP + "/(?:app|tomcat)/rule");
+    private static final Pattern LOG_RUN = Pattern.compile(LOG_CLEANUP + "/(?:app|tomcat)/run");
     private static final String ID = "[A-Za-z0-9_-]{1,160}";
     public static final String SCHEDULED_BACKUP_ID = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
     private static final Pattern PACKAGE_UPLOAD = Pattern.compile(PACKAGES
@@ -64,6 +68,8 @@ public final class NodeRoutePolicy {
 
     public static boolean allows(String method, String path) {
         if (isMaintenance(method, path)) return true;
+        if ("GET".equals(method) && LOG_CLEANUP.equals(path)) return true;
+        if ("POST".equals(method) && ("/api/logs/custom/validate".equals(path) || LOG_PREVIEW.matcher(path).matches())) return true;
         switch (method) {
             case "GET": return GET.contains(path) || GET_DETAILS.matcher(path).matches();
             case "POST": return POST.contains(path) || POST_ACTION.matcher(path).matches() || INITIALIZE.matcher(path).matches();
@@ -73,6 +79,7 @@ public final class NodeRoutePolicy {
     }
 
     public static boolean isMaintenance(String method, String path) {
+        if ("PUT".equals(method) && LOG_RULE.matcher(path).matches() || "POST".equals(method) && LOG_RUN.matcher(path).matches()) return true;
         return ("GET".equals(method) && (MAINTENANCE_GET.contains(path) || BACKUP_DOWNLOAD.matcher(path).matches()
                 || isScheduledBackupDownload(path)))
                 || ("POST".equals(method) && MAINTENANCE_POST.contains(path))

@@ -9,14 +9,17 @@ import { LogSearchPanel } from "./LogSearchPanel";
 import { LogCleanupPanel } from "./LogCleanupPanel";
 import "./logs.css";
 
+import type {LogReadClient} from "../features/logs/centerLogClient";
+
 type DisplayLine = { id: number; text: string; marker?: boolean };
 
 const MAX_DISPLAY_LINES = 5000;
 
 export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", windowId = "",
-  onRequireUnlock = () => undefined }: {
-  csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
+  onRequireUnlock = () => undefined, readClient }: {
+  readClient?: LogReadClient; csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
 }) {
+  const reader = readClient ?? api;
   const [activeTab, setActiveTab] = useState<"realtime" | "history" | "search" | "cleanup">("realtime");
   const [historyTarget, setHistoryTarget] = useState<{ fileId: string; offset: number } | null>(null);
   const [sources, setSources] = useState<LogSource[]>([]);
@@ -79,7 +82,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
     setReading(true);
     try {
       const key = fileKeyRef.current;
-      const chunk = key && offset >= 0 ? await api.logChunk(sourceId, offset, key) : await api.logChunk(sourceId, offset);
+      const chunk = key && offset >= 0 ? await reader.logChunk(sourceId, offset, key) : await reader.logChunk(sourceId, offset);
       if (selectedIdRef.current === sourceId) appendChunk(chunk, replace);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "日志读取失败");
@@ -88,12 +91,12 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
       readingRef.current = false;
       setReading(false);
     }
-  }, [appendChunk]);
+  }, [appendChunk, reader]);
 
   const loadSources = useCallback(async () => {
     setLoadingSources(true);
     try {
-      const view = await api.logSources();
+      const view = await reader.logSources();
       setSources((current) => {
         const custom = current.filter((source) => source.custom);
         return [...view.sources, ...custom.filter((item) => !view.sources.some((source) => source.id === item.id))];
@@ -108,7 +111,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
     } finally {
       setLoadingSources(false);
     }
-  }, []);
+  }, [reader]);
 
   useEffect(() => { void loadSources(); }, [loadSources]);
   useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
@@ -155,7 +158,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
   };
   const downloadRecent = async () => {
     if (!selected) return;
-    try { downloadBlob(await api.downloadRecentLog(selected.id, 200), `${selected.fileName}.recent-200.txt`); }
+    try { downloadBlob(await reader.downloadRecentLog(selected.id, 200), `${selected.fileName}.recent-200.txt`); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "日志下载失败"); }
   };
   const downloadAfterMarker = () => {
@@ -167,7 +170,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
   const addCustom = async () => {
     setCustomBusy(true);
     try {
-      const source = await api.validateCustomLog(customPath, csrfToken);
+      const source = await reader.validateCustomLog(customPath, csrfToken);
       setSources((current) => [...current.filter((item) => item.id !== source.id), source]);
       setSelectedId(source.id);
       setCustomOpen(false);
@@ -191,13 +194,13 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
 
   let matchCursor = -1;
   return (
-    <section className="logs-page" aria-label="日志中心">
-      <div className="logs-tabs" role="tablist" aria-label="日志功能">
+    <section className={readClient ? "logs-page logs-embedded" : "logs-page"} aria-label="日志中心">
+      {!readClient && <div className="logs-tabs" role="tablist" aria-label="日志功能">
         <button role="tab" aria-selected={activeTab === "realtime"} onClick={() => setActiveTab("realtime")}>实时日志</button>
         <button role="tab" aria-selected={activeTab === "history"} onClick={() => setActiveTab("history")}>历史日志</button>
         <button role="tab" aria-selected={activeTab === "search"} onClick={() => setActiveTab("search")}>日志检索</button>
         <button role="tab" aria-selected={activeTab === "cleanup"} onClick={() => setActiveTab("cleanup")}>清理设置</button>
-      </div>
+      </div>}
       {activeTab === "history" ? <HistoryLogsPanel target={historyTarget} onTargetOpened={() => setHistoryTarget(null)} />
         : activeTab === "search" ? <LogSearchPanel csrfToken={csrfToken} onOpenContext={(fileId, offset) => {
           setHistoryTarget({ fileId, offset });
@@ -217,7 +220,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
               </button>)}
             </div>)}
           </div>
-          <button className="custom-log-button" onClick={() => setCustomOpen(true)}><FilePlus2 size={15} />添加自定义日志</button>
+          {<button className="custom-log-button" onClick={() => setCustomOpen(true)}><FilePlus2 size={15} />添加自定义日志</button>}
         </aside>
         <div className="log-viewer">
           <header className="log-viewer__header">

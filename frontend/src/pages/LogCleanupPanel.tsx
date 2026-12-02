@@ -1,3 +1,4 @@
+import type {CleanupClient} from "../features/logs/centerLogClient";
 import { useEffect, useState } from "react";
 import { Clock3, Eye, Save, Trash2, X } from "lucide-react";
 import {
@@ -6,6 +7,7 @@ import {
 
 type Scope = "app" | "tomcat";
 type Props = {
+  client?:CleanupClient;
   csrfToken: string;
   unlocked: boolean;
   unlockToken: string;
@@ -13,7 +15,7 @@ type Props = {
   onRequireUnlock: () => void;
 };
 
-export function LogCleanupPanel({ csrfToken, unlocked, unlockToken, windowId, onRequireUnlock }: Props) {
+export function LogCleanupPanel({ client=api,csrfToken, unlocked, unlockToken, windowId, onRequireUnlock }: Props) {
   const [view, setView] = useState<LogCleanupView | null>(null);
   const [rules, setRules] = useState<Record<Scope, LogCleanupRule>>({
     app: { enabled: false, retentionDays: 60, dailyTime: "00:00" },
@@ -32,10 +34,10 @@ export function LogCleanupPanel({ csrfToken, unlocked, unlockToken, windowId, on
 
   useEffect(() => {
     let active = true;
-    api.logCleanup().then((next) => { if (active) applyView(next); })
+    client.logCleanup().then((next) => { if (active) applyView(next); })
       .catch((reason) => { if (active) setError(message(reason, "日志清理设置读取失败")); });
     return () => { active = false; };
-  }, []);
+  }, [client]);
 
   const updateRule = (scope: Scope, patch: Partial<LogCleanupRule>) => {
     setRules((current) => ({ ...current, [scope]: { ...current[scope], ...patch } }));
@@ -47,20 +49,24 @@ export function LogCleanupPanel({ csrfToken, unlocked, unlockToken, windowId, on
     setBusy(`${scope}:preview`);
     setError(null);
     try {
-      const result = await api.previewLogCleanup(scope, rules[scope].retentionDays, csrfToken);
+      const result = await client.previewLogCleanup(scope, rules[scope].retentionDays, csrfToken);
       setPreviews((current) => ({ ...current, [scope]: result }));
     } catch (reason) { setError(message(reason, "清理范围预览失败")); }
     finally { setBusy(null); }
   };
 
+  const reportFailure=(reason:unknown,fallback:string)=>{
+    setError(message(reason,fallback));
+    if((reason as {code?:string})?.code==="SECONDARY_UNLOCK_REQUIRED") onRequireUnlock();
+  };
   const save = async (scope: Scope) => {
     if (!unlocked || !unlockToken) { onRequireUnlock(); return; }
     setBusy(`${scope}:save`);
     setError(null);
     try {
-      applyView(await api.saveLogCleanup(scope, rules[scope], csrfToken, windowId, unlockToken));
+      applyView(await client.saveLogCleanup(scope, rules[scope], csrfToken, windowId, unlockToken));
       setNotice(`${scope === "app" ? "应用" : "Tomcat"}日志清理设置已保存`);
-    } catch (reason) { setError(message(reason, "清理设置保存失败")); }
+    } catch (reason) { reportFailure(reason,"清理设置保存失败"); }
     finally { setBusy(null); }
   };
 
@@ -76,14 +82,14 @@ export function LogCleanupPanel({ csrfToken, unlocked, unlockToken, windowId, on
     setBusy(`${scope}:run`);
     setError(null);
     try {
-      const result = await api.runLogCleanup(scope, rules[scope].retentionDays, csrfToken,
+      const result = await client.runLogCleanup(scope, rules[scope].retentionDays, csrfToken,
         windowId, unlockToken, true);
-      const refreshed = await api.logCleanup();
+      const refreshed = await client.logCleanup();
       applyView(refreshed);
       setPreviews((current) => ({ ...current, [scope]: undefined }));
       setNotice(`清理完成：删除 ${result.deletedFiles} 个文件，释放 ${formatBytes(result.releasedBytes)}`);
       setConfirmScope(null);
-    } catch (reason) { setError(message(reason, "日志清理执行失败")); }
+    } catch (reason) { reportFailure(reason,"日志清理执行失败"); }
     finally { setBusy(null); }
   };
 

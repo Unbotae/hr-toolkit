@@ -3,6 +3,9 @@ import { api, SESSION_EXPIRED_EVENT, type BootstrapState } from "../api/client";
 import { clearUnlockToken } from "./unlockSession";
 import { LoginPage } from "../pages/LoginPage";
 import { InitializationPage } from "../pages/InitializationPage";
+import { Credentials } from "../features/center/Credentials";
+import { CenterWorkbench } from "../features/center/CenterWorkbench";
+import {browserScope} from "../features/center/scope";
 import { App } from "./App";
 
 type LoadState =
@@ -26,7 +29,7 @@ export function RootApp() {
     const expired = () => {
       clearUnlockToken();
       setState((current) => current.kind === "ready" && current.bootstrap.authenticated
-        ? { kind: "ready", bootstrap: { authenticated: false, initializationState: current.bootstrap.initializationState } }
+        ? { kind: "ready", bootstrap: { ...current.bootstrap, authenticated: false, csrfToken: undefined } }
         : current);
     };
     window.addEventListener(SESSION_EXPIRED_EVENT, expired);
@@ -44,17 +47,25 @@ export function RootApp() {
         <strong>无法连接工作台</strong>
         <span>{state.message}</span>
         <button type="button" onClick={() => void loadBootstrap()}>重新连接</button>
+        {browserScope().nodeId && <a href={new URL("#/site/systems",browserScope().base).href}>返回现场工作台</a>}
       </div>
     );
   }
 
+  const b=state.bootstrap;
+  const scope=browserScope();
+  const loggedOut=()=>{clearUnlockToken();void loadBootstrap();};
+  if(b.mode==="center" && b.initializationState==="UNINITIALIZED") return <Credentials setup onSaved={()=>void loadBootstrap()}/>;
   if (!state.bootstrap.authenticated) {
-    return <LoginPage onAuthenticated={(bootstrap) => setState({ kind: "ready", bootstrap })} />;
+    return <LoginPage recoveryEnabled={!b.mode} onAuthenticated={(bootstrap) => scope.nodeId ? void loadBootstrap() : setState({ kind: "ready", bootstrap })} />;
   }
 
+  if(b.mode==="center") return <CenterWorkbench bootstrap={b} onLoggedOut={loggedOut}/>;
   if (state.bootstrap.initializationState !== "READY") {
-    return <InitializationPage csrfToken={state.bootstrap.csrfToken ?? ""} onCompleted={() => void loadBootstrap()} />;
+    return <><NodeReturn enabled={b.mode==="node"} name={b.nodeName}/><InitializationPage centerManaged={b.mode==="node"} csrfToken={state.bootstrap.csrfToken ?? ""} onCompleted={() => void loadBootstrap()} /></>;
   }
 
-  return <App csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={() => void loadBootstrap()} />;
+  return <App username={b.username} nodeName={b.mode==="node"?b.nodeName||"系统工作台":undefined} csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={() => void loadBootstrap()} />;
 }
+
+function NodeReturn({enabled,name}:{enabled:boolean;name?:string}){return enabled?<header className="center-top"><a href={new URL("#/site/systems",browserScope().base).href}>返回现场工作台</a><strong>{name}</strong></header>:null;}

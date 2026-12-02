@@ -110,6 +110,10 @@ public final class MaintenanceProcess implements AutoCloseable {
         }
     }
 
+    JsonNode logCleanup(String scope,String action,String operator,String body) throws IOException {
+        return request("POST",MaintenanceLogCleanup.ROUTE+"/"+scope+"/"+action,operator,body.getBytes(StandardCharsets.UTF_8));
+    }
+
     JsonNode middlewareStatus() throws IOException {
         return request(ROUTE, null);
     }
@@ -229,7 +233,7 @@ public final class MaintenanceProcess implements AutoCloseable {
                 "http", LOOPBACK, port, route).openConnection(Proxy.NO_PROXY);
         request.setInstanceFollowRedirects(false);
         request.setConnectTimeout(2000);
-        request.setReadTimeout(upgradeOwner != null ? (route.startsWith(NodeRoutePolicy.PACKAGES) ? 112_000 : 85_000) : "/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
+        request.setReadTimeout(route.startsWith(MaintenanceLogCleanup.ROUTE+"/") ? 120_000 : upgradeOwner != null ? (route.startsWith(NodeRoutePolicy.PACKAGES) ? 112_000 : 85_000) : "/backup/schedule".equals(route) || AUTOMATIC_RECORDS.equals(route)
                 ? 110_000 : SCHEDULED_ARTIFACT.matcher(route).matches()
                 ? RemoteDatabaseBackupPlan.DOWNLOAD_TIMEOUT + 10_000
                 : "/backup/verify".equals(route) ? 90_000 : route.startsWith(RELATIONS) || SQL_DEBUG.equals(route)
@@ -361,6 +365,18 @@ public final class MaintenanceProcess implements AutoCloseable {
                 records, work.resolve("middleware"), operations, Instant::now)) {
             HttpServer server = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 16);
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
+            MaintenanceLogCleanup cleanup = new MaintenanceLogCleanup(configStore,work,records);
+            server.createContext(MaintenanceLogCleanup.ROUTE, request -> {
+                try {
+                    if (!authorized(request,authorization)) { request.sendResponseHeaders(403,-1); return; }
+                    String path = request.getRequestURI().getRawPath();
+                    if (!"POST".equals(request.getRequestMethod()) || !path.startsWith(MaintenanceLogCleanup.ROUTE+"/") || request.getRequestURI().getRawQuery()!=null) {request.sendResponseHeaders(404,-1); return;}
+                    JsonNode body = JSON.readTree(readBody(request,MAX_ACTION_BODY));
+                    json(request,200,cleanup.execute(path.substring(MaintenanceLogCleanup.ROUTE.length()+1),operator(request),body));
+                } catch (IllegalArgumentException invalid) {json(request,400,Collections.singletonMap("message",invalid.getMessage()));}
+                  catch (IOException | IllegalStateException failure) {json(request,500,Collections.singletonMap("message","日志清理失败，请查看执行记录"));}
+                  finally {request.close();}
+            });
             server.createContext(ROUTE, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(BACKUP, request -> serve(request, authorization, middleware, backup, work));
             server.createContext(RELATIONS, request -> dispatchRelations(request, authorization, relationReads, relations));

@@ -3,8 +3,9 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { RootApp } from "./app/RootApp";
 import "./styles/global.css";
+import {browserScope} from "./features/center/scope";
 
-const runtimeBasePath = new URL(document.baseURI).pathname.replace(/\/$/, "") || "/";
+const runtimeBasePath = browserScope().routerBase;
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

@@ -319,6 +319,36 @@ class LogCenterServiceTest {
                 .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
     }
 
+    @Test
+    void includesNonstandardLiveFilesInTodaysHistoryAndSearchExactlyOnce() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("app-logs"));
+        Path category = Files.createDirectories(root.resolve("error"));
+        Files.write(category.resolve("customer-error.log"), "第一行\n刚刚出错\n".getBytes(StandardCharsets.UTF_8));
+        Files.write(category.resolve("longshine.error.log"), "标准流\n".getBytes(StandardCharsets.UTF_8));
+        Path home = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
+        Path tomcatLogs = Files.createDirectories(home.resolve("logs"));
+        Files.write(tomcatLogs.resolve("catalina.2020-01-01.log"), "旧归档\n".getBytes(StandardCharsets.UTF_8));
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().setLogDirectory(root.toString());
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(home.toString());
+        try (LogCenterService logs = new LogCenterService(config, com.hrtoolkit.console.platform.usage.UsageJournal.disabled(), false)) {
+            String today = java.time.LocalDate.now().toString();
+            Path bound = category.resolve("customer-error.log");
+            LogSource custom = logs.validateCustom(bound);
+            assertThat(logs.read(custom.getId(), -1).getContent()).contains("刚刚");
+            Path outside = temporaryDirectory.resolve("outside.log"); Files.write(outside, new byte[0]);
+            assertThatThrownBy(() -> logs.validateCustom(outside)).isInstanceOf(IllegalArgumentException.class);
+            LogSearchView search = logs.startSearch(new LogSearchRequest("error", today, today, "刚刚", false, false));
+            LogSearchView result = awaitSearch(logs, search.getId());
+            assertThat(result.getTotalFiles()).isEqualTo(2);
+            assertThat(result.getMatches()).hasSize(1);
+            LogSearchHit hit = result.getMatches().get(0);
+            assertThat(logs.readHistory(hit.getFileId(), hit.getOffset()).getContent()).startsWith("刚刚出错");
+            assertThat(logs.historyFiles()).filteredOn(f -> f.getFileName().equals("catalina.2020-01-01.log"))
+                    .extracting(HistoryLogFile::getLogDate).containsExactly("2020-01-01");
+        }
+    }
     private LogSearchView awaitSearch(LogCenterService service, String id) throws Exception {
         for (int attempt = 0; attempt < 100; attempt++) {
             LogSearchView view = service.searchView(id);

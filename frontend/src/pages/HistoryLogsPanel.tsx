@@ -1,16 +1,21 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft, ChevronRight, Download, RefreshCw, Search, SkipBack, SkipForward,
 } from "lucide-react";
 import { api, type HistoryLogChunk, type HistoryLogFile, type HistoryLogMatch } from "../api/client";
 
-export function HistoryLogsPanel({ target, onTargetOpened }: {
-  target?: { fileId: string; offset: number } | null;
+import type {LogReadClient} from "../features/logs/centerLogClient";
+
+export function HistoryLogsPanel({ target, onTargetOpened, client = api }: {
+  client?: LogReadClient;
+  target?: { fileId: string; offset: number; line?: string } | null;
   onTargetOpened?: () => void;
 }) {
+  const initialTarget = useRef(target);
+  const pendingSequence = useRef(0);
   const [files, setFiles] = useState<HistoryLogFile[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [requestedOffset, setRequestedOffset] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(target?.fileId ?? null);
+  const [requestedOffset, setRequestedOffset] = useState(target?.offset ?? 0);
   const [chunk, setChunk] = useState<HistoryLogChunk | null>(null);
   const [offsetTrail, setOffsetTrail] = useState<number[]>([0]);
   const [typeFilter, setTypeFilter] = useState("all");
@@ -34,8 +39,12 @@ export function HistoryLogsPanel({ target, onTargetOpened }: {
   const loadFiles = useCallback(async () => {
     setLoading(true);
     try {
-      const response = await api.historyLogFiles();
+      const response = await client.historyLogFiles();
       setFiles(response.files);
+      const expected=initialTarget.current;
+      if(expected && !response.files.some(file=>file.id===expected.fileId)){
+        ++pendingSequence.current;setSelectedId(null);setChunk(null);setError("命中的日志文件已移走或轮转，请重新检索");return;
+      }
       setSelectedId((current) => response.files.some((file) => file.id === current)
         ? current : response.files[0]?.id ?? null);
       setError(null);
@@ -44,22 +53,33 @@ export function HistoryLogsPanel({ target, onTargetOpened }: {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [client]);
 
   const openAt = useCallback(async (fileId: string, offset: number, trail?: number[]) => {
+    const seq = ++pendingSequence.current;
     setLoading(true);
     try {
-      const result = await api.historyLogChunk(fileId, offset);
+      const result = await client.historyLogChunk(fileId, offset);
+      if (seq !== pendingSequence.current) return;
+      const expected = initialTarget.current;
+      if (expected?.fileId === fileId && expected.offset === offset && expected.line !== undefined) {
+        const line = result.content.split(/\r?\n/, 1)[0];
+        const excerpt = expected.line;
+        if (line !== excerpt && !(excerpt.length === 4003 && excerpt.endsWith("...") && line.startsWith(excerpt.slice(0, 4000)))) {
+          setChunk(null);
+          throw new Error("日志文件在检索后已变化，请重新检索定位");
+        }
+      }
       setChunk(result);
       setSelectedId(fileId);
       setOffsetTrail(trail ?? [result.startOffset]);
       setError(null);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "历史日志读取失败");
+      if (seq === pendingSequence.current) setError(reason instanceof Error ? reason.message : "历史日志读取失败");
     } finally {
-      setLoading(false);
+      if (seq === pendingSequence.current) setLoading(false);
     }
-  }, []);
+  }, [client]);
 
   useEffect(() => { void loadFiles(); }, [loadFiles]);
   useEffect(() => {
@@ -68,17 +88,19 @@ export function HistoryLogsPanel({ target, onTargetOpened }: {
   }, [openAt, requestedOffset, selectedId]);
   useEffect(() => {
     if (!target) return;
+    initialTarget.current = target;
     setSelectedId(target.fileId);
     setRequestedOffset(target.offset);
     onTargetOpened?.();
   }, [onTargetOpened, target]);
   useEffect(() => {
-    if (!loading && files.length > 0 && selectedId && !filtered.some((file) => file.id === selectedId)) {
+    if (!initialTarget.current && !loading && files.length > 0 && selectedId && !filtered.some((file) => file.id === selectedId)) {
       setSelectedId(filtered[0]?.id ?? null);
     }
   }, [files.length, filtered, loading, selectedId]);
 
   const chooseFile = (fileId: string) => {
+    initialTarget.current = null;
     setMatch(null);
     setSearchOffset(0);
     setRequestedOffset(0);
@@ -96,7 +118,7 @@ export function HistoryLogsPanel({ target, onTargetOpened }: {
   const find = async (forward: boolean) => {
     if (!selectedId || !chunk || !query.trim()) return;
     try {
-      const result = await api.findHistoryLog(selectedId, query.trim(),
+      const result = await client.findHistoryLog(selectedId, query.trim(),
         forward ? searchOffset : (match?.offset ?? chunk.fileSize), forward, caseSensitive);
       setMatch(result);
       if (!result.found) {
@@ -116,7 +138,7 @@ export function HistoryLogsPanel({ target, onTargetOpened }: {
     if (!selectedId || !targetTime) return;
     try {
       const target = targetTime.replace("T", " ") + (targetTime.length === 16 ? ":00" : "");
-      const result = await api.jumpHistoryLogTime(selectedId, target);
+      const result = await client.jumpHistoryLogTime(selectedId, target);
       setMatch(null);
       await openAt(selectedId, result.offset, [result.offset]);
     } catch (reason) {
@@ -126,7 +148,7 @@ export function HistoryLogsPanel({ target, onTargetOpened }: {
   const download = async () => {
     if (!selected) return;
     try {
-      const blob = await api.downloadHistoryLog(selected.id);
+      const blob = await client.downloadHistoryLog(selected.id);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
