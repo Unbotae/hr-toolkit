@@ -63,7 +63,47 @@ public final class PackageUpgradeView {
         public String getUpdatedAt() { return updatedAt; }
     }
 
-    public static final class Record{private final String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;private final long sizeBytes;public Record(String id,String kind,String operation,String status,String version,String packagePath,String logPath,long sizeBytes,String startedAt,String finishedAt,String message){this.id=id;this.kind=kind;this.operation=operation;this.status=status;this.version=version;this.packagePath=packagePath;this.logPath=logPath;this.sizeBytes=sizeBytes;this.startedAt=startedAt;this.finishedAt=finishedAt;this.message=message;}public String getId(){return id;}public String getKind(){return kind;}public String getOperation(){return operation;}public String getStatus(){return status;}public String getVersion(){return version;}public String getPackagePath(){return packagePath;}public String getLogPath(){return logPath;}public long getSizeBytes(){return sizeBytes;}public String getStartedAt(){return startedAt;}public String getFinishedAt(){return finishedAt;}public String getMessage(){return message;}}
+        public static final class Record {
+        private final String id, kind, operation, status, version, packagePath, logPath, startedAt, finishedAt, message;
+        private final long sizeBytes;
+        private final String packageName, sha256, baselineRecordId, targetPath, warning, recoveryOf;
+        private final boolean warReplaced;
+
+        public Record(String id, String kind, String operation, String status, String version, String packagePath,
+                      String logPath, long sizeBytes, String startedAt, String finishedAt, String message) {
+            this(id, kind, operation, status, version, packagePath, logPath, sizeBytes, startedAt, finishedAt, message,
+                    null, null, null, null, false, null, null);
+        }
+
+        Record(String id, String kind, String operation, String status, String version, String packagePath,
+               String logPath, long sizeBytes, String startedAt, String finishedAt, String message, String packageName,
+               String sha256, String baselineRecordId, String targetPath, boolean warReplaced, String warning, String recoveryOf) {
+            this.id = id; this.kind = kind; this.operation = operation; this.status = status; this.version = version;
+            this.packagePath = packagePath; this.logPath = logPath; this.sizeBytes = sizeBytes; this.startedAt = startedAt;
+            this.finishedAt = finishedAt; this.message = message; this.packageName = packageName; this.sha256 = sha256;
+            this.baselineRecordId = baselineRecordId; this.targetPath = targetPath; this.warReplaced = warReplaced;
+            this.warning = warning; this.recoveryOf = recoveryOf;
+        }
+
+        public String getId() { return id; }
+        public String getKind() { return kind; }
+        public String getOperation() { return operation; }
+        public String getStatus() { return status; }
+        public String getVersion() { return version; }
+        public String getPackagePath() { return packagePath; }
+        public String getLogPath() { return logPath; }
+        public long getSizeBytes() { return sizeBytes; }
+        public String getStartedAt() { return startedAt; }
+        public String getFinishedAt() { return finishedAt; }
+        public String getMessage() { return message; }
+        public String getPackageName() { return packageName; }
+        public String getSha256() { return sha256; }
+        public String getBaselineRecordId() { return baselineRecordId; }
+        public String getTargetPath() { return targetPath; }
+        public boolean isWarReplaced() { return warReplaced; }
+        public String getWarning() { return warning; }
+        public String getRecoveryOf() { return recoveryOf; }
+    }
     public static final class Upload {
         private final String id, state, message, kind, name;
         private final long uploadedBytes, totalBytes;

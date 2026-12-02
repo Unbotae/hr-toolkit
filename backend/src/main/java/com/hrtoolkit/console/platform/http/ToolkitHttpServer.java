@@ -1274,6 +1274,16 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, packageUpgrade.start(kind,
                     Boolean.TRUE.equals(body.get("clearRedis")), session.get().getUsername()), keepAlive, null); return;
         }
+        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/records/") && path.endsWith("/recover")) {
+            Optional<Session> operator = requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_WAR);
+            if (!operator.isPresent()) return;
+            Map<String,Object> body = readObjectBody(request);
+            if (!"WAR".equals(body.get("kind"))) throw new IllegalArgumentException("恢复动作仅支持 WAR");
+            String id = path.substring("/api/packages/records/".length(), path.length() - "/recover".length());
+            writeJson(context, HttpResponseStatus.OK, packageUpgrade.recoverWar(id, nullableString(body.get("action")),
+                    operator.get().getUsername(), nullableString(body.get("requestId")), () -> {}), keepAlive, null);
+            return;
+        }
         if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/records/")
                 && path.endsWith("/rollback")) {
             String id = path.substring("/api/packages/records/".length(), path.length() - "/rollback".length());
@@ -2098,7 +2108,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             session = requireMutationSession(context, request, keepAlive);
         } else {
             String kind;
-            if (path.equals(root + "/upload/init") || path.endsWith("/rollback")) {
+            if (path.equals(root + "/upload/init") || path.endsWith("/rollback") || path.endsWith("/recover")) {
                 kind = nullableString(readObjectBody(request).get("kind"));
             } else if (path.startsWith(root + "/upload/")) {
                 kind = requiredQueryParameter(decoder.parameters(), "kind", "程序包类型不能为空");

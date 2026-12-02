@@ -79,6 +79,10 @@ final class MaintenancePackageUpgrade implements AutoCloseable {
 
         JsonNode body = object(bytes);
         String id = id(body, "requestId");
+        if (path.startsWith(RECORDS) && path.endsWith("/recover")) {
+            if (!"WAR".equals(kind(body.path("kind").asText()))) throw new IllegalArgumentException("恢复动作仅支持 WAR");
+            return service.recoverWar(recordId(path), body.path("action").asText(), operator, id, () -> requireOwner(owner));
+        }
         if (path.startsWith(RECORDS)) {
             return service.rollback(recordId(path), kind(body.path("kind").asText()), operator, id, () -> requireOwner(owner));
         }

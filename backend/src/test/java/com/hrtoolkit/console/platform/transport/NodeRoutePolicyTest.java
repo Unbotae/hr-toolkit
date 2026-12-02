@@ -121,6 +121,8 @@ class NodeRoutePolicyTest {
         assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/upload/" + id + "/cancel"));
         assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/FRONTEND/start"));
         assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/records/" + id + "/rollback"));
+        assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/packages/records/" + id + "/recover"));
+        assertFalse(NodeRoutePolicy.allows("GET", "/api/packages/records/" + id + "/recover"));
         assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/packages/records/" + id + "/log"));
         assertTrue(NodeRoutePolicy.isMaintenance("GET", "/api/packages/injected/download"));
         assertFalse(NodeRoutePolicy.allows("POST", "/api/packages/other/start"));

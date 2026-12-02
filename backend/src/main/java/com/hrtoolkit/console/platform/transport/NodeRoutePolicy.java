@@ -45,7 +45,7 @@ public final class NodeRoutePolicy {
     private static final Pattern PACKAGE_UPLOAD = Pattern.compile(PACKAGES
             + "/upload/" + SCHEDULED_BACKUP_ID + "/(?:chunk|complete|acknowledge|cancel)");
     private static final Pattern PACKAGE_START = Pattern.compile(PACKAGES + "/(?:FRONTEND|WAR|INTERFACE|INJECT)/start");
-    private static final Pattern PACKAGE_ROLLBACK = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/rollback");
+    private static final Pattern PACKAGE_ROLLBACK = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/(?:rollback|recover)");
     private static final Pattern PACKAGE_LOG = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/log");
     private static final Pattern DATABASE_UPGRADE_UPLOAD = Pattern.compile(DATABASE_UPGRADE
             + "/upload/" + SCHEDULED_BACKUP_ID + "/(?:chunk|complete|cancel)");

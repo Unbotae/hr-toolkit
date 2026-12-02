@@ -355,7 +355,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             throw new IllegalArgumentException("待升级程序包已变更，请刷新并重新确认");
         }
         beforeAdmission.run();
-        submit(requestId, signature, kind, "UPGRADE", executorName, target, upload.path, clearRedis);
+        submit(requestId, signature, kind, "UPGRADE", executorName, target, upload.path, "WAR".equals(kind), upload.name, upload.sha256, null);
         upload.uploadId = null;
         if (retainInterrupted && expectedRevision != null) ready.remove(kind);
         return view();
@@ -385,13 +385,105 @@ public final class PackageUpgradeService implements AutoCloseable {
         }
         ToolkitConfig target = snapshotBinding();
         requireAvailable(kind, target);
+        if (source.targetPath != null && !source.targetPath.equals(packageStates(target).get(kind).getCurrentPath())) {
+            throw new IllegalArgumentException("当前绑定与历史版本部署路径不同");
+        }
         requireIdle();
         beforeAdmission.run();
-        submit(requestId, signature, kind, "ROLLBACK", executorName, target, artifact, false);
+        submit(requestId, signature, kind, "ROLLBACK", executorName, target, artifact, false, source.packageName, source.sha256, null);
         return view();
     }
 
+    public synchronized PackageUpgradeView recoverWar(String failedId, String action, String actor, String requestId,
+                                                       Runnable beforeAdmission) {
+        if (!Arrays.asList("RESTART", "ROLLBACK", "RETRY").contains(action)) {
+            throw new IllegalArgumentException("不支持的 WAR 恢复操作");
+        }
+        String signature = "RECOVER:" + action + ":" + failedId;
+        PackageUpgradeView duplicate = previousRequest(requestId, signature, true);
+        if (duplicate != null) return duplicate;
+        StoredRecord selected = record(failedId);
+        if (!"WAR".equals(selected.kind) || !Arrays.asList("FAILED", "INTERRUPTED").contains(selected.status)) {
+            throw new IllegalArgumentException("请选择失败或中断的 WAR 升级记录");
+        }
+        StoredRecord origin = selected.recoveryOf == null ? selected : record(selected.recoveryOf);
+        if (origin.targetPath == null || origin.sha256 == null) {
+            throw new IllegalArgumentException("该历史任务没有完整的恢复依据");
+        }
+        for (StoredRecord item : history) {
+            if (origin.id.equals(item.id)) break;
+            if (!"WAR".equals(item.kind) || "BASELINE".equals(item.operation) || !origin.targetPath.equals(item.targetPath)) continue;
+            if (!origin.id.equals(item.recoveryOf)) throw new IllegalArgumentException("该应用已有后续升级，请使用当前任务处理");
+            if ("SUCCEEDED".equals(item.status) && !("ROLLBACK".equals(item.operation) && "RETRY".equals(action))) {
+                throw new IllegalArgumentException("该任务已处理，请核对当前版本");
+            }
+            break; // Only the latest attempt in this recovery chain describes the present situation.
+        }
+        cleanupExpiredUpload();
+        if (pendingUpload() != null || (activeJob != null && activeJob.running())) {
+            throw new IllegalArgumentException("已有程序包任务或上传正在执行");
+        }
+        if (Files.exists(activeMarker)) {
+            try {
+                Map<String,String> marker = JSON.readValue(activeMarker.toFile(), new TypeReference<Map<String,String>>(){});
+                StoredRecord fenced = record(marker.get("id"));
+                if (!"INTERRUPTED".equals(fenced.status) || !(origin.id.equals(fenced.id) || origin.id.equals(fenced.recoveryOf)))
+                    throw new IllegalArgumentException("其他程序包任务仍待核查");
+            } catch (IOException failure) {
+                throw new IllegalArgumentException("无法核对中断任务标记", failure);
+            }
+        }
+        ToolkitConfig binding = snapshotBinding();
+        requireAvailable("WAR", binding);
+        requireRecoveryTarget(origin, binding, action);
+        StoredRecord artifact = origin;
+        if ("ROLLBACK".equals(action)) {
+            if (blank(origin.baselineRecordId)) throw new IllegalArgumentException("该次尝试没有可恢复的升级前 WAR");
+            artifact = record(origin.baselineRecordId);
+        }
+        Path source = retainedArtifact(artifact);
+        if (source == null) throw new IllegalArgumentException("恢复所需版本文件不可用");
+        beforeAdmission.run();
+        submit(requestId, signature, "WAR", action, actor, binding, source, "RETRY".equals(action),
+                artifact.packageName, artifact.sha256, origin);
+        return view();
+    }
+
+    private void requireRecoveryTarget(StoredRecord attempt, ToolkitConfig binding, String action) {
+        StoredRecord origin = attempt.recoveryOf == null ? attempt : record(attempt.recoveryOf);
+        Path target = warTarget(binding);
+        if (!target.toString().equals(origin.targetPath)) throw new IllegalArgumentException("Tomcat 绑定已改变，拒绝恢复其他目标");
+        try {
+            if (!Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                throw new IllegalArgumentException("当前 WAR 不存在或不是普通文件，请核对现场");
+            }
+            String digest = sha256(target);
+            boolean planned = origin.replacementPlanned;
+            for (StoredRecord related : history) {
+                if (origin.id.equals(related.recoveryOf) && "RETRY".equals(related.operation) && related.replacementPlanned) planned = true;
+            }
+            boolean installed = planned && digest.equals(origin.sha256);
+            boolean oldVersion = digest.equals(origin.initialWarHash);
+            if ("RETRY".equals(action) && installed && !oldVersion)
+                throw new IllegalArgumentException("新 WAR 已就位，请只重启验证或先回退旧版本后重试");
+            if (!installed && ("RESTART".equals(action) || !oldVersion)) {
+                throw new IllegalArgumentException("当前 WAR 与本次任务不符，请核对现场");
+            }
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("当前 WAR 无法核验", failure);
+
+        } catch (RuntimeException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new IllegalArgumentException("无法校验 WAR 摘要", failure);
+        }
+    }
+
     private PackageUpgradeView previousRequest(String id, String signature) {
+        return previousRequest(id, signature, false);
+    }
+
+    private PackageUpgradeView previousRequest(String id, String signature, boolean recovery) {
         requireOpen();
         if (id == null || !id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
             throw new IllegalArgumentException("程序包请求编号无效");
@@ -405,7 +497,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             if (!signature.equals(record.requestSignature)) throw requestConflict();
             return view(restoreJob(record));
         }
-        requireNoUnconfirmedOperation();
+        if (!recovery) requireNoUnconfirmedOperation();
         return null;
     }
 
@@ -438,18 +530,65 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     private void submit(String id, String signature, String kind, String operation, String executorName,
-                        ToolkitConfig target, Path source, boolean clearRedis) {
-        MutableJob job = new MutableJob(id, signature, kind, operation, executorName, clock.get(),
-                retainInterrupted ? jobs.resolve(id + ".log") : null);
-        MutableJob previous = activeJob;
-        writeActiveMarker(job);
-        activeJob = job;
+                        ToolkitConfig target, Path source, boolean clearRedis, String packageName, String expectedHash,
+                        StoredRecord failed) {
+        MutableJob job = new MutableJob(id, signature, kind, operation, executorName, clock.get(), jobs.resolve(id + ".log"));
+        StoredRecord attempt = new StoredRecord();
+        job.attempt = attempt;
+        attempt.id = id;
+        attempt.kind = kind;
+        attempt.operation = operation;
+        attempt.executor = executorName;
+        attempt.requestSignature = signature;
+        attempt.startedAt = job.startedAt.toString();
+        attempt.logPath = job.recoveryLog.toString();
+        attempt.status = "RUNNING";
+        attempt.message = "程序包任务已受理";
+        attempt.packageName = blank(packageName) ? source.getFileName().toString() : packageName;
+        attempt.targetPath = packageStates(target).get(kind).getCurrentPath();
+        attempt.recoveryOf = failed == null ? null : failed.id;
+        attempt.baselineRecordId = failed == null ? null : failed.baselineRecordId;
+        attempt.version = version(source);
+        attempt.sizeBytes = size(source);
+        attempt.sha256 = expectedHash;
+        history.add(0, attempt);
         try {
-            executor.execute(() -> run(job, target, source, clearRedis));
-        } catch (java.util.concurrent.RejectedExecutionException rejected) {
-            activeJob = previous;
-            clearActiveMarker();
-            throw new IllegalArgumentException("程序包任务尚未受理，请稍后重试", rejected);
+            persist();
+        } catch (RuntimeException failure) {
+            history.remove(attempt);
+            throw failure;
+        }
+        Map<String,String> priorFence = null;
+        Path admitted = null;
+        try {
+            if (failed != null && Files.isRegularFile(activeMarker)) {
+                priorFence = JSON.readValue(activeMarker.toFile(), new TypeReference<Map<String,String>>(){});
+            }
+            Files.createFile(job.recoveryLog);
+            writeActiveMarker(job);
+            activeJob = job;
+            if ("WAR".equals(kind) && regular(warTarget(target))) attempt.initialWarHash = sha256(warTarget(target));
+            Path copied = retain(kind, source, job.startedAt);
+            String actualHash = sha256(copied);
+            if (expectedHash != null && !expectedHash.equals(actualHash)) {
+                Files.deleteIfExists(copied);
+                throw new IllegalArgumentException("程序包内容已改变，请重新核对");
+            }
+            admitted = copied;
+            attempt.sha256 = actualHash;
+            attempt.packagePath = copied.toString();
+            persist();
+            executor.execute(() -> run(job, target, copied, clearRedis));
+        } catch (Exception failure) {
+            job.line("任务未启动：" + message(failure));
+            job.finish("FAILED", "任务未启动：" + message(failure), clock.get());
+            store(job, admitted, admitted);
+            if (activeJob == job) {
+                if (priorFence == null) clearActiveMarker();
+                else try { writeJsonAtomically(activeMarker, priorFence); }
+                catch (IOException restoreFailure) { throw new IllegalStateException("无法恢复上次任务标记", restoreFailure); }
+            }
+            throw new IllegalArgumentException(job.message, failure);
         }
     }
 
@@ -502,7 +641,13 @@ public final class PackageUpgradeService implements AutoCloseable {
         String summary = "ROLLBACK".equals(job.operation) ? "版本回滚完成" : "程序包操作完成";
         try {
             cleanupUnreferencedVersions(job.kind);
-            if ("FRONTEND".equals(job.kind)) deployFrontend(job, target, source);
+            if ("RESTART".equals(job.operation)) {
+                requireRecoveryTarget(job.attempt, target, "RESTART");
+                job.stage("START", "RUNNING", "正在重启原目标 Tomcat 并验证 HR 应用", clock.get());
+                middleware.bindTomcat(target).run("RESTART", listener(job));
+                job.stage("START", "SUCCEEDED", "Tomcat 已就绪，HR 应用已响应", clock.get());
+                job.attempt.warReplaced = true;
+            } else if ("FRONTEND".equals(job.kind)) deployFrontend(job, target, source);
             else if ("WAR".equals(job.kind)) deployWar(job, target, source, clearRedis);
             else if ("INTERFACE".equals(job.kind)) deployInterface(job, target, source);
             else injectWar(job, target, source);
@@ -514,14 +659,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             job.line(interrupted ? summary + "：" + message(failure) : "执行失败：" + summary);
             job.failRunningStages(summary, clock.get());
         }
-        Path retained = null;
-        if ("SUCCEEDED".equals(status) && !"INJECT".equals(job.kind)) {
-            try {
-                retained = retain(job.kind, source, job.startedAt);
-            } catch (IOException failure) {
-                job.line("版本包保留失败：" + message(failure));
-            }
-        }
+        Path retained = source;
         synchronized (this) {
             job.finish(status, summary, clock.get());
             try {
@@ -582,16 +720,30 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     private void recoverInterruptedJob() {
-        if (!Files.isRegularFile(activeMarker)) return;
+        StoredRecord pending = null;
+        for (StoredRecord entry : history) if ("RUNNING".equals(entry.status)) { pending = entry; break; }
+        if (pending == null && !Files.isRegularFile(activeMarker)) return;
         try {
-            Map<String, String> marker = JSON.readValue(activeMarker.toFile(), new TypeReference<Map<String, String>>() { });
+            Map<String, String> marker;
+            if (pending != null) {
+                marker = new LinkedHashMap<>();
+                marker.put("id", pending.id);
+                marker.put("executor", pending.executor);
+                marker.put("kind", pending.kind);
+                marker.put("operation", pending.operation);
+                marker.put("startedAt", pending.startedAt);
+                marker.put("requestSignature", pending.requestSignature);
+                writeJsonAtomically(activeMarker, marker);
+            } else {
+                marker = JSON.readValue(activeMarker.toFile(), new TypeReference<Map<String, String>>() { });
+            }
             String id = marker.get("id");
             if (id == null || !id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
                 throw new IOException("任务标记中的编号无效");
             }
             String actor = blank(marker.get("executor")) ? "system" : marker.get("executor");
             for (StoredRecord existing : history) {
-                if (!id.equals(existing.id)) continue;
+                if (!id.equals(existing.id) || "RUNNING".equals(existing.status)) continue;
                 recordExecution(existing, actor, readJobLog(existing));
                 if (!retainInterrupted || !"INTERRUPTED".equals(existing.status)) clearActiveMarker();
                 return;
@@ -601,20 +753,20 @@ public final class PackageUpgradeService implements AutoCloseable {
             Path log = jobs.resolve(id + ".log");
             Files.write(log, (summary + System.lineSeparator()).getBytes(StandardCharsets.UTF_8),
                     StandardOpenOption.CREATE, StandardOpenOption.APPEND, java.nio.file.LinkOption.NOFOLLOW_LINKS);
-            StoredRecord record = new StoredRecord();
+            StoredRecord record = pending != null ? pending : new StoredRecord();
             record.id = id;
             record.kind = marker.get("kind");
             record.operation = marker.get("operation");
             record.requestSignature = marker.get("requestSignature");
             record.status = "INTERRUPTED";
-            record.version = "-";
+            if (record.version == null) record.version = "-";
             record.logPath = log.toString();
             record.startedAt = parseInstant(marker.get("startedAt"), finished).toString();
             record.finishedAt = finished.toString();
             record.message = summary;
             record.stages = Collections.singletonList(new PackageUpgradeView.Stage(
                     "RECOVERY", "任务恢复检查", "INTERRUPTED", summary, record.finishedAt));
-            history.add(0, record);
+            if (pending == null) history.add(0, record);
             persist();
             recordExecution(record, actor, readJobLog(record));
             if (!retainInterrupted) clearActiveMarker();
@@ -665,6 +817,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             job.stage("BACKUP", "RUNNING", "正在备份当前前端", clock.get());
             job.previousPackage = backupDirectory(target, "FRONTEND", job.startedAt);
             job.previousVersion = version(target);
+            saveBaseline(job);
             job.stage("BACKUP", "SUCCEEDED", "当前前端已备份", clock.get());
             job.stage("DEPLOY", "RUNNING", "正在替换前端目录", clock.get());
             Files.move(target, old);
@@ -696,9 +849,18 @@ public final class PackageUpgradeService implements AutoCloseable {
         Files.createDirectories(webapps);
         job.stage("UPLOAD", "SUCCEEDED", "WAR 包已上传", clock.get());
         job.stage("BACKUP", "RUNNING", "正在备份当前 WAR", clock.get());
-        job.previousPackage = backupFile(target, "WAR", job.startedAt);
-        job.previousVersion = version(target);
-        job.stage("BACKUP", "SUCCEEDED", "当前 WAR 已备份", clock.get());
+        if (!Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalStateException("没有可恢复的升级前 WAR，已在停机和清理展开目录之前停止");
+        }
+        if (!sha256(target).equals(job.attempt.initialWarHash))
+            throw new IllegalStateException("受理后目标 WAR 已改变，请核对当前版本");
+        if (job.attempt.recoveryOf != null) requireRecoveryTarget(job.attempt, binding, job.operation);
+        if (job.attempt.baselineRecordId == null) {
+            job.previousPackage = backupFile(target, "WAR", job.startedAt);
+            job.previousVersion = version(target);
+            saveBaseline(job);
+        }
+        job.stage("BACKUP", "SUCCEEDED", "本次升级前 WAR 已留档", clock.get());
         Path staged = stageReplacement(source, target);
         try {
             job.stage("STOP", "RUNNING", "正在停止 Tomcat", clock.get());
@@ -706,11 +868,12 @@ public final class PackageUpgradeService implements AutoCloseable {
             tomcat.run("STOP", stopListener(job));
             job.stage("STOP", "SUCCEEDED", "Tomcat 已停止", clock.get());
             job.stage("DEPLOY", "RUNNING", "正在清理旧展开目录并替换 WAR", clock.get());
+            synchronized (this) { job.attempt.replacementPlanned = true; persist(); }
             deleteTree(webapps.resolve("longshine"));
             replaceFile(staged, target);
+            synchronized (this) { job.attempt.warReplaced = true; persist(); }
             job.stage("DEPLOY", "SUCCEEDED", "新 WAR 已替换", clock.get());
 
-            boolean cacheFailed = false;
             if (clearRedis) {
                 job.stage("CACHE", "RUNNING", "正在清理当前 Redis 逻辑库", clock.get());
                 try {
@@ -719,8 +882,11 @@ public final class PackageUpgradeService implements AutoCloseable {
                     job.stage("CACHE", "SUCCEEDED", "Redis 缓存已清理", clock.get());
                 } catch (Exception failure) {
                     if (retainInterrupted && failure instanceof InterruptedException) throw failure;
-                    cacheFailed = true;
-                    job.stage("CACHE", "FAILED", "Redis 缓存清理未完成，继续启动 Tomcat：" + message(failure), clock.get());
+                    synchronized (this) {
+                        job.attempt.warning = "Redis 缓存未清理：" + message(failure);
+                        persist();
+                    }
+                    job.stage("CACHE", "WARNING", job.attempt.warning, clock.get());
                 }
             }
 
@@ -733,7 +899,6 @@ public final class PackageUpgradeService implements AutoCloseable {
                 throw new IllegalStateException("WAR 已替换，后端启动异常。请在日志查看中打开 catalina.out，或查看 " + log);
             }
             job.stage("START", "SUCCEEDED", "Tomcat 已启动，HR 后端已响应", clock.get());
-            if (cacheFailed) throw new IllegalStateException("WAR 已替换，HR 后端已响应，Redis 缓存清理未完成");
         } finally {
             Files.deleteIfExists(staged);
         }
@@ -782,6 +947,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         job.stage("BACKUP", "RUNNING", "正在备份当前接口包", clock.get());
         job.previousPackage = backupFile(target, "INTERFACE", job.startedAt);
         job.previousVersion = version(target);
+        saveBaseline(job);
         job.stage("BACKUP", "SUCCEEDED", "当前接口包已备份", clock.get());
         Path staged = stageReplacement(source, target);
         try {
@@ -807,8 +973,39 @@ public final class PackageUpgradeService implements AutoCloseable {
     private MiddlewareRuntime.OperationListener stopListener(final MutableJob job){return new MiddlewareRuntime.OperationListener(){@Override public void onStage(String key,String status,String message){job.line(message);}@Override public void onLog(String line){job.line(line);}};}
     private MiddlewareRuntime.OperationListener listener(final MutableJob job){return new MiddlewareRuntime.OperationListener(){@Override public void onStage(String key,String status,String message){job.stage("RUNTIME_"+key,status,message,clock.get());}@Override public void onLog(String line){job.line(line);}};}
     private PackageUpgradeView.PackageState state(String kind,String label,boolean available,Path current){Uploaded upload=ready.get(kind);if(upload!=null&&(upload.canceled||!upload.confirmed))upload=null;String version=current!=null&&Files.exists(current)?VERSION.format(modified(current)):"-";return new PackageUpgradeView.PackageState(kind,label,available,current==null?"":current.toString(),version,current!=null&&Files.exists(current)?"文件时间":"未识别",upload==null?null:upload.name,upload==null?null:upload.version,upload==null?null:upload.at.toString(),upload!=null,null,upload==null?null:upload.sha256);}
+    private synchronized void saveBaseline(MutableJob job) throws Exception {
+        if (job.previousPackage == null) return;
+        StoredRecord baseline = new StoredRecord();
+        baseline.id = UUID.randomUUID().toString();
+        baseline.kind = job.kind;
+        baseline.operation = "BASELINE";
+        baseline.status = "SUCCEEDED";
+        baseline.version = job.previousVersion;
+        baseline.packagePath = job.previousPackage.toString();
+        baseline.packageName = "WAR".equals(job.kind) ? "longshine.war" : job.previousPackage.getFileName().toString();
+        baseline.sha256 = sha256(job.previousPackage);
+        if ("WAR".equals(job.kind) && !baseline.sha256.equals(job.attempt.initialWarHash))
+            throw new IllegalStateException("备份内容与升级前 WAR 不符，已停止部署");
+        baseline.targetPath = job.attempt.targetPath;
+        baseline.logPath = job.attempt.logPath;
+        baseline.sizeBytes = Files.size(job.previousPackage);
+        baseline.startedAt = baseline.finishedAt = job.startedAt.toString();
+        baseline.message = "升级前版本";
+        job.attempt.baselineRecordId = baseline.id;
+        if (job.attempt.recoveryOf != null) {
+            StoredRecord origin = record(job.attempt.recoveryOf);
+            if (origin.baselineRecordId == null) origin.baselineRecordId = baseline.id;
+        }
+        history.add(history.indexOf(job.attempt) + 1, baseline);
+        persist();
+    }
+
     private void store(MutableJob job, Path source, Path retained) { Path log = jobs.resolve(job.id + ".log");
-        StoredRecord record=new StoredRecord();record.id=job.id;record.kind=job.kind;record.operation=job.operation;record.status=job.status;record.version=version(source);record.startedAt=job.startedAt.toString();record.finishedAt=job.finishedAt==null?null:job.finishedAt.toString();record.message=job.message;record.logPath=log.toString();record.sizeBytes=size(source);record.stages=job.view().getStages();record.requestSignature=job.signature;
+        StoredRecord record = job.attempt;
+        record.status = job.status;
+        record.finishedAt = job.finishedAt == null ? null : job.finishedAt.toString();
+        record.message = job.message;
+        record.stages = job.view().getStages();
         if (retained != null) record.packagePath = retained.toString();
         if (job.injectedPath != null && "SUCCEEDED".equals(job.status)) {
             record.injectedPath = job.injectedPath.toString();
@@ -819,9 +1016,8 @@ public final class PackageUpgradeService implements AutoCloseable {
                 throw new IllegalStateException("无法登记注入后的 WAR 文件", failure);
             }
         }
-        history.add(0, record);
         if("INJECT".equals(job.kind))for(StoredRecord previous:history)if("INJECT".equals(previous.kind))previous.packagePath=null;
-        if(job.previousPackage!=null&&Files.isRegularFile(job.previousPackage)){StoredRecord baseline=new StoredRecord();baseline.id=UUID.randomUUID().toString();baseline.kind=job.kind;baseline.operation="BASELINE";baseline.status="SUCCEEDED";baseline.version=job.previousVersion;baseline.packagePath=job.previousPackage.toString();baseline.logPath=log.toString();baseline.sizeBytes=size(job.previousPackage);baseline.startedAt=job.startedAt.toString();baseline.finishedAt=job.startedAt.toString();baseline.message="SUCCEEDED".equals(job.status)?"升级前版本":"异常任务保留的升级前版本";history.add(Math.min(1,history.size()),baseline);}
+        // Baselines are recorded before the first deployment mutation.
         try { if (!"INTERRUPTED".equals(job.status)) trimVersions(job.kind); }
         catch (IOException failure) { job.line("历史版本清理失败：" + message(failure)); }
         String output = job.view().getLog();
@@ -857,6 +1053,13 @@ public final class PackageUpgradeService implements AutoCloseable {
 
     private Path retain(String kind,Path source,Instant at)throws IOException{Path dir=versions.resolve(kind.toLowerCase());Files.createDirectories(dir);String ext="FRONTEND".equals(kind)?".zip":"INTERFACE".equals(kind)?".jar":".war";String stamp=RETAINED_FILE_TIME.format(at);Path target=dir.resolve(kind.toLowerCase()+"_"+stamp+ext+".bak");int suffix=1;while(Files.exists(target)){target=dir.resolve(kind.toLowerCase()+"_"+stamp+"_"+suffix+ext+".bak");suffix++;}try{Files.copy(source,target);return target;}catch(IOException exception){Files.deleteIfExists(target);throw exception;}}
     private void trimVersions(String kind) throws IOException {
+        Set<String> recoveryBaselines = new HashSet<>();
+        for (StoredRecord entry : history) {
+            if (kind.equals(entry.kind) && entry.baselineRecordId != null &&
+                    ("FAILED".equals(entry.status) || "INTERRUPTED".equals(entry.status))) {
+                recoveryBaselines.add(entry.baselineRecordId);
+            }
+        }
         List<StoredRecord> successful = new ArrayList<>();
         for (StoredRecord record : history) {
             if (!kind.equals(record.kind) || !"SUCCEEDED".equals(record.status) || record.packagePath == null) continue;
@@ -866,6 +1069,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         successful.sort(Comparator.comparing((StoredRecord record) -> record.finishedAt == null ? "" : record.finishedAt).reversed());
         for (int index = 2; index < successful.size(); index++) {
             StoredRecord record = successful.get(index);
+            if (recoveryBaselines.contains(record.id)) continue;
             Path file = retainedArtifact(record);
             if (file != null) Files.deleteIfExists(file);
             record.packagePath = null;
@@ -1056,7 +1260,19 @@ public final class PackageUpgradeService implements AutoCloseable {
             return new PackageUpgradeView.Upload(id, state, message, uploaded, total, kind, name);
         }
     }
-    public static final class StoredRecord{public String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;public long sizeBytes;public String requestSignature, injectedPath, injectedConfig, injectedIdentity;public List<PackageUpgradeView.Stage> stages;public StoredRecord(){}PackageUpgradeView.Record view(){return new PackageUpgradeView.Record(id,kind,operation,status,version,packagePath,logPath,sizeBytes,startedAt,finishedAt,message);}}
+        public static final class StoredRecord {
+        public String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;
+        public long sizeBytes;
+        public String requestSignature, injectedPath, injectedConfig, injectedIdentity;
+        public String packageName, sha256, baselineRecordId, targetPath, initialWarHash, warning, recoveryOf, executor;
+        public boolean warReplaced, replacementPlanned;
+        public List<PackageUpgradeView.Stage> stages;
+        public StoredRecord() { }
+        PackageUpgradeView.Record view() {
+            return new PackageUpgradeView.Record(id,kind,operation,status,version,packagePath,logPath,sizeBytes,
+                    startedAt,finishedAt,message,packageName,sha256,baselineRecordId,targetPath,warReplaced,warning,recoveryOf);
+        }
+    }
     private static final class MutableJob {
         final String id, signature, kind, operation, executor;
         final Instant startedAt;
@@ -1068,6 +1284,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         private Instant finishedAt;
         Path previousPackage, injectedPath, injectedConfig;
         String previousVersion;
+        StoredRecord attempt;
 
         MutableJob(String id, String signature, String kind, String operation, String executor, Instant startedAt,
                    Path recoveryLog) {

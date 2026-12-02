@@ -470,6 +470,174 @@ class PackageUpgradeServiceTest {
         }
     }
 
+    @Test
+    void journalsAnAcceptedWarAndRefusesExplodedOnlyBeforeStoppingTomcat() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("app/webapps/longshine"));
+        Path untouched = Files.write(home.resolve("current.txt"), new byte[] {1});
+        java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        try (PackageUpgradeService service = warService(home.getParent().getParent(), queue::add, actions, false)) {
+            String id = uploadWar(service);
+            assertThat(service.view().getRecords()).filteredOn(row -> id.equals(row.getId()))
+                    .extracting(PackageUpgradeView.Record::getStatus).containsExactly("RUNNING");
+            queue.removeFirst().run();
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("FAILED");
+            assertThat(service.view().getActiveJob().getMessage()).contains("升级前 WAR");
+            assertThat(actions).isEmpty();
+            assertThat(untouched).hasBinaryContent(new byte[] {1});
+        }
+    }
+
+    @Test
+    void failedWarCanRestartOrRestoreItsOwnBaselineAfterReopen() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("app"));
+        Path target = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
+        Files.write(target, new byte[] {1});
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        String failed;
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, true)) {
+            failed = uploadWar(service);
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("FAILED");
+            assertThat(target).hasBinaryContent(new byte[] {2});
+        }
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, false)) {
+            actions.clear();
+            String request = java.util.UUID.randomUUID().toString();
+            service.recoverWar(failed, "ROLLBACK", "test", request, () -> { });
+            service.recoverWar(failed, "ROLLBACK", "test", request, () -> { });
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(target).hasBinaryContent(new byte[] {1});
+            assertThat(actions).containsExactly("STOP","START");
+            assertThat(service.view().getRecords()).filteredOn(row -> failed.equals(row.getId()))
+                    .extracting(PackageUpgradeView.Record::getStatus).containsExactly("FAILED");
+        }
+    }
+
+    @Test
+    void cacheOnlyFailureRemainsSuccessfulAndVisibleAfterReopen() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("app"));
+        Files.write(Files.createDirectories(home.resolve("webapps")).resolve("longshine.war"), new byte[]{1});
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, false)) {
+            uploadWar(service);
+        }
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, false)) {
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(service.view().getRecords().get(0).getWarning()).contains("Redis", "未通过验证");
+            assertThat(service.view().getActiveJob().getStages()).filteredOn(step->"CACHE".equals(step.getKey()))
+                    .extracting(PackageUpgradeView.Stage::getStatus).containsExactly("WARNING");
+        }
+    }
+
+    @Test
+    void restartOnlyPreservesInstalledBytesAndRefusesAnUnrelatedWar() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("app"));
+        Path target = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
+        Files.write(target, new byte[]{1});
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        String id;
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, true)) {
+            id = uploadWar(service);
+        }
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, false)) {
+            actions.clear();
+            Files.write(target, new byte[]{3});
+            assertThatThrownBy(() -> service.recoverWar(id,"RESTART","test",uuid(), ()->{ }))
+                    .hasMessageContaining("与本次任务不符");
+            assertThat(actions).isEmpty();
+            Files.write(target, new byte[]{2});
+            java.nio.file.attribute.FileTime stamp=Files.getLastModifiedTime(target);
+            PackageUpgradeView restored = service.recoverWar(id,"RESTART","test",uuid(), ()->{ });
+            assertThat(restored.getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(actions).containsExactly("RESTART");
+            assertThat(Files.getLastModifiedTime(target)).isEqualTo(stamp);
+            assertThat(restored.getRecords().get(0).getRecoveryOf()).isEqualTo(id);
+        }
+    }
+
+    @Test
+    void rollbackThenFailedRetryCanStillRecoverToTheOriginalWar() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("app"));
+        Path target = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
+        Files.write(target, new byte[]{1});
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        String failed;
+        try (PackageUpgradeService service=warService(home,Runnable::run,actions,true)) { failed=uploadWar(service); }
+        String baseline;
+        try (PackageUpgradeService service=warService(home,Runnable::run,actions,false)) {
+            baseline=service.view().getRecords().get(0).getBaselineRecordId();
+            service.recoverWar(failed,"ROLLBACK","test",uuid(),()->{});
+        }
+        try (PackageUpgradeService service=warService(home,Runnable::run,actions,true)) {
+            PackageUpgradeView view=service.recoverWar(failed,"RETRY","test",uuid(),()->{});
+            assertThat(view.getActiveJob().getStatus()).isEqualTo("FAILED");
+            assertThat(view.getRecords().get(0).getBaselineRecordId()).isEqualTo(baseline);
+        }
+        try (PackageUpgradeService service=warService(home,Runnable::run,actions,false)) {
+            assertThat(service.recoverWar(failed,"ROLLBACK","test",uuid(),()->{}).getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(target).hasBinaryContent(new byte[]{1});
+        }
+    }
+
+    @Test
+    void preservesRecoveryEvidenceAcrossAnAbruptExitAfterReplacement() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("app"));
+        Path target = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
+        Files.write(target, new byte[]{1});
+        java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        java.util.List<String> actions=new java.util.ArrayList<String>(){
+            @Override public boolean add(String action){
+                if ("START".equals(action)) throw new AssertionError("simulated process exit");
+                return super.add(action);
+            }
+        };
+        String failed;
+        try (PackageUpgradeService service=warService(home,queue::add,actions,false)) {
+            failed=uploadWar(service);
+            assertThatThrownBy(queue.removeFirst()::run).isInstanceOf(AssertionError.class);
+        }
+        actions=new java.util.ArrayList<>();
+        try (PackageUpgradeService service=warService(home,Runnable::run,actions,false)) {
+            PackageUpgradeView.Record original=service.view().getRecords().get(0);
+            assertThat(original.getStatus()).isEqualTo("INTERRUPTED");
+            assertThat(original.getBaselineRecordId()).isNotNull();
+            assertThat(original.isWarReplaced()).isTrue();
+            assertThat(service.recoverWar(failed,"ROLLBACK","test",uuid(),()->{}).getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(target).hasBinaryContent(new byte[]{1});
+            assertThat(actions).containsExactly("STOP","START");
+        }
+    }
+
+    private static String uuid(){ return java.util.UUID.randomUUID().toString(); }
+
+    private String uploadWar(PackageUpgradeService service) {
+        String upload = service.beginUpload("WAR", "candidate.war", 1).getId();
+        service.appendUpload(upload, 0, new byte[]{2});
+        service.completeUpload(upload);
+        String id = java.util.UUID.randomUUID().toString();
+        service.start("WAR", true, "test", id);
+        return id;
+    }
+
+    private PackageUpgradeService warService(Path home, java.util.concurrent.Executor worker,
+                                            java.util.List<String> actions, boolean failStart) {
+        ToolkitConfig config=frontendConfig(home);
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(home.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        Path work=temporaryDirectory.resolve("war-state");
+        FakeMiddleware runtime=new FakeMiddleware() {
+            @Override public void operateTomcat(ToolkitConfig target,String action,OperationListener listener){
+                actions.add(action);
+                if(failStart && !"STOP".equals(action))throw new IllegalStateException("not ready");
+                super.operateTomcat(target,action,listener);
+            }
+        };
+        return new PackageUpgradeService(config,null,work,runtime,new FakeInterface(),
+                new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records"))),
+                worker,Instant::now,true);
+    }
+
     private ToolkitConfig frontendConfig(Path site) {
         ToolkitConfig config = ToolkitConfig.defaults();
         config.setInitializationState("READY");
