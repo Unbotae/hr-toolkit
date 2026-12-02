@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Download, ExternalLink, Plus, RefreshCw, Server } from "lucide-react";
 import { centerApi, type CenterNode } from "./centerClient";
 import { nodePage } from "./scope";
+import { RecentUpgrades } from "./RecentUpgrades";
 export function Systems({
   nodes,
   csrf,
@@ -125,17 +126,19 @@ export function Systems({
                   {downloading === n.id ? "正在下载" : "下载安装包"}
                 </button>
               )}
-              {n.registered && (
+              {n.registered && n.online && (
                 <a href={nodePage(n.id, "server/status")}>
                   进入工作台
                   <ExternalLink size={15} />
                 </a>
               )}
+              {n.registered && !n.online && <button disabled>进入工作台 <ExternalLink size={15} /></button>}
             </footer>
           </article>
         ))}
       </div>
       {!nodes.length && !busy && <p>尚未添加系统</p>}
+      <RecentUpgrades refreshing={busy} />
     </section>
   );
 }

@@ -25,7 +25,7 @@ function savedSchedule(settings: DatabaseBackupView["settings"]) {
 export function DatabaseBackupPage({ csrfToken, nodeId=browserScope().nodeId, unlocked = false, unlockToken = "", windowId = "", onRequireUnlock = () => undefined }: {
   csrfToken: string; nodeId?: string|null; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
 }) {
-  const [view, setView] = useState<DatabaseBackupView | null>(null); const [tab, setTab] = useState<Tab>("schema");
+  const [view, setView] = useState<DatabaseBackupView | null>(null); const [tab, setTab] = useState<Tab>(new URLSearchParams(window.location.search).get("tab")==="schedule"?"schedule":"schema");
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState<string | null>(null);
   const [fileVersion, setFileVersion] = useState(""); const [table, setTable] = useState(""); const [manualReady, setManualReady] = useState(false);
   const [detail, setDetail] = useState<DatabaseBackupView["records"][number] | null>(null);
@@ -91,11 +91,19 @@ export function DatabaseBackupPage({ csrfToken, nodeId=browserScope().nodeId, un
     scheduleDirty.current = !view || JSON.stringify(next) !== JSON.stringify(savedSchedule(view.settings));
     setSchedule(next);
   };
-  const saveSchedule = () => operate(async () => {
-    if(planLocked)throw new Error("当前系统不能修改该备份计划");
-    const result = await api.saveDatabaseBackupSchedule(nodeId?{...schedule,targetId:view?.settings.scheduleTargetId}:schedule, csrfToken, windowId, unlockToken);
+  const saveSchedule = (keepDisabled = false) => operate(async () => {
+    if (planLocked) throw new Error("当前系统不能修改该备份计划");
+    const choice = keepDisabled && view ? { ...savedSchedule(view.settings), enabled: false } : schedule;
+    const input = nodeId ? {
+      ...choice,
+      targetId: view?.settings.scheduleTargetId,
+      previousPublicationId: view?.settings.schedulePublicationId || null,
+      publicationId: crypto.randomUUID().replace(/-/g, ""),
+    } : choice;
+    const result = await api.saveDatabaseBackupSchedule(input, csrfToken, windowId, unlockToken);
     scheduleDirty.current = false;
     setSchedule(savedSchedule(result.settings));
+    window.dispatchEvent(new Event("hr-node-configuration-changed"));
     return result;
   });
   const openDetail = async (record: DatabaseBackupView["records"][number]) => {
@@ -146,6 +154,7 @@ export function DatabaseBackupPage({ csrfToken, nodeId=browserScope().nodeId, un
           <span className={`schedule-saved-state ${view.settings.scheduleEnabled ? "is-enabled" : "is-stopped"}`}>
             {view.settings.scheduleEnabled ? <Check size={14}/> : <X size={14}/>}{view.settings.scheduleEnabled ? "已启用" : "已停止"}</span></div>
           <label className="schedule-switch-control" title="修改后需保存计划"><input role="switch" aria-label="自动备份计划" type="checkbox" checked={schedule.enabled} disabled={busy || planLocked} onChange={(e) => editSchedule({ enabled: e.target.checked })} /><span aria-hidden="true" />启用</label></header>
+          {view.settings.scheduleStopPending && !foreignOwner && <div role="status"><p>数据库配置已变化，自动备份已停用。核对绑定后可重新启用，也可保持停用。</p><button disabled={busy || planLocked} onClick={()=>void saveSchedule(true)}>保持停用</button></div>}
           {foreignOwner && <p role="status">该计划由 {view.ownerNodeName || view.ownerNodeId} 管理</p>}
           <fieldset className="schedule-grid" disabled={busy || planLocked}><label><span>周期</span><select value={schedule.cycle} onChange={(e) => editSchedule({ cycle: e.target.value })}><option value="DAILY">每天</option><option value="THREE_DAYS">每三天</option><option value="WEEKLY">每周</option></select></label>
             {schedule.cycle === "WEEKLY" && <label><span>星期</span><select value={schedule.weekday} onChange={(e) => editSchedule({ weekday: Number(e.target.value) })}>{["一","二","三","四","五","六","日"].map((v,i)=><option value={i+1} key={v}>星期{v}</option>)}</select></label>}

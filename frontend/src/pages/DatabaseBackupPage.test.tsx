@@ -313,3 +313,15 @@ test("locks the automatic plan owned by another system", async()=>{
   expect(await screen.findByText(/该计划由 PC 系统 A 管理/)).toBeInTheDocument();
   expect(screen.getByRole("switch")).toBeDisabled();
 });
+
+test("keeps a drift-stopped plan disabled and submits its previous publication",async()=>{
+ const saved={...view,settings:{...view.settings,scheduleStopPending:true,scheduleTargetId:"target-a",schedulePublicationId:"a".repeat(32)}};
+ vi.mocked(api.databaseBackup).mockResolvedValue(view);
+ vi.spyOn(api,"databaseBackupSchedule").mockResolvedValue(saved);
+ vi.spyOn(api,"automaticBackupHistory").mockResolvedValue({records:[],limited:false,activeMarker:false});
+ vi.mocked(api.saveDatabaseBackupSchedule).mockResolvedValue({...saved,settings:{...saved.settings,scheduleStopPending:false}});
+ render(<DatabaseBackupPage csrfToken="csrf" unlocked nodeId="pc-a" windowId="w" unlockToken="token"/>);
+ await userEvent.click(await screen.findByRole("tab",{name:"自动备份"}));await userEvent.click(await screen.findByRole("button",{name:"保持停用"}));
+ expect(api.saveDatabaseBackupSchedule).toHaveBeenCalledWith(expect.objectContaining({enabled:false,targetId:"target-a",previousPublicationId:"a".repeat(32),publicationId:expect.stringMatching(/^[0-9a-f]{32}$/)}),"csrf","w","token");
+ await waitFor(()=>expect(screen.queryByRole("button",{name:"保持停用"})).toBeNull());
+});

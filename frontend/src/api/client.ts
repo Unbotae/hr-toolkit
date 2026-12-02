@@ -523,7 +523,7 @@ export type DatabaseBackupView = {
   ownerNodeId?: string | null; ownerNodeName?: string | null;
   available: boolean; configured: boolean; running: boolean; unavailableReason: string | null;
   database: string; schema: string; databaseHost: string; databasePort: number; databaseUsername: string; polledAt: string;
-  settings: { sshHostFingerprint?:string;sshHostKeyType?:string;installationDirectory?:string; scheduleTargetId?:string; verified: boolean; host: string; sshPort: number; username: string; dexpPath: string;
+  settings: { sshHostFingerprint?:string;sshHostKeyType?:string;installationDirectory?:string; schedulePublicationId?:string|null;scheduleStopPending?:boolean; scheduleTargetId?:string; verified: boolean; host: string; sshPort: number; username: string; dexpPath: string;
     remoteDirectory: string; localDirectory: string; verifiedAt: string | null; scheduleEnabled: boolean;
     cycle: string; weekday: number; hour: number; retentionCopies: number; retentionDays: number;
     fileVersion: string; nextRunAt: string | null; lastRunAt: string | null };
@@ -571,6 +571,7 @@ export type PlatformSettingsView = {
 };
 
 export type ConfigurationDriftView = {
+  backupStopPending?:boolean;
   status: "UNCHECKED" | "MATCHED" | "CHANGED" | "UNAVAILABLE";
   checkedAt: string | null;
   applicationConfigPath: string | null;
@@ -813,7 +814,7 @@ export const api = {
   startTableBackup: (table: string, fileVersion: string, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/table", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ table, fileVersion }) }),
-  saveDatabaseBackupSchedule: (input: { targetId?:string; enabled: boolean; cycle: string; weekday: number; hour: number;
+  saveDatabaseBackupSchedule: (input: { previousPublicationId?:string|null;publicationId?:string;targetId?:string; enabled: boolean; cycle: string; weekday: number; hour: number;
     retentionCopies: number; retentionDays: number; fileVersion: string }, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/schedule", { method: "PUT",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),

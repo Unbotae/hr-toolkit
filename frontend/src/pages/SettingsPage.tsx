@@ -19,7 +19,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   onCapabilitiesChanged?: () => void;
 }) {
   const [view, setView] = useState<DatabaseBackupView | null>(null);
-  const [section, setSection] = useState<"core" | "drift" | "thresholds" | "retention" | "backup" | "interface">("core");
+  const [section, setSection] = useState<"core" | "drift" | "thresholds" | "retention" | "backup" | "interface">(new URLSearchParams(window.location.search).get("section")==="drift"?"drift":"core");
   const [platform, setPlatform] = useState<PlatformSettingsView | null>(null);
   const [drift, setDrift] = useState<ConfigurationDriftView | null>(null);
   const [initialization, setInitialization] = useState<InitializationView | null>(null);
@@ -73,10 +73,12 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
   };
   const checkConfiguration = () => void checkedAction(async () => {
     setDrift(await api.checkConfigurationDrift(csrfToken));
+    window.dispatchEvent(new Event("hr-node-configuration-changed"));
   }, "配置检查完成");
   const revalidateConfiguration = (component?:ConfigurationDriftView["components"][number]["key"]) => requireUnlock(() => checkedAction(async () => {
     setDrift(component ? await api.revalidateConfiguration(csrfToken, windowId, unlockToken, component) : await api.revalidateConfiguration(csrfToken, windowId, unlockToken));
     onCapabilitiesChanged();
+    window.dispatchEvent(new Event("hr-node-configuration-changed"));
   }, "核心配置已重新验证"));
   const saveThresholds = () => requireUnlock(() => checkedAction(async () => {
     if (platform) setPlatform(await api.saveResourceThresholds(platform.thresholds, csrfToken, windowId, unlockToken));
@@ -104,6 +106,7 @@ export function SettingsPage({ csrfToken, unlocked, unlockToken, windowId, onReq
         csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}
         onCompleted={() => { void load(); onCapabilitiesChanged(); }} /> : <SettingsCorePanel view={drift} loading={loading} saving={saving}
         onCheck={checkConfiguration} onRevalidate={revalidateConfiguration} />)}
+      {node && drift?.backupStopPending && <div className="settings-message">数据库自动备份计划已停用，等待确认。 <a href={new URL("nodes/"+browserScope().nodeId+"/database/backup?tab=schedule",browserScope().base).href}>处理备份计划</a></div>}
       {section === "drift" && <SettingsCorePanel byComponent view={drift} loading={loading} saving={saving} onCheck={checkConfiguration} onRevalidate={revalidateConfiguration}/>}
       {section === "thresholds" && <SettingsThresholdPanel value={platform?.thresholds ?? null} saving={saving}
         onChange={(thresholds) => setPlatform((current) => current ? { ...current, thresholds } : current)} onSave={saveThresholds} />}

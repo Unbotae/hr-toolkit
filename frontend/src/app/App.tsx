@@ -38,6 +38,27 @@ export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefin
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(() => window.localStorage.getItem("hr-shell-collapsed") === "true");
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [configurationAttention, setConfigurationAttention] = useState(false);
+  useEffect(() => {
+    if (!nodeName) return;
+    let active = true;
+    const read = async () => {
+      try {
+        const view = await api.configurationDrift();
+        if (active) setConfigurationAttention(view.status === "CHANGED" || Boolean(view.backupStopPending));
+      } catch {
+        // A transient read failure leaves the last known attention state visible.
+      }
+    };
+    void read();
+    const timer = window.setInterval(read, 30000);
+    window.addEventListener("hr-node-configuration-changed", read);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("hr-node-configuration-changed", read);
+    };
+  }, [nodeName]);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [unlockRequired, setUnlockRequired] = useState(false);
@@ -190,6 +211,7 @@ export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefin
   return (
     <>
       <AppShell
+        settingsAttention={configurationAttention}
         username={username}
         centerHome={nodeName ? new URL("#/site/systems",browserScope().base).href : undefined}
         applicationName={nodeName || applicationName}
@@ -207,7 +229,7 @@ export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefin
         onUnlock={() => setUnlockOpen(true)}
         unlockTriggerRef={unlockTriggerRef}
         onLock={lock}
-        onOpenSettings={() => navigate("/settings")}
+        onOpenSettings={() => navigate(configurationAttention?"/settings?section=drift":"/settings")}
         onLogout={() => { void api.logout(csrfToken).then(() => { clearUnlockToken(); onLoggedOut(); })
           .catch((reason) => setToast(reason instanceof Error ? reason.message : "退出失败")); }}
         onUnavailable={(message, requiresUnlock, target) => { if (requiresUnlock) { setUnlockRequiredTarget(target ?? ""); setUnlockRequired(true); } else setToast(message); }}
@@ -246,7 +268,7 @@ export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefin
           <Route path="/packages" element={riskPage("程序包升级", <PackageUpgradePage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
-          <Route path="/settings" element={<SettingsPage csrfToken={csrfToken}
+          <Route path="/settings" element={<SettingsPage key={location.search} csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} />} />
           {[...groups.flatMap((group) => group.items), referenceItem]

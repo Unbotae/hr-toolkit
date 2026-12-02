@@ -260,3 +260,14 @@
     grid-template-columns: 1fr 1fr;
   }
 }
+
+.node-settings-button{position:relative}.node-settings-button>i{position:absolute;right:2px;top:2px;width:8px;height:8px;border-radius:50%;background:#bf352f;box-shadow:0 0 0 2px white}
+.backup-host-fingerprint code{display:block;overflow-wrap:anywhere;margin:6px 0}
+
+.center-recent-upgrades { background:#fff; border:1px solid #d7dee5; border-radius:8px; margin-top:20px; padding:16px; }
+.center-recent-upgrades header { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.center-recent-upgrades h2 { font-size:17px; margin:0; }
+.center-recent-upgrades a { font-size:13px; color:#245e9c; }
+.center-recent-upgrades > div { overflow-x:auto; }
+.center-recent-upgrades table { width:100%; text-align:left; }
+.center-recent-upgrades :is(th,td) { padding:8px 6px; border-bottom:1px solid #e3e9ed; }

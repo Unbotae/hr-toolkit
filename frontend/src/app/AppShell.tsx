@@ -22,6 +22,7 @@ type AppShellProps = {
   children: ReactNode;
   applicationName: string;
   centerHome?: string;
+  settingsAttention?:boolean;
   username?:string;
   groups: NavigationGroup[];
   referenceItem: NavigationItem;
@@ -112,7 +113,7 @@ export function AppShell(props: AppShellProps) {
               <button ref={props.unlockTriggerRef} className="security-button" type="button" aria-label="二级功能未解锁" onClick={props.onUnlock}><ShieldOff size={17} /><span>二级功能</span></button>
             )}
             <span className="topbar__divider" />
-            <button className="icon-button" type="button" aria-label="打开设置" title="设置" onClick={props.onOpenSettings}><Settings size={18} /></button>
+            <button className="icon-button node-settings-button" type="button" aria-label={props.settingsAttention?"打开设置，有待处理的配置变化":"打开设置"} title={props.settingsAttention?"设置有待处理事项":"设置"} onClick={props.onOpenSettings}><Settings size={18}/>{props.settingsAttention&&<i aria-hidden="true"/>}</button>
             <button className="user-button" type="button" aria-label={"当前用户 "+(props.username||"admin")}><span>{(props.username||"admin").slice(0,1).toUpperCase()}</span><b>{props.username||"admin"}</b></button>
             <button className="icon-button" type="button" aria-label="退出登录" title="退出" onClick={props.onLogout}><LogOut size={18} /></button>
           </div>
