@@ -1,6 +1,5 @@
 package com.hrtoolkit.console.features.database.upgrade;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 
 import java.io.BufferedInputStream;
@@ -18,16 +17,11 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.EnumSet;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -36,7 +30,6 @@ import java.util.zip.GZIPInputStream;
 
 public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
     private static final String RESOURCE = "/embedded/updtab-runner-runtime.tar.gz";
-    private static final ObjectMapper JSON = new ObjectMapper();
     private final Path runtimeRoot;
 
     public EmbeddedUpdTabRuntime(Path workDirectory) {
@@ -86,30 +79,29 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
 
     @Override public RunResult run(RunRequest request, LineListener listener) throws Exception {
         Path runtime = ensureRuntime(); Files.createDirectories(request.getJobDirectory());
-        Path config = request.getJobDirectory().resolve("runner-database.json");
+        List<String> command = baseCommand(runtime);
+        command.add(OwnedUpdTabRunner.CONNECTION_PIPE);
+        command.add("--db"); command.add(request.getUpdTabFile().toAbsolutePath().normalize().toString());
+        command.add("--type"); command.add(request.getDatabaseType());
+        if (!blank(request.getBegin())) { command.add("--begin"); command.add(request.getBegin()); }
+        if (!blank(request.getEnd())) { command.add("--end"); command.add(request.getEnd()); }
+        if (request.isDryRun()) command.add("--dry-run");
+        else { command.add("--ignore-existing-object-errors"); command.add("--continue-on-error"); }
+        Process process = new ProcessBuilder(command).directory(request.getJobDirectory().toFile())
+                .redirectErrorStream(true).start();
         try {
-            writeDatabaseConfig(config, request.getDatabase());
-            List<String> command = baseCommand(runtime);
-            command.add("--db"); command.add(request.getUpdTabFile().toAbsolutePath().normalize().toString());
-            command.add("--config"); command.add(config.toAbsolutePath().normalize().toString());
-            command.add("--type"); command.add(request.getDatabaseType());
-            if (!blank(request.getBegin())) { command.add("--begin"); command.add(request.getBegin()); }
-            if (!blank(request.getEnd())) { command.add("--end"); command.add(request.getEnd()); }
-            if (request.isDryRun()) command.add("--dry-run");
-            else { command.add("--ignore-existing-object-errors"); command.add("--continue-on-error"); }
-            Process process = new ProcessBuilder(command).directory(request.getJobDirectory().toFile())
-                    .redirectErrorStream(true).start();
-            try {
-                readLines(process.getInputStream(), listener);
-                int exit = process.waitFor();
-                Path failure = request.getJobDirectory().resolve("DBUpdateLog.txt");
-                return new RunResult(exit, Files.isRegularFile(failure) ? failure : null);
-            } finally {
-                closeRunner(process);
-            }
-        } finally {
-            Files.deleteIfExists(config);
-        }
+            ToolkitConfig.Database db = request.getDatabase();
+            java.io.DataOutputStream pipe = new java.io.DataOutputStream(process.getOutputStream());
+            pipe.writeUTF(db.getUrl()); pipe.writeUTF(db.getUsername()); pipe.writeUTF(db.getPassword());
+            pipe.flush();
+            String secret = db.getPassword();
+            readLines(process.getInputStream(), line -> {
+                if (listener != null) listener.onLine(secret == null || secret.isEmpty() ? line : line.replace(secret, "***"));
+            });
+            int exit = process.waitFor();
+            Path failure = request.getJobDirectory().resolve("DBUpdateLog.txt");
+            return new RunResult(exit, Files.isRegularFile(failure) ? failure : null);
+        } finally { closeRunner(process); }
     }
 
     private synchronized Path ensureRuntime() throws Exception {
@@ -137,7 +129,7 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
         String owner = java.nio.file.Paths.get(OwnedUpdTabRunner.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI()).toString();
         String classpath = runtime.resolve("app").resolve("updtab-runner.jar") + java.io.File.pathSeparator
-                + runtime.resolve("lib").resolve("*") + java.io.File.pathSeparator + owner;
+                + runtime.resolve("lib") + java.io.File.separator + "*" + java.io.File.pathSeparator + owner;
         return new ArrayList<String>(Arrays.asList(executable, "-Dfile.encoding=UTF-8", "-cp", classpath,
                 OwnedUpdTabRunner.class.getName()));
     }
@@ -145,23 +137,6 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
     private static void closeRunner(Process process) throws IOException {
         if (process.isAlive()) process.destroyForcibly();
         process.getOutputStream().close();
-    }
-
-    private static void writeDatabaseConfig(Path file, ToolkitConfig.Database database) throws IOException {
-        Map<String, Object> datasource = new LinkedHashMap<String, Object>();
-        datasource.put("url", database.getUrl()); datasource.put("username", database.getUsername());
-        datasource.put("password", database.getPassword());
-        datasource.put("driver-class-name", database.getType() != null && database.getType().toLowerCase().contains("mysql")
-                ? "com.mysql.cj.jdbc.Driver" : "dm.jdbc.driver.DmDriver");
-        Map<String, Object> spring = new LinkedHashMap<String, Object>(); spring.put("datasource", datasource);
-        Map<String, Object> root = new LinkedHashMap<String, Object>(); root.put("spring", spring);
-        try {
-            Files.createFile(file, PosixFilePermissions.asFileAttribute(
-                    EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)));
-        } catch (UnsupportedOperationException ignored) {
-            Files.createFile(file);
-        }
-        Files.write(file, JSON.writeValueAsBytes(root));
     }
 
     private static List<String> readLines(InputStream source, LineListener listener) throws IOException {

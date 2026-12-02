@@ -251,6 +251,7 @@ class DatabaseBackupServiceTest {
         com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
         mapper.writeValue(root.resolve("records.json").toFile(), mapper.createArrayNode().add(mapper.createObjectNode()
                 .put("id", "sample").put("fileName", "source.dmp").put("kind", "TABLE_MANUAL")
+                .put("databaseIdentity", DatabaseBackupService.databaseIdentity(config.getInitialization().getDatabase()))
                 .put("status", "SUCCEEDED").put("target", "HR3.SAMPLE").put("fileAvailable", true)
                 .put("filePath", source.toString()).put("sizeBytes", 3)));
         YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("manual-restore.yml"));
@@ -400,7 +401,7 @@ class DatabaseBackupServiceTest {
                 "manual_20260927.dmp", customLocal.toString(), "/remote/manual", "8.1"), "admin");
 
         assertThat(completed.getRecords().get(0).getFileName()).isEqualTo("manual_20260927.dmp");
-        assertThat(runtime.lastLocalTarget).isEqualTo(customLocal.resolve("manual_20260927.dmp").toAbsolutePath().normalize());
+        assertThat(runtime.lastLocalTarget).isEqualTo(customLocal.resolve(completed.getRecords().get(0).getId()).resolve("manual_20260927.dmp").toAbsolutePath().normalize());
         assertThat(runtime.lastCommand.getCommand())
                 .contains("MANUAL_USER/task-only-secret@10.20.30.40:5237")
                 .contains("SCHEMAS='MANUAL_SCHEMA'")
@@ -731,6 +732,47 @@ class DatabaseBackupServiceTest {
             assertThat(service.view().isRunning()).isFalse();
             assertThat(notifications.view().getEvents()).anySatisfy(event -> assertThat(event.getResourceKey()).isEqualTo("DB_BACKUP_BINDING_CHANGED"));
         } finally { service.close(); }
+    }
+
+    @Test
+    void sameFileNameAndHistoricalRestoreCannotDestroyAnotherBackup() throws Exception {
+        ToolkitConfig config = configured();
+        Path work = temporaryDirectory.resolve("ownership-work");
+        FakeRuntime runtime = new FakeRuntime();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("node-fixture.yml"));
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(config, store, work, runtime,
+                records, Runnable::run, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1", 22, "fixture", "fixture-key",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("owner-output").toString()), "operator");
+            DatabaseBackupView.Record first = service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "same.dmp", ""), "operator").getRecords().get(0);
+            DatabaseBackupView.Record second = service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "same.dmp", ""), "operator").getRecords().get(0);
+            assertThat(second.getFilePath()).isNotEqualTo(first.getFilePath());
+            service.deleteBackup(second.getId(), "operator");assertThat(service.backupFile(first.getId())).exists();
+            DatabaseBackupView.Record table = service.startTableBackup("A01", "", "operator").getRecords().get(0);
+            config.getInitialization().getDatabase().setHost("other.fixture");
+            assertThatThrownBy(() -> service.restoreTable(table.getId(),"operator")).hasMessageContaining("绑定");
+            assertThat(runtime.restores).isZero();
+        }
+    }
+
+    @Test
+    void nativeDiagnosticCannotEchoPasswordOutsideUserId() throws Exception {
+        ToolkitConfig config = configured();config.getInitialization().getDatabase().setPassword("sensitive fixture");
+        Path work = temporaryDirectory.resolve("redaction-work");
+        FakeRuntime runtime = new FakeRuntime();runtime.diagnostic = "native message: sensitive fixture";
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("redaction-fixture.yml"));
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(config, store, work, runtime,
+                records, Runnable::run, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1",22,"fixture","fixture-key",
+                    "/dm/bin/dexp","/dm/bin/dimp","/remote",temporaryDirectory.resolve("redacted-output").toString()),"operator");
+            DatabaseBackupView view=service.startTableBackup("A01","","operator");
+            assertThat(view.getActiveJob().getLog()).doesNotContain("sensitive fixture");
+            assertThat(new String(Files.readAllBytes(service.logFile(view.getRecords().get(0).getId())),StandardCharsets.UTF_8)).doesNotContain("sensitive fixture");
+        }
     }
 
     private static ToolkitConfig configured() {

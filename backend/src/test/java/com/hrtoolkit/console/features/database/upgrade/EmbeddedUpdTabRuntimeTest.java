@@ -27,6 +27,17 @@ class EmbeddedUpdTabRuntimeTest {
                 .hasMessageContaining("越界路径");
     }
 
+    @Test
+    void runnerDoesNotCreateOrDeleteACredentialFileInTheJobDirectory() throws Exception {
+        Path job = Files.createDirectory(temporaryDirectory.resolve("run"));
+        Path sentinel = Files.write(job.resolve("runner-database.json"), "unrelated".getBytes(StandardCharsets.UTF_8));
+        com.hrtoolkit.console.platform.config.ToolkitConfig.Database db = new com.hrtoolkit.console.platform.config.ToolkitConfig.Database();
+        db.setType("mysql");db.setUsername("fixture");db.setPassword("fixture secret");db.setUrl("jdbc:mysql://127.0.0.1:1/fixture");
+        EmbeddedUpdTabRuntime runtime = new EmbeddedUpdTabRuntime(temporaryDirectory);
+        runtime.run(new UpdTabRuntime.RunRequest(job.resolve("missing.db"), job, db, "mysql", "", "", true), line -> {});
+        assertThat(new String(Files.readAllBytes(sentinel), StandardCharsets.UTF_8)).isEqualTo("unrelated");
+    }
+
     private Path tar(String name, String content) throws Exception {
         Path file = temporaryDirectory.resolve("archive-" + Math.abs(name.hashCode()) + ".tar.gz");
         byte[] data = content.getBytes(StandardCharsets.UTF_8);

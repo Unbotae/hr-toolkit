@@ -239,7 +239,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         StoredRecord record = requireRecord(readHistory(workDirectory.resolve("database-backup/records.json")), id);
         String registered = log ? record.logPath : record.filePath;
         String error = log ? "备份日志不存在" : "备份文件不存在或已删除";
-        if (blank(registered) || (!log && (!record.fileAvailable || !"SUCCEEDED".equals(record.status)))) {
+        if (blank(registered) || (!log && ("TABLE_RESTORE".equals(record.kind) || !record.fileAvailable || !"SUCCEEDED".equals(record.status)))) {
             throw new IllegalArgumentException(error);
         }
         Path file = Paths.get(registered);
@@ -478,6 +478,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         StoredRecord source = requireRecord(recordId);
         if (!"TABLE_MANUAL".equals(source.kind) || !"SUCCEEDED".equals(source.status) || !Files.isRegularFile(Paths.get(source.filePath)))
             throw new IllegalArgumentException("仅可还原成功的单表备份");
+        requireRestoreTarget(source, config.getInitialization().getDatabase());
         String table = source.target;
         if (scheduler == null) {
             if (!source.fileAvailable || !Files.isRegularFile(Paths.get(source.filePath), LinkOption.NOFOLLOW_LINKS)) {
@@ -504,7 +505,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         if (scheduler == null) requireIdle();
         StoredRecord record = requireRecord(id);
         if (active != null && active.running()) throw new IllegalArgumentException("备份任务进行中，暂不能删除文件");
-        if (scheduler == null && !record.fileAvailable) throw new IllegalArgumentException("备份文件不存在或已删除");
+        if (!record.fileAvailable || "TABLE_RESTORE".equals(record.kind)) throw new IllegalArgumentException("备份文件不存在或已删除");
         try {
             Files.deleteIfExists(Paths.get(record.filePath));
             record.fileAvailable = false; persist();
@@ -513,7 +514,9 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
 
     public Path backupFile(String id) {
-        StoredRecord record = requireRecord(id); return readable(record.filePath, "备份文件不存在");
+        StoredRecord record = requireRecord(id);
+        if (!record.fileAvailable || "TABLE_RESTORE".equals(record.kind)) throw new IllegalArgumentException("备份文件不可用");
+        return readable(record.filePath, "备份文件不存在");
     }
     public Path logFile(String id) {
         StoredRecord record = requireRecord(id); return readable(record.logPath, "备份日志不存在");
@@ -584,12 +587,14 @@ public final class DatabaseBackupService implements AutoCloseable {
         ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup();
         ToolkitConfig.Database database = input.database;
         String stamp = FILE_TIME.format(job.startedAt);
-        String base = safe(job.target).toLowerCase() + "_" + stamp;
+        String base = safe(job.target).toLowerCase(java.util.Locale.ROOT) + "_" + stamp + "_" + job.id;
+        job.databaseIdentity = databaseIdentity(database);
         if (scheduler == null && "TABLE_PROTECTION".equals(job.kind)) base += "_before_restore";
         String dmp = input.fileName == null ? base + ".dmp" : input.fileName;
         boolean databaseServer = runtime instanceof LocalDmBackupRuntime;
         String log = (databaseServer ? dmp.substring(0, dmp.length() - 4) : base) + ".log";
-        Path local = input.localDirectory.resolve(dmp).toAbsolutePath().normalize();
+        Path output = "SCHEMA_AUTO".equals(job.kind) ? input.localDirectory : input.localDirectory.resolve(job.id);
+        Path local = output.resolve(dmp).toAbsolutePath().normalize();
         String exportDirectory = scheduler == null && !databaseServer
                 ? remote(input.remoteDirectory, ".staging-" + job.id) : input.remoteDirectory;
         String remoteDmp = remote(exportDirectory, dmp), remoteLog = remote(exportDirectory, log);
@@ -598,7 +603,10 @@ public final class DatabaseBackupService implements AutoCloseable {
                 exportDirectory, log, input.fileVersion, job.kind.startsWith("TABLE"));
         String command = DmBackupCommandBuilder.renderExport(arguments, true);
         job.password = database.getPassword();
-        job.command = redactCommand(command); job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
+        List<String> display = new ArrayList<>(arguments);
+        display.set(1, "USERID=***");
+        job.command = DmBackupCommandBuilder.renderExport(display, true).replace("USERID='***'", "USERID=***");
+        job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
         job.stage("EXPORT", "RUNNING", databaseServer ? "正在数据库服务器导出" : "正在远端导出", clock.get());
         Path localLog = root.resolve("logs").resolve(log);
         long size = 0L;
@@ -632,6 +640,13 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
 
     private void runProtectedRestore(MutableJob job, StoredRecord source) {
+        try {
+            requireRestoreTarget(source, config.getInitialization().getDatabase());
+        } catch (IllegalArgumentException changed) {
+            job.finish("FAILED", changed.getMessage(), clock.get());
+            storeRestore(job, source);
+            return;
+        }
         MutableJob protection = new MutableJob("TABLE_PROTECTION", job.target, job.executor, clock.get());
         job.stage("PROTECTION", "RUNNING", "正在执行还原前保护备份", clock.get());
         try {
@@ -653,7 +668,7 @@ public final class DatabaseBackupService implements AutoCloseable {
 
     private void runRestore(MutableJob job, StoredRecord source) {
         ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup(); ToolkitConfig.Database database = config.getInitialization().getDatabase();
-        String logName = "restore_" + FILE_TIME.format(job.startedAt) + ".log";
+        String logName = "restore_" + FILE_TIME.format(job.startedAt) + "_" + job.id + ".log";
         String remoteDmp = remote(backup.getRemoteDirectory(), source.fileName);
         String remoteLog = remote(backup.getRemoteDirectory(), logName);
         String generated = commands.tableRestore(database, job.target, source.fileName, backup.getRemoteDirectory(), logName);
@@ -661,6 +676,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         job.password = database.getPassword();
         job.command = redactCommand(command); job.stage("RESTORE", "RUNNING", "正在覆盖还原表", clock.get());
         try {
+            requireRestoreTarget(source, database);
             DmBackupRuntime.RunResult result = runtime.restore(new DmBackupRuntime.RestoreCommand(backup, command,
                     Paths.get(source.filePath), remoteDmp, remoteLog), job::line);
             if (result.getExitCode() != 0) throw new IllegalStateException("dimp 退出码 " + result.getExitCode());
@@ -756,12 +772,15 @@ public final class DatabaseBackupService implements AutoCloseable {
         record.logPath = log.toString(); record.sizeBytes = size; record.startedAt = job.startedAt.toString();
         record.finishedAt = job.finishedAt == null ? null : job.finishedAt.toString(); record.message = job.message;
         record.command = job.command;
-        record.fileAvailable = (scheduler != null || "SUCCEEDED".equals(job.status)) && Files.isRegularFile(file);
+        record.databaseIdentity = job.databaseIdentity;
+        boolean ownsFile = !"TABLE_RESTORE".equals(job.kind);
+        record.fileAvailable = ownsFile && size > 0 && "SUCCEEDED".equals(job.status) && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS);
+        if (!ownsFile) { record.filePath = ""; record.sizeBytes = 0; }
         history.add(0, record); persist();
         List<ExecutionStep> steps = new ArrayList<ExecutionStep>();
         for (DatabaseBackupView.Stage stage : job.stages) steps.add(new ExecutionStep(stage.getLabel(), stage.getStatus(), stage.getUpdatedAt(), stage.getMessage()));
         List<ExecutionArtifact> artifacts = new ArrayList<ExecutionArtifact>();
-        artifacts.add(new ExecutionArtifact("DMP 文件", "DATABASE_BACKUP", file.toString(), size, Files.isRegularFile(file)));
+        if (ownsFile) artifacts.add(new ExecutionArtifact("DMP 文件", "DATABASE_BACKUP", file.toString(), size, record.fileAvailable));
         artifacts.add(new ExecutionArtifact("导出日志", "LOG", log.toString(), size(log), Files.isRegularFile(log)));
         Map<String, String> parameters = new LinkedHashMap<String, String>(); parameters.put("kind", job.kind); parameters.put("command", job.command);
         executionRecords.record(new ExecutionRecordInput("DATABASE", "数据库备份", label(job.kind), job.target,
@@ -1153,6 +1172,18 @@ public final class DatabaseBackupService implements AutoCloseable {
 
     void runScheduledCheck() { if (scheduler != null) tick(); }
 
+    static String databaseIdentity(ToolkitConfig.Database db) {
+        return JSON.createArrayNode().add(text(db.getType()).toLowerCase(java.util.Locale.ROOT))
+                .add(text(db.getHost()).trim().toLowerCase(java.util.Locale.ROOT)).add(db.getPort())
+                .add(text(db.getDatabase())).add(text(db.getUsername())).toString();
+    }
+
+    private static void requireRestoreTarget(StoredRecord source, ToolkitConfig.Database database) {
+        if (!databaseIdentity(database).equals(source.databaseIdentity)) {
+            throw new IllegalArgumentException("备份来源与当前数据库绑定不一致或来源未知，请核对后重新备份");
+        }
+    }
+
     private static String redactCommand(String value) {
         return value == null ? null : CREDENTIAL.matcher(value).replaceAll("$1$2***");
     }
@@ -1206,15 +1237,16 @@ public final class DatabaseBackupService implements AutoCloseable {
     }
     public static final class StoredRecord {
         public String id, kind, status, target, fileName, filePath, logPath, startedAt, finishedAt, message, command;
+        public String databaseIdentity;
         public long sizeBytes; public boolean fileAvailable;
         public StoredRecord() { }
         DatabaseBackupView.Record view() { return new DatabaseBackupView.Record(id, kind, status, fileName, filePath, logPath,
-                sizeBytes, startedAt, finishedAt, message, redactCommand(command), fileAvailable && size(Paths.get(filePath)) > 0); }
+                sizeBytes, startedAt, finishedAt, message, redactCommand(command), !"TABLE_RESTORE".equals(kind) && fileAvailable && size(Paths.get(filePath)) > 0); }
     }
     private static final class MutableJob {
         final String id = UUID.randomUUID().toString(), kind, target, executor; final Instant startedAt;
         final StringBuilder log = new StringBuilder(); final List<DatabaseBackupView.Stage> stages = new ArrayList<DatabaseBackupView.Stage>();
-        String password;
+        String password, databaseIdentity;
         volatile String status="RUNNING", message="任务进行中", command="", bindingFingerprint; volatile Instant finishedAt;
         MutableJob(String kind,String target,String executor,Instant startedAt){this.kind=kind;this.target=target;this.executor=executor;this.startedAt=startedAt;
             stage("PRECHECK","WAITING","等待运行条件检查",startedAt);stage("EXPORT","WAITING","等待远端导出",startedAt);
@@ -1225,6 +1257,10 @@ public final class DatabaseBackupService implements AutoCloseable {
             if (value == null) return null;
             String masked = blank(password) ? value : value.replace("/" + password + "@", "/***@")
                     .replace("password=" + password, "password=***");
+            if (!blank(password)) {
+                String escaped = DmBackupCommandBuilder.shell(password);
+                masked = masked.replace(escaped.substring(1, escaped.length() - 1), "***").replace(password, "***");
+            }
             return redactCommand(masked);
         }
         synchronized void line(String value){log.append(redact(value)).append(System.lineSeparator());}
