@@ -548,11 +548,12 @@ export type PackageUpgradeView = {
   activeUpload?: (PackageUpload & { kind: PackageKind; name: string }) | null;
   packages: Record<PackageKind, { kind: PackageKind; label: string; available: boolean; currentPath: string;
     currentVersion: string; versionSource: string; uploadedName: string | null; uploadedVersion: string | null;
-    uploadedAt: string | null; uploadedValid: boolean; error: string | null }>;
+    uploadedAt: string | null; uploadedValid: boolean; uploadedRevision?: string; error: string | null }>;
   activeJob: null | { id: string; kind: PackageKind; operation: string; status: string; message: string;
     log: string; startedAt: string; finishedAt: string | null;
     stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
   records: Array<{ id: string; kind: PackageKind; operation: string; status: string; version: string;
+    batchId?: string; applicationName?: string; packageName?: string; warning?: string; sha256?: string; baselineRecordId?: string; recoveryOf?: string; warReplaced?: boolean;
     packagePath: string | null; logPath: string; sizeBytes: number; startedAt: string; finishedAt: string | null;
     message: string }>;
   interfaceSettings: { enabled: boolean; verified: boolean; jarPath: string; configPath: string;
@@ -865,13 +866,17 @@ export const api = {
   cancelPackageUpload: (kind: PackageKind, id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     packageUploadRequest<PackageUpload>(`api/packages/upload/${encodeURIComponent(id)}/cancel?kind=${kind}`, { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}), keepalive: true }, 10_000),
-  startPackageUpgrade: (kind: PackageKind, clearRedis: boolean, csrfToken: string, windowId: string, unlockToken: string) =>
+  startPackageUpgrade: (kind: PackageKind, clearRedis: boolean, csrfToken: string, windowId: string, unlockToken: string, requestId?: string, uploadRevision?: string) =>
     request<PackageUpgradeView>(`api/packages/${kind}/start`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ clearRedis }) }),
-  rollbackPackage: (id: string, kind: PackageKind, csrfToken: string, windowId: string, unlockToken: string) =>
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ clearRedis, requestId, uploadRevision }) }),
+  rollbackPackage: (id: string, kind: PackageKind, csrfToken: string, windowId: string, unlockToken: string, requestId?: string) =>
     request<PackageUpgradeView>(`api/packages/records/${encodeURIComponent(id)}/rollback`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ kind }) }),
-  downloadPackageLog: (id: string) => requestBlob(`api/packages/records/${encodeURIComponent(id)}/log`),
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ kind, requestId }) }),
+  recoverPackage: (kind:PackageKind, id: string, action: string, csrfToken: string, windowId: string, unlockToken: string, requestId: string) =>
+    request<PackageUpgradeView>(`api/packages/records/${encodeURIComponent(id)}/recover`, {method:"POST",
+      headers:riskHeaders(csrfToken,windowId,unlockToken),body:JSON.stringify({kind,action,requestId})}),
+  downloadPackageLog: (id: string, windowId = "", unlockToken = "") => requestBlob(`api/packages/records/${encodeURIComponent(id)}/log`,
+    {headers:{"X-Browser-Window-Id":windowId,"X-Unlock-Token":unlockToken}}),
   downloadInjectedWar: (csrfToken: string, windowId: string, unlockToken: string) =>
     requestBlob("api/packages/injected/download", { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   operateTomcat: (action: "start" | "stop" | "restart", csrfToken: string,

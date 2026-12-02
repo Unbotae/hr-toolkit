@@ -1,6 +1,7 @@
 import { AlertCircle, Check, Download, Eye, FileArchive, FileInput, LoaderCircle, PanelsTopLeft, Plug, RotateCcw, RotateCw, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type InitializationProject, type PackageKind, type PackageUpgradeView } from "../api/client";
+import PackageCatalina from "../features/packages/PackageCatalina";
 import { packageVersion } from "./package-upgrade-helpers";
 import "./package-upgrade.css";
 
@@ -42,11 +43,18 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
   const middlewareGeneration = useRef(0);
   const middlewareKind = middleware.status === "READY" ? middleware.type === "TOMCAT" ? "WAR" : "INJECT" : null;
   const kind = (requestedKind === "WAR" || requestedKind === "INJECT") && requestedKind !== middlewareKind ? "FRONTEND" : requestedKind;
-  const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [clearRedis, setClearRedis] = useState(true);
+  const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null); const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<PackageUpgradeView["records"][number] | null>(null);
   const [detailLog, setDetailLog] = useState(""); const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+
+  const actionIds = useRef(new Map<string,string>());
+  const operationId = (key:string) => {
+    const existing = actionIds.current.get(key);
+    if (existing) return existing;
+    const id = newUploadId(); actionIds.current.set(key,id); return id;
+  };
   const input = useRef<HTMLInputElement>(null);
   const uploadTask = useRef<UploadTask | null>(null);
   const mounted = useRef(true);
@@ -86,7 +94,7 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
       window.removeEventListener("offline", interrupt);
     };
   }, [csrfToken, windowId, unlockToken]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { if (unlocked) void load(); else { setLoading(false);setView(null); } }, [load,unlocked,unlockToken]);
   const discoverMiddleware = useCallback(async () => {
     const generation = ++middlewareGeneration.current;
     setMiddleware({ status: "LOADING" });
@@ -193,26 +201,37 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
     } finally { if (mounted.current) setCancelBusy(false); }
   };
   const run = async () => { if (!requireUnlock()) return; setBusy(true); setError(null); try {
-    setView(await api.startPackageUpgrade(kind, kind === "WAR" && clearRedis, csrfToken, windowId, unlockToken));
+    const revision=view?.packages[kind].uploadedRevision;
+    const key="start/"+kind+"/"+revision;
+    setView(await api.startPackageUpgrade(kind, kind === "WAR", csrfToken, windowId, unlockToken, operationId(key), revision));
+    actionIds.current.delete(key);
   } catch (reason) { setError(reason instanceof Error ? reason.message : "程序包操作启动失败"); } finally { setBusy(false); } };
   const rollback = async (id: string, recordKind: PackageKind) => { if (!requireUnlock()) return;
     if (!window.confirm("将以该版本覆盖当前版本并重新执行部署流程，是否继续？")) return;
-    setBusy(true); try { setView(await api.rollbackPackage(id, recordKind, csrfToken, windowId, unlockToken)); }
+    setBusy(true); try { setView(await api.rollbackPackage(id, recordKind, csrfToken, windowId, unlockToken,operationId("rollback/"+id))); actionIds.current.delete("rollback/"+id); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "版本回滚启动失败"); } finally { setBusy(false); } };
+  const recover = async (id:string, action:string) => {
+    if(!requireUnlock() || !window.confirm(action === "ROLLBACK" ? "将以本次升级前的版本执行回退，是否继续？" : "在本台执行此恢复操作？")) return;
+    const key=action+"/"+id;
+    setBusy(true);setError(null);
+    try {setView(await api.recoverPackage(kind,id,action,csrfToken,windowId,unlockToken,operationId(key)));actionIds.current.delete(key);}
+    catch(reason){setError(reason instanceof Error ? reason.message : "恢复操作未完成");}
+    finally{setBusy(false);}
+  };
   const openDetail = async (record: PackageUpgradeView["records"][number]) => {
     setDetail(record); setDetailLog(""); setDetailError(null); setDetailLoading(true);
-    try { setDetailLog(await (await api.downloadPackageLog(record.id)).text()); }
+    try { setDetailLog(await (await api.downloadPackageLog(record.id,windowId,unlockToken)).text()); }
     catch (reason) { setDetailError(reason instanceof Error ? reason.message : "操作日志读取失败"); }
     finally { setDetailLoading(false); }
   };
   const downloadLog = async (id: string) => {
     setError(null);
-    try { save(await api.downloadPackageLog(id), `${kind.toLowerCase()}-${id}.log`); }
+    try { save(await api.downloadPackageLog(id,windowId,unlockToken), `${kind.toLowerCase()}-${id}.log`); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "操作日志下载失败"); }
   };
   const downloadDetailLog = async (id: string) => {
     setDetailError(null);
-    try { save(await api.downloadPackageLog(id), `${detail?.kind.toLowerCase() ?? "package"}-${id}.log`); }
+    try { save(await api.downloadPackageLog(id,windowId,unlockToken), `${detail?.kind.toLowerCase() ?? "package"}-${id}.log`); }
     catch (reason) { setDetailError(reason instanceof Error ? reason.message : "操作日志下载失败"); }
   };
   const downloadInjectedWar = async () => {
@@ -222,9 +241,11 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
   };
   const state = view?.packages[kind]; const job = view?.activeJob?.kind === kind ? view.activeJob : null;
   const records = view?.records.filter((record) => record.kind === kind) ?? [];
+  const latest = records.find(record=>record.operation!=="BASELINE");
   return <div className="package-page">
     <header className="page-heading"><div><h1>程序包升级</h1></div><button className="icon-command" aria-label="刷新程序包状态" onClick={() => { void load(); void discoverMiddleware(); }}>
       <RotateCcw size={15} className={loading ? "is-spinning" : undefined} /></button></header>
+    {!unlocked && <button type="button" onClick={onRequireUnlock}>启用运维以操作程序包</button>}
     {error && <div className="package-message" role="alert"><AlertCircle size={14}/>{error}</div>}
     {uploadNotice && <div className="package-upload-notice" role="status">{uploadNotice}</div>}
     {middleware.status === "ERROR" && <div className="package-message" role="alert"><AlertCircle size={14}/>中间件识别失败：{middleware.message}</div>}
@@ -268,17 +289,21 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
               {cancelBusy ? "正在取消" : uploadProgress !== null ? "取消上传" : "取消旧上传"}
             </button>
           </div>}
-          {kind === "WAR" && <label className="package-check"><input type="checkbox" checked={clearRedis} onChange={(e)=>setClearRedis(e.target.checked)}/><span>部署后清理当前应用 Redis 逻辑库</span></label>}
+          {kind === "WAR" && <p className="package-check">部署后清理当前应用绑定的 Redis 逻辑库</p>}
           <button className="package-primary" disabled={!state.available || !state.uploadedValid || busy || cancelBusy || Boolean(view?.activeUpload) || job?.status === "RUNNING"} onClick={() => void run()}>
             {job?.status === "RUNNING" ? <LoaderCircle size={15} className="is-spinning"/> : <RotateCw size={15}/>} {kind === "INJECT" ? "注入配置文件" : "开始升级"}</button>
         </section>
         <section className="package-progress"><header><h2>执行进度</h2><span className={job ? `is-${job.status.toLowerCase()}` : ""}>{job?.message || "暂无任务"}</span></header>
           <div className="package-stages">{job?.stages.length ? job.stages.map((stage)=><article key={stage.key} className={`is-${stage.status.toLowerCase()}`}><i>{stage.status === "RUNNING" ? <LoaderCircle size={14} className="is-spinning"/> : stage.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</i><div><strong>{stage.label}</strong><span>{stage.message}</span></div></article>) : <div className="package-empty">任务开始后显示执行步骤</div>}</div>
-          {job?.log && <pre>{job.log}</pre>}</section>
+          {job?.log && <pre>{job.log}</pre>}{latest && latest.kind==="WAR" && ["FAILED","INTERRUPTED"].includes(latest.status) && <PackageCatalina recordId={latest.id}/>}</section>
         <section className="package-history"><header><h2>{kind === "INJECT" ? "注入记录" : "版本记录"}</h2><span>保留最近可用版本</span></header>
-          <div>{records.length ? records.map((record)=><article key={record.id}><div className={`package-result is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div><div><strong title={packageVersion(record.version, "记录版本时间").detail}>{record.version ? packageVersion(record.version, "记录版本时间").label : "未知版本"}</strong><span>{new Date(record.startedAt).toLocaleString()} · {record.sizeBytes ? size(record.sizeBytes) : "-"}</span><small>{record.message}</small></div><div className="package-actions">
+          <div>{records.length ? records.map((record)=><article key={record.id}><div className={`package-result is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div><div><strong title={packageVersion(record.version, "记录版本时间").detail}>{record.version ? packageVersion(record.version, "记录版本时间").label : "未知版本"}</strong><span>{new Date(record.startedAt).toLocaleString()} · {record.sizeBytes ? size(record.sizeBytes) : "-"}</span><small>{record.batchId ? "批次 "+record.batchId.slice(0,8) : "单机"}　{record.packageName}　{record.message}</small>{record.warning && <small className="package-warning">{record.warning}</small>}</div><div className="package-actions">
               <button type="button" aria-label={`查看 ${record.version ? packageVersion(record.version).label : "未知版本"} 详情`} title="查看详情" onClick={() => void openDetail(record)}><Eye size={14}/></button>
               <button type="button" aria-label={`下载 ${record.version ? packageVersion(record.version).label : "未知版本"} 操作日志`} title="下载操作日志" onClick={() => void downloadLog(record.id)}><Download size={14}/></button>
+              {kind !== "INJECT" && ["FAILED","INTERRUPTED"].includes(record.status) && <>
+                {kind==="WAR"&&<button disabled={busy} onClick={()=>void recover(record.id,"RESTART")}>重启</button>}
+                <button disabled={busy||!record.baselineRecordId} onClick={()=>void recover(record.id,"ROLLBACK")}>回退</button>
+                <button disabled={busy} onClick={()=>void recover(record.id,"RETRY")}>重试</button></>}
               {kind !== "INJECT" && record.status === "SUCCEEDED" && record.packagePath && <button title="回滚到该版本" disabled={busy} onClick={() => void rollback(record.id, record.kind)}><RotateCcw size={14}/></button>}
             </div></article>) : <div className="package-empty">暂无操作记录</div>}</div>
           {kind === "INJECT" && <footer><button disabled={!state.currentPath} onClick={() => void downloadInjectedWar()}><Download size={14}/>下载注入后的 WAR</button></footer>}
@@ -290,13 +315,15 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
         <header><div><strong>升级记录详情</strong><span>{detail.version ? packageVersion(detail.version, "记录版本时间").label : "未知版本"}</span></div>
           <button type="button" aria-label="关闭升级记录详情" onClick={() => setDetail(null)}><X size={16}/></button></header>
         <div className="package-detail-body">
-          <dl><div><dt>操作</dt><dd>{detail.operation}</dd></div><div><dt>结果</dt><dd>{detail.status}</dd></div>
+          <dl><div><dt>来源</dt><dd>{detail.batchId?"批次 "+detail.batchId:"单机"}</dd></div><div><dt>应用</dt><dd>{detail.applicationName||"—"}</dd></div><div><dt>操作</dt><dd>{detail.operation}</dd></div><div><dt>结果</dt><dd>{detail.status}</dd></div>
             <div className="is-wide"><dt>版本时间与来源</dt><dd>{packageVersion(detail.version, "记录版本时间").detail}</dd></div>
             <div><dt>开始时间</dt><dd>{new Date(detail.startedAt).toLocaleString()}</dd></div><div><dt>完成时间</dt><dd>{detail.finishedAt ? new Date(detail.finishedAt).toLocaleString() : "-"}</dd></div>
             <div><dt>文件大小</dt><dd>{detail.sizeBytes ? size(detail.sizeBytes) : "-"}</dd></div>
             <div className="is-wide"><dt>结果摘要</dt><dd>{detail.message}</dd></div>
             <div className="is-wide"><dt>版本包</dt><dd title={detail.packagePath || ""}>{detail.packagePath || "-"}</dd></div>
             <div className="is-wide"><dt>日志文件</dt><dd title={detail.logPath}>{detail.logPath}</dd></div></dl>
+          {detail.warning&&<p className="package-warning">{detail.warning}</p>}
+          {detail.kind==="WAR"&&["FAILED","INTERRUPTED"].includes(detail.status)&&<PackageCatalina recordId={detail.id}/>}
           <section><header><h2>操作日志</h2><button type="button" onClick={() => void downloadDetailLog(detail.id)}><Download size={13}/>下载</button></header>
             {detailLoading ? <div className="package-detail-loading"><LoaderCircle size={15} className="is-spinning"/>正在读取</div>
               : detailError ? <div className="package-detail-error" role="alert">{detailError}</div>

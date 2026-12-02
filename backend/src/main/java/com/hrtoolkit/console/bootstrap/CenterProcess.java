@@ -40,6 +40,8 @@ final class CenterProcess {
         CountDownLatch finished = new CountDownLatch(1);
         try (CenterHttpServer center = new CenterHttpServer(address, options.getBasePath(), instance,
                 administrator, registry, client, browserTls)) {
+            center.packageRoutes(new com.hrtoolkit.console.features.packages.CenterPackageRoutes(
+                    options.getWorkDir(),registry,client,administrator));
             int port = center.start();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 center.close();

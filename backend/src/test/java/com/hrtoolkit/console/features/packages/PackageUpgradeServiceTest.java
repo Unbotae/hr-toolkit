@@ -646,6 +646,29 @@ class PackageUpgradeServiceTest {
         return config;
     }
 
+    @Test void frontendFailureCanRecoverItsOwnPreUpgradeContentsThenRetryTheOriginalZip() throws Exception {
+        Path site=Files.createDirectories(temporaryDirectory.resolve("recoverable-site"));
+        Files.write(site.resolve("current.txt"),"old".getBytes(StandardCharsets.UTF_8));
+        String original;
+        try(PackageUpgradeService service=service(site)) {
+            uploadFrontend(service,zip("webapp/current.txt","new"));
+            original=service.start("FRONTEND",false,"fixture").getActiveJob().getId();
+        }
+        // Model an interruption after replacing the folder, before the terminal success could be committed.
+        Path journal=temporaryDirectory.resolve("work/package-upgrade/records.json");
+        com.fasterxml.jackson.databind.ObjectMapper json=new com.fasterxml.jackson.databind.ObjectMapper();
+        com.fasterxml.jackson.databind.JsonNode rows=json.readTree(journal.toFile());
+        for(com.fasterxml.jackson.databind.JsonNode row:rows) if(original.equals(row.path("id").asText()))
+            ((com.fasterxml.jackson.databind.node.ObjectNode)row).put("status","INTERRUPTED");
+        json.writeValue(journal.toFile(),rows);
+        try(PackageUpgradeService service=service(site)) {
+            service.recoverInstalled("FRONTEND",original,"ROLLBACK","fixture",java.util.UUID.randomUUID().toString(),()->{},null);
+            assertThat(new String(Files.readAllBytes(site.resolve("current.txt")),StandardCharsets.UTF_8)).isEqualTo("old");
+            service.recoverInstalled("FRONTEND",original,"RETRY","fixture",java.util.UUID.randomUUID().toString(),()->{},null);
+            assertThat(new String(Files.readAllBytes(site.resolve("current.txt")),StandardCharsets.UTF_8)).isEqualTo("new");
+        }
+    }
+
     private void uploadFrontend(PackageUpgradeService service, Path archive) throws Exception {
         byte[] bytes = Files.readAllBytes(archive);
         String id = service.beginUpload("FRONTEND", "webapp.zip", bytes.length).getId();

@@ -1199,6 +1199,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     keepAlive, nodeMaintenance != null);
             return;
         }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && ("/api/packages/history".equals(path)
+                || path.matches("/api/packages/records/" + NodeRoutePolicy.SCHEDULED_BACKUP_ID + "/catalina"))) {
+            if (!requireSession(context, request, keepAlive).isPresent()) return;
+            String id = path.endsWith("/catalina") ? path.substring("/api/packages/records/".length(), path.lastIndexOf('/')) : null;
+            writeJson(context, HttpResponseStatus.OK, nodeMaintenance.packageHistory(id), keepAlive, null);
+            return;
+        }
         if (nodeMaintenance != null && NodeRoutePolicy.isPackageUpgrade(request.method().name(), path)) {
             routeNodePackageUpgrade(context, request, decoder, path, keepAlive);
             return;
@@ -1275,13 +1282,13 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     Boolean.TRUE.equals(body.get("clearRedis")), session.get().getUsername()), keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/records/") && path.endsWith("/recover")) {
-            Optional<Session> operator = requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_WAR);
-            if (!operator.isPresent()) return;
             Map<String,Object> body = readObjectBody(request);
-            if (!"WAR".equals(body.get("kind"))) throw new IllegalArgumentException("恢复动作仅支持 WAR");
+            String kind=nullableString(body.get("kind"));
+            Optional<Session> operator = requireRiskOperation(context, request, keepAlive, packageCapability(kind));
+            if (!operator.isPresent()) return;
             String id = path.substring("/api/packages/records/".length(), path.length() - "/recover".length());
-            writeJson(context, HttpResponseStatus.OK, packageUpgrade.recoverWar(id, nullableString(body.get("action")),
-                    operator.get().getUsername(), nullableString(body.get("requestId")), () -> {}), keepAlive, null);
+            writeJson(context, HttpResponseStatus.OK, packageUpgrade.recoverInstalled(kind, id, nullableString(body.get("action")),
+                    operator.get().getUsername(), nullableString(body.get("requestId")), () -> {}, null), keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/packages/records/")
@@ -2124,6 +2131,16 @@ public final class ToolkitHttpServer implements AutoCloseable {
         }
         byte[] body = new byte[size];
         request.content().getBytes(request.content().readerIndex(), body);
+        if (path.endsWith("/start") || path.endsWith("/recover")) {
+            Map<String,Object> mutation=readObjectBody(request);
+            mutation.remove("batchId");
+            String origin=request.headers().get(NodeRoutePolicy.PACKAGE_BATCH_HEADER);
+            if(origin!=null && context.channel().attr(NodeEnrollmentServer.OPERATOR).get()!=null) {
+                if(!origin.matches(NodeRoutePolicy.SCHEDULED_BACKUP_ID)) throw new IllegalArgumentException("批次编号无效");
+                mutation.put("batchId",origin);
+            }
+            body=JSON.writeValueAsBytes(mutation);
+        }
         JsonNode result = nodeMaintenance.packageUpgrade(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
                 request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), method, path,
                 decoder.rawQuery().isEmpty() ? null : decoder.rawQuery(), body);

@@ -18,6 +18,7 @@ public final class NodeRoutePolicy {
     public static final String SQL_DEBUG = "/api/database/debug";
     public static final String DATABASE_UPGRADE = "/api/database/upgrade";
     public static final String PACKAGES = "/api/packages";
+    public static final String PACKAGE_BATCH_HEADER = "X-HR-Package-Batch";
     public static final String INTERFACE_PACKAGE_SETTINGS = PACKAGES + "/interface/settings";
     public static final String INJECTED_WAR = PACKAGES + "/injected/download";
     public static final int UPGRADE_CHUNK_BYTES = 512 * 1024;
@@ -32,7 +33,7 @@ public final class NodeRoutePolicy {
     private static final Set<String> GET = paths("/api/bootstrap", "/api/capabilities", "/api/metrics",
             "/api/host/environment", "/api/components", "/api/notifications",
             "/api/settings/configuration",
-            "/api/init/host", "/api/init/draft", "/api/records", "/api/records/export",
+            "/api/packages/history", "/api/init/host", "/api/init/draft", "/api/records", "/api/records/export",
             "/api/logs/sources", "/api/logs/chunk", "/api/logs/recent", "/api/logs/history/files",
             "/api/logs/history/chunk", "/api/logs/history/find", "/api/logs/history/time", "/api/logs/history/download");
     private static final Set<String> POST = paths("/api/metrics/refresh", "/api/host/environment/refresh",
@@ -71,7 +72,7 @@ public final class NodeRoutePolicy {
         if ("GET".equals(method) && LOG_CLEANUP.equals(path)) return true;
         if ("POST".equals(method) && ("/api/logs/custom/validate".equals(path) || LOG_PREVIEW.matcher(path).matches())) return true;
         switch (method) {
-            case "GET": return GET.contains(path) || GET_DETAILS.matcher(path).matches();
+            case "GET": return path.matches(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/catalina") || GET.contains(path) || GET_DETAILS.matcher(path).matches();
             case "POST": return POST.contains(path) || POST_ACTION.matcher(path).matches() || INITIALIZE.matcher(path).matches();
             case "PUT": return "/api/init/project".equals(path) || "/api/init/paths".equals(path);
             default: return false;

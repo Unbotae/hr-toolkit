@@ -66,23 +66,23 @@ public final class PackageUpgradeView {
         public static final class Record {
         private final String id, kind, operation, status, version, packagePath, logPath, startedAt, finishedAt, message;
         private final long sizeBytes;
-        private final String packageName, sha256, baselineRecordId, targetPath, warning, recoveryOf;
+        private final String packageName, sha256, baselineRecordId, targetPath, warning, recoveryOf, applicationName, batchId;
         private final boolean warReplaced;
 
         public Record(String id, String kind, String operation, String status, String version, String packagePath,
                       String logPath, long sizeBytes, String startedAt, String finishedAt, String message) {
             this(id, kind, operation, status, version, packagePath, logPath, sizeBytes, startedAt, finishedAt, message,
-                    null, null, null, null, false, null, null);
+                    null, null, null, null, false, null, null, null, null);
         }
 
         Record(String id, String kind, String operation, String status, String version, String packagePath,
                String logPath, long sizeBytes, String startedAt, String finishedAt, String message, String packageName,
-               String sha256, String baselineRecordId, String targetPath, boolean warReplaced, String warning, String recoveryOf) {
+               String sha256, String baselineRecordId, String targetPath, boolean warReplaced, String warning, String recoveryOf, String applicationName, String batchId) {
             this.id = id; this.kind = kind; this.operation = operation; this.status = status; this.version = version;
             this.packagePath = packagePath; this.logPath = logPath; this.sizeBytes = sizeBytes; this.startedAt = startedAt;
             this.finishedAt = finishedAt; this.message = message; this.packageName = packageName; this.sha256 = sha256;
             this.baselineRecordId = baselineRecordId; this.targetPath = targetPath; this.warReplaced = warReplaced;
-            this.warning = warning; this.recoveryOf = recoveryOf;
+            this.warning = warning; this.recoveryOf = recoveryOf; this.applicationName=applicationName; this.batchId=batchId;
         }
 
         public String getId() { return id; }
@@ -103,6 +103,8 @@ public final class PackageUpgradeView {
         public boolean isWarReplaced() { return warReplaced; }
         public String getWarning() { return warning; }
         public String getRecoveryOf() { return recoveryOf; }
+        public String getBatchId() { return batchId; }
+        public String getApplicationName() { return applicationName; }
     }
     public static final class Upload {
         private final String id, state, message, kind, name;

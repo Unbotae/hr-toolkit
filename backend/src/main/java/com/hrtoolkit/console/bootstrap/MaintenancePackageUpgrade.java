@@ -79,9 +79,9 @@ final class MaintenancePackageUpgrade implements AutoCloseable {
 
         JsonNode body = object(bytes);
         String id = id(body, "requestId");
+        String batchId=body.hasNonNull("batchId") ? id(body,"batchId") : null;
         if (path.startsWith(RECORDS) && path.endsWith("/recover")) {
-            if (!"WAR".equals(kind(body.path("kind").asText()))) throw new IllegalArgumentException("恢复动作仅支持 WAR");
-            return service.recoverWar(recordId(path), body.path("action").asText(), operator, id, () -> requireOwner(owner));
+            return service.recoverInstalled(kind(body.path("kind").asText()),recordId(path), body.path("action").asText(), operator, id, () -> requireOwner(owner), batchId);
         }
         if (path.startsWith(RECORDS)) {
             return service.rollback(recordId(path), kind(body.path("kind").asText()), operator, id, () -> requireOwner(owner));
@@ -98,7 +98,7 @@ final class MaintenancePackageUpgrade implements AutoCloseable {
                         throw new IllegalArgumentException("请在上传这个程序包的浏览器窗口执行升级");
                     }
                     newOperation[0] = true;
-                });
+                }, batchId);
         if (newOperation[0]) confirmed.remove(kind);
         return view;
     }

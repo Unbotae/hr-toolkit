@@ -298,6 +298,11 @@ public final class NodeMaintenance implements AutoCloseable {
         return file;
     }
 
+    public JsonNode packageHistory(String recordId) throws IOException {
+        return recordId == null ? com.hrtoolkit.console.features.packages.PackageHistory.read(work, new YamlConfigStore(configuration).load())
+                : com.hrtoolkit.console.features.packages.PackageHistory.catalina(work, new YamlConfigStore(configuration).load(), recordId);
+    }
+
     public JsonNode packageUpgrade(Session session, String window, String token, String method, String path,
                                    String query, byte[] body) throws IOException {
         return callWorker(session, window, token, !"GET".equals(method) || NodeRoutePolicy.isPackageArtifact(path),

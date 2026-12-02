@@ -51,6 +51,9 @@ public final class CenterHttpServer implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_JSON_BYTES = 4096;
     private static final String NODES = "/api/center/nodes";
+    private com.hrtoolkit.console.features.packages.CenterPackageRoutes packageRoutes;
+    public void packageRoutes(com.hrtoolkit.console.features.packages.CenterPackageRoutes routes) { this.packageRoutes=routes; }
+    private static final String PACKAGE_ROOT="/api/center/packages/";
     private static final Pattern SCOPED = Pattern.compile("/nodes/([0-9a-f-]{36})(/.*)?");
 
     private final HttpServer server;
@@ -122,6 +125,13 @@ public final class CenterHttpServer implements AutoCloseable {
         // A waiting download must leave HTTP workers available for browser presence and other controls.
         String raw = request.getRequestURI().getRawPath();
         String method = request.getRequestMethod();
+        if ("PUT".equals(method) && raw.startsWith(basePath + PACKAGE_ROOT) && currentSession(request).isPresent()) {
+            try { upgradeRequests.execute(() -> serve(request)); }
+            catch (RejectedExecutionException busy) {
+                sendError(request,503,"UPLOAD_BUSY","主控正在接收其他程序包，请稍后重试");request.close();
+            }
+            return;
+        }
         if (raw.startsWith(basePath + "/nodes/")) {
             Matcher scoped = SCOPED.matcher(raw.substring(basePath.length()));
             if (scoped.matches() && scoped.group(2) != null) {
@@ -192,6 +202,18 @@ public final class CenterHttpServer implements AutoCloseable {
         }
         if (NODES.equals(path) || (NODES + "/recover").equals(path) || "/api/auth/logout".equals(path)) {
             authenticatedRoute(request, method, path);
+            return;
+        }
+        if (packageRoutes != null && path.startsWith(PACKAGE_ROOT)) {
+            Optional<Session> operator=currentSession(request);
+            if (!operator.isPresent()) {sendError(request,401,"AUTH_REQUIRED","请先登录");return;}
+            if (!"GET".equals(method) && !administrator.sessions().isValidCsrf(operator.get(),request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
+                sendError(request,403,"INVALID_CSRF","请求校验失败");return;
+            }
+            if ("PUT".equals(method)) requireContentType(request,"application/octet-stream","请上传程序包原文件");
+            JsonNode input="POST".equals(method)?JSON.readTree(readJsonRequest(request,32768)):JSON.createObjectNode();
+            if(input==null || !input.isObject()) throw new IllegalArgumentException("请求格式无效");
+            sendJson(request,200,packageRoutes.serve(method,path.substring(PACKAGE_ROOT.length()),operator.get(),input,request.getRequestBody()));
             return;
         }
         Matcher scoped = SCOPED.matcher(path);
@@ -541,5 +563,6 @@ public final class CenterHttpServer implements AutoCloseable {
         relations.shutdownNow();
         observers.shutdownNow();
         upgradeRequests.shutdownNow();
+        if (packageRoutes != null) packageRoutes.close();
     }
 }
