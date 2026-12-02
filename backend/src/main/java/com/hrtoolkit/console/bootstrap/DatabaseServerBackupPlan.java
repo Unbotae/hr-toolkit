@@ -5,7 +5,6 @@ import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.platform.config.YamlConfigStore;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -19,8 +18,6 @@ import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.time.ZoneId;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -29,186 +26,126 @@ final class DatabaseServerBackupPlan {
 
     private DatabaseServerBackupPlan() { }
 
-    static void run(RuntimeOptions options, InputStream input, PrintStream output) throws IOException {
-        Request request = readRequest(input);
-        Path work = options.getWorkDir().toRealPath();
-        Path config = options.getConfigPath();
-        YamlConfigStore store = new YamlConfigStore(config);
-        if ("history".equals(request.action)) {
-            output.println(JSON.writeValueAsString(DatabaseBackupService.scheduledHistory(readCurrent(config, store), work)));
-            return;
+    static void run(RuntimeOptions options, InputStream input, PrintStream output) {
+        throw new IllegalArgumentException("请在应用节点安装定时备份计划");
+    }
+
+    interface Entry { String line(ToolkitConfig.BackupSchedule schedule) throws IOException; }
+
+    static com.fasterxml.jackson.databind.JsonNode local(Path work, Path nodeConfig, ToolkitConfig node,
+                                                         DatabaseBackupService.ScheduleInput change) throws IOException {
+        Path config = work.resolve("plan.vault");
+        if (change == null && !Files.exists(config, LinkOption.NOFOLLOW_LINKS)) {
+            return status(new ToolkitConfig.BackupSchedule(), false, true);
         }
-        if ("artifact".equals(request.action)) {
-            DatabaseBackupService.ScheduledArtifact artifact = DatabaseBackupService.scheduledArtifact(readCurrent(config, store),
-                    work, request.id, request.log);
-            Path file = artifact.getPath();
-            try (java.nio.channels.FileChannel fileInput = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ,
-                    LinkOption.NOFOLLOW_LINKS)) {
-                long size = fileInput.size();
-                if (size != artifact.getSize()) throw new IOException("自动备份文件大小已变更");
-                output.println(JSON.createObjectNode().put("name", file.getFileName().toString()).put("size", size));
-                java.nio.ByteBuffer chunk = java.nio.ByteBuffer.allocate(64 * 1024);
-                long remaining = size;
-                while (remaining > 0) {
-                    chunk.clear();
-                    chunk.limit((int) Math.min(remaining, chunk.capacity()));
-                    int read = fileInput.read(chunk);
-                    if (read < 1) throw new IOException("自动备份文件读取中断");
-                    output.write(chunk.array(), 0, read);
-                    if (output.checkError()) throw new IOException("自动备份文件传输中断");
-                    remaining -= read;
-                }
-            }
-            return;
-        }
-        if (!"save".equals(request.action) && !"show".equals(request.action)) {
-            throw new IllegalArgumentException("定时备份计划请求无效");
-        }
-        String marker = " # hr-toolkit-dm-backup:" + UUID.nameUUIDFromBytes(work.toString().getBytes(StandardCharsets.UTF_8));
+        ensurePrivateDirectory(work);
+        String marker = " # hr-toolkit-node-backup:" + UUID.nameUUIDFromBytes(work.toRealPath().toString().getBytes(StandardCharsets.UTF_8));
         DatabaseBackupCron.Table cron = new DatabaseBackupCron.NativeTable(work);
-        if ("show".equals(request.action)) {
-            ToolkitConfig.BackupSchedule schedule = readCurrent(config, store).getDatabaseBackup().getSchedule();
-            java.util.List<String> entries = DatabaseBackupCron.entries(cron.read(), marker);
-            boolean installed = !entries.isEmpty()
-                    && entries.equals(java.util.Collections.singletonList(cronEntry(work, marker, schedule)));
-            printStatus(output, schedule, installed, schedule.isEnabled() ? installed : entries.isEmpty());
-            return;
+        Entry entry = schedule -> cronEntry(work, marker, schedule);
+        if (change == null) {
+            ToolkitConfig.BackupSchedule schedule = snapshot(work).getDatabaseBackup().getSchedule();
+            java.util.List<String> lines = DatabaseBackupCron.entries(cron.read(), marker);
+            boolean installed = !lines.isEmpty() && lines.equals(java.util.Collections.singletonList(entry.line(schedule)));
+            return status(schedule, installed, schedule.isEnabled() ? installed : lines.isEmpty());
         }
-        if (request.schedule == null) throw new IllegalArgumentException("定时备份计划缺失");
-        if (request.schedule.publicationId != null && !request.schedule.publicationId.matches("[0-9a-f]{32}")) {
-            throw new IllegalArgumentException("计划发布编号无效");
-        }
-        try (RuntimeInstanceLock ignored = RuntimeInstanceLock.acquire(work)) {
-            save(request, output, work, config, store, marker, cron);
+        Path lock = DatabaseBackupCron.accountHome().resolve(".hr-toolkit-backup-cron-publication");
+        ensurePrivateDirectory(lock);
+        try (RuntimeInstanceLock account = RuntimeInstanceLock.acquire(lock)) {
+            return publish(work, nodeConfig, node, change, cron, marker, entry);
         }
     }
 
-    private static void save(Request request, PrintStream output, Path work, Path config, YamlConfigStore store,
-                             String marker, DatabaseBackupCron.Table cron) throws IOException {
-        if (request.schedule.enabled && Files.exists(work.resolve("database-backup/automatic-running.json"))) {
-            throw new IllegalArgumentException("已有定时备份任务待核查");
-        }
-        Path cronLock = DatabaseBackupCron.accountHome().resolve(".hr-toolkit-backup-cron-publication");
+    private static void ensurePrivateDirectory(Path directory) throws IOException {
         try {
-            Files.createDirectory(cronLock, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-        } catch (FileAlreadyExistsException ignored) {
-            // Sibling plans share this account's crontab publication lock.
+            Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        } catch (FileAlreadyExistsException exists) {
+            // Existing directories must meet the same constraints.
         }
-        DatabaseServerBackupTick.checkPrivateWorkDirectory(cronLock);
-        try (RuntimeInstanceLock ignored = RuntimeInstanceLock.acquire(cronLock)) {
-            ToolkitConfig current = readCurrent(config, store);
-            ToolkitConfig.BackupSchedule previous = current.getDatabaseBackup().getSchedule();
-            if (request.schedule.publicationId != null
-                    && !Objects.equals(request.schedule.previousPublicationId, previous.getPublicationId())) {
-                throw new IllegalArgumentException("数据库服务器上的计划已变更，请刷新后重新保存");
+        DatabaseServerBackupTick.checkPrivateWorkDirectory(directory);
+    }
+
+    static boolean stopOnDrift(Path nodeWork) throws IOException {
+        Path work = nodeWork.resolve("automatic-backup");
+        Path file = work.resolve("plan.vault");
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return false;
+        ToolkitConfig.DatabaseBackup prior = snapshot(work).getDatabaseBackup();
+        if (!prior.getSchedule().isEnabled()) return prior.getScheduleBinding()!=null && prior.getScheduleBinding().stopped;
+        String marker = " # hr-toolkit-node-backup:" + UUID.nameUUIDFromBytes(work.toRealPath().toString().getBytes(StandardCharsets.UTF_8));
+        // A disabled vault makes every tick inert, including an already installed crontab entry.
+        boolean stopped = disableGeneration(work, prior.getSchedule().getPublicationId());
+        if (!stopped) return false;
+        try {
+            Path lock = DatabaseBackupCron.accountHome().resolve(".hr-toolkit-backup-cron-publication");
+            ensurePrivateDirectory(lock);
+            try (RuntimeInstanceLock account = RuntimeInstanceLock.acquire(lock)) {
+                if (!snapshot(work).getDatabaseBackup().getSchedule().isEnabled())
+                    DatabaseBackupCron.manage(new DatabaseBackupCron.NativeTable(work), marker, null, () -> {});
             }
-            ToolkitConfig.BackupSchedule schedule = DatabaseBackupService.prepareSchedule(request.schedule, previous, Instant.now());
-            if (schedule.isEnabled()) {
-                schedule.setTimezone(ZoneId.systemDefault().getId());
-                schedule.setLocale(publishingLocale());
-                ToolkitConfig proposed = proposedConfig(request);
-                if (sameSchedule(previous, schedule) && sameBinding(current, proposed)) schedule = previous;
-                schedule.setPublicationId(request.schedule.publicationId);
-                proposed.getDatabaseBackup().setSchedule(schedule);
-                DatabaseBackupCron.manage(cron, marker, cronEntry(work, marker, schedule), () -> store.save(proposed));
-            } else {
-                // Persist the stop before removing its trigger. An interrupted removal leaves an inert trigger.
-                schedule.setPublicationId(request.schedule.publicationId);
-                schedule.setTimezone(previous.getTimezone());
-                current.getDatabaseBackup().setSchedule(schedule);
-                store.save(current);
-                try { DatabaseBackupCron.manage(cron, marker, null, () -> { }); }
-                catch (IOException failure) {
-                    throw new IOException("备份计划已停止，系统定时条目需回读核查", failure);
-                }
-            }
-            printStatus(output, schedule, schedule.isEnabled(), true);
+        } catch (IOException | RuntimeException cleanup) {
+            org.slf4j.LoggerFactory.getLogger(DatabaseServerBackupPlan.class).warn("旧计划已停，应用节点的 cron 条目需复查");
         }
+        return true;
     }
 
-    private static void printStatus(PrintStream output, ToolkitConfig.BackupSchedule schedule, boolean installed,
-                                    boolean consistent) throws IOException {
-        Map<String, Object> status = new LinkedHashMap<>();
-        status.put("schedule", schedule);
-        status.put("installed", installed);
-        status.put("consistent", consistent);
-        output.println(JSON.writeValueAsString(status));
+    static boolean disableGeneration(Path work, String publication) throws IOException {
+        YamlConfigStore store = new YamlConfigStore(work.resolve("plan.vault"));
+        ToolkitConfig current = store.load();
+        ToolkitConfig.BackupSchedule schedule = current.getDatabaseBackup().getSchedule();
+        if (!schedule.isEnabled() || !Objects.equals(schedule.getPublicationId(),publication)) return false;
+        schedule.setEnabled(false);
+        // Leave progress untouched. A running export may finish but cannot re-enable this generation.
+        ToolkitConfig.BackupScheduleBinding reason = new ToolkitConfig.BackupScheduleBinding();
+        reason.stopped=true;
+        current.getDatabaseBackup().setScheduleBinding(reason);
+        store.save(current);
+        return true;
     }
 
-    private static ToolkitConfig readCurrent(Path config, YamlConfigStore store) throws IOException {
-        if (!Files.exists(config, LinkOption.NOFOLLOW_LINKS)) return new ToolkitConfig();
-        if (!Files.isRegularFile(config, LinkOption.NOFOLLOW_LINKS)
-                || !Files.getPosixFilePermissions(config).equals(PosixFilePermissions.fromString("rw-------"))) {
-            throw new IllegalArgumentException("定时备份 plan.yml 应为当前账号的私有文件");
+    static ToolkitConfig snapshot(Path work) throws IOException {
+        Path file = work.resolve("plan.vault");
+        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return new ToolkitConfig();
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("计划配置文件无效");
+        return new YamlConfigStore(file).load();
+    }
+
+    static com.fasterxml.jackson.databind.JsonNode publish(Path work, Path nodeConfig, ToolkitConfig node, DatabaseBackupService.ScheduleInput change,
+                                                           DatabaseBackupCron.Table cron, String marker, Entry entry) throws IOException {
+        com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan.checkChange(change);
+        Path file = work.resolve("plan.vault");
+        YamlConfigStore store = new YamlConfigStore(file);
+        ToolkitConfig current = Files.exists(file, LinkOption.NOFOLLOW_LINKS) ? store.load() : new ToolkitConfig();
+        ToolkitConfig.BackupSchedule previous = current.getDatabaseBackup().getSchedule();
+        if (!Objects.equals(change.previousPublicationId, previous.getPublicationId()))
+            throw new IllegalArgumentException("应用节点的计划已变更，请刷新后再保存");
+        if (change.enabled && Files.exists(work.resolve("database-backup/automatic-running.json")))
+            throw new IllegalArgumentException("已有定时备份任务正在运行或待核查");
+        ToolkitConfig.BackupSchedule schedule = DatabaseBackupService.prepareSchedule(change, previous, Instant.now());
+        schedule.setPublicationId(change.publicationId);
+        schedule.setSupersededPublicationId(previous.getPublicationId());
+        schedule.setSchedulerNodeConfig(nodeConfig.toAbsolutePath().normalize().toString());
+        if (change.enabled) {
+            schedule.setTimezone(ZoneId.systemDefault().getId());
+            schedule.setLocale(publishingLocale());
+            current.getInitialization().setDatabase(node.getInitialization().getDatabase());
+            current.getInitialization().setDatabaseVerified(node.getInitialization().isDatabaseVerified());
+            current.getInitialization().setDatabaseType(node.getInitialization().getDatabaseType());
+            current.getInitialization().setApplicationConfigPath(node.getInitialization().getApplicationConfigPath());
+            current.setInitializationState(node.getInitializationState());
+            current.setDatabaseBackup(JSON.convertValue(node.getDatabaseBackup(), ToolkitConfig.DatabaseBackup.class));
+            current.getDatabaseBackup().setScheduleBinding(null);
+            current.getDatabaseBackup().setSchedule(schedule);
+            DatabaseBackupCron.manage(cron, marker, entry.line(schedule), () -> store.save(current));
+        } else {
+            current.getDatabaseBackup().setScheduleBinding(null);
+            current.getDatabaseBackup().setSchedule(schedule);
+            store.save(current);
+            DatabaseBackupCron.manage(cron, marker, null, () -> {});
         }
-        try { return store.load(); }
-        catch (IOException invalid) { throw new IOException("定时备份 plan.yml 无法读取，请检查数据库服务器上的计划文件"); }
+        return status(schedule, change.enabled, true);
     }
 
-    private static Request readRequest(InputStream input) throws IOException {
-        ByteArrayOutputStream data = new ByteArrayOutputStream();
-        byte[] bytes = new byte[4096];
-        int read;
-        while ((read = input.read(bytes)) >= 0) {
-            if (data.size() + read > 32 * 1024) throw new IllegalArgumentException("定时备份计划内容过长");
-            data.write(bytes, 0, read);
-        }
-        Request request;
-        try { request = JSON.readValue(data.toByteArray(), Request.class); }
-        catch (IOException invalid) { throw new IllegalArgumentException("定时备份计划格式错误"); }
-        if (request == null) throw new IllegalArgumentException("定时备份计划缺失");
-        return request;
-    }
-
-    private static ToolkitConfig proposedConfig(Request request) {
-        ToolkitConfig.Database database = request.database;
-        if (request.schedule == null || database == null || !valid(database.getHost())
-                || !valid(database.getUsername()) || !valid(database.getPassword()) || database.getPort() < 1
-                || database.getPort() > 65535) {
-            throw new IllegalArgumentException("定时备份需使用已验证的数据库绑定");
-        }
-        Path tool = absolutePath(request.dexpPath);
-        Path output = absolutePath(request.outputDirectory);
-        if (!"dexp".equals(tool.getFileName().toString()) || !Files.isExecutable(tool)) {
-            throw new IllegalArgumentException("无法执行已验证的达梦 dexp");
-        }
-
-        ToolkitConfig plan = new ToolkitConfig();
-        plan.setInitializationState("READY");
-        plan.getInitialization().setDatabaseType("DM");
-        plan.getInitialization().setDatabaseVerified(true);
-        plan.getInitialization().setDatabase(database);
-        ToolkitConfig.DatabaseBackup backup = plan.getDatabaseBackup();
-        backup.setVerified(true);
-        backup.setDexpPath(tool.toString());
-        backup.setLocalDirectory(output.toString());
-        return plan;
-    }
-
-    private static boolean sameBinding(ToolkitConfig current, ToolkitConfig proposed) {
-        ToolkitConfig.Database a = current.getInitialization().getDatabase();
-        ToolkitConfig.Database b = proposed.getInitialization().getDatabase();
-        ToolkitConfig.DatabaseBackup before = current.getDatabaseBackup();
-        ToolkitConfig.DatabaseBackup after = proposed.getDatabaseBackup();
-        return a.getPort() == b.getPort() && Objects.equals(a.getHost(), b.getHost())
-                && Objects.equals(a.getUsername(), b.getUsername()) && Objects.equals(a.getDatabase(), b.getDatabase())
-                && Objects.equals(before.getDexpPath(), after.getDexpPath())
-                && Objects.equals(before.getLocalDirectory(), after.getLocalDirectory());
-    }
-
-    private static boolean sameSchedule(ToolkitConfig.BackupSchedule a, ToolkitConfig.BackupSchedule b) {
-        return a.isEnabled() == b.isEnabled() && a.getHour() == b.getHour() && a.getWeekday() == b.getWeekday()
-                && a.getRetentionCopies() == b.getRetentionCopies() && a.getRetentionDays() == b.getRetentionDays()
-                && Objects.equals(a.getCycle(), b.getCycle()) && Objects.equals(a.getFileVersion(), b.getFileVersion())
-                && Objects.equals(a.getTimezone(), b.getTimezone()) && Objects.equals(a.getLocale(), b.getLocale())
-                && (!a.isEnabled() || a.getNextRunAt() != null);
-    }
-
-    private static Path absolutePath(String value) {
-        if (!valid(value)) throw new IllegalArgumentException("定时备份路径无效");
-        Path path = Paths.get(value);
-        if (!path.isAbsolute() || path.getNameCount() == 0) throw new IllegalArgumentException("定时备份路径需为绝对路径");
-        return path.normalize();
+    private static com.fasterxml.jackson.databind.JsonNode status(ToolkitConfig.BackupSchedule schedule, boolean installed, boolean consistent) {
+        return JSON.createObjectNode().put("installed", installed).put("consistent", consistent).set("schedule", JSON.valueToTree(schedule));
     }
 
     private static boolean valid(String value) {
@@ -250,13 +187,4 @@ final class DatabaseServerBackupPlan {
         return "'" + value.replace("'", "'\"'\"'").replace("%", "'\\%'") + "'";
     }
 
-    static final class Request {
-        public String action;
-        public String id;
-        public boolean log;
-        public ToolkitConfig.Database database;
-        public String dexpPath;
-        public String outputDirectory;
-        public DatabaseBackupService.ScheduleInput schedule;
-    }
 }

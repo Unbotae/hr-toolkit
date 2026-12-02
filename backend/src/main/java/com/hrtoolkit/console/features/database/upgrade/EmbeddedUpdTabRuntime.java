@@ -92,7 +92,9 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
         try {
             ToolkitConfig.Database db = request.getDatabase();
             java.io.DataOutputStream pipe = new java.io.DataOutputStream(process.getOutputStream());
-            pipe.writeUTF(db.getUrl()); pipe.writeUTF(db.getUsername()); pipe.writeUTF(db.getPassword());
+            pipe.writeUTF(java.util.Objects.toString(db.getUrl(), ""));
+            pipe.writeUTF(java.util.Objects.toString(db.getUsername(), ""));
+            pipe.writeUTF(java.util.Objects.toString(db.getPassword(), ""));
             pipe.flush();
             String secret = db.getPassword();
             readLines(process.getInputStream(), line -> {

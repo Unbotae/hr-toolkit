@@ -19,7 +19,11 @@ public final class DmBackupCommandBuilder {
 
     public String tableRestore(ToolkitConfig.Database database, String table, String file, String directory,
                                String log) {
-        return prefix(database, "dimp") + " FILE=" + value(file) + " DIRECTORY=" + value(directory)
+        return prefix(database, "dimp") + restoreOptions(table,file,directory,log);
+    }
+
+    static String restoreOptions(String table,String file,String directory,String log) {
+        return " FILE=" + value(file) + " DIRECTORY=" + value(directory)
                 + " LOG=" + value(log) + " TABLES=" + value(table) + " TABLE_EXISTS_ACTION=REPLACE";
     }
 

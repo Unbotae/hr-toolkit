@@ -114,7 +114,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         this.retryDelayMillis = retryDelayMillis;
         this.root = workDirectory.resolve("database-backup");
         this.recordsFile = root.resolve("records.json");
-        this.keyFile = root.resolve("secrets").resolve("database-backup.key");
+        this.keyFile = root.resolve("secrets").resolve("database-backup.vault");
         this.automaticMarker = root.resolve("automatic-running.json");
         this.activeOperationMarker = root.resolve("active-operation.json");
         try {
@@ -350,8 +350,8 @@ public final class DatabaseBackupService implements AutoCloseable {
         return start("TABLE_MANUAL", qualified, fileVersion, executorName, false);
     }
 
-    /** The database-server launcher owns the work-directory lock for this entire invocation. */
-    public synchronized DatabaseBackupView runDatabaseServerSchedule() throws IOException {
+    /** The application-node cron launcher owns the work-directory lock for this entire invocation. */
+    public synchronized DatabaseBackupView runApplicationNodeSchedule() throws IOException {
         ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup();
         ToolkitConfig.BackupSchedule schedule = backup.getSchedule();
         if (pendingOperation() || !schedule.isEnabled() || !backup.isVerified() || !automaticBindingAvailable()) return view();
@@ -362,9 +362,10 @@ public final class DatabaseBackupService implements AutoCloseable {
         boolean retrying = retry != null && (next == null || now.isBefore(next));
         Instant due = retrying ? retry : next;
         if (due == null || !retrying && now.isAfter(due.plusSeconds(SCHEDULE_TICK_WINDOW_SECONDS))) {
+            if (due != null) recordSettings("自动备份", "FAILED", "计划执行窗口已错过，已安排下一次备份", "system");
             clearScheduleRetry(schedule);
             if (!retrying || next == null) schedule.setNextRunAt(nextRun(now, schedule).toString());
-            configStore.save(config);
+            saveTickProgress(schedule);
             return view();
         }
         if (now.isBefore(due)) return view();
@@ -373,11 +374,11 @@ public final class DatabaseBackupService implements AutoCloseable {
         String schema = text(database.getUsername());
         validateIdentifier(schema, "模式名");
         Path directory = Paths.get(text(backup.getLocalDirectory()));
-        if (!directory.isAbsolute()) throw new IllegalArgumentException("数据库服务器备份目录应为绝对路径");
+        if (!directory.isAbsolute()) throw new IllegalArgumentException("应用节点备份目录应为绝对路径");
         directory = directory.normalize();
         MutableJob job = new MutableJob("SCHEMA_AUTO", schema, "system", now);
         String fileName = safe(schema).toLowerCase(java.util.Locale.ROOT) + "_" + FILE_TIME.format(now) + "_" + job.id + ".dmp";
-        BackupRunInput input = new BackupRunInput(database, fileName, directory.resolve(".staging-" + job.id).toString(),
+        BackupRunInput input = new BackupRunInput(database, fileName, backup.getRemoteDirectory(),
                 directory, schedule.getFileVersion());
         int attempt = retrying ? schedule.getFailedAttempts() + 1 : 1;
         writeAutomaticMarker(job, due, input);
@@ -388,13 +389,20 @@ public final class DatabaseBackupService implements AutoCloseable {
             Files.delete(automaticMarker);
             if (!retrying) schedule.setNextRunAt(nextRun(now, schedule).toString());
             schedule.setRetryAt(due.toString());
-            configStore.save(config);
+            saveTickProgress(schedule);
             return view();
         } catch (DmBackupRuntime.OperationNotAcquiredException unavailable) {
             Files.delete(automaticMarker);
             throw unavailable;
         } catch (Exception failure) {
             throw new IOException("数据库服务器备份占用无法确认", failure);
+        }
+        ToolkitConfig.BackupSchedule admitted = configStore.load().getDatabaseBackup().getSchedule();
+        if (!admitted.isEnabled() || !java.util.Objects.equals(admitted.getPublicationId(),schedule.getPublicationId())) {
+            try { lease.release(); }
+            catch (Exception failure) { throw new IOException("数据库服务器备份占用未确认释放", failure); }
+            Files.delete(automaticMarker);
+            return view();
         }
         job.line("自动备份尝试 " + attempt + "/3");
         runBackup(job, input, false);
@@ -415,7 +423,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         } else {
             clearScheduleRetry(schedule);
         }
-        configStore.save(config);
+        saveTickProgress(schedule);
         try {
             lease.release();
         } catch (Exception failure) {
@@ -425,13 +433,24 @@ public final class DatabaseBackupService implements AutoCloseable {
         return view();
     }
 
+    private void saveTickProgress(ToolkitConfig.BackupSchedule completed) throws IOException {
+        ToolkitConfig current = configStore.load();
+        ToolkitConfig.BackupSchedule plan = current.getDatabaseBackup().getSchedule();
+        if (!plan.isEnabled() || !java.util.Objects.equals(plan.getPublicationId(), completed.getPublicationId())) return;
+        plan.setNextRunAt(completed.getNextRunAt());
+        plan.setRetryAt(completed.getRetryAt());
+        plan.setLastRunAt(completed.getLastRunAt());
+        plan.setFailedAttempts(completed.getFailedAttempts());
+        configStore.save(current);
+    }
+
     private static void clearScheduleRetry(ToolkitConfig.BackupSchedule schedule) {
         schedule.setRetryAt(null);
         schedule.setFailedAttempts(0);
     }
 
     public synchronized DatabaseBackupView saveSchedule(ScheduleInput input, String executorName) {
-        if (scheduler == null) throw new IllegalArgumentException("节点自动备份由数据库服务器调度");
+        if (scheduler == null) throw new IllegalArgumentException("自动备份由应用节点 cron 调度");
         requireAvailable();
         if (active != null && active.running()) throw new IllegalArgumentException("数据库备份任务执行中，暂不能修改自动备份设置");
         String cycle = validatedScheduleCycle(input);
@@ -635,6 +654,7 @@ public final class DatabaseBackupService implements AutoCloseable {
             catch (IOException ignored) { }
             size = size(local);
         }
+        job.password = null;
         store(job, local, localLog, size);
         if (ownMarker && !"SCHEMA_AUTO".equals(job.kind) && !"INTERRUPTED".equals(job.status)) clearActiveOperationMarker();
     }
@@ -669,12 +689,15 @@ public final class DatabaseBackupService implements AutoCloseable {
     private void runRestore(MutableJob job, StoredRecord source) {
         ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup(); ToolkitConfig.Database database = config.getInitialization().getDatabase();
         String logName = "restore_" + FILE_TIME.format(job.startedAt) + "_" + job.id + ".log";
-        String remoteDmp = remote(backup.getRemoteDirectory(), source.fileName);
-        String remoteLog = remote(backup.getRemoteDirectory(), logName);
-        String generated = commands.tableRestore(database, job.target, source.fileName, backup.getRemoteDirectory(), logName);
+        String restoreDirectory = remote(backup.getRemoteDirectory(), ".restore-" + job.id);
+        String remoteDmp = remote(restoreDirectory, source.fileName);
+        String remoteLog = remote(restoreDirectory, logName);
+        String generated = commands.tableRestore(database, job.target, source.fileName, restoreDirectory, logName);
         String command = DmBackupCommandBuilder.shell(backup.getDimpPath()) + generated.substring("dimp".length());
         job.password = database.getPassword();
-        job.command = redactCommand(command); job.stage("RESTORE", "RUNNING", "正在覆盖还原表", clock.get());
+        job.command = DmBackupCommandBuilder.shell(backup.getDimpPath()) + " USERID=***"
+                + DmBackupCommandBuilder.restoreOptions(job.target, source.fileName, restoreDirectory, logName);
+        job.stage("RESTORE", "RUNNING", "正在覆盖还原表", clock.get());
         try {
             requireRestoreTarget(source, database);
             DmBackupRuntime.RunResult result = runtime.restore(new DmBackupRuntime.RestoreCommand(backup, command,
@@ -686,6 +709,7 @@ public final class DatabaseBackupService implements AutoCloseable {
             job.line("执行失败：" + failure);
             job.finish(failureStatus(exception), failure, clock.get());
         }
+        job.password = null;
         storeRestore(job, source);
     }
 

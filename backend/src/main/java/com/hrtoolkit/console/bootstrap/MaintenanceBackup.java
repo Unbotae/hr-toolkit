@@ -6,7 +6,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupView;
 import com.hrtoolkit.console.features.database.backup.JschDmBackupRuntime;
-import com.hrtoolkit.console.features.database.backup.RemoteDatabaseBackupPlan;
 import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.database.terminal.EmbeddedDatabaseTerminalRuntime;
 import com.hrtoolkit.console.features.initialization.InitializationConnectionDiagnostics;
@@ -17,10 +16,8 @@ import com.hrtoolkit.console.platform.config.YamlConfigStore;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.Objects;
@@ -32,7 +29,6 @@ final class MaintenanceBackup implements AutoCloseable {
     private final YamlConfigStore store;
     private final Path work;
     private final Path knownHosts;
-    private final Path settings;
     private final ExecutionRecordService records;
     private final Executor operations;
     private DatabaseBackupService service;
@@ -41,7 +37,6 @@ final class MaintenanceBackup implements AutoCloseable {
         this.store = store;
         this.work = work;
         this.knownHosts = work.resolve("database-backup/secrets/known_hosts");
-        this.settings = work.resolve("database-backup/verified-settings.json");
         this.records = records;
         this.operations = operations;
     }
@@ -52,37 +47,31 @@ final class MaintenanceBackup implements AutoCloseable {
     }
 
     JsonNode scheduledHistory() throws IOException {
-        ToolkitConfig config = currentConfig();
-        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
-        ToolkitConfig.Database database = verifiedScheduledDatabase(config);
-        try {
-            return planRuntime(connection).history(connection, database);
-        } catch (IOException failure) {
-            throw new IllegalArgumentException(failure.getMessage());
-        }
+        Path plan = work.resolve("automatic-backup");
+        return JSON.valueToTree(DatabaseBackupService.scheduledHistory(DatabaseServerBackupPlan.snapshot(plan), plan));
     }
 
     Path scheduledArtifact(String id, boolean log, String receiverName) throws IOException {
-        ToolkitConfig config = currentConfig();
-        ToolkitConfig.Database database = verifiedScheduledDatabase(config);
+        Path plan = work.resolve("automatic-backup");
+        DatabaseBackupService.ScheduledArtifact artifact = DatabaseBackupService.scheduledArtifact(DatabaseServerBackupPlan.snapshot(plan), plan, id, log);
         Path receiver = ScheduledBackupSpool.receivingDirectory(work, receiverName);
-        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
-        try {
-            return planRuntime(connection).download(connection, database, id, log, receiver);
+        Path copy = receiver.resolve(artifact.getPath().getFileName());
+        try (InputStream in = Files.newInputStream(artifact.getPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
+             java.io.OutputStream out = Files.newOutputStream(copy, java.nio.file.StandardOpenOption.CREATE_NEW)) {
+            byte[] buffer = new byte[65536];
+            int count; long total = 0;
+            while ((count = in.read(buffer)) != -1) {
+                if (!ScheduledBackupSpool.receiving(receiver)) throw new IOException("自动备份下载已取消");
+                total += count;
+                if (total > artifact.getSize()) throw new IOException("自动备份文件大小已变化");
+                out.write(buffer, 0, count);
+            }
+            if (total != artifact.getSize()) throw new IOException("自动备份文件读取不完整");
         } catch (IOException failure) {
-            throw new IllegalArgumentException(failure.getMessage());
+            ScheduledBackupSpool.discard(receiver);
+            throw failure;
         }
-    }
-
-    private static ToolkitConfig.Database verifiedScheduledDatabase(ToolkitConfig config) {
-        ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
-        ToolkitConfig.BackupScheduleBinding binding = connection.getScheduleBinding();
-        ToolkitConfig.Database database = binding == null ? config.getInitialization().getDatabase() : databaseForSchedule(binding);
-        if (!connection.isVerified() || database.getPort() < 1 || database.getPort() > 65535
-                || database.getUsername() == null || database.getUsername().trim().isEmpty()) {
-            throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
-        }
-        return database;
+        return copy;
     }
 
     Object apply(String method, String path, JsonNode body, String operator) throws IOException {
@@ -144,9 +133,8 @@ final class MaintenanceBackup implements AutoCloseable {
         if (change != null && !targetId.equals(change.targetId)) {
             throw new IllegalArgumentException("备份计划目标已变化，请刷新后重新保存");
         }
-        if (!connection.isVerified() || database.getPort() < 1 || database.getPort() > 65535
-                || database.getUsername() == null || database.getUsername().trim().isEmpty()
-                || enabling && !view.isAvailable()) {
+        if (enabling && (!connection.isVerified() || database.getPort() < 1 || database.getPort() > 65535
+                || database.getUsername() == null || database.getUsername().trim().isEmpty() || !view.isAvailable())) {
             throw new IllegalArgumentException("请先验证当前达梦数据库连接及备份环境");
         }
         if (enabling && changed) {
@@ -155,17 +143,9 @@ final class MaintenanceBackup implements AutoCloseable {
         if (enabling && view.isRunning()) {
             throw new IllegalArgumentException("有备份任务正在执行或待核查");
         }
-        RemoteDatabaseBackupPlan plan = planRuntime(connection);
-        if (enabling && (binding == null || binding.stopped)) {
-            RemoteDatabaseBackupPlan.checkChange(change);
-            binding = rememberScheduleBinding(connection, database);
-        }
-        JsonNode remote;
-        try { remote = plan.query(connection, database, change); }
-        catch (IOException failure) { throw new IllegalArgumentException(failure.getMessage()); }
-        if (change == null && binding == null && needsScheduleHandoff(remote)) {
-            binding = rememberScheduleBinding(connection, database);
-        }
+        JsonNode remote = DatabaseServerBackupPlan.local(work.resolve("automatic-backup"), store.path(), config, change);
+        if (enabling && (binding == null || binding.stopped)) binding = rememberScheduleBinding(connection, database);
+        if (change == null && binding == null && needsScheduleHandoff(remote)) binding = rememberScheduleBinding(connection, database);
         if (change != null && !change.enabled && binding != null && !binding.stopped) {
             binding.stopped = true;
             saveSettings(connection);
@@ -182,7 +162,7 @@ final class MaintenanceBackup implements AutoCloseable {
         ObjectNode settings = (ObjectNode) result.get("settings");
         JsonNode schedule = remote.path("schedule");
         for (String field : new String[]{"cycle", "weekday", "hour", "retentionCopies", "retentionDays", "fileVersion", "nextRunAt", "lastRunAt"}) {
-            settings.set(field, schedule.path(field));
+            settings.set(field, "nextRunAt".equals(field) && !schedule.path("enabled").asBoolean() ? JSON.nullNode() : schedule.path(field));
         }
         settings.put("scheduleEnabled", schedule.path("enabled").asBoolean());
         settings.set("schedulePublicationId", schedule.path("publicationId"));
@@ -190,7 +170,9 @@ final class MaintenanceBackup implements AutoCloseable {
         settings.put("scheduleBindingChanged", changed);
         settings.put("scheduleDatabase", database.getDatabase() + "/" + database.getUsername());
         settings.put("scheduleTargetId", targetId);
-        settings.put("scheduleStopPending", binding != null && !binding.stopped && !schedule.path("enabled").asBoolean());
+        ToolkitConfig.DatabaseBackup published = DatabaseServerBackupPlan.snapshot(work.resolve("automatic-backup")).getDatabaseBackup();
+        settings.put("scheduleStopPending", !published.getSchedule().isEnabled()
+                && published.getScheduleBinding()!=null && published.getScheduleBinding().stopped);
         settings.put("scheduleInstalled", remote.path("installed").asBoolean());
         settings.put("scheduleConsistent", remote.path("consistent").asBoolean());
         return result;
@@ -221,15 +203,6 @@ final class MaintenanceBackup implements AutoCloseable {
         return binding;
     }
 
-    private RemoteDatabaseBackupPlan planRuntime(ToolkitConfig.DatabaseBackup connection) {
-        String pin = connection.getSshHostFingerprint();
-        if (pin == null && !trustedHostConfigured()) {
-            throw new IllegalArgumentException("请先验证数据库服务器的 SSH 主机身份");
-        }
-        return new RemoteDatabaseBackupPlan(pin == null ? new JschDmBackupRuntime(knownHosts)
-                : JschDmBackupRuntime.pinned(pin, connection.getSshHostKeyType()));
-    }
-
     private static boolean needsScheduleHandoff(JsonNode plan) {
         return plan.path("schedule").path("enabled").asBoolean() || !plan.path("consistent").asBoolean();
     }
@@ -245,13 +218,12 @@ final class MaintenanceBackup implements AutoCloseable {
 
     private ToolkitConfig currentConfig() throws IOException {
         ToolkitConfig config = store.load();
-        try (InputStream input = Files.newInputStream(settings)) {
-            config.setDatabaseBackup(JSON.readValue(input, ToolkitConfig.DatabaseBackup.class));
-        } catch (NoSuchFileException missing) {
-            // Earlier node installations may already have a provisioned known_hosts and backup settings.
-            if (!trustedHostConfigured()) config.getDatabaseBackup().setVerified(false);
-        }
         ToolkitConfig.DatabaseBackup connection = config.getDatabaseBackup();
+        Path planFile = work.resolve("automatic-backup/plan.vault");
+        if (connection.getScheduleBinding()!=null && Files.isRegularFile(planFile,java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            ToolkitConfig.DatabaseBackup published = DatabaseServerBackupPlan.snapshot(planFile.getParent()).getDatabaseBackup();
+            if (!published.getSchedule().isEnabled()) connection.getScheduleBinding().stopped=true;
+        }
         String key = connection.getPrivateKeyPath();
         if (connection.isVerified() && (key == null || !Files.isRegularFile(Paths.get(key))
                 || !Files.isReadable(Paths.get(key)))) connection.setVerified(false);
@@ -271,19 +243,26 @@ final class MaintenanceBackup implements AutoCloseable {
         String fingerprint = value == null ? null : value.trim();
         String keyType = text(body, "sshHostKeyType");
         JschDmBackupRuntime runtime = JschDmBackupRuntime.pinned(fingerprint, keyType);
-        String dexp = absolutePath(body, "dexpPath", "dexp 路径");
-        String dimp = absolutePath(body, "dimpPath", "dimp 路径");
-        if (!dexp.endsWith("/dexp") || !dimp.endsWith("/dimp")
-                || !dexp.substring(0, dexp.length() - 4).equals(dimp.substring(0, dimp.length() - 4))) {
-            throw new IllegalArgumentException("请选择同一达梦工具目录下的 dexp 和 dimp");
-        }
         String password = text(body, "password");
         String host = requiredText(body, "host", "SSH 地址不能为空");
         String username = requiredText(body, "username", "SSH 用户名不能为空");
-        DatabaseBackupService.VerificationInput input = new DatabaseBackupService.VerificationInput(
-                host, number(body, "sshPort", "SSH 端口无效"), username, password,
-                dexp, dimp, absolutePath(body, "remoteDirectory", "数据库服务器临时目录"),
-                absolutePath(body, "localDirectory", "应用服务器数据库备份保存路径"));
+        int port=number(body, "sshPort", "SSH 端口无效");
+        com.hrtoolkit.console.features.database.backup.BackupSshHostProbe.checkPin(current.getDatabaseBackup(),host,port,fingerprint);
+        String remote=absolutePath(body,"remoteDirectory","数据库服务器临时目录");
+        String local=absolutePath(body,"localDirectory","应用服务器数据库备份保存路径");
+        String home=text(body,"installationDirectory");
+        DatabaseBackupService.VerificationInput input;
+        if (home != null && !home.trim().isEmpty()) {
+            input=new DatabaseBackupService.VerificationInput(host,port,username,password,
+                    absolutePath(body,"installationDirectory","达梦安装目录"),remote,local);
+        } else {
+            String dexp = absolutePath(body, "dexpPath", "dexp 路径");
+            String dimp = absolutePath(body, "dimpPath", "dimp 路径");
+            if (!dexp.endsWith("/dexp") || !dimp.endsWith("/dimp")
+                    || !dexp.substring(0,dexp.length()-4).equals(dimp.substring(0,dimp.length()-4)))
+                throw new IllegalArgumentException("请选择同一达梦工具目录下的 dexp 和 dimp");
+            input=new DatabaseBackupService.VerificationInput(host,port,username,password,dexp,dimp,remote,local);
+        }
         ToolkitConfig.DatabaseBackup connection = new ToolkitConfig.DatabaseBackup();
         connection.setSchedule(current.getDatabaseBackup().getSchedule());
         connection.setSshHostFingerprint(fingerprint);
@@ -294,17 +273,6 @@ final class MaintenanceBackup implements AutoCloseable {
                 && Objects.equals(username, prior.getUsername())
                 && Objects.equals(fingerprint, prior.getSshHostFingerprint());
         ToolkitConfig.BackupScheduleBinding binding = prior.getScheduleBinding();
-        if (binding == null && prior.isVerified() && Files.isRegularFile(settings)) {
-            try (InputStream profile = Files.newInputStream(settings)) {
-                if (!JSON.readTree(profile).has("scheduleBinding")) {
-                    ToolkitConfig.Database database = initialization.getDatabase();
-                    JsonNode priorPlan = planRuntime(prior).query(prior, database, null);
-                    if (needsScheduleHandoff(priorPlan)) binding = rememberScheduleBinding(prior, database);
-                }
-            } catch (IOException failure) {
-                throw new IllegalArgumentException("原自动备份计划状态无法确认，请先核对原备份环境");
-            }
-        }
         if (binding != null && !binding.stopped && !sameSshTarget) {
             throw new IllegalArgumentException("请先停用原备份账号上的自动备份计划，再更换备份账号");
         }
@@ -313,7 +281,7 @@ final class MaintenanceBackup implements AutoCloseable {
             connection.setScheduleBinding(binding);
         }
         boolean reuseKey = prior.isVerified() && previousKey != null && sameSshTarget;
-        Path candidate = reuseKey ? previousKey : knownHosts.resolveSibling("database-backup-" + UUID.randomUUID() + ".key");
+        Path candidate = reuseKey ? previousKey : knownHosts.resolveSibling("database-backup-" + UUID.randomUUID() + ".vault");
         long began = System.nanoTime();
         try {
             DatabaseBackupService.verifyConnection(input, runtime, candidate, connection, Instant::now);
@@ -323,7 +291,7 @@ final class MaintenanceBackup implements AutoCloseable {
             saveSettings(connection);
         } catch (Exception failure) {
             if (!reuseKey) {
-                try { Files.deleteIfExists(candidate); }
+                try { deleteManagedKeyFiles(candidate); }
                 catch (IOException cleanup) { failure.addSuppressed(cleanup); }
             }
             throw InitializationConnectionDiagnostics.backup(failure, password, initialization.getDatabase().getPassword());
@@ -340,13 +308,9 @@ final class MaintenanceBackup implements AutoCloseable {
     }
 
     private void saveSettings(ToolkitConfig.DatabaseBackup connection) throws IOException {
-        Path temp = Files.createTempFile(settings.getParent(), "verified-settings-", ".tmp");
-        try {
-            JSON.writeValue(temp.toFile(), connection);
-            Files.move(temp, settings, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temp);
-        }
+        ToolkitConfig profile = store.load();
+        profile.setDatabaseBackup(connection);
+        store.save(profile);
     }
 
     private boolean trustedHostConfigured() {
@@ -357,15 +321,21 @@ final class MaintenanceBackup implements AutoCloseable {
         if (previous == null) return null;
         Path prior = Paths.get(previous);
         if (!knownHosts.getParent().equals(prior.getParent())
-                || !prior.getFileName().toString().matches("database-backup-[a-f0-9-]{36}\\.key")) return null;
+                || !prior.getFileName().toString().matches("database-backup-[a-f0-9-]{36}\\.vault")) return null;
         return prior;
     }
 
     private void deletePriorKey(Path prior) {
-        try { Files.deleteIfExists(prior); }
+        try { deleteManagedKeyFiles(prior); }
         catch (IOException failure) {
             org.slf4j.LoggerFactory.getLogger(MaintenanceBackup.class).warn("数据库备份旧密钥文件清理失败");
         }
+    }
+
+    private static void deleteManagedKeyFiles(Path key) throws IOException {
+        Files.deleteIfExists(key);
+        Files.deleteIfExists(key.resolveSibling(key.getFileName()+".key"));
+        Files.deleteIfExists(key.resolveSibling(key.getFileName()+".lock"));
     }
 
     private static String absolutePath(JsonNode body, String field, String label) {

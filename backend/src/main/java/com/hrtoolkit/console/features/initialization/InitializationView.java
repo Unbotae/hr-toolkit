@@ -72,9 +72,14 @@ public final class InitializationView {
     public static final class BackupView {
         private final String host, username, installationDirectory, dexpPath, dimpPath, remoteDirectory, localDirectory;
         private final int sshPort;
+        private final String sshHostFingerprint, sshHostKeyType;
+        public String getSshHostFingerprint() { return sshHostFingerprint; }
+        public String getSshHostKeyType() { return sshHostKeyType; }
 
         public BackupView(ToolkitConfig.DatabaseBackup value) {
             this.host = value.getHost();
+            this.sshHostFingerprint=value.getSshHostFingerprint();
+            this.sshHostKeyType=value.getSshHostKeyType();
             this.sshPort = value.getSshPort();
             this.username = value.getUsername();
             this.installationDirectory = value.getInstallationDirectory();

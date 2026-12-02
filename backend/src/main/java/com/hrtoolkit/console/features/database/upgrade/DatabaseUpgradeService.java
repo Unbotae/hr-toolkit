@@ -280,7 +280,9 @@ public final class DatabaseUpgradeService implements AutoCloseable {
             if (failure != null && Files.isRegularFile(failure) && !failure.equals(target.directory.resolve("DBUpdateLog.txt")))
                 Files.copy(failure, target.directory.resolve("DBUpdateLog.txt"), StandardCopyOption.REPLACE_EXISTING);
             saveResult(target, exit);
-            record(savedJob, lastBinding(database, databaseType, fileHash, target.executor));
+            Map<String,String> binding=lastBinding(database,databaseType,fileHash,target.executor);
+            saveSharedResult(savedJob,binding);
+            record(savedJob,binding);
             if (!"INTERRUPTED".equals(target.status)) clearActiveMarker();
         } catch (IOException | RuntimeException failureToSave) {
             target.append("结果保存失败：" + message(failureToSave));
@@ -301,6 +303,7 @@ public final class DatabaseUpgradeService implements AutoCloseable {
             boolean requiresReview = retainUncertainExecution && !"PREFLIGHT".equals(mode);
             if (savedJob != null && savedJob.view.getId().equals(id)) {
                 Files.deleteIfExists(savedJob.directory.resolve("runner-database.json"));
+                saveSharedResult(savedJob, marker);
                 record(savedJob, marker);
                 if (!requiresReview || !"INTERRUPTED".equals(savedJob.view.getStatus())) clearActiveMarker();
                 return;
@@ -319,6 +322,7 @@ public final class DatabaseUpgradeService implements AutoCloseable {
             interrupted.append(summary);
             interrupted.finish("INTERRUPTED", summary, "INTERRUPTED", finished);
             saveResult(interrupted, 127);
+            saveSharedResult(savedJob,marker);
             record(savedJob, marker);
             if (!requiresReview) clearActiveMarker();
         } catch (Exception exception) {
@@ -375,6 +379,19 @@ public final class DatabaseUpgradeService implements AutoCloseable {
         binding.put("port", String.valueOf(database.getPort())); binding.put("username", text(database.getUsername()));
         binding.put("databaseType", type); binding.put("fileSha256", hash); binding.put("executor", actor);
         return binding;
+    }
+
+    private void saveSharedResult(SavedJob result, Map<String,String> binding) throws IOException {
+        if (!"EXECUTE".equals(result.view.getMode())) return;
+        String type=text(binding.get("databaseType")).toUpperCase(java.util.Locale.ROOT);
+        String port=text(binding.get("port"));
+        if (!port.matches("[0-9]{1,5}")) return;
+        ObjectNode identity=JSON.createObjectNode().put("type",type).put("host",binding.get("host"))
+                .put("port",Integer.parseInt(port)).put("database",binding.get("database"))
+                .put("schema","MYSQL".equals(type)?binding.get("database"):binding.get("username"));
+        ObjectNode shared=com.hrtoolkit.console.features.database.CenterDatabaseCoordinator.summary(JSON.valueToTree(result.view));
+        shared.set("identity",identity);
+        writeState(lastResult.resolveSibling("shared-result.json"),shared);
     }
 
     private void record(SavedJob result, Map<String, String> binding) throws IOException {

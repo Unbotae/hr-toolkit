@@ -65,7 +65,7 @@ class DatabaseBackupServiceTest {
     }
 
     @Test
-    void databaseServerRunsADueScheduleOnceAndReusesOriginalRecordsAndRetention() throws Exception {
+    void applicationNodeRunsADueScheduleOnceAndReusesOriginalRecordsAndRetention() throws Exception {
         ToolkitConfig config = configured();
         Instant due = Instant.parse("2026-11-27T06:00:00Z");
         configureDatabaseServerSchedule(config, due);
@@ -95,7 +95,7 @@ class DatabaseBackupServiceTest {
     }
 
     @Test
-    void databaseServerDoesNotKeepAnOperationMarkerWhenSavingAConfirmedDeferralFails() throws Exception {
+    void applicationNodeDoesNotKeepAnOperationMarkerWhenSavingAConfirmedDeferralFails() throws Exception {
         ToolkitConfig config = configured();
         Instant due = Instant.parse("2026-11-27T06:00:00Z");
         configureDatabaseServerSchedule(config, due);
@@ -107,14 +107,14 @@ class DatabaseBackupServiceTest {
         ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
         try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
                 config, store, work, runtime, records, Runnable::run, () -> due, null)) {
-            assertThatThrownBy(service::runDatabaseServerSchedule).isInstanceOf(IOException.class);
+            assertThatThrownBy(service::runApplicationNodeSchedule).isInstanceOf(IOException.class);
             assertThat(work.resolve("database-backup/automatic-running.json")).doesNotExist();
             assertThat(runtime.attempts).isZero();
         }
     }
 
     @Test
-    void databaseServerRetriesKnownFailureButKeepsUnconfirmedRunOccupied() throws Exception {
+    void applicationNodeRetriesKnownFailureButKeepsUnconfirmedRunOccupied() throws Exception {
         ToolkitConfig config = configured();
         Instant due = Instant.parse("2026-11-27T06:00:00Z");
         configureDatabaseServerSchedule(config, due);
@@ -138,7 +138,7 @@ class DatabaseBackupServiceTest {
     }
 
     @Test
-    void databaseServerAdvancesAnExpiredScheduleWithoutRepeatingMissedExports() throws Exception {
+    void applicationNodeAdvancesAnExpiredScheduleWithoutRepeatingMissedExports() throws Exception {
         ToolkitConfig config = configured();
         Instant due = Instant.parse("2026-11-27T06:00:00Z");
         configureDatabaseServerSchedule(config, due);
@@ -169,7 +169,7 @@ class DatabaseBackupServiceTest {
         ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
         try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
                 store.load(), store, work, runtime, records, Runnable::run, () -> now, null)) {
-            return service.runDatabaseServerSchedule();
+            return service.runApplicationNodeSchedule();
         }
     }
 

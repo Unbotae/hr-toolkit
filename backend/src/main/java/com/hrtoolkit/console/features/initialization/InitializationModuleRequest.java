@@ -26,6 +26,11 @@ public final class InitializationModuleRequest {
     }
     public static class BackupInput {
         private String host, username, password, installationDirectory, dexpPath, dimpPath, remoteDirectory, localDirectory;
+        private String sshHostFingerprint, sshHostKeyType;
+        public String getSshHostFingerprint() { return sshHostFingerprint; }
+        public void setSshHostFingerprint(String value) { sshHostFingerprint=value; }
+        public String getSshHostKeyType() { return sshHostKeyType; }
+        public void setSshHostKeyType(String value) { sshHostKeyType=value; }
         private int sshPort = 22;
         public String getHost() { return host; } public void setHost(String v) { host = v; }
         public String getUsername() { return username; } public void setUsername(String v) { username = v; }

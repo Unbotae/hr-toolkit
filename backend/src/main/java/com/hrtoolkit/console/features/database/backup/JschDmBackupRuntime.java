@@ -19,12 +19,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
-import java.util.EnumSet;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -91,8 +89,6 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         Session passwordSession = session(passwordClient, request.getHost(), request.getPort(), request.getUsername());
         String dexpPath = request.getDexpPath();
         String dimpPath = request.getDimpPath();
-        Path temporary = request.getPrivateKeyPath().resolveSibling(request.getPrivateKeyPath().getFileName() + ".tmp");
-        boolean ownsTemporary = false;
         try {
             passwordSession.setPassword(request.getPassword());
             passwordSession.connect(pinnedHost == null ? CONNECT_TIMEOUT : VERIFY_TIMEOUT);
@@ -104,21 +100,12 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             String checks = verificationCommand(dexpPath, dimpPath, request.getRemoteDirectory(), pinnedHost != null);
             verifyTools(passwordSession, checks);
 
-            boolean reuseKey = pinnedHost != null && Files.isRegularFile(request.getPrivateKeyPath());
-            KeyPair keyPair = reuseKey ? KeyPair.load(passwordClient, request.getPrivateKeyPath().toString())
+            boolean reuseKey = Files.isRegularFile(request.getPrivateKeyPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            KeyPair keyPair = reuseKey ? BackupSshKeyVault.load(request.getPrivateKeyPath(), passwordClient)
                     : KeyPair.genKeyPair(passwordClient, KeyPair.RSA, 3072);
             String publicKey;
             try {
-                if (!reuseKey) {
-                    if (pinnedHost == null) {
-                        Files.createFile(temporary);
-                        setPrivatePermissions(temporary);
-                    } else {
-                        Files.createFile(temporary, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-                    }
-                    ownsTemporary = true;
-                    keyPair.writePrivateKey(temporary.toString());
-                }
+                if (!reuseKey) BackupSshKeyVault.save(request.getPrivateKeyPath(), keyPair);
                 publicKey = (pinnedHost == null ? "" : "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty ")
                         + "ssh-rsa " + Base64.getEncoder().encodeToString(keyPair.getPublicKeyBlob())
                         + " hr-toolkit-database-backup";
@@ -128,18 +115,9 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
                     + " >> ~/.ssh/authorized_keys";
             ExecResult installed = verifyExec(passwordSession, install);
             if (installed.exitCode != 0) throw new IllegalArgumentException("专用 SSH 密钥安装失败：" + installed.output.trim());
-            if (!reuseKey) {
-                Files.move(temporary, request.getPrivateKeyPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                if (pinnedHost == null) setPrivatePermissions(request.getPrivateKeyPath());
-            }
-        } catch (Exception failure) {
-            if (ownsTemporary) {
-                try { Files.deleteIfExists(temporary); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
-            }
-            throw failure;
         } finally { passwordSession.disconnect(); }
 
-        JSch keyClient = new JSch(); keyClient.addIdentity(request.getPrivateKeyPath().toString());
+        JSch keyClient = new JSch(); BackupSshKeyVault.addIdentity(request.getPrivateKeyPath(), keyClient);
         Session keySession = session(keyClient, request.getHost(), request.getPort(), request.getUsername());
         try {
             keySession.connect(pinnedHost == null ? CONNECT_TIMEOUT : VERIFY_TIMEOUT);
@@ -213,22 +191,32 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     @Override
     public RunResult restore(RestoreCommand command, LineListener listener) throws Exception {
         Session session = keySession(command.getConnection());
+        String directory = parent(command.getRemoteDmp());
+        boolean prepared = false;
         try {
-            exec(session, "mkdir -p " + shell(parent(command.getRemoteDmp())), null);
+            ExecResult ready = exec(session, "set -e; umask 077; mkdir -p " + shell(parent(directory)) + "; mkdir " + shell(directory), null);
+            if (ready.exitCode != 0) throw new IOException("无法创建本次还原暂存目录");
+            prepared = true;
             ChannelSftp sftp = (ChannelSftp) session.openChannel("sftp");
             try { sftp.connect(CHANNEL_CONNECT_TIMEOUT); sftp.put(command.getLocalSource().toString(), command.getRemoteDmp()); }
             finally { sftp.disconnect(); }
             ExecResult result = runOperation(session, "cd " + shell(parent(command.getRemoteDmp())) + "; "
                     + withToolEnvironment(command.getConnection().getDimpPath(), command.getCommand()) + " 2>&1", listener);
-            removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
             return new RunResult(result.exitCode, 0L);
-        } finally { session.disconnect(); }
+        } finally {
+            if (prepared) {
+                removeRemote(session, command.getRemoteDmp(), command.getRemoteLog());
+                try { exec(session,"rmdir " + shell(directory),null,VERIFY_TIMEOUT); }
+                catch (Exception ignored) { /* Other files are never removed. */ }
+            }
+            session.disconnect();
+        }
     }
 
     Session keySession(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection) throws Exception {
         if (blank(connection.getPrivateKeyPath()) || !Files.isRegularFile(java.nio.file.Paths.get(connection.getPrivateKeyPath())))
             throw new IllegalArgumentException("数据库备份专用 SSH 密钥不存在");
-        JSch client = new JSch(); client.addIdentity(connection.getPrivateKeyPath());
+        JSch client = new JSch(); BackupSshKeyVault.addIdentity(java.nio.file.Paths.get(connection.getPrivateKeyPath()), client);
         Session session = session(client, connection.getHost(), connection.getSshPort(), connection.getUsername());
         session.connect(CONNECT_TIMEOUT); return session;
     }
@@ -334,10 +322,6 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     private static void removeRemote(Session session, String... paths) {
         for (String path : paths) try { exec(session, "rm -f -- " + shell(path), null); } catch (Exception ignored) { }
     }
-    private static void setPrivatePermissions(Path path) {
-        try { Files.setPosixFilePermissions(path, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)); }
-        catch (Exception ignored) { }
-    }
     private static String parent(String path) { int slash = path.lastIndexOf('/'); return slash <= 0 ? "." : path.substring(0, slash); }
     private static String firstLine(String value) { int newline = value.indexOf('\n'); return newline < 0 ? value.trim() : value.substring(0, newline).trim(); }
     static String withToolEnvironment(String executablePath, String command) {
@@ -419,13 +403,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             if (!value.equals("SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(fingerprint))) {
                 throw new IllegalArgumentException("SSH 主机指纹格式无效");
             }
-            switch (type == null ? "" : type) {
-                case "": algorithms = null; break;
-                case "ED25519": algorithms = "ssh-ed25519"; break;
-                case "ECDSA": algorithms = "ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521"; break;
-                case "RSA": algorithms = "rsa-sha2-512,rsa-sha2-256"; break;
-                default: throw new IllegalArgumentException("SSH 主机公钥类型无效");
-            }
+            algorithms = BackupSshHostProbe.algorithms(type);
         }
 
         @Override public int check(String host, byte[] key) {
