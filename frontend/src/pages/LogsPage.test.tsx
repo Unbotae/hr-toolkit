@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type HistoryLogChunk, type HistoryLogFile, type LogChunk, type LogSource } from "../api/client";
@@ -87,6 +87,19 @@ describe("LogsPage", () => {
     expect(screen.getByText("failed", { selector: "mark" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "下载标记后日志" }));
     expect(createObjectURL).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a rejected custom path inside the active dialog", async () => {
+    vi.spyOn(api, "logSources").mockResolvedValue({ sources: [errorSource], polledAt: "" });
+    vi.spyOn(api, "logChunk").mockResolvedValue(chunk("current line\n"));
+    vi.spyOn(api, "validateCustomLog").mockRejectedValue(new Error("请选择已验证目录中的日志文件"));
+    const user = userEvent.setup();
+    render(<LogsPage csrfToken="csrf" />);
+    await user.click(await screen.findByRole("button", { name: "添加自定义日志" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.type(dialog.getByRole("textbox"), "/wrong/example.log");
+    await user.click(dialog.getByRole("button", { name: "验证并打开" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("请选择已验证目录中的日志文件");
   });
 
   it("validates and temporarily adds an explicit custom log", async () => {
