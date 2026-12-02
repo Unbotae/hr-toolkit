@@ -13,7 +13,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $name = "hr-toolkit-standard-2.0.0-$revision"
 $destination = Join-Path $output "$name.zip"
-if (Test-Path -LiteralPath $destination) { throw "Output exists: $destination" }
+if ((Test-Path -LiteralPath $destination) -or (Test-Path -LiteralPath "$destination.sha256")) { throw "Output exists: $destination" }
 $scratch = Join-Path $output ('.stage-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $scratch
 $roleMarker = 'META-INF/hr-toolkit-runtime-role'
@@ -43,6 +43,14 @@ function Write-RoleJar($Source, [string]$Role, [string]$Destination) {
 $source = [IO.Compression.ZipFile]::OpenRead($jarPath)
 try {
     if (!$source.GetEntry('web/index.html') -or $source.GetEntry($roleMarker)) { throw 'A clean combined build with frontend assets is required' }
+    foreach ($required in @(
+        'com/hrtoolkit/console/bootstrap/HrToolkitApplication.class',
+        'com/hrtoolkit/console/bootstrap/ReleaseRole.class',
+        'org/h2/mvstore/MVStore.class',
+        'com/fasterxml/jackson/databind/ObjectMapper.class'
+    )) {
+        if (!$source.GetEntry($required)) { throw "缺少运行依赖 $required，请选择 target/hr-toolkit-console.jar" }
+    }
     $entries = [ordered]@{
         '使用说明.md' = (Join-Path $root 'docs/standard-2.0-install.md')
         'THIRD-PARTY-NOTICES.md' = (Join-Path $root 'THIRD-PARTY-NOTICES.md')
@@ -74,9 +82,15 @@ try {
             finally { $stream.Dispose() }
         }
     } finally { $verify.Dispose() }
-    [IO.File]::Move($pending,$destination)
-    $digest=(Get-FileHash -LiteralPath $destination).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText("$destination.sha256","$digest  $name.zip`n",[Text.Encoding]::ASCII)
+    $digest=(Get-FileHash -LiteralPath $pending).Hash.ToLowerInvariant()
+    $checksum=Join-Path $scratch 'release.sha256'
+    [IO.File]::WriteAllText($checksum,"$digest  $name.zip`n",[Text.Encoding]::ASCII)
+    [IO.File]::Move($checksum,"$destination.sha256")
+    try { [IO.File]::Move($pending,$destination) }
+    catch {
+        [IO.File]::Delete("$destination.sha256")
+        throw
+    }
     Write-Output $destination
 } finally {
     $source.Dispose()

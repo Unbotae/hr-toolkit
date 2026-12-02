@@ -20,7 +20,7 @@ try {
         $forbiddenName =
             $name -match '(^|/)\.visual-run-' -or
             $leaf -match '^(?i:\.env(?:\..+)?|(?:application|hr-toolkit)(?:[-_.].+)?\.(?:ya?ml|properties|json)|(?:credentials?|secrets?)(?:[-_.].+)?\.(?:ya?ml|properties|json|txt|env))$' -or
-            $leaf -match '(?i)\.(?:pem|p12|pfx|key|jks|keystore|pkcs8?)$' -or
+            $leaf -match '(?i)\.(?:vault|dpapi|pem|p12|pfx|key|jks|keystore|pkcs8?)$' -or
             $name -match '^com/hrtoolkit/.+(?:Test|Tests|TestCase)\.class$' -or
             $name -like 'purejavacomm/testsuite/*' -or
             $name -like 'ch/qos/logback/core/testUtil/*'

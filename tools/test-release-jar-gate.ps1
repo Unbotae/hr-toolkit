@@ -35,6 +35,8 @@ try {
     Assert-Gate (New-Fixture "credential-content" @{ 'assets/notes.dat' = 'token=exposed-token-value' }) $false
     Assert-Gate (New-Fixture "json-credential" @{ 'assets/notes.dat' = '{"password": "exposed-json-value"}' }) $false
     Assert-Gate (New-Fixture "quoted-yaml-credential" @{ 'assets/notes.dat' = "'client-secret': 'exposed-yaml-value'" }) $false
+    Assert-Gate (New-Fixture "site-settings" @{ 'data/node.vault' = 'site data' }) $false
+    Assert-Gate (New-Fixture "trial-account" @{ 'data/trial.dpapi' = 'protected account' }) $false
     Write-Output "PASS: release JAR gate fixtures"
 } finally {
     if (Test-Path -LiteralPath $root) { [System.IO.Directory]::Delete($root, $true) }
