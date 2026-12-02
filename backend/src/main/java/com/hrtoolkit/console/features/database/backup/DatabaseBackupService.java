@@ -610,11 +610,10 @@ public final class DatabaseBackupService implements AutoCloseable {
         job.databaseIdentity = databaseIdentity(database);
         if (scheduler == null && "TABLE_PROTECTION".equals(job.kind)) base += "_before_restore";
         String dmp = input.fileName == null ? base + ".dmp" : input.fileName;
-        boolean databaseServer = runtime instanceof LocalDmBackupRuntime;
-        String log = (databaseServer ? dmp.substring(0, dmp.length() - 4) : base) + ".log";
+        String log = base + ".log";
         Path output = "SCHEMA_AUTO".equals(job.kind) ? input.localDirectory : input.localDirectory.resolve(job.id);
         Path local = output.resolve(dmp).toAbsolutePath().normalize();
-        String exportDirectory = scheduler == null && !databaseServer
+        String exportDirectory = scheduler == null
                 ? remote(input.remoteDirectory, ".staging-" + job.id) : input.remoteDirectory;
         String remoteDmp = remote(exportDirectory, dmp), remoteLog = remote(exportDirectory, log);
         String tool = backup.getDexpPath();
@@ -626,25 +625,20 @@ public final class DatabaseBackupService implements AutoCloseable {
         display.set(1, "USERID=***");
         job.command = DmBackupCommandBuilder.renderExport(display, true).replace("USERID='***'", "USERID=***");
         job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
-        job.stage("EXPORT", "RUNNING", databaseServer ? "正在数据库服务器导出" : "正在远端导出", clock.get());
+        job.stage("EXPORT", "RUNNING", "正在远端导出", clock.get());
         Path localLog = root.resolve("logs").resolve(log);
         long size = 0L;
         try {
             DmBackupRuntime.RunResult result = runtime.execute(new DmBackupRuntime.BackupCommand(backup, command,
-                    remoteDmp, remoteLog, arguments), local, job::line);
+                    remoteDmp, remoteLog, DmBackupCommandBuilder.connectionInput(database)), local, job::line);
             if (result.getExitCode() != 0) throw new IllegalStateException("dexp 退出码 " + result.getExitCode());
             job.stage("EXPORT", "SUCCEEDED", "dexp 执行完成", clock.get());
-            job.stage("TRANSFER", "SUCCEEDED", databaseServer ? "备份文件已保存到数据库服务器" : "备份文件已传回应用服务器", clock.get());
+            job.stage("TRANSFER", "SUCCEEDED", "备份文件已传回应用服务器", clock.get());
             size = Files.size(local);
             if (size <= 0L || result.getRemoteSize() > 0L && size != result.getRemoteSize())
                 throw new IllegalStateException("备份文件大小校验失败");
-            try {
-                Files.createDirectories(localLog.getParent());
-                Files.write(localLog, job.log.toString().getBytes(StandardCharsets.UTF_8));
-            } catch (IOException logFailure) {
-                if (!databaseServer) throw logFailure;
-                job.line("导出已完成，任务日志文件未写入，请查看执行记录");
-            }
+            Files.createDirectories(localLog.getParent());
+            Files.write(localLog, job.log.toString().getBytes(StandardCharsets.UTF_8));
             job.stage("VERIFY", "SUCCEEDED", "备份文件大小校验通过", clock.get());
             job.finish("SUCCEEDED", "数据库备份完成", clock.get());
         } catch (Exception exception) {
@@ -701,7 +695,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         try {
             requireRestoreTarget(source, database);
             DmBackupRuntime.RunResult result = runtime.restore(new DmBackupRuntime.RestoreCommand(backup, command,
-                    Paths.get(source.filePath), remoteDmp, remoteLog), job::line);
+                    Paths.get(source.filePath), remoteDmp, remoteLog, DmBackupCommandBuilder.connectionInput(database)), job::line);
             if (result.getExitCode() != 0) throw new IllegalStateException("dimp 退出码 " + result.getExitCode());
             job.stage("RESTORE", "SUCCEEDED", "表还原完成", clock.get()); job.finish("SUCCEEDED", "表还原完成", clock.get());
         } catch (Exception exception) {

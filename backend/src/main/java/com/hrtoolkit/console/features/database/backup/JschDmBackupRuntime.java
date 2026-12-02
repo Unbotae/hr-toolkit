@@ -137,8 +137,8 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             if (pinnedHost != null || knownHosts != null) return executeTrustedExport(session, command, localTarget, listener);
             String remoteDirectory = parent(command.getRemoteDmp());
             String run = "mkdir -p " + shell(remoteDirectory) + "; cd "
-                    + shell(remoteDirectory) + "; " + withToolEnvironment(command.getConnection().getDexpPath(), command.getCommand()) + " 2>&1";
-            ExecResult result = runOperation(session, run, listener);
+                    + shell(remoteDirectory) + "; " + withToolEnvironment(command.getConnection().getDexpPath(), nativeWithCredentialFd(command.getCommand())) + " 2>&1";
+            ExecResult result = runOperation(session, run, listener, command.connectionInput());
             long remoteSize = remoteSize(session, command.getRemoteDmp());
             boolean completed = result.exitCode == 0
                     || remoteSize > 0L && exportCompletedWithWarnings(result.output);
@@ -161,7 +161,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
                 + "; mkdir " + shell(directory), null);
         if (prepared.exitCode != 0) throw new IOException("无法创建本次备份的临时目录");
         ExecResult result = runOperation(session, "set -e; cd " + shell(directory) + "; "
-                + withToolEnvironment(command.getConnection().getDexpPath(), command.getCommand()) + " 2>&1", listener);
+                + withToolEnvironment(command.getConnection().getDexpPath(), nativeWithCredentialFd(command.getCommand())) + " 2>&1", listener, command.connectionInput());
         try {
             long size = remoteSize(session, command.getRemoteDmp());
             String output = result.output.trim();
@@ -201,7 +201,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
             try { sftp.connect(CHANNEL_CONNECT_TIMEOUT); sftp.put(command.getLocalSource().toString(), command.getRemoteDmp()); }
             finally { sftp.disconnect(); }
             ExecResult result = runOperation(session, "cd " + shell(parent(command.getRemoteDmp())) + "; "
-                    + withToolEnvironment(command.getConnection().getDimpPath(), command.getCommand()) + " 2>&1", listener);
+                    + withToolEnvironment(command.getConnection().getDimpPath(), nativeWithCredentialFd(command.getCommand())) + " 2>&1", listener, command.connectionInput());
             return new RunResult(result.exitCode, 0L);
         } finally {
             if (prepared) {
@@ -239,14 +239,28 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         return session;
     }
 
+    static String nativeWithCredentialFd(String command) {
+        // Open independent read/write descriptions. The pathname disappears before the first secret byte arrives.
+        return "set -e; umask 077; test \"$(stat -f -c %T /dev/shm)\" = tmpfs; "
+                + "p=$(mktemp /dev/shm/hr-backup.XXXXXXXX); exec 3<\"$p\" 4>\"$p\"; "
+                + "rm -f -- \"$p\"; cat >&4; exec 4>&-; exec " + command;
+    }
+
     private ExecResult runOperation(Session session, String command, LineListener listener) throws Exception {
-        if (knownHosts == null && pinnedHost == null) return exec(session, command, listener);
+        return runOperation(session, command, listener, null);
+    }
+
+    private ExecResult runOperation(Session session, String command, LineListener listener, String configuration) throws Exception {
+        byte[] input = configuration == null ? null : configuration.getBytes(StandardCharsets.UTF_8);
         try {
-            ExecResult result = exec(session, command, listener);
-            if (result.exitCode < 0) throw new java.io.EOFException("Missing native process exit status");
+            ExecResult result = exec(session,command,listener,0,input==null?null:new java.io.ByteArrayInputStream(input),false,null);
+            if (result.exitCode < 0 && (knownHosts!=null || pinnedHost!=null)) throw new java.io.EOFException("Missing native process exit status");
             return result;
         } catch (Exception failure) {
+            if (knownHosts==null && pinnedHost==null) throw failure;
             throw new OperationUnconfirmedException(failure);
+        } finally {
+            if (input!=null) java.util.Arrays.fill(input,(byte)0);
         }
     }
 

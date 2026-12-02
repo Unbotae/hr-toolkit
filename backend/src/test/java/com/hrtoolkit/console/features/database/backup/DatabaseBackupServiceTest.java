@@ -403,7 +403,8 @@ class DatabaseBackupServiceTest {
         assertThat(completed.getRecords().get(0).getFileName()).isEqualTo("manual_20260927.dmp");
         assertThat(runtime.lastLocalTarget).isEqualTo(customLocal.resolve(completed.getRecords().get(0).getId()).resolve("manual_20260927.dmp").toAbsolutePath().normalize());
         assertThat(runtime.lastCommand.getCommand())
-                .contains("MANUAL_USER/task-only-secret@10.20.30.40:5237")
+                .doesNotContain("task-only-secret","USERID=")
+                .contains("CONFIG_FILE=")
                 .contains("SCHEMAS='MANUAL_SCHEMA'")
                 .contains("DIRECTORY='/remote/manual'")
                 .contains("FILE='manual_20260927.dmp'")

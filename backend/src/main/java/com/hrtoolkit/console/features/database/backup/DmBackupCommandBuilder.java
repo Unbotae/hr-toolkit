@@ -19,7 +19,7 @@ public final class DmBackupCommandBuilder {
 
     public String tableRestore(ToolkitConfig.Database database, String table, String file, String directory,
                                String log) {
-        return prefix(database, "dimp") + restoreOptions(table,file,directory,log);
+        return "dimp CONFIG_FILE=/proc/self/fd/3" + restoreOptions(table,file,directory,log);
     }
 
     static String restoreOptions(String table,String file,String directory,String log) {
@@ -27,19 +27,17 @@ public final class DmBackupCommandBuilder {
                 + " LOG=" + value(log) + " TABLES=" + value(table) + " TABLE_EXISTS_ACTION=REPLACE";
     }
 
-    private static String prefix(ToolkitConfig.Database database, String tool) {
-        return tool + " USERID=" + value(credentials(database));
-    }
-
-    private static String credentials(ToolkitConfig.Database database) {
+    static String connectionInput(ToolkitConfig.Database database) {
         String host = text(database.getHost());
         int port = database.getPort() > 0 ? database.getPort() : 5236;
-        return text(database.getUsername()) + "/" + text(database.getPassword()) + "@" + host + ":" + port;
+        String value = text(database.getUsername()) + "/" + text(database.getPassword()) + "@" + host + ":" + port;
+        if (value.chars().anyMatch(Character::isISOControl)) throw new IllegalArgumentException("达梦连接参数包含控制字符");
+        return "DUMP_CONN_STR=(" + value + ")\n";
     }
 
     static List<String> exportArguments(String tool, ToolkitConfig.Database database, String target, String file,
                                         String directory, String log, String fileVersion, boolean table) {
-        List<String> args = new ArrayList<>(Arrays.asList(tool, "USERID=" + credentials(database), "FILE=" + text(file),
+        List<String> args = new ArrayList<>(Arrays.asList(tool, "CONFIG_FILE=/proc/self/fd/3", "FILE=" + text(file),
                 "DIRECTORY=" + text(directory), "LOG=" + text(log), (table ? "TABLES=" : "SCHEMAS=") + text(target)));
         if (!text(fileVersion).trim().isEmpty()) args.add("FILE_VERSION=" + fileVersion.trim());
         return args;

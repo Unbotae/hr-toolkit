@@ -85,31 +85,34 @@ public interface DmBackupRuntime {
     final class BackupCommand {
         private final ToolkitConfig.DatabaseBackup connection;
         private final String command, remoteDmp, remoteLog;
-        private final List<String> arguments;
+        private final String connectionInput;
         public BackupCommand(ToolkitConfig.DatabaseBackup connection, String command, String remoteDmp, String remoteLog,
-                             List<String> arguments) {
+                             String connectionInput) {
             this.connection = connection; this.command = command; this.remoteDmp = remoteDmp; this.remoteLog = remoteLog;
-            this.arguments = arguments;
+            this.connectionInput = connectionInput;
         }
         public ToolkitConfig.DatabaseBackup getConnection() { return connection; }
         public String getCommand() { return command; }
         public String getRemoteDmp() { return remoteDmp; }
         public String getRemoteLog() { return remoteLog; }
-        public List<String> getArguments() { return arguments; }
+        String connectionInput() { return connectionInput; }
     }
 
     final class RestoreCommand {
         private final ToolkitConfig.DatabaseBackup connection;
         private final String command;
         private final Path localSource;
+        private final String connectionInput;
         private final String remoteDmp, remoteLog;
         public RestoreCommand(ToolkitConfig.DatabaseBackup connection, String command, Path localSource,
-                              String remoteDmp, String remoteLog) {
+                              String remoteDmp, String remoteLog, String connectionInput) {
+            this.connectionInput=connectionInput;
             this.connection = connection; this.command = command; this.localSource = localSource;
             this.remoteDmp = remoteDmp; this.remoteLog = remoteLog;
         }
         public ToolkitConfig.DatabaseBackup getConnection() { return connection; }
         public String getCommand() { return command; }
+        String connectionInput() { return connectionInput; }
         public Path getLocalSource() { return localSource; }
         public String getRemoteDmp() { return remoteDmp; }
         public String getRemoteLog() { return remoteLog; }

@@ -17,8 +17,9 @@ class DmBackupCommandBuilderTest {
                 "hr3.log", "8.1");
         String table = builder.tableRestore(database, "HR3.A01", "a01.dmp", "/home/dmdba/bak", "restore.log");
 
-        assertThat(schema).contains("SCHEMAS='HR3'", "FILE_VERSION='8.1'", "@10.0.0.8:5236");
-        assertThat(schema).doesNotContain("FULL=Y");
+        assertThat(schema).contains("SCHEMAS='HR3'", "FILE_VERSION='8.1'", "CONFIG_FILE=");
+        assertThat(schema).doesNotContain("FULL=Y","p'a ss","USERID=");
+        assertThat(table).doesNotContain("USERID=","p'a ss");
         assertThat(table).contains("TABLES='HR3.A01'", "TABLE_EXISTS_ACTION=REPLACE");
     }
 }
