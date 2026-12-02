@@ -621,9 +621,7 @@ public final class DatabaseBackupService implements AutoCloseable {
                 exportDirectory, log, input.fileVersion, job.kind.startsWith("TABLE"));
         String command = DmBackupCommandBuilder.renderExport(arguments, true);
         job.password = database.getPassword();
-        List<String> display = new ArrayList<>(arguments);
-        display.set(1, "USERID=***");
-        job.command = DmBackupCommandBuilder.renderExport(display, true).replace("USERID='***'", "USERID=***");
+        job.command = command;
         job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
         job.stage("EXPORT", "RUNNING", "正在远端导出", clock.get());
         Path localLog = root.resolve("logs").resolve(log);
@@ -689,8 +687,7 @@ public final class DatabaseBackupService implements AutoCloseable {
         String generated = commands.tableRestore(database, job.target, source.fileName, restoreDirectory, logName);
         String command = DmBackupCommandBuilder.shell(backup.getDimpPath()) + generated.substring("dimp".length());
         job.password = database.getPassword();
-        job.command = DmBackupCommandBuilder.shell(backup.getDimpPath()) + " USERID=***"
-                + DmBackupCommandBuilder.restoreOptions(job.target, source.fileName, restoreDirectory, logName);
+        job.command = command;
         job.stage("RESTORE", "RUNNING", "正在覆盖还原表", clock.get());
         try {
             requireRestoreTarget(source, database);

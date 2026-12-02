@@ -1,43 +1,63 @@
 package com.hrtoolkit.console.features.database.relations;
 
 import java.sql.Connection;
-import java.util.concurrent.*;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /** A non-cooperative driver can occupy at most one daemon; no queued connection attempts. */
 final class RelationConnector implements AutoCloseable {
-    private final ThreadPoolExecutor executor = new ThreadPoolExecutor(0, 1, 30L, TimeUnit.SECONDS,
-            new SynchronousQueue<Runnable>(), runnable -> {
-                Thread thread = new Thread(runnable, "database-relations-connect"); thread.setDaemon(true); return thread;
-            }, new ThreadPoolExecutor.AbortPolicy());
-    private volatile Attempt active;
+    private volatile boolean closed;
+    private Attempt active;
 
     Connection connect(Callable<Connection> open) throws Exception {
-        Attempt attempt = new Attempt(); active = attempt;
-        Future<Connection> future = null;
+        Attempt attempt = new Attempt();
+        synchronized (this) {
+            if (closed || active != null) throw new RejectedExecutionException("数据库连接正在建立或服务已关闭");
+            attempt.worker = new Thread(() -> establish(attempt,open),"database-relations-connect");
+            attempt.worker.setDaemon(true);
+            active=attempt;
+            attempt.worker.start();
+        }
         try {
-            future = executor.submit(() -> {
-                Connection connection = open.call();
-                synchronized (attempt) {
-                    if (!attempt.abandoned) { attempt.connection = connection; return connection; }
-                }
-                closeQuietly(connection); return null;
-            });
-            Connection connection = future.get(5, TimeUnit.SECONDS);
+            Connection result=attempt.result.get(5,TimeUnit.SECONDS);
             synchronized (attempt) {
-                if (attempt.abandoned || connection == null) throw new CancellationException();
-                attempt.connection = null;
-                return connection;
+                if (closed || attempt.abandoned || result==null) throw new CancellationException();
+                attempt.connection=null;
+                return result;
             }
-        } catch (Exception error) {
+        } catch (Exception failure) {
             attempt.abandon();
-            if (future != null) future.cancel(true);
-            throw error;
-        } finally { if (active == attempt) active = null; }
+            throw failure;
+        }
+    }
+
+    private void establish(Attempt attempt,Callable<Connection> open) {
+        try {
+            Connection connection=open.call();
+            synchronized (attempt) {
+                if (attempt.abandoned || closed) closeQuietly(connection);
+                else attempt.connection=connection;
+            }
+            // Make the next connection admissible before waking the caller.
+            finished(attempt);
+            attempt.result.complete(connection);
+        } catch (Throwable failure) {
+            finished(attempt);
+            attempt.result.completeExceptionally(failure);
+        }
+    }
+
+    private synchronized void finished(Attempt attempt) {
+        if (active==attempt) active=null;
     }
 
     @Override public void close() {
-        executor.shutdownNow();
-        Attempt attempt = active; if (attempt != null) attempt.abandon();
+        Attempt attempt;
+        synchronized(this) { closed=true; attempt=active; }
+        if (attempt!=null) attempt.abandon();
     }
 
     private static void closeQuietly(Connection connection) {
@@ -45,11 +65,15 @@ final class RelationConnector implements AutoCloseable {
     }
 
     private static final class Attempt {
+        final CompletableFuture<Connection> result = new CompletableFuture<>();
         Connection connection;
+        Thread worker;
         boolean abandoned;
         void abandon() {
             Connection late;
-            synchronized (this) { abandoned = true; late = connection; connection = null; }
+            synchronized (this) { abandoned=true; late=connection; connection=null; }
+            worker.interrupt();
+            result.cancel(false);
             closeQuietly(late);
         }
     }

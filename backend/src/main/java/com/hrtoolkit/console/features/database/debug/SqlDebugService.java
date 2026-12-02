@@ -69,7 +69,7 @@ public final class SqlDebugService implements AutoCloseable {
                 if(!capture.errors)capture.coverage.add("异常监控视图不可用");
                 capture.coverage.add("原生监控为有限历史，触发器、内置函数等子调用可能未记录；次数可能为聚合值");
                 capture.coverage.add("参数仅为入口可读片段；返回值、输出参数、影响行数及提交状态未采集");
-            }catch(Exception error){capture.running=false;capture.failed=true;capture.message="观察启动失败";synchronized(captures){captures.remove(owner,capture);}if(error instanceof SQLException)throw unavailable((SQLException)error);if(error instanceof IllegalArgumentException)throw (IllegalArgumentException)error;throw new IllegalArgumentException("数据库观察连接不可用，请检查绑定和驱动");}
+            }catch(Exception error){capture.running=false;capture.failed=true;capture.message="观察启动失败";synchronized(captures){captures.remove(owner,capture);}if(error instanceof SQLException)throw unavailable((SQLException)error);if(error instanceof IllegalArgumentException)throw new IllegalArgumentException(com.hrtoolkit.console.features.database.DatabaseDiagnostics.mask(error.getMessage(),db.getPassword()));throw new IllegalArgumentException("数据库观察连接不可用，请检查绑定和驱动");}
             finally{capture.connection=null;capture.statement=null;}
         }
         if(capture!=null && (!capture.binding.equals(binding(db))||!available.getAsBoolean())) {capture.running=false;capture.failed=true;capture.message="数据库绑定或验证状态已改变，请重新开始观察";}
@@ -130,7 +130,8 @@ public final class SqlDebugService implements AutoCloseable {
         result.put("coverage",capture==null?Collections.emptyList():new ArrayList<String>(capture.coverage));
         List<Map<String,Object>> rows=new ArrayList<Map<String,Object>>();
         if(capture!=null)for(Map<String,Object> row:capture.rows.values()) {
-            if(query==null || query.trim().isEmpty() || rowMatches(row,query))rows.add(detach(row));
+            Map<String,Object> safe = redactRow(detach(row),db.getPassword());
+            if(query==null || query.trim().isEmpty() || rowMatches(safe,query))rows.add(safe);
         }
         rows.sort((left,right)->String.valueOf(right.get("time")).compareTo(String.valueOf(left.get("time"))));result.put("rows",rows);return result;
     }
@@ -148,6 +149,27 @@ public final class SqlDebugService implements AutoCloseable {
         }
         copy.put("nodes",nodes);return copy;
     }
+    private static Map<String,Object> redactRow(Map<String,Object> row,String password) {
+        boolean sensitive=com.hrtoolkit.console.features.database.DatabaseDiagnostics.assignsCredential(String.valueOf(row.get("sql")));
+        Map<String,Object> result=new LinkedHashMap<>();
+        for(Map.Entry<String,Object> field:row.entrySet()) {
+            result.put(field.getKey(),sensitive && "parameters".equals(field.getKey()) ? "***" : redactValue(field.getValue(),password));
+        }
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object redactValue(Object value,String password) {
+        if(value instanceof String) return com.hrtoolkit.console.features.database.DatabaseDiagnostics.mask((String)value,password);
+        if(value instanceof Map) return redactRow((Map<String,Object>)value,password);
+        if(value instanceof Collection) {
+            List<Object> result=new ArrayList<>();
+            for(Object item:(Collection<?>)value) result.add(redactValue(item,password));
+            return result;
+        }
+        return value;
+    }
+
     private void collect(Capture capture,ToolkitConfig.Database db) {
         if(closed||!capture.running||!authorized.test(capture.owner))return;
         final long budget=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(10);

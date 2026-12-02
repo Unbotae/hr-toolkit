@@ -83,6 +83,8 @@ class DatabaseUpgradeServiceTest {
         assertThat(job.getStatus()).isEqualTo("FAILED");
         assertThat(job.getErrorCategory()).isEqualTo("SCRIPT");
         assertThat(job.getFailedCount()).isEqualTo(1);
+        assertThat(new String(Files.readAllBytes(service.fullLog(job.getId())),StandardCharsets.UTF_8)).doesNotContain("secret","fixture-password");
+        assertThat(new String(Files.readAllBytes(service.failureLog(job.getId())),StandardCharsets.UTF_8)).doesNotContain("secret","fixture-password");
         assertThat(job.getFailures()).anyMatch(value -> value.contains("bad.sql"));
         assertThat(records.query(new ExecutionRecordFilter(null, null, "DATABASE", null,
                 null, null, null, 1, 50)).getRecords()).hasSize(1);
@@ -317,10 +319,10 @@ class DatabaseUpgradeServiceTest {
             listener.onLine("[1/2] Sql_ID=1 good.sql"); listener.onLine("  ok");
             if (failScript) {
                 listener.onLine("[2/2] Sql_ID=2 bad.sql");
-                listener.onLine("  failed: SQLSyntaxErrorException: syntax error near foo");
+                listener.onLine("  failed: SQLSyntaxErrorException: secret password=fixture-password");
                 listener.onLine("done. ok=1, skipped=0, failed=1");
                 Path failure = request.getJobDirectory().resolve("DBUpdateLog.txt");
-                Files.write(failure, "bad.sql: syntax error".getBytes(StandardCharsets.UTF_8));
+                Files.write(failure, "bad.sql: syntax error secret IDENTIFIED BY fixture-password".getBytes(StandardCharsets.UTF_8));
                 return new RunResult(1, failure);
             }
             listener.onLine("[2/2] Sql_ID=2 another.sql"); listener.onLine("  ok");

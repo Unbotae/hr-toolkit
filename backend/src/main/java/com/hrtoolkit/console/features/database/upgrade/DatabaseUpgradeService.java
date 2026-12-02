@@ -250,7 +250,8 @@ public final class DatabaseUpgradeService implements AutoCloseable {
             UpdTabRuntime.RunRequest request = new UpdTabRuntime.RunRequest(targetFile, target.directory,
                     database, databaseType, target.begin, target.end,
                     "PREFLIGHT".equals(target.mode));
-            UpdTabRuntime.RunResult result = runtime.run(request, line -> {
+            UpdTabRuntime.RunResult result = runtime.run(request, raw -> {
+                String line=com.hrtoolkit.console.features.database.DatabaseDiagnostics.mask(raw,database.getPassword());
                 target.line(line, clock.get());
                 try {
                     log.write(line);
@@ -268,17 +269,17 @@ public final class DatabaseUpgradeService implements AutoCloseable {
             } else target.finish("FAILED", target.failed > 0 ? "存在执行失败的升级脚本" : "升级运行时执行失败",
                     target.failed > 0 ? "SCRIPT" : "TOOL", clock.get());
         } catch (Exception exception) {
-            runtimeError = "运行失败：" + message(exception);
+            String safe=com.hrtoolkit.console.features.database.DatabaseDiagnostics.mask(message(exception),database.getPassword());
+            runtimeError = "运行失败：" + safe;
             target.append(runtimeError);
             if (retainUncertainExecution && "EXECUTE".equals(target.mode)) {
                 target.finish("INTERRUPTED", "执行结果需核查，请查看原始日志", "INTERRUPTED", clock.get());
-            } else target.finish("FAILED", message(exception), "TOOL", clock.get());
+            } else target.finish("FAILED", safe, "TOOL", clock.get());
         }
         try {
             if (runtimeError != null) Files.write(output, ("\n" + runtimeError + "\n").getBytes(StandardCharsets.UTF_8),
                     StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-            if (failure != null && Files.isRegularFile(failure) && !failure.equals(target.directory.resolve("DBUpdateLog.txt")))
-                Files.copy(failure, target.directory.resolve("DBUpdateLog.txt"), StandardCopyOption.REPLACE_EXISTING);
+            publishFailureLog(target.directory,failure,database.getPassword());
             saveResult(target, exit);
             Map<String,String> binding=lastBinding(database,databaseType,fileHash,target.executor);
             saveSharedResult(savedJob,binding);
@@ -289,6 +290,30 @@ public final class DatabaseUpgradeService implements AutoCloseable {
             target.finish("INTERRUPTED", "任务已结束，执行结果需核查", "INTERRUPTED", clock.get());
         } finally {
             target.finalized = true;
+        }
+    }
+
+    static void publishFailureLog(Path directory, Path source, String password) throws IOException {
+        Path nativeLog=directory.resolve(".native/DBUpdateLog.txt");
+        if (source==null && Files.isRegularFile(nativeLog,java.nio.file.LinkOption.NOFOLLOW_LINKS)) source=nativeLog;
+        if (source==null || !Files.isRegularFile(source,java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        Path result=directory.resolve("DBUpdateLog.txt");
+        Path temporary=Files.createTempFile(directory,"failure-", ".tmp");
+        boolean published=false;
+        try {
+            try (java.io.BufferedReader input=Files.newBufferedReader(source,StandardCharsets.UTF_8);
+                 BufferedWriter output=Files.newBufferedWriter(temporary,StandardCharsets.UTF_8)) {
+                for (String line; (line=input.readLine())!=null;) {
+                    output.write(com.hrtoolkit.console.features.database.DatabaseDiagnostics.mask(line,password));
+                    output.newLine();
+                }
+            }
+            publish(temporary,result);
+            published=true;
+        } finally {
+            Files.deleteIfExists(temporary);
+            if (!published) Files.deleteIfExists(result);
+            if (nativeLog.equals(source)) Files.deleteIfExists(nativeLog);
         }
     }
 
@@ -313,6 +338,7 @@ public final class DatabaseUpgradeService implements AutoCloseable {
                     : Paths.get(marker.get("directory")).toAbsolutePath().normalize();
             requireJobDirectory(directory);
             Files.createDirectories(directory);
+            publishFailureLog(directory,null,config.getInitialization().getDatabase().getPassword());
             Files.deleteIfExists(directory.resolve("runner-database.json"));
             Path output = directory.resolve("output.log");
             Files.write(output, ("\n" + summary + "\n").getBytes(StandardCharsets.UTF_8),

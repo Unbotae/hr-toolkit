@@ -87,9 +87,10 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
         if (!blank(request.getEnd())) { command.add("--end"); command.add(request.getEnd()); }
         if (request.isDryRun()) command.add("--dry-run");
         else { command.add("--ignore-existing-object-errors"); command.add("--continue-on-error"); }
-        Process process = new ProcessBuilder(command).directory(request.getJobDirectory().toFile())
-                .redirectErrorStream(true).start();
+        Path nativeWork = nativeScratch();
+        Process process = null;
         try {
+            process = new ProcessBuilder(command).directory(nativeWork.toFile()).redirectErrorStream(true).start();
             ToolkitConfig.Database db = request.getDatabase();
             java.io.DataOutputStream pipe = new java.io.DataOutputStream(process.getOutputStream());
             pipe.writeUTF(java.util.Objects.toString(db.getUrl(), ""));
@@ -101,9 +102,26 @@ public final class EmbeddedUpdTabRuntime implements UpdTabRuntime {
                 if (listener != null) listener.onLine(secret == null || secret.isEmpty() ? line : line.replace(secret, "***"));
             });
             int exit = process.waitFor();
-            Path failure = request.getJobDirectory().resolve("DBUpdateLog.txt");
-            return new RunResult(exit, Files.isRegularFile(failure) ? failure : null);
-        } finally { closeRunner(process); }
+            Path failure = nativeWork.resolve("DBUpdateLog.txt");
+            if (!Files.isRegularFile(failure,java.nio.file.LinkOption.NOFOLLOW_LINKS)) return new RunResult(exit,null);
+            DatabaseUpgradeService.publishFailureLog(request.getJobDirectory(),failure,db.getPassword());
+            return new RunResult(exit,request.getJobDirectory().resolve("DBUpdateLog.txt"));
+        } finally {
+            try { if (process!=null) closeRunner(process); }
+            finally {
+                Files.deleteIfExists(nativeWork.resolve("DBUpdateLog.txt"));
+                Files.deleteIfExists(nativeWork);
+            }
+        }
+    }
+
+    private static Path nativeScratch() throws IOException {
+        if (!System.getProperty("os.name","").toLowerCase(java.util.Locale.ROOT).contains("linux"))
+            return Files.createTempDirectory("hr-updtab-");
+        Path memory = java.nio.file.Paths.get("/dev/shm");
+        if (!"tmpfs".equals(Files.getFileStore(memory).type())) throw new IOException("升级失败清单需要 /dev/shm 内存文件系统");
+        return Files.createTempDirectory(memory,"hr-updtab-",java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
     }
 
     private synchronized Path ensureRuntime() throws Exception {

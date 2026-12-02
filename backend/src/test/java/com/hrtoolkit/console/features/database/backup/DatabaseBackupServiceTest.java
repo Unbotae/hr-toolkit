@@ -82,7 +82,7 @@ class DatabaseBackupServiceTest {
         assertThat(first.getRecords()).hasSize(1);
         assertThat(first.getRecords().get(0).getKind()).isEqualTo("SCHEMA_AUTO");
         assertThat(first.getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
-        assertThat(first.getRecords().get(0).getCommand()).contains("FILE_VERSION='9'", "USERID=***");
+        assertThat(first.getRecords().get(0).getCommand()).contains("FILE_VERSION='9'", "CONFIG_FILE=");
         assertThat(first.getSettings().getLastRunAt()).isEqualTo(due.plusSeconds(200).toString());
         assertThat(runServerSchedule(store, runtime, due.plusSeconds(240)).getRecords()).hasSize(1);
         assertThat(runtime.attempts).isEqualTo(1);
@@ -200,7 +200,7 @@ class DatabaseBackupServiceTest {
                     new DatabaseBackupService.SchemaBackupInput("HR3", "fixture.dmp", ""), "operator");
             DatabaseBackupView.Record record = result.getRecords().get(0);
             assertThat(record.getStatus()).isEqualTo("SUCCEEDED");
-            assertThat(record.getCommand()).contains("USERID=***", "SCHEMAS='HR3'").doesNotContain("fixture'", "private@");
+            assertThat(record.getCommand()).contains("CONFIG_FILE=", "SCHEMAS='HR3'").doesNotContain("fixture'", "private@");
             assertThat(new String(Files.readAllBytes(journal), StandardCharsets.UTF_8)).doesNotContain("private@");
             assertThat(new String(Files.readAllBytes(java.nio.file.Paths.get(record.getLogPath())), StandardCharsets.UTF_8))
                     .doesNotContain("private@");
