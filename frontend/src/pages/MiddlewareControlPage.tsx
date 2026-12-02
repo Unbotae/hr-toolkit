@@ -32,7 +32,7 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     setError(null);
-    try { setData(await api.middlewareStatus()); }
+    try { setData(await api.middlewareStatus(quiet)); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "中间件状态读取失败"); }
     finally { if (!quiet) setLoading(false); }
   }, []);

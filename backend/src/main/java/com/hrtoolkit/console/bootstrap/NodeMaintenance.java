@@ -74,6 +74,71 @@ public final class NodeMaintenance implements AutoCloseable {
 
     public synchronized SecondaryUnlockService.UnlockGrant unlock(Session session, String window, String password)
             throws IOException {
+        return enable(session, window, password, false);
+    }
+
+    public synchronized SecondaryUnlockService.UnlockGrant unlockFromCenter(Session session, String window) throws IOException {
+        if (!centralAuthorization()) throw new IllegalArgumentException("节点未使用主控身份配置");
+        return enable(session, window, null, true);
+    }
+
+    public boolean backupStopPending() throws IOException {
+        ToolkitConfig.DatabaseBackup backup=DatabaseServerBackupPlan.snapshot(work.resolve("automatic-backup")).getDatabaseBackup();
+        return !backup.getSchedule().isEnabled() && backup.getScheduleBinding()!=null && backup.getScheduleBinding().stopped;
+    }
+
+    public Map<String,String> backupHostFingerprint(String host,int port,String type) throws IOException {
+        return com.hrtoolkit.console.features.database.backup.BackupSshHostProbe.probe(new YamlConfigStore(configuration).load(),host,port,type);
+    }
+
+    public ToolkitConfig.DatabaseBackup verifyInitializationBackup(Session actor, String window, String token,
+                                                                  boolean settings, byte[] body) throws IOException {
+        if (settings) {
+            backupAction(actor,window,token,"POST","/backup/verify",body);
+        } else {
+            synchronized (this) {
+                if ("READY".equals(new YamlConfigStore(configuration).load().getInitializationState()))
+                    throw new IllegalArgumentException("初始化已完成，请通过设置重新验证");
+                if (closed || worker != null || activeCalls != 0 || backupVerificationInProgress)
+                    throw new IllegalArgumentException("维护进程正在处理请求，请稍后重试");
+                backupVerificationInProgress = true;
+            }
+            try (MaintenanceProcess verifier=MaintenanceProcess.start(configuration,work)) {
+                verifier.backupAction("POST","/backup/verify",actor.getUsername(),body);
+            } finally {
+                synchronized (this) { backupVerificationInProgress=false; }
+            }
+        }
+        return new YamlConfigStore(configuration).load().getDatabaseBackup();
+    }
+
+    public JsonNode databaseIdentity(boolean matched) throws IOException {
+        ToolkitConfig node = new YamlConfigStore(configuration).load();
+        ToolkitConfig.Initialization init = node.getInitialization();
+        com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.fasterxml.jackson.databind.node.ObjectNode result = json.createObjectNode();
+        if (matched && "READY".equals(node.getInitializationState()) && init.isDatabaseVerified() && !init.isRevalidationPending())
+            result.set("binding", com.hrtoolkit.console.features.database.CenterDatabaseCoordinator.identity(init.getDatabase()));
+        Path file = work.resolve("automatic-backup/plan.vault");
+        if (Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            ToolkitConfig plan = new YamlConfigStore(file).load();
+            ToolkitConfig.BackupSchedule schedule = plan.getDatabaseBackup().getSchedule();
+            com.fasterxml.jackson.databind.node.ObjectNode state = result.putObject("plan")
+                    .put("enabled",schedule.isEnabled()).put("publication",schedule.getPublicationId())
+                    .put("previousPublication",schedule.getSupersededPublicationId())
+                    .put("pending",!schedule.isEnabled() && plan.getDatabaseBackup().getScheduleBinding()!=null && plan.getDatabaseBackup().getScheduleBinding().stopped);
+            if (plan.getInitialization().isDatabaseVerified())
+                state.set("binding",com.hrtoolkit.console.features.database.CenterDatabaseCoordinator.identity(plan.getInitialization().getDatabase()));
+        }
+        Path summary = work.resolve("database-upgrade/shared-result.json");
+        if (Files.isRegularFile(summary, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.size(summary) < 8192)
+            result.set("upgrade",json.readTree(summary.toFile()));
+        return result;
+    }
+
+    public boolean centralAuthorization() { return YamlConfigStore.isVault(configuration); }
+
+    private SecondaryUnlockService.UnlockGrant enable(Session session, String window, String password, boolean trusted) throws IOException {
         if (closed) {
             throw new IOException("维护服务已关闭");
         }
@@ -81,7 +146,7 @@ public final class NodeMaintenance implements AutoCloseable {
             throw new IllegalArgumentException("登录会话无效");
         }
         collectIdle();
-        SecondaryUnlockService.UnlockGrant grant = passwords.unlock(session, window, password);
+        SecondaryUnlockService.UnlockGrant grant = trusted ? passwords.grantAuthenticatedWindow(session, window) : passwords.unlock(session, window, password);
         removeWindow(session, window);
         if (worker != null && worker.isDraining()) {
             if (!worker.awaitExit(1)) {
@@ -108,6 +173,17 @@ public final class NodeMaintenance implements AutoCloseable {
     }
 
     public synchronized void lock(Session session, String window) {
+        if (centralAuthorization() && worker != null && worker.isAlive()) {
+            if (leases.values().stream().noneMatch(lease -> lease.matches(session, window)))
+                throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先验证当前系统的二级密码");
+            if (activeCalls > 0 || backupVerificationInProgress || workerBusy() ||
+                    leases.values().stream().anyMatch(lease -> lease.observing)) {
+                throw new IllegalArgumentException("还有正在执行的操作，不能关闭运维包");
+            }
+            clearLeases();
+            stopWorker();
+            return;
+        }
         if (session != null && window != null) {
             passwords.lock(session, window);
             removeWindow(session, window);
@@ -172,7 +248,11 @@ public final class NodeMaintenance implements AutoCloseable {
     }
 
     public JsonNode middlewareStatus(Session session, String window, String token) throws IOException {
-        return callWorker(session, window, token, MaintenanceProcess::middlewareStatus);
+        return middlewareStatus(session, window, token, false);
+    }
+
+    public JsonNode middlewareStatus(Session session, String window, String token, boolean polling) throws IOException {
+        return callWorker(session, window, token, !polling, MaintenanceProcess::middlewareStatus);
     }
 
     public JsonNode databaseRelations(Session session, String window, String token, String query,
@@ -400,6 +480,18 @@ public final class NodeMaintenance implements AutoCloseable {
             return;
         }
         long now = nanoClock.getAsLong();
+        if (centralAuthorization() && worker != null && !worker.isDraining() &&
+                leases.values().stream().anyMatch(l -> now - l.lastUsed >= IDLE_NANOS)) {
+            if (activeCalls > 0 || backupVerificationInProgress) return;
+            try {
+                JsonNode info = worker.activity();
+                if (info.path("busy").asBoolean(true)) return;
+                long since = info.path("sinceFinishedNanos").asLong(Long.MAX_VALUE);
+                if (since < IDLE_NANOS) {
+                    for (Lease l : leases.values()) if (now - l.lastUsed > since) l.lastUsed = now - since;
+                }
+            } catch (IOException unavailable) { return; }
+        }
         leases.entrySet().removeIf(entry -> {
             Lease lease = entry.getValue();
             if (lease.observing && (!observerAvailable.getAsBoolean()
@@ -468,6 +560,11 @@ public final class NodeMaintenance implements AutoCloseable {
             worker.drain();
             if (!worker.isAlive()) worker = null;
         }
+    }
+
+    private boolean workerBusy() {
+        try { return worker.activity().path("busy").asBoolean(true); }
+        catch (IOException unavailable) { return true; }
     }
 
     @FunctionalInterface

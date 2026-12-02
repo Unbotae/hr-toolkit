@@ -14,8 +14,11 @@ class RuntimeOptionsTest {
         Path base = Paths.get(".");
         assertThat(RuntimeOptions.parse(new String[0], base, "center").getRole()).isEqualTo(RuntimeOptions.Role.CENTER);
         assertThat(RuntimeOptions.parse(new String[0], base, "node").getRole()).isEqualTo(RuntimeOptions.Role.NODE);
-        for (String role : new String[]{"node-reset", "database-backup-tick", "database-backup-plan"}) {
-            assertThat(RuntimeOptions.parse(new String[]{"--role=" + role}, base, "node").getRole()).isNotNull();
+        assertThat(RuntimeOptions.parse(new String[]{"--role=database-backup-tick"}, base, "node").getRole())
+                .isEqualTo(RuntimeOptions.Role.DATABASE_BACKUP_TICK);
+        for (String role : new String[]{"node-reset", "database-backup-plan"}) {
+            assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=" + role}, base, "node"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("node");
             assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=" + role}, base, "center"))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("center");
         }
@@ -79,10 +82,10 @@ class RuntimeOptionsTest {
     void databaseBackupTickDoesNotAcceptAnExternalPlanOrListener() {
         RuntimeOptions options = RuntimeOptions.parse(new String[]{"--role=database-backup-tick"}, Paths.get("."));
         assertThat(options.getRole()).isEqualTo(RuntimeOptions.Role.DATABASE_BACKUP_TICK);
-        assertThat(options.getConfigPath()).isEqualTo(options.getWorkDir().resolve("plan.yml"));
+        assertThat(options.getConfigPath()).isEqualTo(options.getWorkDir().resolve("plan.vault"));
         assertThatThrownBy(() -> RuntimeOptions.parse(
                 new String[]{"--role=database-backup-tick", "--config=shared.yml"}, Paths.get(".")))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("plan.yml");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("plan.vault");
         assertThatThrownBy(() -> RuntimeOptions.parse(
                 new String[]{"--role=database-backup-tick", "--port=8080"}, Paths.get(".")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("network address");

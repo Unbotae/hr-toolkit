@@ -73,6 +73,9 @@ public final class SessionService {
         }
     }
 
+    synchronized boolean verifies(String password) { return passwordVerifier.test(password); }
+    void invalidateAll() { sessions.clear(); }
+
     public synchronized void replacePassword(String password) {
         passwordVerifier = plainPassword(password);
         sessions.clear();

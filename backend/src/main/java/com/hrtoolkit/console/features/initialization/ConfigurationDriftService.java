@@ -28,6 +28,9 @@ public final class ConfigurationDriftService implements AutoCloseable {
         Thread thread = new Thread(runnable, "hr-toolkit-config-drift");
         thread.setDaemon(true); return thread;
     });
+    public interface DatabaseChangeListener { boolean stopPlan() throws IOException; }
+    private DatabaseChangeListener databaseChanged = () -> false;
+    public synchronized void onDatabaseChanged(DatabaseChangeListener listener) { databaseChanged = listener; }
     private volatile ConfigurationDriftView latest;
 
     public ConfigurationDriftService(ToolkitConfig config, YamlConfigStore store,
@@ -51,6 +54,10 @@ public final class ConfigurationDriftService implements AutoCloseable {
             List<ConfigurationDriftView.Component> components = compare(detection);
             latest = new ConfigurationDriftView(overall(components), clock.get().toString(), path, components);
             publish(components);
+            if (components.stream().anyMatch(c -> "DATABASE".equals(c.getKey()) && "CHANGED".equals(c.getStatus()))) {
+                try { stopChangedPlan(); }
+                catch (IOException failure) { notifications.publishWarningOnce("DB_BACKUP_STOP_FAILED", "自动备份", "停用旧数据库备份计划失败，请检查应用节点"); }
+            }
         } catch (RuntimeException exception) {
             List<ConfigurationDriftView.Component> components = new ArrayList<ConfigurationDriftView.Component>();
             components.add(component("DATABASE", "数据库", "UNAVAILABLE", "application.yml 无法读取或解析", databaseSummary(config.getInitialization().getDatabase()), "-"));
@@ -62,30 +69,58 @@ public final class ConfigurationDriftService implements AutoCloseable {
         return latest;
     }
 
+    private void stopChangedPlan() throws IOException {
+        if (databaseChanged.stopPlan()) notifications.publishWarningOnce("DB_BACKUP_STOPPED","自动备份","数据库绑定已变化，旧自动备份计划已停止。请重新验证备份环境并启用计划。");
+    }
+
+    public synchronized void beforeRebind(ApplicationConfigDetection proposed) throws IOException {
+        if (!"READY".equals(config.getInitializationState())) return;
+        boolean same;
+        try { same = sameDatabase(config.getInitialization().getDatabase(), proposed); }
+        catch (IllegalArgumentException ambiguous) { same = false; }
+        if (!same) stopChangedPlan();
+    }
+
     public synchronized ConfigurationDriftView revalidate() throws IOException {
+        return revalidate(null);
+    }
+
+    public synchronized ConfigurationDriftView revalidate(String component) throws IOException {
+        boolean dbSelected = component == null || "DATABASE".equals(component);
+        boolean redisSelected = component == null || "REDIS".equals(component);
+        boolean logsSelected = component == null || "LOGS".equals(component);
+        if (!dbSelected && !redisSelected && !logsSelected) throw new IllegalArgumentException("未知的配置项目");
         String rawPath = config.getInitialization().getApplicationConfigPath();
         ApplicationConfigDetection detection = detector.detect(Paths.get(rawPath));
-        ApplicationConfigDetection.DatabaseCandidate databaseCandidate = selectDatabase(detection);
-        ToolkitConfig.Database database = database(databaseCandidate);
+        ApplicationConfigDetection.DatabaseCandidate databaseCandidate = dbSelected ? selectDatabase(detection) : null;
+        if (dbSelected && !databaseEqual(config.getInitialization().getDatabase(),databaseCandidate)) stopChangedPlan();
+        ToolkitConfig.Database database = dbSelected ? database(databaseCandidate) : null;
         ToolkitConfig.Redis redis = detection.getRedis() == null ? new ToolkitConfig.Redis() : redis(detection.getRedis());
         ToolkitConfig.Initialization initialization = config.getInitialization();
         boolean manualLogs = blank(initialization.getLogSourcePath());
         String logDirectory = manualLogs ? initialization.getLogDirectory() : detection.getLogDirectory();
-        if (blank(logDirectory)) throw new IllegalArgumentException("应用日志目录未配置");
-        Path logs = Paths.get(logDirectory).toAbsolutePath().normalize();
-        ApplicationLogDirectoryVerifier.verify(logs.toString(), detection.getLogName());
-        verifier.verifyDatabase(database);
-        if (config.getInitialization().isRedisEnabled()) {
+        Path logs = null;
+        if (logsSelected) {
+            if (blank(logDirectory)) throw new IllegalArgumentException("应用日志目录未配置");
+            logs = Paths.get(logDirectory).toAbsolutePath().normalize();
+            ApplicationLogDirectoryVerifier.verify(logs.toString(), detection.getLogName());
+        }
+        if (dbSelected) verifier.verifyDatabase(database);
+        if (redisSelected && initialization.isRedisEnabled()) {
             if (detection.getRedis() == null) throw new IllegalArgumentException("配置中未识别到 Redis 连接");
             verifier.verifyRedis(redis);
         }
 
-        initialization.setDatabase(database); initialization.setRedis(redis);
-        initialization.setLogDirectory(logs.toString());
-        if (!manualLogs) initialization.setLogSourcePath(detection.getLogSourcePath());
+        if (dbSelected) { initialization.setDatabase(database); initialization.setDatabaseVerified(true); }
+        if (redisSelected) {
+            initialization.setRedis(redis);
+            initialization.setRedisVerified(!initialization.isRedisEnabled() || detection.getRedis() != null);
+        }
+        if (logsSelected) {
+            initialization.setLogDirectory(logs.toString());
+            if (!manualLogs) initialization.setLogSourcePath(detection.getLogSourcePath());
+        }
         initialization.setApplicationConfigFingerprint(detection.getConfigFingerprint());
-        initialization.setDatabaseVerified(true);
-        initialization.setRedisVerified(!initialization.isRedisEnabled() || detection.getRedis() != null);
         initialization.setVerifiedAt(clock.get().toString());
         store.save(config);
         return checkNow();
@@ -133,7 +168,7 @@ public final class ConfigurationDriftService implements AutoCloseable {
         if (blank(initialization.getLogSourcePath())) {
             result.add(manualLogComponentOrUnavailable("应用日志目录不可读取"));
         } else {
-            boolean logsSame = eq(normalizePath(initialization.getLogDirectory()), normalizePath(detection.getLogDirectory()));
+            boolean logsSame = normalizePath(initialization.getLogDirectory()).equals(normalizePath(detection.getLogDirectory()));
             result.add(component("LOGS", "应用日志", logsSame ? "MATCHED" : "CHANGED",
                     logsSame ? "与已验证配置一致" : "应用日志目录已变化",
                     text(initialization.getLogDirectory()), text(detection.getLogDirectory())));
@@ -159,7 +194,14 @@ public final class ConfigurationDriftService implements AutoCloseable {
     }
 
     private ApplicationConfigDetection.DatabaseCandidate selectDatabase(ApplicationConfigDetection detection) {
-        ToolkitConfig.Database saved = config.getInitialization().getDatabase();
+        return selectDatabase(config.getInitialization().getDatabase(), detection);
+    }
+
+    public static boolean sameDatabase(ToolkitConfig.Database saved, ApplicationConfigDetection detection) {
+        return databaseEqual(saved, selectDatabase(saved, detection));
+    }
+
+    private static ApplicationConfigDetection.DatabaseCandidate selectDatabase(ToolkitConfig.Database saved, ApplicationConfigDetection detection) {
         List<ApplicationConfigDetection.DatabaseCandidate> matches = new ArrayList<ApplicationConfigDetection.DatabaseCandidate>();
         for (ApplicationConfigDetection.DatabaseCandidate candidate : detection.getDatabases()) {
             if (!eq(candidate.getType(), saved.getType())) continue;
@@ -207,15 +249,21 @@ public final class ConfigurationDriftService implements AutoCloseable {
         return new ConfigurationDriftView.Component(key, label, status, message, saved, current);
     }
 
+    public static boolean sameSavedDatabase(ToolkitConfig.Database saved, ToolkitConfig.Database current) {
+        return eq(saved.getType(),current.getType()) && eq(saved.getHost(),current.getHost())
+                && saved.getPort()==current.getPort() && java.util.Objects.equals(saved.getDatabase(),current.getDatabase())
+                && java.util.Objects.equals(saved.getUsername(),current.getUsername()) && java.util.Objects.equals(saved.getPassword(),current.getPassword())
+                && java.util.Objects.equals(saved.getUrl(),current.getUrl());
+    }
     private static boolean databaseEqual(ToolkitConfig.Database saved, ApplicationConfigDetection.DatabaseCandidate current) {
         return eq(saved.getType(), current.getType()) && eq(saved.getHost(), current.getHost())
                 && saved.getPort() == current.getPort() && eq(saved.getDatabase(), current.getDatabase())
-                && eq(saved.getUsername(), current.getUsername()) && eq(text(saved.getPassword()), text(current.password()))
-                && eq(saved.getUrl(), current.getUrl());
+                && java.util.Objects.equals(saved.getUsername(), current.getUsername()) && java.util.Objects.equals(saved.getPassword(), current.password())
+                && java.util.Objects.equals(saved.getUrl(), current.getUrl());
     }
     private static boolean redisEqual(ToolkitConfig.Redis saved, ApplicationConfigDetection.RedisCandidate current) {
         return eq(saved.getHost(), current.getHost()) && saved.getPort() == current.getPort()
-                && saved.getDatabase() == current.getDatabase() && eq(text(saved.getPassword()), text(current.password()));
+                && saved.getDatabase() == current.getDatabase() && java.util.Objects.equals(saved.getPassword(), current.password());
     }
     private static ToolkitConfig.Database database(ApplicationConfigDetection.DatabaseCandidate value) {
         ToolkitConfig.Database result = new ToolkitConfig.Database();

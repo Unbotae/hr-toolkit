@@ -706,7 +706,7 @@ export const api = {
     headers: { "X-CSRF-Token": csrfToken },
     body: JSON.stringify({}),
   }),
-  middlewareStatus: () => request<MiddlewareControlView>("api/middleware"),
+  middlewareStatus: (polling = false) => request<MiddlewareControlView>("api/middleware" + (polling ? "?poll=1" : "")),
   browseFiles: (path?: string) => request<FileDirectory>(`api/files${path ? `?path=${encodeURIComponent(path)}` : ""}`),
   searchFiles: (path: string, query: string, recursive: boolean) => request<FileSearch>(
     `api/files/search?path=${encodeURIComponent(path)}&query=${encodeURIComponent(query)}&recursive=${recursive}`),

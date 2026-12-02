@@ -1,39 +1,22 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Jar,
-    [Parameter(Mandatory = $true)]
-    [string]$OutputDirectory
+    [Parameter(Mandatory = $true)][string]$Jar,
+    [Parameter(Mandatory = $true)][string]$OutputDirectory
 )
-
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$sourcePath = (Resolve-Path -LiteralPath $Jar).Path
 $revision = (& git -C $root rev-parse --short=12 HEAD)
-if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{12}$') {
-    throw 'Cannot identify the packaging Git revision'
-}
-$changes = & git -C $root status --porcelain
-if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Build and package from a clean, committed worktree' }
-& (Join-Path $PSScriptRoot 'verify-release-jar.ps1') -Jar $sourcePath
+if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{12}$') { throw 'Missing source revision' }
+if ((& git -C $root status --porcelain --untracked-files=normal)) { throw 'Commit the source before packaging' }
+$jarPath = (Resolve-Path -LiteralPath $Jar).Path
+& (Join-Path $PSScriptRoot 'verify-release-jar.ps1') -Jar $jarPath
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-$roleMarker = 'META-INF/hr-toolkit-runtime-role'
-$roleClass = 'com/hrtoolkit/console/bootstrap/ReleaseRole.class'
-$sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
-$names = [ordered]@{
-    center = "hr-toolkit-2.0.0-center-$revision"
-    node = "hr-toolkit-2.0.0-node-$revision"
-}
-foreach ($name in $names.Values) {
-    foreach ($file in @("$name.zip", "$name.zip.sha256")) {
-        if (Test-Path -LiteralPath (Join-Path $output $file)) { throw "Release output already exists: $file" }
-    }
-}
-$scratch = Join-Path $output ('.package-' + [guid]::NewGuid().ToString('N'))
+$name = "hr-toolkit-standard-2.0.0-$revision"
+$destination = Join-Path $output "$name.zip"
+if (Test-Path -LiteralPath $destination) { throw "Output exists: $destination" }
+$scratch = Join-Path $output ('.stage-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $scratch
-$published = [System.Collections.Generic.List[string]]::new()
-$pending = [System.Collections.Generic.List[string]]::new()
+$roleMarker = 'META-INF/hr-toolkit-runtime-role'
 
 function Write-RoleJar($Source, [string]$Role, [string]$Destination) {
     $target = [IO.Compression.ZipFile]::Open($Destination, [IO.Compression.ZipArchiveMode]::Create)
@@ -57,67 +40,46 @@ function Write-RoleJar($Source, [string]$Role, [string]$Destination) {
     } finally { $target.Dispose() }
 }
 
+$source = [IO.Compression.ZipFile]::OpenRead($jarPath)
 try {
-    $source = [IO.Compression.ZipFile]::OpenRead($sourcePath)
+    if (!$source.GetEntry('web/index.html') -or $source.GetEntry($roleMarker)) { throw 'A clean combined build with frontend assets is required' }
+    $entries = [ordered]@{
+        '使用说明.md' = (Join-Path $root 'docs/standard-2.0-install.md')
+        'THIRD-PARTY-NOTICES.md' = (Join-Path $root 'THIRD-PARTY-NOTICES.md')
+    }
+    $versions = @('version=2.0.0', "git=$revision", 'javaTarget=8')
+    foreach ($role in @('center','node')) {
+        $prefix = if ($role -eq 'node') { 'node-template/' } else { '' }
+        $staged = Join-Path $scratch "$role.jar"
+        Write-RoleJar $source $role $staged
+        $entries["${prefix}hr-toolkit-console.jar"] = $staged
+        $versions += "$role.sha256=" + (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLowerInvariant()
+        foreach ($f in @("$role.sh", 'start.sh', 'stop.sh', 'process-identity.sh')) { $entries["${prefix}deploy/$f"] = Join-Path $root "deploy/$f" }
+    }
+    $version = Join-Path $scratch 'VERSION.txt'
+    [IO.File]::WriteAllLines($version, [string[]]$versions, [Text.Encoding]::ASCII)
+    $entries['VERSION.txt'] = $version
+    $pending = Join-Path $scratch 'release.zip'
+    $zip = [IO.Compression.ZipFile]::Open($pending,[IO.Compression.ZipArchiveMode]::Create)
     try {
-        if (!$source.GetEntry($roleClass) -or $source.GetEntry($roleMarker) -or !$source.GetEntry('web/index.html')) {
-            throw 'Expected a fresh combined JAR with role support and the built frontend'
+        foreach ($entry in $entries.GetEnumerator()) {
+            $null=[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$entry.Value,"$name/$($entry.Key)")
         }
-        foreach ($role in $names.Keys) {
-            $name = $names[$role]
-            $stagedJar = Join-Path $scratch "$role.jar"
-            Write-RoleJar -Source $source -Role $role -Destination $stagedJar
-            & (Join-Path $PSScriptRoot 'verify-release-jar.ps1') -Jar $stagedJar
-            $roleHash = (Get-FileHash -LiteralPath $stagedJar -Algorithm SHA256).Hash.ToLowerInvariant()
-            $version = Join-Path $scratch "$role-version.txt"
-            @("version=2.0.0", "role=$role", "packagingCommit=$revision", 'javaTarget=8',
-                "sourceJarSha256=$sourceHash", "jarSha256=$roleHash") | Set-Content -LiteralPath $version -Encoding utf8NoBOM
-            $entries = [ordered]@{
-                'hr-toolkit-console.jar' = $stagedJar
-                'VERSION.txt' = $version
-                '安装与升级.md' = (Join-Path $root 'docs/official-2.0-install.md')
-                'THIRD-PARTY-NOTICES.md' = (Join-Path $root 'THIRD-PARTY-NOTICES.md')
-            }
-            foreach ($file in @("$role.sh", 'start.sh', 'stop.sh', 'process-identity.sh')) {
-                $entries["deploy/$file"] = Join-Path $root "deploy/$file"
-            }
-            $zipPath = Join-Path $scratch "$name.zip"
-            $zip = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
-            try {
-                foreach ($entry in $entries.GetEnumerator()) {
-                    $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, "$name/$($entry.Key)")
-                }
-            } finally { $zip.Dispose() }
-            $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
-            try {
-                $archivePaths = @($zip.Entries.FullName)
-                $expected = @($entries.Keys | ForEach-Object { "$name/$_" })
-                if (Compare-Object $expected $archivePaths -CaseSensitive) { throw "Unexpected content in $name archive" }
-                $embedded = $zip.GetEntry("$name/hr-toolkit-console.jar").Open()
-                try { $embeddedHash = (Get-FileHash -InputStream $embedded -Algorithm SHA256).Hash.ToLowerInvariant() }
-                finally { $embedded.Dispose() }
-                if ($embeddedHash -ne $roleHash) { throw "Archived JAR failed SHA-256 verification: $name" }
-            } finally { $zip.Dispose() }
-            $archiveHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $checksum = "$zipPath.sha256"
-            [IO.File]::WriteAllText($checksum, "$archiveHash  $name.zip`n", [Text.Encoding]::ASCII)
-            $pending.Add($zipPath)
-            $pending.Add($checksum)
+    } finally { $zip.Dispose() }
+    $verify=[IO.Compression.ZipFile]::OpenRead($pending)
+    try {
+        foreach ($entry in $entries.GetEnumerator()) {
+            $stream=$verify.GetEntry("$name/$($entry.Key)").Open()
+            try { if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $entry.Value).Hash) { throw "Archive verification failed: $($entry.Key)" } }
+            finally { $stream.Dispose() }
         }
-    } finally { $source.Dispose() }
-    if ((Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sourceHash) {
-        throw 'The source JAR changed during packaging'
-    }
-    foreach ($file in $pending) {
-        $destination = Join-Path $output ([IO.Path]::GetFileName($file))
-        [IO.File]::Move($file, $destination)
-        $published.Add($destination)
-    }
-    $published
-} catch {
-    foreach ($file in $published) { [IO.File]::Delete($file) }
-    throw
+    } finally { $verify.Dispose() }
+    [IO.File]::Move($pending,$destination)
+    $digest=(Get-FileHash -LiteralPath $destination).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$destination.sha256","$digest  $name.zip`n",[Text.Encoding]::ASCII)
+    Write-Output $destination
 } finally {
+    $source.Dispose()
     Get-ChildItem -LiteralPath $scratch -File | ForEach-Object { [IO.File]::Delete($_.FullName) }
     [IO.Directory]::Delete($scratch)
 }

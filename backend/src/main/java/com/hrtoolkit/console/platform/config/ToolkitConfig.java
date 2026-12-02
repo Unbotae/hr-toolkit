@@ -383,6 +383,12 @@ public class ToolkitConfig {
         private String timezone;
         private String locale;
         private String publicationId;
+        private String supersededPublicationId;
+        public String getSupersededPublicationId() { return supersededPublicationId; }
+        public void setSupersededPublicationId(String value) { supersededPublicationId = value; }
+        private String schedulerNodeConfig;
+        public String getSchedulerNodeConfig() { return schedulerNodeConfig; }
+        public void setSchedulerNodeConfig(String value) { schedulerNodeConfig = value; }
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }

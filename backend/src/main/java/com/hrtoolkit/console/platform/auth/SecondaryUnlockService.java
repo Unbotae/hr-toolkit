@@ -62,6 +62,11 @@ public final class SecondaryUnlockService {
         }
 
         failures.remove(session.getToken());
+        return grantAuthenticatedWindow(session, windowId);
+    }
+
+    public UnlockGrant grantAuthenticatedWindow(Session session, String windowId) {
+        requireSessionAndWindow(session, windowId);
         lock(session, windowId);
         String token = randomToken();
         grants.put(token, new GrantState(token, session.getToken(), windowId));

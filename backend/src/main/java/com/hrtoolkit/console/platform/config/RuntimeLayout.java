@@ -49,6 +49,10 @@ public final class RuntimeLayout {
         for (Path directory : requiredDirectories) {
             Files.createDirectories(directory);
         }
+        if (YamlConfigStore.isVault(configPath)) {
+            new YamlConfigStore(configPath).initializeVault();
+            return;
+        }
         if (!Files.exists(configPath)) {
             Path temporary = configPath.resolveSibling(configPath.getFileName().toString() + ".tmp");
             Files.write(temporary, (DEFAULT_CONFIG + "instanceId: "

@@ -18,6 +18,9 @@ import java.util.Map;
 import java.util.Arrays;
 
 public final class InitializationService {
+    public interface BindingChangeCheck { void verify(ApplicationConfigDetection detected) throws IOException; }
+    private BindingChangeCheck bindingChangeCheck = detection -> {};
+    public void onRebind(BindingChangeCheck check) { this.bindingChangeCheck = check; }
     private final ToolkitConfig config;
     private final YamlConfigStore store;
     private final Path workDirectory;
@@ -59,6 +62,7 @@ public final class InitializationService {
         if (candidates.isEmpty()) {
             throw new IllegalArgumentException("配置中未识别到所选数据库连接");
         }
+        if ("READY".equals(config.getInitializationState())) bindingChangeCheck.verify(detection);
         saveProject(project);
         ToolkitConfig.Initialization draft = config.getInitialization();
         draft.setApplicationConfigPath(path.toAbsolutePath().normalize().toString());

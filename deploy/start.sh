@@ -27,10 +27,15 @@ if ! toolkit_valid_pid "$START_TIMEOUT_SECONDS" || [ "$START_TIMEOUT_SECONDS" -g
 fi
 HAS_CURL=false
 CENTER_SCHEME=http
+if [ "$ROLE" = center ]; then CENTER_SCHEME=https; fi
 case "$HOST" in
   \[*\]) HOST_ADDRESS=$HOST ;;
   *:*) HOST_ADDRESS="[$HOST]" ;;
   *) HOST_ADDRESS=$HOST ;;
+esac
+DISPLAY_HOST=${HR_TOOLKIT_PUBLIC_HOST:-$HOST_ADDRESS}
+case "$DISPLAY_HOST" in
+  0.0.0.0|'[::]') DISPLAY_HOST=$(hostname -I 2>/dev/null | awk '{print $1}'); DISPLAY_HOST=${DISPLAY_HOST:-localhost} ;;
 esac
 HTTPS_KEYSTORE=${HR_TOOLKIT_HTTPS_KEYSTORE:-}
 HTTPS_PASSWORD_FILE=${HR_TOOLKIT_HTTPS_PASSWORD_FILE:-}
@@ -44,15 +49,15 @@ if [ "$ROLE" != node ] && [ "$CENTER_SCHEME" = http ] && command -v curl >/dev/n
 HEALTH_ADDRESS=127.0.0.1
 if [ "$ROLE" = center ]; then HEALTH_ADDRESS=$HOST_ADDRESS; fi
 show_center_setup_code() {
-  if [ "$ROLE" = center ] && [ ! -e "$WORK_DIR/center-admin.json" ]; then
-    awk '/^主控首次设置码 / { print; exit }' "$LOG_DIR/bootstrap.log"
+  if [ "$ROLE" = center ]; then
+    awk '/^主控首次设置码 |^主控 HTTPS 证书 SHA-256 / { print }' "$LOG_DIR/bootstrap.log"
   fi
 }
 mkdir -p "$WORK_DIR" "$LOG_DIR"
 toolkit_identity_init
 case "$ROLE" in
-  center) CONFIG=${HR_TOOLKIT_CONFIG:-$BASE_DIR/center.yml} ;;
-  node) CONFIG=${HR_TOOLKIT_CONFIG:-$WORK_DIR/node.yml}; BASE_PATH='' ;;
+  center) CONFIG=${HR_TOOLKIT_CONFIG:-$BASE_DIR/center.vault} ;;
+  node) CONFIG=${HR_TOOLKIT_CONFIG:-$WORK_DIR/node.vault}; BASE_PATH='' ;;
   *) CONFIG=${HR_TOOLKIT_CONFIG:-$BASE_DIR/hr-toolkit.yml} ;;
 esac
 if [ ! -r "$JAR" ]; then
@@ -73,7 +78,7 @@ if [ -f "$PID_FILE" ]; then
   if [ "$ROLE" != standalone ] && ! toolkit_launch_log_for_pid "$TOOLKIT_PID" "$OLD_START_TIME"; then
     toolkit_refuse '既有进程未确认启动或启动配置不同，请先检查启动日志'; exit 1
   fi
-  if [ "$CENTER_SCHEME" = https ] && ! HR_TOOLKIT_EXPECTED_KEYSTORE="--https-keystore=$HTTPS_KEYSTORE" \
+  if [ -n "$HTTPS_KEYSTORE" ] && ! HR_TOOLKIT_EXPECTED_KEYSTORE="--https-keystore=$HTTPS_KEYSTORE" \
       HR_TOOLKIT_EXPECTED_PASSWORD_FILE="--https-password-file=$HTTPS_PASSWORD_FILE" awk '
         BEGIN { RS = "\0" }
         $0 == ENVIRON["HR_TOOLKIT_EXPECTED_KEYSTORE"] { keystore = 1 }
@@ -112,7 +117,7 @@ if [ "$ROLE" != standalone ]; then rm -f "$PID_FILE.launch"; fi
 : > "$LOG_DIR/bootstrap.log"
 if [ "$ROLE" != standalone ]; then chmod 600 "$LOG_DIR/bootstrap.log"; fi
 set -- --role="$ROLE" --host="$HOST" --port="$PORT" --base-path="$BASE_PATH" --config="$CONFIG" --work-dir="$WORK_DIR"
-if [ "$CENTER_SCHEME" = https ]; then
+if [ -n "$HTTPS_KEYSTORE" ]; then
   set -- "$@" --https-keystore="$HTTPS_KEYSTORE" --https-password-file="$HTTPS_PASSWORD_FILE"
 fi
 nohup "$JAVA_BIN" -Dfile.encoding=UTF-8 -DHR_TOOLKIT_LOG_DIR="$LOG_DIR" \
@@ -162,7 +167,7 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
       echo "节点已启动，监听 $HOST:$PORT（PID=$PID）"
       awk '/^首次登记码/ { print; exit }' "$LOG_DIR/bootstrap.log"
     elif [ "${ROLE:-standalone}" = center ]; then
-      echo "主控已启动: $CENTER_SCHEME://$HOST_ADDRESS:$PORT$BASE_PATH/"
+      echo "主控已启动: $CENTER_SCHEME://$DISPLAY_HOST:$PORT$BASE_PATH/"
     else
       echo "进程已启动，未安装curl，未验证HTTP（PID=$PID）"
     fi

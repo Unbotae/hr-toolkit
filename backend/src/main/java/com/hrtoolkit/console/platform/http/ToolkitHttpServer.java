@@ -156,7 +156,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final DatabaseTerminalService databaseTerminal;
     private final DatabaseBackupService databaseBackup;
     private final PackageUpgradeService packageUpgrade;
-    private final PlatformSettingsService platformSettings;
+    private PlatformSettingsService platformSettings;
+
+    public void nodePlatformSettings(PlatformSettingsService settings) {
+        this.platformSettings = settings;
+        settings.start();
+    }
     private final ConfigurationDriftService configurationDrift;
     private final int httpWorkerThreads;
     private final ThreadPoolExecutor sqlExecutor;
@@ -429,6 +434,15 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private com.hrtoolkit.console.features.database.debug.SqlDebugService sqlDebug;
     private com.hrtoolkit.console.features.database.relations.DatabaseRelationsService databaseRelations;
     public void setDatabaseRelations(com.hrtoolkit.console.features.database.relations.DatabaseRelationsService service) { this.databaseRelations=service; }
+    private SecondaryUnlockService.UnlockGrant grantFromCenter(ChannelHandlerContext context, Session session,
+                                                              String window, Map<String, String> body) throws IOException {
+        if (context.channel().attr(com.hrtoolkit.console.platform.transport.NodeEnrollmentServer.OPERATOR).get() == null
+                || !"true".equals(body.get("centerApproved"))) {
+            throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请在主控验证二级密码");
+        }
+        return nodeMaintenance.unlockFromCenter(session, window);
+    }
+
     public void setSqlDebug(com.hrtoolkit.console.features.database.debug.SqlDebugService service) { this.sqlDebug = service;service.setAvailability(()->configurationDrift==null||!configurationDrift.isAffected("DATABASE")); }
     private Map<String,Object> readSqlDebug(Session session,String windowId,String action,String query) {
         Map<String,Object> view;
@@ -702,6 +716,15 @@ public final class ToolkitHttpServer implements AutoCloseable {
         }
     }
 
+    private Object nodeDriftView(Object drift) throws IOException {
+        if (nodeMaintenance == null) return drift;
+        com.fasterxml.jackson.databind.node.ObjectNode response=JSON.valueToTree(drift);
+        boolean stopped = nodeMaintenance.backupStopPending();
+        response.put("backupStopPending",stopped);
+        if (stopped && notifications != null) notifications.publishWarningOnce("DB_BACKUP_STOPPED","自动备份","数据库绑定已变化，旧自动备份计划已停止。请重新验证并启用计划，或确认保持停用。");
+        return response;
+    }
+
     private void route(ChannelHandlerContext context, FullHttpRequest request, boolean keepAlive) throws Exception {
         QueryStringDecoder decoder = new QueryStringDecoder(request.uri());
         String rawPath = decoder.path();
@@ -729,7 +752,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (HttpMethod.GET.equals(request.method()) && "/api/health".equals(path)) {
             Map<String, Object> body = new LinkedHashMap<String, Object>();
             body.put("status", "UP");
-            body.put("version", "2.0.0-SNAPSHOT");
+            body.put("version", "2.0.0");
             writeJson(context, HttpResponseStatus.OK, body, keepAlive, null);
             return;
         }
@@ -787,29 +810,38 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK,
                     platformSettings.saveRetention(input, session.get().getUsername()), keepAlive, null); return;
         }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && "/api/database/identity".equals(path)) {
+            if (!requireSession(context,request,keepAlive).isPresent()) return;
+            boolean matched = configurationDrift != null && configurationDrift.checkNow().getComponents().stream()
+                    .anyMatch(c -> "DATABASE".equals(c.getKey()) && "MATCHED".equals(c.getStatus()));
+            writeJson(context,HttpResponseStatus.OK,nodeMaintenance.databaseIdentity(matched),keepAlive,null);
+            return;
+        }
         if (HttpMethod.GET.equals(request.method()) && "/api/settings/configuration".equals(path)) {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
             if (configurationDrift == null) throw new IllegalArgumentException("配置检查服务未启用");
-            writeJson(context, HttpResponseStatus.OK, configurationDrift.view(), keepAlive, null); return;
+            writeJson(context, HttpResponseStatus.OK, nodeDriftView(configurationDrift.view()), keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/settings/configuration/check".equals(path)) {
             if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
             if (configurationDrift == null) throw new IllegalArgumentException("配置检查服务未启用");
-            writeJson(context, HttpResponseStatus.OK, configurationDrift.checkNow(), keepAlive, null); return;
+            writeJson(context, HttpResponseStatus.OK, nodeDriftView(configurationDrift.checkNow()), keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/settings/configuration/revalidate".equals(path)) {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
             if (!session.isPresent()) return;
             if (configurationDrift == null) throw new IllegalArgumentException("配置检查服务未启用");
             java.time.Instant startedAt = java.time.Instant.now();
-            Object result = configurationDrift.revalidate();
+            com.fasterxml.jackson.databind.JsonNode choice = request.content().isReadable()
+                    ? JSON.readTree(request.content().toString(StandardCharsets.UTF_8)) : null;
+            Object result = configurationDrift.revalidate(choice == null ? null : choice.path("component").asText(null));
             records.record(new ExecutionRecordInput("PLATFORM", "核心配置", "重新验证", "application.yml",
                     session.get().getUsername(), "SUCCEEDED", "核心配置重新验证完成", null,
                     Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(),
                     Collections.<ExecutionStep>emptyList(), "configuration revalidated",
                     Collections.<String>emptyList(), Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),
                     startedAt, java.time.Instant.now()));
-            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null); return;
+            writeJson(context, HttpResponseStatus.OK, nodeDriftView(result), keepAlive, null); return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/metrics".equals(path)) {
             if (!requireSession(context, request, keepAlive).isPresent()) {
@@ -860,7 +892,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             Optional<Session> session = requireSession(context, request, keepAlive);
             if (!session.isPresent()) return;
             Object view = nodeMaintenance == null ? middleware.view() : nodeMaintenance.middlewareStatus(session.get(),
-                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER),
+                    "1".equals(firstQueryParameter(decoder.parameters(), "poll")));
             writeJson(context, HttpResponseStatus.OK, view, keepAlive, null);
             return;
         }
@@ -1103,6 +1136,20 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             return;
         }
+        if (nodeMaintenance != null && HttpMethod.POST.equals(request.method())
+                && ("/api/init/modules/BACKUP/fingerprint".equals(initPath) || "/api/database/backup/fingerprint".equals(path))) {
+            Optional<Session> session=path.startsWith("/api/init/")
+                    ? requireMutationSession(context,request,keepAlive)
+                    : requireRiskOperation(context,request,keepAlive,CapabilityKey.SETTINGS_WRITE);
+            if (!session.isPresent()) return;
+            JsonNode fields=JSON.readTree(request.content().toString(StandardCharsets.UTF_8));
+            if (!fields.isObject() || fields.has("password") || !fields.path("sshPort").isInt())
+                throw new IllegalArgumentException("获取指纹仅需要 SSH 目标和端口");
+            Object key=nodeMaintenance.backupHostFingerprint(fields.path("host").asText("").trim(),fields.path("sshPort").asInt(),
+                    fields.path("sshHostKeyType").asText(null));
+            writeJson(context,HttpResponseStatus.OK,key,keepAlive,null);
+            return;
+        }
         if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
             // A stop changes the existing cron plan only. The worker still requires the window grant and trusted backup connection.
             JsonNode scheduleChange = NodeRoutePolicy.BACKUP_SCHEDULE.equals(path)
@@ -1117,6 +1164,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             Object view = nodeMaintenance.backupAction(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
                     request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), request.method().name(),
                     path.substring("/api/database".length()), body);
+            if (scheduleChange != null && notifications != null)
+                notifications.resolve("DB_BACKUP_STOPPED", stopping ? "已确认保持自动备份停用" : "新数据库自动备份计划已启用");
             writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/database/backup/verify".equals(path)) {
@@ -1743,6 +1792,17 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 backupVerification = () -> {
                     InitializationModuleRequest.BackupInput input = moduleRequest.getBackup();
                     if (input == null) throw new IllegalArgumentException("请填写数据库服务器 SSH 和备份目录");
+                    if (nodeMaintenance != null) {
+                        try {
+                            ToolkitConfig.DatabaseBackup verified=nodeMaintenance.verifyInitializationBackup(mutation.get(),
+                                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER),request.headers().get(NodeRoutePolicy.UNLOCK_HEADER),
+                                    path.startsWith("/api/settings/initialization"),JSON.writeValueAsBytes(input));
+                            config.setDatabaseBackup(verified);
+                        } catch (IOException failure) {
+                            throw new IllegalArgumentException("数据库备份环境验证失败：" + failure.getMessage(),failure);
+                        }
+                        return;
+                    }
                     DatabaseBackupService.VerificationInput verification = input.getInstallationDirectory() != null
                             && !input.getInstallationDirectory().trim().isEmpty()
                             ? new DatabaseBackupService.VerificationInput(input.getHost(), input.getSshPort(),
@@ -1779,7 +1839,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     body.path("secondaryPasswordConfirmation").asText(null),
                     body.path("securityQuestion").asText(null),
                     body.path("securityAnswer").asText(null));
-            Object completed = path.startsWith("/api/settings/initialization")
+            Object completed = (nodeMaintenance != null && nodeMaintenance.centralAuthorization()) || path.startsWith("/api/settings/initialization")
                     ? initialization.confirmModules(body.path("acceptUnavailable").asBoolean(false))
                     : initialization.completeModules(completion, body.path("acceptUnavailable").asBoolean(false));
             metrics.refreshLogUsage();
@@ -1840,7 +1900,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             InitializationCompletion completion = JSON.readValue(
                     request.content().toString(StandardCharsets.UTF_8), InitializationCompletion.class);
             boolean settingsInitialization = path.startsWith("/api/settings/initialization");
-            Object completed = settingsInitialization
+            Object completed = (nodeMaintenance != null && nodeMaintenance.centralAuthorization()) || settingsInitialization
                     ? initialization.confirmModules(completion.isAcceptUnavailable())
                     : initialization.completeModulesIfConfigured(completion);
             metrics.refreshLogUsage();
@@ -1865,6 +1925,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             SecondaryUnlockService.UnlockGrant grant;
             try {
                 grant = nodeMaintenance == null ? unlocks.unlock(session.get(), window, password)
+                        : nodeMaintenance.centralAuthorization()
+                        ? grantFromCenter(context, session.get(), window, body)
                         : nodeMaintenance.unlock(session.get(), window, password);
             } catch (IOException failure) {
                 LOG.warn("Could not enable node maintenance", failure);

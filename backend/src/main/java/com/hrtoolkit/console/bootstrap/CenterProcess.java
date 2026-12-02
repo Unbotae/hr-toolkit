@@ -25,21 +25,32 @@ final class CenterProcess {
         SSLContext browserTls = options.getHttpsKeystore() == null ? null
                 : CenterBrowserTls.load(options.getHttpsKeystore(), options.getHttpsPasswordFile());
         Path configPath = options.getConfigPath();
+        boolean standard = YamlConfigStore.isVault(configPath);
+        if (standard) new com.hrtoolkit.console.platform.config.RuntimeLayout(configPath, options.getWorkDir()).initialize();
+        if (standard && browserTls == null) {
+            browserTls = SiteBrowserTls.open(new com.hrtoolkit.console.platform.config.PrivateStore(configPath),
+                    System.getenv("HR_TOOLKIT_PUBLIC_HOST"));
+        }
         ToolkitConfig settings = Files.notExists(configPath, LinkOption.NOFOLLOW_LINKS)
                 ? new ToolkitConfig() : new YamlConfigStore(configPath).load();
         if (settings.getInstanceId() == null) {
             settings.setInstanceId(UUID.nameUUIDFromBytes(options.getWorkDir().toString().getBytes(StandardCharsets.UTF_8)).toString());
         }
-        CenterAdministrator administrator = CenterAdministrator.open(options.getWorkDir(), settings);
+        CenterAdministrator administrator = standard ? CenterAdministrator.openVault(configPath, settings) : CenterAdministrator.open(options.getWorkDir(), settings);
         String instance = UUID.fromString(settings.getInstanceId()).toString();
         Path channel = options.getWorkDir().resolve("machine-channel");
         PeerIdentity identity = PeerIdentity.loadOrCreate(channel);
         NodeEnrollmentClient client = new NodeEnrollmentClient(identity);
-        CenterNodeRegistry registry = new CenterNodeRegistry(channel.resolve("center-nodes.json"), client);
+        CenterNodeRegistry registry = new CenterNodeRegistry(channel.resolve(standard ? "center-nodes.vault" : "center-nodes.json"), client);
         InetSocketAddress address = new InetSocketAddress(options.getHost(), options.getPort());
         CountDownLatch finished = new CountDownLatch(1);
         try (CenterHttpServer center = new CenterHttpServer(address, options.getBasePath(), instance,
                 administrator, registry, client, browserTls)) {
+            if (standard) {
+                center.databaseCoordinator(new com.hrtoolkit.console.features.database.CenterDatabaseCoordinator(channel.resolve("database-coordination.vault")));
+                Path distribution = java.nio.file.Paths.get(CenterProcess.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getParent();
+                center.nodeInstaller(new com.hrtoolkit.console.platform.transport.NodeInstaller(registry, identity, distribution, channel));
+            }
             center.packageRoutes(new com.hrtoolkit.console.features.packages.CenterPackageRoutes(
                     options.getWorkDir(),registry,client,administrator));
             int port = center.start();

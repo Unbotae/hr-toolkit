@@ -171,7 +171,9 @@ class InitializationServiceTest {
             assertThat(actualBackup.path("installationDirectory").isNull()).isTrue();
             assertThat(actualBackup.path("remoteDirectory").asText()).isEqualTo("/srv/dm-backups");
             assertThat(actualBackup.path("localDirectory").asText()).isEqualTo("/srv/app-backups");
-            assertThat(actualBackup.size()).isEqualTo(8);
+            assertThat(actualBackup.size()).isEqualTo(10);
+            assertThat(actualBackup.has("sshHostFingerprint")).isTrue();
+            assertThat(actualBackup.has("sshHostKeyType")).isTrue();
             assertThat(result.toString()).doesNotContain("database-secret", "redis-secret", "/private/key-location",
                     "privateKey", "\"password\"");
         }

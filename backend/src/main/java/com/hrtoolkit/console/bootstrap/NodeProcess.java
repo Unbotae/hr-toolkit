@@ -39,9 +39,12 @@ final class NodeProcess {
     static void run(RuntimeOptions options) throws Exception {
         Path identityDirectory = options.getWorkDir().resolve("machine-channel");
         if (options.getRole() == RuntimeOptions.Role.NODE_RESET) {
-            NodeEnrollmentServer.resetBinding(identityDirectory);
-            System.out.println("节点已解除原主控绑定，重新启动生成新登记码。");
-            return;
+            throw new IllegalArgumentException("主控绑定只能通过重新部署节点进行更换");
+        }
+        if (YamlConfigStore.isVault(options.getConfigPath()) &&
+                (!java.nio.file.Files.isRegularFile(identityDirectory.resolve("identity.p12"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                  || !java.nio.file.Files.isRegularFile(identityDirectory.resolve("center.sha256"), java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
+            throw new IllegalArgumentException("请从主控下载此系统专用的节点安装包");
         }
         try (ToolkitHttpServer workbench = readWorkbench(options);
              NodeEnrollmentServer node = NodeEnrollmentServer.open(
@@ -52,7 +55,6 @@ final class NodeProcess {
                 workbench.close();
             }, "hr-toolkit-node-shutdown"));
             System.out.println("HR 实施工具箱节点已启动 " + node.address());
-            node.registrationCode().ifPresent(code -> System.out.println("首次登记码（20 分钟内有效） " + code));
             node.awaitClose();
         }
     }
@@ -72,6 +74,8 @@ final class NodeProcess {
                 ResourceAlertThresholds.defaults(), Instant::now);
         ConfigurationDriftService drift = new ConfigurationDriftService(config, store, detector,
                 new RuntimeInitializationDependencyVerifier(work), notifications, Instant::now);
+        drift.onDatabaseChanged(() -> DatabaseServerBackupPlan.stopOnDrift(work));
+        initialization.onRebind(drift::beforeRebind);
         ResourceMetricsService metrics = new ResourceMetricsService(new LinuxResourceCollector(),
                 new MetricHistoryRepository(work.resolve("metrics")),
                 new LogUsageHistoryRepository(work.resolve("metrics").resolve("logs")), host, config, Instant::now, notifications);
@@ -87,7 +91,7 @@ final class NodeProcess {
         workbench.setUsageJournal(usage);
         try {
             drift.checkNow();
-            drift.start();
+            workbench.nodePlatformSettings(new com.hrtoolkit.console.platform.settings.PlatformSettingsService(config, store, notifications));
             maintenance.startLogCleanup(capabilities,notifications);
             metrics.start();
             return workbench;

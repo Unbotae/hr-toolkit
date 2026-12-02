@@ -118,6 +118,8 @@ public final class MaintenanceProcess implements AutoCloseable {
         return request(ROUTE, null);
     }
 
+    JsonNode activity() throws IOException { return request("/activity", null); }
+
     JsonNode backupHistory() throws IOException {
         return request(BACKUP, null);
     }
@@ -334,7 +336,7 @@ public final class MaintenanceProcess implements AutoCloseable {
                                     YamlConfigStore configStore, Path work)
             throws IOException, InterruptedException {
         ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
-        ExecutorService operations = Executors.newSingleThreadExecutor();
+        OperationExecutor operations = new OperationExecutor();
         ExecutorService requests = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<Runnable>(8));
         ExecutorService historyReads = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -365,6 +367,12 @@ public final class MaintenanceProcess implements AutoCloseable {
                 records, work.resolve("middleware"), operations, Instant::now)) {
             HttpServer server = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 16);
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
+            server.createContext("/activity", request -> {
+                try {
+                    if (!authorized(request, authorization)) request.sendResponseHeaders(403, -1);
+                    else json(request, 200, operations.snapshot());
+                } finally { request.close(); }
+            });
             MaintenanceLogCleanup cleanup = new MaintenanceLogCleanup(configStore,work,records);
             server.createContext(MaintenanceLogCleanup.ROUTE, request -> {
                 try {
@@ -553,6 +561,30 @@ public final class MaintenanceProcess implements AutoCloseable {
         } catch (RejectedExecutionException busy) {
             try { json(request, 400, Collections.singletonMap("message", "关系查询正在读取元数据，请稍后重试")); }
             finally { request.close(); }
+        }
+    }
+
+    private static final class OperationExecutor extends ThreadPoolExecutor {
+        private final java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
+        private volatile long lastCompletion;
+        OperationExecutor() { super(1, 1, 0L, TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<Runnable>()); }
+
+        @Override public void execute(Runnable task) {
+            pending.incrementAndGet();
+            try {
+                super.execute(() -> {
+                    try { task.run(); }
+                    finally { lastCompletion = System.nanoTime(); pending.decrementAndGet(); }
+                });
+            } catch (RuntimeException failed) { pending.decrementAndGet(); throw failed; }
+        }
+
+        java.util.Map<String, Object> snapshot() {
+            java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+            result.put("busy", pending.get() != 0);
+            long finished = lastCompletion;
+            result.put("sinceFinishedNanos", finished == 0 ? Long.MAX_VALUE : Math.max(0L, System.nanoTime() - finished));
+            return result;
         }
     }
 

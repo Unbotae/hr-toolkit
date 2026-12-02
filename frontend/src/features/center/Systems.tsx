@@ -86,7 +86,7 @@ export function Systems({
             <input
               name="address"
               required
-              placeholder="https://主机地址:端口"
+              placeholder="例如 10.0.0.12:18443"
             />
           </label>
           <footer>

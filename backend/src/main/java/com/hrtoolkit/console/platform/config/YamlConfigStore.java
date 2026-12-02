@@ -1,6 +1,10 @@
 package com.hrtoolkit.console.platform.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.WeakHashMap;
+import java.util.Map;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 
 import java.io.IOException;
@@ -14,13 +18,42 @@ import java.util.EnumSet;
 public final class YamlConfigStore {
     private final Path configPath;
     private final ObjectMapper mapper;
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private final PrivateStore vault;
+    private final Map<ToolkitConfig, JsonNode> originals = new WeakHashMap<>();
 
     public YamlConfigStore(Path configPath) {
         this.configPath = configPath.toAbsolutePath().normalize();
+        this.vault = isVault(configPath) ? new PrivateStore(this.configPath) : null;
         this.mapper = new ObjectMapper(new YAMLFactory());
     }
 
+    public Path path() { return configPath; }
+
+    public static boolean isVault(Path path) { return path.getFileName().toString().endsWith(".vault"); }
+
+    void initializeVault() throws IOException {
+        vault.transact(records -> {
+            if (!records.containsKey("configuration")) {
+                ToolkitConfig initial = new ToolkitConfig();
+                initial.setInstanceId(java.util.UUID.randomUUID().toString());
+                initial.getLogin().setPassword(null);
+                records.put("configuration", JSON.writeValueAsBytes(initial));
+            }
+            return null;
+        });
+    }
+
     public synchronized ToolkitConfig load() throws IOException {
+        if (vault != null) {
+            return vault.transact(records -> {
+                byte[] bytes = records.get("configuration");
+                if (bytes == null) throw new IOException("内部配置尚未初始化");
+                ToolkitConfig config = JSON.readValue(bytes, ToolkitConfig.class);
+                originals.put(config, JSON.valueToTree(config));
+                return config;
+            });
+        }
         try {
             ToolkitConfig config = mapper.readValue(configPath.toFile(), ToolkitConfig.class);
             if (config == null) config = new ToolkitConfig();
@@ -36,6 +69,23 @@ public final class YamlConfigStore {
     }
 
     public synchronized void save(ToolkitConfig config) throws IOException {
+        if (vault != null) {
+            JsonNode base = originals.get(config);
+            JsonNode proposed = JSON.valueToTree(config);
+            vault.transact(records -> {
+                byte[] bytes = records.get("configuration");
+                JsonNode result = proposed;
+                if (bytes != null) {
+                    if (base == null) throw new IOException("请重新读取配置后再保存");
+                    result = merge(base, proposed, JSON.readTree(bytes));
+                    records.put("previous-configuration", bytes);
+                }
+                records.put("configuration", JSON.writeValueAsBytes(result));
+                return null;
+            });
+            originals.put(config, proposed);
+            return;
+        }
         Path parent = configPath.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
@@ -49,6 +99,24 @@ public final class YamlConfigStore {
         } catch (AtomicMoveNotSupportedException exception) {
             Files.move(temporary, configPath, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    private static JsonNode merge(JsonNode base, JsonNode proposed, JsonNode current) throws IOException {
+        if (java.util.Objects.equals(base, proposed)) return current;
+        if (java.util.Objects.equals(base, current) || java.util.Objects.equals(proposed, current)) return proposed;
+        if (base != null && proposed != null && current != null && base.isObject() && proposed.isObject() && current.isObject()) {
+            ObjectNode merged = ((ObjectNode) current).deepCopy();
+            java.util.Set<String> names = new java.util.HashSet<>();
+            base.fieldNames().forEachRemaining(names::add);
+            proposed.fieldNames().forEachRemaining(names::add);
+            for (String field : names) {
+                JsonNode value = merge(base.get(field), proposed.get(field), current.get(field));
+                if (value == null) merged.remove(field);
+                else merged.set(field, value);
+            }
+            return merged;
+        }
+        throw new IOException("该设置已被其他操作更新，请刷新后重新保存");
     }
 
     private void backupCurrentConfigurationIfValid() throws IOException {

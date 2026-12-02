@@ -27,6 +27,19 @@ public final class CenterNodeRegistry {
     private final Path file;
     private final Transport transport;
     private Map<String, Entry> entries;
+    private final Map<String, Boolean> online = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public synchronized NodeView provision(String name, String address, byte[] fingerprint) throws IOException {
+        if (name == null || name.trim().isEmpty() || name.trim().length() > 80 || name.chars().anyMatch(Character::isISOControl))
+            throw new IllegalArgumentException("请输入系统名称");
+        return prepare(name.trim(), normalizeAddress(address), fingerprint).view();
+    }
+
+    public synchronized NodeView node(String id) {
+        NodeView view = find(id).view();
+        view.online = online.getOrDefault(id, false);
+        return view;
+    }
 
     public CenterNodeRegistry(Path file, Transport transport) throws IOException {
         this.file = file.toAbsolutePath().normalize();
@@ -36,7 +49,7 @@ public final class CenterNodeRegistry {
 
     public synchronized List<NodeView> list() {
         List<NodeView> result = new ArrayList<>(entries.size());
-        for (Entry entry : entries.values()) result.add(entry.view());
+        for (Entry entry : entries.values()) result.add(node(entry.id));
         return result;
     }
 
@@ -90,14 +103,16 @@ public final class CenterNodeRegistry {
 
     public NodeView recover(String id) throws IOException {
         Entry entry = find(id);
-        if (entry.registered) return entry.view();
         int response;
         try {
             response = transport.status(URI.create(entry.address), entry.fingerprint);
         } catch (IOException | GeneralSecurityException failure) {
-            return find(id).view();
+            online.put(id, false);
+            return node(id);
         }
-        return response == 204 ? complete(id) : find(id).view();
+        online.put(id, response == 204);
+        if (response == 204) complete(id);
+        return node(id);
     }
 
     private synchronized Entry findAddress(URI address, byte[] fingerprint) {
@@ -139,17 +154,22 @@ public final class CenterNodeRegistry {
         update.put(entry.id, entry);
         byte[] serialized = JSON.writeValueAsBytes(update.values());
         if (serialized.length > MAX_BYTES) throw new IOException("Server inventory exceeds its file size limit");
-        PeerIdentity.writePrivateFile(file, serialized);
+        if (file.getFileName().toString().endsWith(".vault")) {
+            new com.hrtoolkit.console.platform.config.PrivateStore(file).transact(records -> { records.put("registry", serialized); return null; });
+        } else PeerIdentity.writePrivateFile(file, serialized);
         entries = update;
     }
 
     private Map<String, Entry> readEntries() throws IOException {
         Map<String, Entry> result = new LinkedHashMap<>();
         if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return result;
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAX_BYTES) {
+        boolean encrypted = file.getFileName().toString().endsWith(".vault");
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || (!encrypted && Files.size(file) > MAX_BYTES)) {
             throw new IOException("Invalid center server inventory");
         }
-        List<Entry> stored = JSON.readValue(file.toFile(), new TypeReference<List<Entry>>() { });
+        byte[] bytes = encrypted ? new com.hrtoolkit.console.platform.config.PrivateStore(file).transact(records -> records.get("registry")) : Files.readAllBytes(file);
+        if (bytes == null && encrypted) return result;
+        List<Entry> stored = JSON.readValue(bytes, new TypeReference<List<Entry>>() { });
         Map<String, String> addresses = new LinkedHashMap<>();
         if (stored == null) throw new IOException("Empty center server inventory");
         try {
@@ -208,6 +228,8 @@ public final class CenterNodeRegistry {
         private final String name;
         private final String address;
         private final boolean registered;
+        private boolean online;
+        public boolean isOnline() { return online; }
 
         private NodeView(String id, String name, String address, boolean registered) {
             this.id = id;

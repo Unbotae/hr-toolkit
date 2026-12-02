@@ -56,6 +56,12 @@ public final class CenterHttpServer implements AutoCloseable {
     private static final String PACKAGE_ROOT="/api/center/packages/";
     private static final Pattern SCOPED = Pattern.compile("/nodes/([0-9a-f-]{36})(/.*)?");
 
+    private final java.util.concurrent.ConcurrentMap<String,java.util.concurrent.locks.ReentrantLock> databaseMutations =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private com.hrtoolkit.console.features.database.CenterDatabaseRequests databaseRequests;
+    public void databaseCoordinator(com.hrtoolkit.console.features.database.CenterDatabaseCoordinator coordinator) {
+        this.databaseRequests = new com.hrtoolkit.console.features.database.CenterDatabaseRequests(coordinator,registry,nodeClient);
+    }
     private final HttpServer server;
     private final ExecutorService workers;
     private final ExecutorService downloads;
@@ -69,6 +75,12 @@ public final class CenterHttpServer implements AutoCloseable {
     private final CenterNodeRegistry registry;
     private final NodeEnrollmentClient nodeClient;
     private final boolean https;
+    private final ExecutorService loginChecks = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<Runnable>(128), runnable -> {
+                Thread thread = new Thread(runnable, "hr-toolkit-login-check"); thread.setDaemon(true); return thread;
+            });
+    private com.hrtoolkit.console.platform.transport.NodeInstaller installer;
+    public void nodeInstaller(com.hrtoolkit.console.platform.transport.NodeInstaller value) { installer = value; }
 
     public CenterHttpServer(InetSocketAddress address, String basePath, String identity, SessionService sessions,
                             CenterNodeRegistry registry) throws IOException {
@@ -164,6 +176,8 @@ public final class CenterHttpServer implements AutoCloseable {
             request.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
             request.getResponseHeaders().set("X-Frame-Options", "DENY");
             route(request);
+        } catch (com.hrtoolkit.console.platform.auth.SecondaryUnlockService.UnlockDeniedException denied) {
+            sendError(request, denied.isRateLimited() ? 429 : 403, "INVALID_SECONDARY_PASSWORD", denied.getMessage());
         } catch (JsonProcessingException failure) {
             sendError(request, 400, "INVALID_REQUEST", "请求格式有误");
         } catch (IllegalArgumentException failure) {
@@ -200,7 +214,8 @@ public final class CenterHttpServer implements AutoCloseable {
             setupAdministrator(request);
             return;
         }
-        if (NODES.equals(path) || (NODES + "/recover").equals(path) || "/api/auth/logout".equals(path)) {
+        if (NODES.equals(path) || (NODES + "/recover").equals(path) || (NODES + "/issue").equals(path)
+                || (NODES + "/installer").equals(path) || "/api/center/account".equals(path) || "/api/auth/logout".equals(path)) {
             authenticatedRoute(request, method, path);
             return;
         }
@@ -234,13 +249,17 @@ public final class CenterHttpServer implements AutoCloseable {
 
     private void scopedRoute(HttpExchange request, String method, String id, String path) throws IOException {
         String route = path == null ? "/" : path;
+        if (administrator.centrallyManaged() && ("/api/security/reset".equals(route) || "/api/security/recovery-question".equals(route))) {
+            sendError(request, 404, "CENTER_ACCOUNT", "请在主控账号设置中管理二级密码");
+            return;
+        }
         boolean bootstrap = "GET".equals(method) && "/api/bootstrap".equals(route);
         if ("GET".equals(method) && ("/".equals(route) || "/server/status".equals(route)
                 || "/server/environment".equals(route) || "/server/components".equals(route)
                 || "/logs".equals(route) || "/records".equals(route) || "/reference/linux".equals(route)
                 || "/operations/middleware".equals(route) || "/database/backup".equals(route)
                 || "/database/relations".equals(route) || "/database/debug".equals(route)
-                || "/database/upgrade".equals(route) || "/packages".equals(route) || "/settings".equals(route))) {
+                || "/database/upgrade".equals(route) || "/packages".equals(route) || "/upgrades".equals(route) || "/settings".equals(route))) {
             if (administrator.sessions() == null) {
                 request.getResponseHeaders().set("Location", basePath + "/");
                 request.sendResponseHeaders(303, -1);
@@ -252,7 +271,7 @@ public final class CenterHttpServer implements AutoCloseable {
                 return;
             }
         }
-        if (!NodeRoutePolicy.allows(method, route)) {
+        if ("/api/database/identity".equals(route) || !NodeRoutePolicy.allows(method, route)) {
             sendError(request, 404, "NOT_FOUND", "节点工作台不提供此操作");
             return;
         }
@@ -288,6 +307,12 @@ public final class CenterHttpServer implements AutoCloseable {
         } else if (mutation) {
             payload = readJsonRequest(request, 64 * 1024);
         }
+        if (administrator.centrallyManaged() && "POST".equals(method) && "/api/security/unlock".equals(route)) {
+            JsonNode input = JSON.readTree(payload);
+            String window = text(input, "windowId");
+            administrator.verifySecondary(operator, window, text(input, "password"));
+            payload = JSON.writeValueAsBytes(JSON.createObjectNode().put("windowId", window).put("centerApproved", "true"));
+        }
         forward(request, endpoint, operator, id, method, route, payload, bootstrap);
     }
 
@@ -295,6 +320,15 @@ public final class CenterHttpServer implements AutoCloseable {
                          String nodeId, String method, String route, byte[] payload, boolean bootstrap) {
         HttpsURLConnection upstream = null;
         boolean responseStarted = false;
+        java.util.concurrent.locks.ReentrantLock mutation = null;
+        if (databaseRequests != null && !"GET".equals(method)
+                && com.hrtoolkit.console.features.database.CenterDatabaseRequests.supports(method,route)) {
+            mutation = databaseMutations.computeIfAbsent(nodeId,key -> new java.util.concurrent.locks.ReentrantLock());
+            if (!mutation.tryLock()) {
+                sendError(request,409,"DATABASE_REQUEST_BUSY","该节点正在处理数据库操作，请刷新后重试");
+                return;
+            }
+        }
         try {
             Map<String, String> delegation = new LinkedHashMap<>();
             byte[] scoped = MessageDigest.getInstance("SHA-256")
@@ -312,9 +346,14 @@ public final class CenterHttpServer implements AutoCloseable {
                     if (download != null) delegation.put(NodeRoutePolicy.BACKUP_DOWNLOAD_HEADER, download);
                 }
             }
+            com.hrtoolkit.console.features.database.CenterDatabaseRequests.Operation coordinated = null;
+            if (databaseRequests != null && com.hrtoolkit.console.features.database.CenterDatabaseRequests.supports(method,route)) {
+                coordinated = databaseRequests.prepare(nodeId,operator.getUsername(),operator.getToken(),method,route,payload);
+            }
             upstream = nodeClient.forward(endpoint.address(), endpoint.fingerprint(), method, route,
                     request.getRequestURI().getRawQuery(), payload, operator.getUsername(), delegation);
             int status = upstream.getResponseCode();
+            if (status >= 400 && status < 500 && coordinated != null) coordinated.rejected();
             if (status < 200 || status >= 600 || (status >= 300 && status < 400)) throw new IOException("Invalid node response");
             if (status == 204 || "HEAD".equals(method)) {
                 responseStarted = true;
@@ -338,6 +377,12 @@ public final class CenterHttpServer implements AutoCloseable {
                     sendError(request, 401, "AUTH_REQUIRED", "请先登录");
                     return;
                 }
+                if (status == 200 && coordinated != null) {
+                    Object reply = coordinated.successful(JSON.readTree(input));
+                    responseStarted = true;
+                    sendJson(request,200,reply);
+                    return;
+                }
                 forwardHeader(request, upstream, "Content-Type");
                 forwardHeader(request, upstream, "Content-Disposition");
                 long length = upstream.getContentLengthLong();
@@ -350,6 +395,7 @@ public final class CenterHttpServer implements AutoCloseable {
             if (!responseStarted) sendError(request, 502, "NODE_UNAVAILABLE", "无法连接所选服务器，请检查节点状态");
         } finally {
             if (upstream != null) upstream.disconnect();
+            if (mutation != null) mutation.unlock();
         }
     }
 
@@ -411,6 +457,29 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         JsonNode values = body(request);
+        if ((NODES + "/issue").equals(path) && installer != null) {
+            sendJson(request, 201, installer.issue(text(values, "name"), text(values, "address")));
+            return;
+        }
+        if ("/api/center/account".equals(path)) {
+            administrator.change(session, text(values, "currentPassword"), text(values, "currentSecondaryPassword"),
+                    values.path("username").asText(null), values.path("password").asText(null), values.path("secondaryPassword").asText(null));
+            request.getResponseHeaders().set("Set-Cookie", cookie("") + "; Max-Age=0");
+            request.sendResponseHeaders(204, -1);
+            return;
+        }
+        if ((NODES + "/installer").equals(path) && installer != null) {
+            String id = text(values, "id");
+            if (registry.node(id).isRegistered()) throw new IllegalArgumentException("此节点已绑定主控");
+            installer.checkTemplate();
+            request.getResponseHeaders().set("Content-Disposition", "attachment; filename=hr-node-" + id + ".zip");
+            request.getResponseHeaders().set("Content-Type", "application/zip");
+            request.getResponseHeaders().set("Cache-Control", "no-store");
+            request.sendResponseHeaders(200, 0);
+            installer.download(id, request.getResponseBody());
+            return;
+        }
+        if (NODES.equals(path) && administrator.centrallyManaged()) throw new IllegalArgumentException("请先为系统生成节点安装包");
         NodeView node = NODES.equals(path) ? registry.register(text(values, "name"), text(values, "address"), text(values, "code"))
                 : registry.recover(text(values, "id"));
         sendJson(request, node.isRegistered() ? 200 : 202, node);
@@ -438,6 +507,12 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         currentSession(request).ifPresent(previous -> sessions.logout(previous.getToken()));
+        if (administrator.centrallyManaged() && nodeClient != null) {
+            for (NodeView node : registry.list()) {
+                try { loginChecks.execute(() -> checkOnLogin(node.getId(), session.get())); }
+                catch (RejectedExecutionException busy) { LOG.warn("登录时节点配置检查队列已满"); break; }
+            }
+        }
         request.getResponseHeaders().set("Set-Cookie", cookie(session.get().getToken()));
         sendJson(request, 200, bootstrap(session));
     }
@@ -448,7 +523,7 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         JsonNode values = body(request);
-        switch (administrator.setup(text(values, "code"), text(values, "username"), text(values, "password"))) {
+        switch (administrator.setup(text(values, "code"), text(values, "username"), text(values, "password"), text(values, "secondaryPassword"))) {
             case COMPLETED:
                 request.sendResponseHeaders(204, -1);
                 break;
@@ -461,6 +536,21 @@ public final class CenterHttpServer implements AutoCloseable {
             default:
                 throw new IllegalStateException("Unknown administrator setup result");
         }
+    }
+
+    private void checkOnLogin(String id, Session session) {
+        HttpsURLConnection upstream = null;
+        try {
+            if (!registry.recover(id).isOnline()) return;
+            CenterNodeRegistry.Endpoint node = registry.endpoint(id);
+            if (node == null || !administrator.sessions().find(session.getToken()).isPresent()) return;
+            byte[] scoped = MessageDigest.getInstance("SHA-256").digest((id + ":" + session.getToken()).getBytes(StandardCharsets.UTF_8));
+            upstream = nodeClient.forward(node.address(), node.fingerprint(), "POST", "/api/settings/configuration/check",
+                    null, new byte[]{'{','}'}, session.getUsername(), Collections.singletonMap(NodeRoutePolicy.DELEGATED_SESSION_HEADER,
+                            Base64.getUrlEncoder().withoutPadding().encodeToString(scoped)));
+            if (upstream.getResponseCode() != 200) LOG.warn("节点配置检查尚未完成 {}", id);
+        } catch (IOException | GeneralSecurityException failed) { LOG.info("登录时节点暂不可用 {}", id); }
+        finally { if (upstream != null) upstream.disconnect(); }
     }
 
     private Map<String, Object> bootstrap(Optional<Session> session) {
@@ -557,6 +647,7 @@ public final class CenterHttpServer implements AutoCloseable {
 
     @Override
     public void close() {
+        loginChecks.shutdownNow();
         server.stop(0);
         workers.shutdownNow();
         downloads.shutdownNow();

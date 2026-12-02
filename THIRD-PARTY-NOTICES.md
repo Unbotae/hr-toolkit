@@ -6,6 +6,8 @@ HR 运维工作台以单 JAR 离线交付。以下为成品运行时直接使用
 | --- | --- | --- | --- |
 | Netty | 4.1.115.Final | HTTP、WebSocket、文件响应 | Apache-2.0 |
 | Jackson Databind / YAML | 2.17.3 | JSON、YAML 配置 | Apache-2.0 |
+| H2 MVStore | 2.2.224 | 加密的本地配置数据库 | MPL-2.0 或 EPL-1.0 |
+| Bouncy Castle PKIX / Provider | 1.86 | 主控与节点的证书生成 | Bouncy Castle License |
 | SnakeYAML | 2.3 | YAML 解析依赖 | Apache-2.0 |
 | SLF4J | 2.0.16 | 日志 API | MIT |
 | Logback | 1.3.15 | 运行日志 | EPL-1.0 或 LGPL-2.1 |

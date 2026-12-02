@@ -62,12 +62,13 @@ public final class NodeRoutePolicy {
     private static final Pattern GET_DETAILS = Pattern.compile("/api/(?:records/" + ID + "(?:/log)?|logs/search/" + ID + ")");
     private static final Pattern POST_ACTION = Pattern.compile("/api/(?:notifications/" + ID + "/(?:read|handle)|logs/search/" + ID + "/stop)");
     private static final Pattern INITIALIZE = Pattern.compile(
-            "/api/init/modules/(?:WORKSPACE|DATABASE|REDIS|LOGS|MIDDLEWARE|FRONTEND|WAR|INTERFACE|INJECTION)/(?:verify|skip)"
-                    + "|/api/init/modules/(?:BACKUP|FILES|TERMINAL)/skip");
+            "/api/init/modules/(?:WORKSPACE|DATABASE|REDIS|LOGS|MIDDLEWARE|FRONTEND|WAR|INTERFACE|INJECTION|BACKUP)/(?:verify|skip)"
+                    + "|/api/init/modules/(?:FILES|TERMINAL)/skip");
 
     private NodeRoutePolicy() { }
 
     public static boolean allows(String method, String path) {
+        if ("GET".equals(method) && ("/api/database/identity".equals(path) || "/api/settings/platform".equals(path))) return true;
         if (isMaintenance(method, path)) return true;
         if ("GET".equals(method) && LOG_CLEANUP.equals(path)) return true;
         if ("POST".equals(method) && ("/api/logs/custom/validate".equals(path) || LOG_PREVIEW.matcher(path).matches())) return true;
@@ -80,6 +81,13 @@ public final class NodeRoutePolicy {
     }
 
     public static boolean isMaintenance(String method, String path) {
+        if ("POST".equals(method) && ("/api/init/modules/BACKUP/verify".equals(path)
+                || "/api/init/modules/BACKUP/fingerprint".equals(path) || "/api/settings/initialization/modules/BACKUP/fingerprint".equals(path)
+                || "/api/database/backup/fingerprint".equals(path))) return true;
+        if ("PUT".equals(method) && ("/api/settings/thresholds".equals(path) || "/api/settings/retention".equals(path))) return true;
+        if ("POST".equals(method) && ("/api/settings/configuration/revalidate".equals(path)
+                || path.matches("/api/settings/initialization/(?:bind|select|application/select|complete|modules/complete)")
+                || (path.startsWith("/api/settings/initialization/modules/") && INITIALIZE.matcher("/api/init" + path.substring("/api/settings/initialization".length())).matches()))) return true;
         if ("PUT".equals(method) && LOG_RULE.matcher(path).matches() || "POST".equals(method) && LOG_RUN.matcher(path).matches()) return true;
         return ("GET".equals(method) && (MAINTENANCE_GET.contains(path) || BACKUP_DOWNLOAD.matcher(path).matches()
                 || isScheduledBackupDownload(path)))

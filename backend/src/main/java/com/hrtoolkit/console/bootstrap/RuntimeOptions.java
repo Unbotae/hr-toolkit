@@ -58,8 +58,7 @@ public final class RuntimeOptions {
         }
         Role role = parseRole(valueOrDefault(values, "role", releaseRole == null ? "standalone" : releaseRole));
         if (("center".equals(releaseRole) && role != Role.CENTER)
-                || ("node".equals(releaseRole) && role != Role.NODE && role != Role.NODE_RESET
-                    && role != Role.DATABASE_BACKUP_TICK && role != Role.DATABASE_BACKUP_PLAN)) {
+                || ("node".equals(releaseRole) && role != Role.NODE && role != Role.DATABASE_BACKUP_TICK)) {
             throw new IllegalArgumentException("this " + releaseRole + " release does not support the requested runtime role");
         }
         boolean databaseTick = role == Role.DATABASE_BACKUP_TICK || role == Role.DATABASE_BACKUP_PLAN;
@@ -70,7 +69,7 @@ public final class RuntimeOptions {
             throw new IllegalArgumentException("database backup tick does not listen on a network address");
         }
         if (databaseTick && values.containsKey("config")) {
-            throw new IllegalArgumentException("database backup tick uses plan.yml in its own work directory");
+            throw new IllegalArgumentException("database backup tick uses plan.vault in its own work directory");
         }
         if (node && !basePath.isEmpty()) {
             throw new IllegalArgumentException("base-path is only supported in browser-facing mode");
@@ -78,9 +77,12 @@ public final class RuntimeOptions {
         Path base = applicationDirectory.toAbsolutePath().normalize();
         String defaultWork = databaseTick ? "database-schedule" : node ? "node-work" : role == Role.CENTER ? "center-work" : "work";
         Path workDir = resolve(base, valueOrDefault(values, "work-dir", defaultWork));
-        String defaultConfig = databaseTick ? workDir.resolve("plan.yml").toString()
-                : node ? workDir.resolve("node.yml").toString() : role == Role.CENTER ? "center.yml" : "hr-toolkit.yml";
+        String defaultConfig = databaseTick ? workDir.resolve("plan.vault").toString()
+                : node ? workDir.resolve("node.vault").toString() : role == Role.CENTER ? "center.vault" : "hr-toolkit.yml";
         Path configPath = resolve(base, valueOrDefault(values, "config", defaultConfig));
+        if (releaseRole != null && !configPath.getFileName().toString().endsWith(".vault")) {
+            throw new IllegalArgumentException("标准版需要使用内部 .vault 配置文件");
+        }
         String keystore = values.get("https-keystore");
         String passwordFile = values.get("https-password-file");
         if (keystore != null || passwordFile != null) {
