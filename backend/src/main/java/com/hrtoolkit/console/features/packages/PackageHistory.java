@@ -14,6 +14,12 @@ public final class PackageHistory {
         "id", "kind", "operation", "status", "version", "packageName", "sha256", "startedAt", "finishedAt", "message", "warning",
                 "warReplaced", "recoveryOf", "baselineRecordId", "batchId", "applicationName", "executor", "sizeBytes"
     };
+    static java.time.Instant timestamp(String value) {
+        if (value == null || value.isEmpty()) return java.time.Instant.MIN;
+        try { return java.time.Instant.parse(value); }
+        catch (java.time.format.DateTimeParseException invalid) { return java.time.Instant.MIN; }
+    }
+
     private PackageHistory() {
     }
 

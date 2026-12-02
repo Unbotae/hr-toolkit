@@ -98,6 +98,25 @@ class PackageBatchServiceTest {
     }
 
     @Test
+    void cleaningOnlyAnEndedBatchPreservesTheHashAndFullExecutionHistory() throws Exception {
+        PackageBatchService service = opened();
+        ready(service);
+        assertThrows(IllegalArgumentException.class, () -> service.cleanArtifact(batch));
+        String request = UUID.randomUUID().toString();
+        service.begin(batch, b, "START", request);
+        service.observe(batch, request, "FAILED", "启动失败");
+        String digest = service.get(batch).sha256;
+        service.end(batch);
+        service.cleanArtifact(batch);
+        assertFalse(java.nio.file.Files.exists(service.artifact(batch)));
+        assertNotNull(service.cleanArtifact(batch).cleanedAt);
+        PackageBatchService.Batch archived = opened().get(batch);
+        assertEquals(digest, archived.sha256);
+        assertEquals("FAILED", archived.targets.get(0).attempts.get(0).status);
+        assertTrue(archived.targets.get(1).attempts.isEmpty());
+    }
+
+    @Test
     void brokenUploadRemainsReplaceableAndFrozenBytesCannotChange() throws Exception {
         PackageBatchService s = opened();
         s.create(batch, "WAR", "HR.war", 3, Collections.singletonList(new PackageBatchService.Target(a, "A", "1")));

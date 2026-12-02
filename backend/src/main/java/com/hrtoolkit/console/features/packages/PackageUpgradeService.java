@@ -1092,7 +1092,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             if (retainedArtifact(record) == null) record.packagePath = null;
             else successful.add(record);
         }
-        successful.sort(Comparator.comparing((StoredRecord record) -> record.finishedAt == null ? "" : record.finishedAt).reversed());
+        successful.sort(Comparator.comparing((StoredRecord record) -> PackageHistory.timestamp(record.finishedAt)).reversed());
         for (int index = 2; index < successful.size(); index++) {
             StoredRecord record = successful.get(index);
             if (recoveryBaselines.contains(record.id)) continue;

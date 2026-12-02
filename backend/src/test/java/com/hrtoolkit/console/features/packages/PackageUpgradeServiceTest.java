@@ -608,6 +608,56 @@ class PackageUpgradeServiceTest {
         }
     }
 
+    @Test
+    void endedBatchCleanupLeavesFailedWarRestoreRetryAndHistoryLabelsIntact() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("cleanup-app"));
+        Path deployed = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
+        Files.write(deployed, new byte[]{1});
+        String batch = uuid(), node = uuid(), failed;
+        PackageBatchService center = new PackageBatchService(temporaryDirectory.resolve("center"));
+        center.create(batch, "WAR", "candidate.war", 1, java.util.Collections.singletonList(
+                new PackageBatchService.Target(node, "本机测试", "127.0.0.1")));
+        center.file(batch, new java.io.ByteArrayInputStream(new byte[]{2}));
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, true)) {
+            failed = uploadWar(service);
+            center.begin(batch, node, "START", failed);
+            center.observe(batch, failed, "FAILED", "启动失败");
+            assertThatThrownBy(() -> center.cleanArtifact(batch)).isInstanceOf(IllegalArgumentException.class);
+            center.end(batch);
+            center.cleanArtifact(batch);
+            assertThat(center.artifact(batch)).doesNotExist();
+        }
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, false)) {
+            PackageUpgradeView.Record failure = service.view().getRecords().stream()
+                    .filter(r -> failed.equals(r.getId())).findFirst().get();
+            assertThat(java.nio.file.Paths.get(failure.getPackagePath())).hasBinaryContent(new byte[]{2});
+            assertThat(service.log(failed)).isRegularFile();
+            PackageUpgradeView.Record baseline = service.view().getRecords().stream()
+                    .filter(r -> failure.getBaselineRecordId().equals(r.getId())).findFirst().get();
+            assertThat(java.nio.file.Paths.get(baseline.getPackagePath())).hasBinaryContent(new byte[]{1});
+            assertThat(historyLabel(service, failed, node).path("unverified").asBoolean()).isTrue();
+            String recovered = uuid();
+            service.recoverWar(failed, "ROLLBACK", "test", recovered, () -> {});
+            assertThat(deployed).hasBinaryContent(new byte[]{1});
+            assertThat(historyLabel(service, recovered, node).path("current").asBoolean()).isTrue();
+            assertThat(historyLabel(service, failed, node).path("unverified").asBoolean()).isTrue();
+            String retry = uuid();
+            service.recoverWar(failed, "RETRY", "test", retry, () -> {});
+            assertThat(deployed).hasBinaryContent(new byte[]{2});
+            assertThat(historyLabel(service, retry, node).path("current").asBoolean()).isTrue();
+            assertThat(historyLabel(service, failed, node).path("unverified").asBoolean()).isFalse();
+            assertThat(historyLabel(service, failed, node).path("status").asText()).isEqualTo("FAILED");
+        }
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode historyLabel(PackageUpgradeService service, String id, String node) {
+        java.util.List<com.fasterxml.jackson.databind.node.ObjectNode> labels = new java.util.ArrayList<>();
+        CenterPackageRoutes.mergeRows(labels, new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(service.view()),
+                node, java.util.Collections.emptyMap(), java.util.Collections.emptyMap());
+        return labels.stream().filter(row -> id.equals(row.path("id").asText())).findFirst().get();
+    }
+
     private static String uuid(){ return java.util.UUID.randomUUID().toString(); }
 
     private String uploadWar(PackageUpgradeService service) {

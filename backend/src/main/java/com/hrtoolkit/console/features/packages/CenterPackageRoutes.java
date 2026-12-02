@@ -75,6 +75,7 @@ public final class CenterPackageRoutes implements AutoCloseable {
         if (!window.matches("[A-Za-z0-9_-]{1,128}")) throw new IllegalArgumentException("浏览器窗口标识无效");
         batches.selected(id, command, node);
         authorize(id, window, session, input.path("password").asText(null));
+        if ("CLEAN".equals(command)) return batches.cleanArtifact(id);
         if ("END".equals(command)) {
             if (active.contains(id)) throw new IllegalArgumentException("当前台仍在传输或执行");
             return batches.end(id);
@@ -213,7 +214,7 @@ public final class CenterPackageRoutes implements AutoCloseable {
             if (offline.containsKey(id)) nodeState.put("error", offline.get(id));
             if (node.isRegistered()) refresh(node, session);
         }
-        merged.sort(Comparator.comparing((ObjectNode r) -> r.path("startedAt").asText()).reversed());
+        merged.sort(Comparator.comparing((ObjectNode r) -> PackageHistory.timestamp(r.path("startedAt").asText())).reversed());
         for (ObjectNode row : merged) rows.add(row);
         return out;
     }
@@ -223,7 +224,7 @@ public final class CenterPackageRoutes implements AutoCloseable {
         List<ObjectNode> entries = new ArrayList<>();
         for (JsonNode r : saved.path("records")) if (r.isObject()
                 && !"BASELINE".equals(r.path("operation").asText())) entries.add(((ObjectNode) r).deepCopy());
-        entries.sort(Comparator.comparing(r -> r.path("startedAt").asText()));
+        entries.sort(Comparator.comparing(r -> PackageHistory.timestamp(r.path("startedAt").asText())));
         Map<String, String> current = new HashMap<>();
         Map<String, Boolean> verified = new HashMap<>();
         for (ObjectNode r : entries) {

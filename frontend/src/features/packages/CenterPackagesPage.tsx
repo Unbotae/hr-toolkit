@@ -57,6 +57,7 @@ type Batch = {
   sha256?: string;
   state: string;
   createdAt: string;
+  cleanedAt?: string;
   index: number;
   targets: Target[];
 };
@@ -94,6 +95,7 @@ const labels: Record<string, string> = {
   RESTART: "重启当前 WAR",
   RETRY: "重试原包",
   END: "结束批次",
+  CLEAN: "清理批次上传包",
   FRONTEND: "前端 ZIP",
   WAR: "后端 WAR",
   INTERFACE: "接口 JAR",
@@ -128,6 +130,9 @@ function controls(b: Batch) {
           ? []
           : ["END"]),
       ];
+    case "DONE":
+    case "ENDED":
+      return b.sha256 && !b.cleanedAt ? ["CLEAN"] : [];
     case "RUNNING":
       return [];
     default:
@@ -386,6 +391,9 @@ export default function CenterPackagesPage({
               </header>
               <p>
                 <strong>{batch.name}</strong>　{label(batch.state)}
+                {batch.cleanedAt && (
+                  <span>　上传包已清理 · {when(batch.cleanedAt)}</span>
+                )}
               </p>
               {batch.state === "UPLOAD" && (
                 <label>
@@ -476,8 +484,12 @@ export default function CenterPackagesPage({
                     disabled={busy}
                     onClick={() => {
                       if (
-                        cmd !== "END" ||
-                        window.confirm("结束此批次并保留各台结果？")
+                        (cmd !== "END" ||
+                          window.confirm("结束此批次并保留各台结果？")) &&
+                        (cmd !== "CLEAN" ||
+                          window.confirm(
+                            "清理主控保存的本批上传文件？节点版本与执行记录将保留。",
+                          ))
                       )
                         void action(batch, cmd);
                     }}

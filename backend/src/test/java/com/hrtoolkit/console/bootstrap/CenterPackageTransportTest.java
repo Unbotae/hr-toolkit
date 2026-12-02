@@ -70,6 +70,10 @@ class CenterPackageTransportTest {
             await(routes, batch, session, "DONE");
             assertEquals("new", a.current());
             assertEquals(1, a.grants);
+            routes.serve("POST",target,session,action.put("command","CLEAN"),null);
+            assertFalse(Files.exists(new PackageBatchService(centerHome).artifact(batch)));
+            assertEquals("new", a.current());
+            assertEquals("new", b.current());
             JsonNode history = null;
             for (int i = 0; i<50; i++) {
                 history = (JsonNode) routes.serve("GET", "history", session, null, null);

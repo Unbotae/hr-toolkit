@@ -34,7 +34,7 @@ public final class PackageBatchService {
     }
 
     public static class Batch {
-        public String id, kind, name, sha256, state, createdAt, updatedAt;
+        public String id, kind, name, sha256, state, createdAt, updatedAt, cleanedAt;
         public long size;
         public int index;
         public List<Target> targets;
@@ -229,13 +229,31 @@ public final class PackageBatchService {
         return save(b);
     }
 
+    public synchronized Batch cleanArtifact(String id) throws IOException {
+        Batch batch = get(id);
+        if (!"DONE".equals(batch.state) && !"ENDED".equals(batch.state)) {
+            throw bad("批次结束后才能清理上传包");
+        }
+        if (batch.cleanedAt != null) return batch;
+        Path directory = directory(id);
+        Path source = artifact(id);
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
+                || !directory.toRealPath().getParent().equals(root.toRealPath())
+                || (Files.exists(source, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS))) {
+            throw bad("批次上传包路径已变化，未清理");
+        }
+        Files.deleteIfExists(source);
+        batch.cleanedAt = Instant.now().toString();
+        return save(batch);
+    }
+
     public synchronized List<Batch> list() throws IOException {
         List<Batch> all = new ArrayList<>();
         try (DirectoryStream<Path> dirs = Files.newDirectoryStream(root)) {
             for (Path d : dirs) if (Files.isRegularFile(d.resolve("batch.json"),
                     LinkOption.NOFOLLOW_LINKS)) all.add(get(d.getFileName().toString()));
         }
-        all.sort(Comparator.comparing((Batch b) -> b.createdAt).reversed());
+        all.sort(Comparator.comparing((Batch b) -> PackageHistory.timestamp(b.createdAt)).reversed());
         return all;
     }
 

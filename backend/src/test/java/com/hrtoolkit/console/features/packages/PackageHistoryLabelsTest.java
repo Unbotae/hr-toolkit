@@ -29,6 +29,19 @@ class PackageHistoryLabelsTest {
         assertEquals(4, marked.size());
     }
 
+    @Test
+    void sortsAnExactSecondBeforeItsFractionalSecond() {
+        ObjectNode snapshot = new ObjectMapper().createObjectNode();
+        ArrayNode records = snapshot.putArray("records");
+        add(records, "earlier", "old", "SUCCEEDED", false);
+        add(records, "later", "new", "SUCCEEDED", false);
+        ((ObjectNode)records.get(0)).put("startedAt", "2026-12-03T00:00:00Z");
+        ((ObjectNode)records.get(1)).put("startedAt", "2026-12-03T00:00:00.100Z");
+        List<ObjectNode> result = labels(snapshot);
+        assertTrue(row(result, "later").path("current").asBoolean());
+        assertFalse(row(result, "earlier").path("current").asBoolean());
+    }
+
     private void add(ArrayNode records, String id, String hash, String status, boolean replaced) {
         records.addObject().put("id", id).put("kind", "WAR").put("operation", "UPGRADE").put("sha256", hash).put("packageName",
                 "same.war").put("status", status).put("startedAt", "2026-01-0" + records.size()).put("warReplaced", replaced);
