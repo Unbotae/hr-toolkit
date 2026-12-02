@@ -28,6 +28,264 @@ class DatabaseBackupServiceTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void scheduledHistoryUsesTheDatabaseJournalWithoutExposingFilePaths() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        DatabaseBackupView.Record saved = runServerSchedule(store, new FakeRuntime(), due).getRecords().get(0);
+        DatabaseBackupService.ScheduledHistory result = DatabaseBackupService.scheduledHistory(
+                store.load(), temporaryDirectory.resolve("server-work"));
+        assertThat(result.getRecords()).hasSize(1);
+        DatabaseBackupView.Record listed = result.getRecords().get(0);
+        assertThat(listed.getId()).isEqualTo(saved.getId());
+        assertThat(listed.getSizeBytes()).isPositive().isEqualTo(saved.getSizeBytes());
+        assertThat(listed.isFileAvailable()).isTrue();
+        assertThat(listed.getFilePath()).isEmpty();
+        assertThat(listed.getLogPath()).isEmpty();
+        assertThat(listed.getCommand()).isEmpty();
+        assertThat(result.isActiveMarker()).isFalse();
+        Path work = temporaryDirectory.resolve("server-work");
+        assertThat(DatabaseBackupService.scheduledArtifact(store.load(), work, saved.getId(), false).getPath())
+                .isEqualTo(java.nio.file.Paths.get(saved.getFilePath()).toRealPath());
+        assertThat(DatabaseBackupService.scheduledArtifact(store.load(), work, saved.getId(), true).getPath())
+                .isEqualTo(java.nio.file.Paths.get(saved.getLogPath()).toRealPath());
+        assertThatThrownBy(() -> DatabaseBackupService.scheduledArtifact(store.load(), work, "../plan.yml", false))
+                .isInstanceOf(IllegalArgumentException.class);
+        Files.write(java.nio.file.Paths.get(saved.getFilePath()), new byte[0]);
+        assertThatThrownBy(() -> DatabaseBackupService.scheduledArtifact(store.load(), work, saved.getId(), false))
+                .isInstanceOf(IllegalArgumentException.class);
+        Files.createFile(temporaryDirectory.resolve("server-work/database-backup/automatic-running.json"));
+        DatabaseBackupService.ScheduledHistory changed = DatabaseBackupService.scheduledHistory(
+                store.load(), temporaryDirectory.resolve("server-work"));
+        assertThat(changed.isActiveMarker()).isTrue();
+        assertThat(changed.getRecords().get(0).getId()).isEqualTo(saved.getId());
+        assertThat(changed.getRecords().get(0).isFileAvailable()).isFalse();
+    }
+
+    @Test
+    void databaseServerRunsADueScheduleOnceAndReusesOriginalRecordsAndRetention() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        config.getDatabaseBackup().getSchedule().setRetentionCopies(1);
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.sharedLockBusy = true;
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(5)).getRecords()).isEmpty();
+        assertThat(store.load().getDatabaseBackup().getSchedule().getRetryAt()).isEqualTo(due.toString());
+        assertThat(runtime.attempts).isZero();
+        runtime.sharedLockBusy = false;
+        DatabaseBackupView first = runServerSchedule(store, runtime, due.plusSeconds(200));
+        assertThat(first.getRecords()).hasSize(1);
+        assertThat(first.getRecords().get(0).getKind()).isEqualTo("SCHEMA_AUTO");
+        assertThat(first.getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(first.getRecords().get(0).getCommand()).contains("FILE_VERSION='9'", "USERID=***");
+        assertThat(first.getSettings().getLastRunAt()).isEqualTo(due.plusSeconds(200).toString());
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(240)).getRecords()).hasSize(1);
+        assertThat(runtime.attempts).isEqualTo(1);
+
+        Instant next = Instant.parse(first.getSettings().getNextRunAt());
+        DatabaseBackupView second = runServerSchedule(store, runtime, next);
+        assertThat(second.getRecords()).hasSize(2);
+        assertThat(second.getRecords().get(0).isFileAvailable()).isTrue();
+        assertThat(second.getRecords().get(1).isFileAvailable()).isFalse();
+    }
+
+    @Test
+    void databaseServerDoesNotKeepAnOperationMarkerWhenSavingAConfirmedDeferralFails() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.sharedLockBusy = true;
+        Path unavailable = Files.createFile(temporaryDirectory.resolve("unavailable-plan-parent"));
+        YamlConfigStore store = new YamlConfigStore(unavailable.resolve("plan.yml"));
+        Path work = temporaryDirectory.resolve("server-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, Runnable::run, () -> due, null)) {
+            assertThatThrownBy(service::runDatabaseServerSchedule).isInstanceOf(IOException.class);
+            assertThat(work.resolve("database-backup/automatic-running.json")).doesNotExist();
+            assertThat(runtime.attempts).isZero();
+        }
+    }
+
+    @Test
+    void databaseServerRetriesKnownFailureButKeepsUnconfirmedRunOccupied() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.failFirstAttempt = true;
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        assertThat(runServerSchedule(store, runtime, due).getRecords().get(0).getStatus()).isEqualTo("FAILED");
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(299)).getRecords()).hasSize(1);
+        runtime.unconfirmed = true;
+        runtime.requireSharedLock = true;
+        // The retry remains due after a temporary scheduler outage and is run only once.
+        DatabaseBackupView interrupted = runServerSchedule(store, runtime, due.plusSeconds(600));
+        assertThat(interrupted.getRecords()).hasSize(2);
+        assertThat(interrupted.getRecords().get(0).getStatus()).isEqualTo("INTERRUPTED");
+        assertThat(interrupted.isRunning()).isTrue();
+        assertThat(runServerSchedule(store, runtime, due.plusSeconds(900)).isRunning()).isTrue();
+        assertThat(runtime.attempts).isEqualTo(2);
+        assertThat(runtime.sharedLockHeld).isTrue();
+        assertThat(runtime.sharedLockReleases).isZero();
+    }
+
+    @Test
+    void databaseServerAdvancesAnExpiredScheduleWithoutRepeatingMissedExports() throws Exception {
+        ToolkitConfig config = configured();
+        Instant due = Instant.parse("2026-11-27T06:00:00Z");
+        configureDatabaseServerSchedule(config, due);
+        FakeRuntime runtime = new FakeRuntime();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("server.yml"));
+        store.save(config);
+        Instant later = due.plusSeconds(92000);
+        DatabaseBackupView result = runServerSchedule(store, runtime, later);
+        assertThat(result.getRecords()).isEmpty();
+        assertThat(Instant.parse(result.getSettings().getNextRunAt())).isAfter(later);
+        assertThat(runtime.attempts).isZero();
+    }
+
+    private void configureDatabaseServerSchedule(ToolkitConfig config, Instant due) {
+        ToolkitConfig.DatabaseBackup backup = config.getDatabaseBackup();
+        backup.setVerified(true);
+        backup.setDexpPath("/dm/bin/dexp");
+        backup.setLocalDirectory(temporaryDirectory.resolve("database-artifacts").toString());
+        ToolkitConfig.BackupSchedule schedule = backup.getSchedule();
+        schedule.setEnabled(true);
+        schedule.setNextRunAt(due.toString());
+        schedule.setHour(due.atZone(java.time.ZoneId.systemDefault()).getHour());
+        schedule.setFileVersion("9");
+    }
+
+    private DatabaseBackupView runServerSchedule(YamlConfigStore store, FakeRuntime runtime, Instant now) throws IOException {
+        Path work = temporaryDirectory.resolve("server-work");
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                store.load(), store, work, runtime, records, Runnable::run, () -> now, null)) {
+            return service.runDatabaseServerSchedule();
+        }
+    }
+
+    @Test
+    void manualServiceKeepsScheduleDormantAndMasksCredentialsFromTheJobAndJournal() throws Exception {
+        ToolkitConfig config = configured();
+        config.getInitialization().getDatabase().setPassword("fixture'private");
+        ToolkitConfig.BackupSchedule schedule = config.getDatabaseBackup().getSchedule();
+        schedule.setEnabled(true);
+        String past = Instant.now().minusSeconds(400).toString();
+        schedule.setNextRunAt(past);
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("manual.yml"));
+        store.save(config);
+        Path work = temporaryDirectory.resolve("manual-work");
+        Path journal = work.resolve("database-backup/records.json");
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.diagnostic = "USERID=HR3/fixture'private@127.0.0.1:5236";
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("manual-records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, Runnable::run, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1", 22, "fixture", "ssh-secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("output").toString()), "operator");
+            service.runScheduledCheck();
+            assertThat(runtime.attempts).isZero();
+            assertThat(store.load().getDatabaseBackup().getSchedule().getNextRunAt()).isEqualTo(past);
+            DatabaseBackupView result = service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "fixture.dmp", ""), "operator");
+            DatabaseBackupView.Record record = result.getRecords().get(0);
+            assertThat(record.getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(record.getCommand()).contains("USERID=***", "SCHEMAS='HR3'").doesNotContain("fixture'", "private@");
+            assertThat(new String(Files.readAllBytes(journal), StandardCharsets.UTF_8)).doesNotContain("private@");
+            assertThat(new String(Files.readAllBytes(java.nio.file.Paths.get(record.getLogPath())), StandardCharsets.UTF_8))
+                    .doesNotContain("private@");
+            assertThat(work.resolve("database-backup/active-operation.json")).doesNotExist();
+
+            runtime.unconfirmed = true;
+            DatabaseBackupView interrupted = service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "uncertain.dmp", ""), "operator");
+            assertThat(interrupted.getRecords().get(0).getStatus()).isEqualTo("INTERRUPTED");
+            assertThat(work.resolve("database-backup/active-operation.json")).exists();
+            assertThatThrownBy(() -> service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "uncertain.dmp", ""), "operator"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("待核查");
+            assertThat(runtime.attempts).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void manualServiceDoesNotReplayOrClearAnUnconfirmedBackup() throws Exception {
+        ToolkitConfig config = configured();
+        Path work = temporaryDirectory.resolve("uncertain-work");
+        Path backup = Files.createDirectories(work.resolve("database-backup"));
+        Path marker = Files.write(backup.resolve("active-operation.json"),
+                "{\"id\":\"pending-demo\"}".getBytes(StandardCharsets.UTF_8));
+        FakeRuntime runtime = new FakeRuntime();
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("uncertain.yml"));
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("uncertain-records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, Runnable::run, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1", 22, "fixture", "ssh-secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("output").toString()), "operator");
+            assertThatThrownBy(() -> service.startSchemaBackup(
+                    new DatabaseBackupService.SchemaBackupInput("HR3", "", ""), "operator"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("待核查");
+            assertThat(service.view().isRunning()).isTrue();
+            assertThat(runtime.attempts).isZero();
+            assertThat(new String(Files.readAllBytes(marker), StandardCharsets.UTF_8)).isEqualTo("{\"id\":\"pending-demo\"}");
+        }
+    }
+
+    @Test
+    void acknowledgesManualRestoreBeforeRunningTheProtectionBackupAndKeepsItsOwnMarker() throws Exception {
+        ToolkitConfig config = configured();
+        Path work = temporaryDirectory.resolve("restore-work");
+        Path root = Files.createDirectories(work.resolve("database-backup"));
+        Path source = Files.write(root.resolve("source.dmp"), new byte[]{1, 2, 3});
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        mapper.writeValue(root.resolve("records.json").toFile(), mapper.createArrayNode().add(mapper.createObjectNode()
+                .put("id", "sample").put("fileName", "source.dmp").put("kind", "TABLE_MANUAL")
+                .put("status", "SUCCEEDED").put("target", "HR3.SAMPLE").put("fileAvailable", true)
+                .put("filePath", source.toString()).put("sizeBytes", 3)));
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("manual-restore.yml"));
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("manual-restore-records")));
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.requireSharedLock = true;
+        runtime.beforeSharedRelease = () -> {
+            assertThat(root.resolve("records.json").toFile()).content().contains("TABLE_RESTORE", "SUCCEEDED");
+            assertThat(root.resolve("active-operation.json")).exists();
+        };
+        java.util.Queue<Runnable> operations = new java.util.ArrayDeque<>();
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(
+                config, store, work, runtime, records, operations::add, Instant::now, null)) {
+            service.verify(new DatabaseBackupService.VerificationInput("127.0.0.1", 22, "fixture", "ssh-secret",
+                    "/dm/bin/dexp", "/dm/bin/dimp", "/remote", temporaryDirectory.resolve("output").toString()), "operator");
+            DatabaseBackupView.Job accepted = service.restoreTable("sample", "operator").getActiveJob();
+            assertThat(accepted.getStatus()).isEqualTo("RUNNING");
+            assertThat(runtime.attempts).isZero();
+            assertThat(mapper.readTree(root.resolve("active-operation.json").toFile()).path("id").asText())
+                    .isEqualTo(accepted.getId());
+            assertThatThrownBy(() -> service.restoreTable("sample", "operator"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("正在执行");
+            operations.remove().run();
+            assertThat(runtime.attempts).isEqualTo(1);
+            assertThat(runtime.restores).isEqualTo(1);
+            assertThat(runtime.sharedLockHolders).containsExactly(accepted.getId());
+            assertThat(runtime.sharedLockReleases).isEqualTo(1);
+            assertThat(service.view().getActiveJob().getId()).isEqualTo(accepted.getId());
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(root.resolve("active-operation.json")).doesNotExist();
+        }
+    }
+
+    @Test
     void exposesChineseSshFailureAndPersistsOnlySanitizedTechnicalDetails() throws Exception {
         ToolkitConfig config = configured();
         config.getInitialization().getModules().put("BACKUP", new ToolkitConfig.ModuleState());
@@ -491,7 +749,25 @@ class DatabaseBackupServiceTest {
         volatile boolean failBackup;
         volatile boolean failFirstAttempt;
         volatile int attempts;
+        int restores;
         Exception verificationFailure;
+        String diagnostic;
+        boolean unconfirmed;
+        boolean sharedLockBusy;
+        boolean requireSharedLock;
+        boolean sharedLockHeld;
+        final java.util.List<String> sharedLockHolders = new java.util.ArrayList<>();
+        int sharedLockReleases;
+        Runnable beforeSharedRelease = () -> { };
+        @Override public OperationLease acquireOperation(ToolkitConfig.DatabaseBackup connection, int port, String id) throws Exception {
+            if (sharedLockBusy) throw new OperationBusyException();
+            if (!requireSharedLock) return () -> { };
+            assertThat(sharedLockHeld).isFalse();
+            assertThat(port).isEqualTo(5236);
+            sharedLockHeld = true;
+            sharedLockHolders.add(id);
+            return () -> { beforeSharedRelease.run(); sharedLockHeld = false; sharedLockReleases++; };
+        }
         @Override public Verification verifyAndInstallKey(VerificationRequest request) throws Exception {
             if (verificationFailure != null) throw verificationFailure;
             lastVerificationRequest = request;
@@ -505,13 +781,20 @@ class DatabaseBackupServiceTest {
             return new Verification("Linux x86_64", "DM8");
         }
         @Override public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
+            if (requireSharedLock) assertThat(sharedLockHeld).isTrue();
             attempts++;
+            if (unconfirmed) throw new OperationUnconfirmedException(new IOException("fixture link cut"));
             if (failBackup || failFirstAttempt && attempts == 1) throw new IOException("simulated export failure");
             lastCommand = command; lastLocalTarget = localTarget; listener.onLine("成功终止导出过程");
+            if (diagnostic != null) listener.onLine(diagnostic);
             Files.createDirectories(localTarget.getParent());
             Files.write(localTarget, "dmp-content".getBytes(StandardCharsets.UTF_8));
             return new RunResult(0, Files.size(localTarget));
         }
-        @Override public RunResult restore(RestoreCommand command, LineListener listener) { return new RunResult(0, 0L); }
+        @Override public RunResult restore(RestoreCommand command, LineListener listener) {
+            if (requireSharedLock) assertThat(sharedLockHeld).isTrue();
+            restores++;
+            return new RunResult(0, 0L);
+        }
     }
 }

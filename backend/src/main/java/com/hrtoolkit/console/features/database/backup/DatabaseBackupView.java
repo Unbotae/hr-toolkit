@@ -36,24 +36,31 @@ public final class DatabaseBackupView {
     public static final class Settings {
         private final boolean verified, scheduleEnabled;
         private final String host, username, dexpPath, remoteDirectory, localDirectory, verifiedAt,
-                cycle, fileVersion, nextRunAt, lastRunAt;
+                cycle, fileVersion, nextRunAt, lastRunAt, sshHostFingerprint, sshHostKeyType, dimpPath;
         private final int sshPort, weekday, hour, retentionCopies, retentionDays;
         public Settings(boolean verified, String host, int sshPort, String username, String dexpPath,
                         String remoteDirectory, String localDirectory, String verifiedAt, boolean scheduleEnabled,
                         String cycle, int weekday, int hour, int retentionCopies, int retentionDays,
-                        String fileVersion, String nextRunAt, String lastRunAt) {
+                        String fileVersion, String nextRunAt, String lastRunAt,
+                        String sshHostFingerprint, String sshHostKeyType, String dimpPath) {
             this.verified = verified; this.host = host; this.sshPort = sshPort; this.username = username;
             this.dexpPath = dexpPath; this.remoteDirectory = remoteDirectory; this.localDirectory = localDirectory;
             this.verifiedAt = verifiedAt; this.scheduleEnabled = scheduleEnabled; this.cycle = cycle;
             this.weekday = weekday; this.hour = hour; this.retentionCopies = retentionCopies;
             this.retentionDays = retentionDays; this.fileVersion = fileVersion; this.nextRunAt = nextRunAt;
             this.lastRunAt = lastRunAt;
+            this.sshHostFingerprint = sshHostFingerprint;
+            this.sshHostKeyType = sshHostKeyType;
+            this.dimpPath = dimpPath;
         }
         public boolean isVerified() { return verified; }
         public String getHost() { return host; }
         public int getSshPort() { return sshPort; }
         public String getUsername() { return username; }
         public String getDexpPath() { return dexpPath; }
+        public String getDimpPath() { return dimpPath; }
+        public String getSshHostFingerprint() { return sshHostFingerprint; }
+        public String getSshHostKeyType() { return sshHostKeyType; }
         public String getRemoteDirectory() { return remoteDirectory; }
         public String getLocalDirectory() { return localDirectory; }
         public String getVerifiedAt() { return verifiedAt; }

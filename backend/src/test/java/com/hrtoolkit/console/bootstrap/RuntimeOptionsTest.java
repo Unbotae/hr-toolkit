@@ -2,12 +2,33 @@ package com.hrtoolkit.console.bootstrap;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Path;
 import java.nio.file.Paths;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RuntimeOptionsTest {
+    @Test
+    void aReleaseArchiveDefaultsToItsRoleAndCannotStartAnUnrelatedService() {
+        Path base = Paths.get(".");
+        assertThat(RuntimeOptions.parse(new String[0], base, "center").getRole()).isEqualTo(RuntimeOptions.Role.CENTER);
+        assertThat(RuntimeOptions.parse(new String[0], base, "node").getRole()).isEqualTo(RuntimeOptions.Role.NODE);
+        for (String role : new String[]{"node-reset", "database-backup-tick", "database-backup-plan"}) {
+            assertThat(RuntimeOptions.parse(new String[]{"--role=" + role}, base, "node").getRole()).isNotNull();
+            assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=" + role}, base, "center"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("center");
+        }
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=standalone"}, base, "node"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("node");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=center"}, base, "node"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("node");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=node"}, base, "center"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("center");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[0], base, "standalone"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("release role");
+    }
+
     @Test
     void parsesExplicitRuntimeOptionsAndNormalizesBasePath() {
         RuntimeOptions options = RuntimeOptions.parse(new String[]{
@@ -29,11 +50,54 @@ class RuntimeOptionsTest {
     void usesJarDirectoryDefaults() {
         RuntimeOptions options = RuntimeOptions.parse(new String[0], Paths.get("C:/toolkit"));
 
+        assertThat(options.getRole()).isEqualTo(RuntimeOptions.Role.STANDALONE);
         assertThat(options.getHost()).isEqualTo("127.0.0.1");
         assertThat(options.getPort()).isEqualTo(18080);
         assertThat(options.getBasePath()).isEmpty();
         assertThat(options.getConfigPath().getFileName().toString()).isEqualTo("hr-toolkit.yml");
         assertThat(options.getWorkDir().getFileName().toString()).isEqualTo("work");
+    }
+
+    @Test
+    void nodeUsesPrivateDefaultsAndRequiresAnExplicitResetRole() {
+        RuntimeOptions node = RuntimeOptions.parse(new String[]{"--role=node"}, Paths.get("."));
+        assertThat(node.getRole()).isEqualTo(RuntimeOptions.Role.NODE);
+        assertThat(node.getHost()).isEqualTo("127.0.0.1");
+        assertThat(node.getPort()).isEqualTo(18443);
+        assertThat(node.getWorkDir().getFileName().toString()).isEqualTo("node-work");
+        RuntimeOptions reset = RuntimeOptions.parse(new String[]{"--role=node-reset"}, Paths.get("."));
+        assertThat(reset.getRole()).isEqualTo(RuntimeOptions.Role.NODE_RESET);
+        assertThat(reset.getWorkDir()).isEqualTo(node.getWorkDir());
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=unexpected"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("role");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=node", "--base-path=/browser"},
+                Paths.get("."))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("base-path");
+    }
+
+    @Test
+    void databaseBackupTickDoesNotAcceptAnExternalPlanOrListener() {
+        RuntimeOptions options = RuntimeOptions.parse(new String[]{"--role=database-backup-tick"}, Paths.get("."));
+        assertThat(options.getRole()).isEqualTo(RuntimeOptions.Role.DATABASE_BACKUP_TICK);
+        assertThat(options.getConfigPath()).isEqualTo(options.getWorkDir().resolve("plan.yml"));
+        assertThatThrownBy(() -> RuntimeOptions.parse(
+                new String[]{"--role=database-backup-tick", "--config=shared.yml"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("plan.yml");
+        assertThatThrownBy(() -> RuntimeOptions.parse(
+                new String[]{"--role=database-backup-tick", "--port=8080"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("network address");
+    }
+
+    @Test
+    void requiresBothBrowserTlsFilesAndRestrictsThemToCenterMode() {
+        Path base = Paths.get(".");
+        assertThat(RuntimeOptions.parse(new String[]{"--role=center", "--https-keystore=browser.p12",
+                "--https-password-file=browser.pass"}, base).getRole()).isEqualTo(RuntimeOptions.Role.CENTER);
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=center", "--https-keystore=browser.p12"},
+                base)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("https-password-file");
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=node", "--https-keystore=browser.p12",
+                "--https-password-file=browser.pass"}, base)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("center");
     }
 
     @Test

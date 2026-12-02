@@ -3,9 +3,35 @@ package com.hrtoolkit.console.features.database.backup;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 
 import java.nio.file.Path;
+import java.util.List;
 
 public interface DmBackupRuntime {
+    interface OperationLease {
+        void release() throws Exception;
+    }
+
+    final class OperationBusyException extends java.io.IOException {
+        public OperationBusyException() {
+            super("数据库服务器已有备份或还原任务正在执行或待核查");
+        }
+    }
+
+    final class OperationNotAcquiredException extends java.io.IOException {
+        public OperationNotAcquiredException() {
+            super("无法在数据库服务器建立备份占用，请检查备份账号工作目录");
+        }
+    }
+
+    final class OperationUnconfirmedException extends java.io.IOException {
+        public OperationUnconfirmedException(Exception cause) {
+            super("未收到数据库服务器的任务终态，请核对远端进程、工具日志和备份文件后再处理", cause);
+        }
+    }
     Verification verifyAndInstallKey(VerificationRequest request) throws Exception;
+    default OperationLease acquireOperation(ToolkitConfig.DatabaseBackup connection, int databasePort,
+                                            String operationId) throws Exception {
+        return () -> { };
+    }
     RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception;
     RunResult restore(RestoreCommand command, LineListener listener) throws Exception;
 
@@ -59,13 +85,17 @@ public interface DmBackupRuntime {
     final class BackupCommand {
         private final ToolkitConfig.DatabaseBackup connection;
         private final String command, remoteDmp, remoteLog;
-        public BackupCommand(ToolkitConfig.DatabaseBackup connection, String command, String remoteDmp, String remoteLog) {
+        private final List<String> arguments;
+        public BackupCommand(ToolkitConfig.DatabaseBackup connection, String command, String remoteDmp, String remoteLog,
+                             List<String> arguments) {
             this.connection = connection; this.command = command; this.remoteDmp = remoteDmp; this.remoteLog = remoteLog;
+            this.arguments = arguments;
         }
         public ToolkitConfig.DatabaseBackup getConnection() { return connection; }
         public String getCommand() { return command; }
         public String getRemoteDmp() { return remoteDmp; }
         public String getRemoteLog() { return remoteLog; }
+        public List<String> getArguments() { return arguments; }
     }
 
     final class RestoreCommand {

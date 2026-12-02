@@ -42,4 +42,12 @@ class JschDmBackupRuntimeCommandTest {
         assertThat(JschDmBackupRuntime.exportCompletedWithWarnings(
                 "export failed: connection refused")).isFalse();
     }
+
+    @Test
+    void trustedExportsRequireTheNativeTerminalResultRatherThanProgress() {
+        assertThat(JschDmBackupRuntime.verifiedExportExit(137, "successfully exported NO.1 SCHEMA : GD")).isFalse();
+        assertThat(JschDmBackupRuntime.verifiedExportExit(1, "successfully exported NO.1 SCHEMA : GD")).isFalse();
+        assertThat(JschDmBackupRuntime.verifiedExportExit(137, "terminate export success with 3 warnings")).isFalse();
+        assertThat(JschDmBackupRuntime.verifiedExportExit(1, "terminate export success with 3 warnings")).isTrue();
+    }
 }

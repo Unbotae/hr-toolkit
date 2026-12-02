@@ -43,6 +43,7 @@ public final class LogCenterService implements AutoCloseable {
     private static final int MAX_SEARCH_RESULTS = 500;
     private final ToolkitConfig config;
     private final UsageJournal usage;
+    private final boolean allowCustomSources;
     private final Map<String, LogSearchJob> searchJobs = new ConcurrentHashMap<String, LogSearchJob>();
     private final ExecutorService searchExecutor = Executors.newFixedThreadPool(2, new ThreadFactory() {
         private int sequence;
@@ -58,8 +59,13 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     public LogCenterService(ToolkitConfig config, UsageJournal usage) {
+        this(config, usage, true);
+    }
+
+    public LogCenterService(ToolkitConfig config, UsageJournal usage, boolean allowCustomSources) {
         this.config = config;
         this.usage = usage;
+        this.allowCustomSources = allowCustomSources;
     }
 
     public List<LogSource> sources() {
@@ -84,6 +90,7 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     public LogSource validateCustom(Path requested) {
+        if (!allowCustomSources) throw new IllegalArgumentException("主控工作台仅查看节点已配置的日志");
         if (requested == null || !requested.isAbsolute()) {
             throw new IllegalArgumentException("自定义日志必须填写绝对文件路径");
         }

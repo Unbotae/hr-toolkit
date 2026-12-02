@@ -1,1 +1,18 @@
-将目录放到 Linux 服务器，确认 Java 8 可用后执行 deploy/start.sh；Nginx 合并示例 location 并重载，通过 /hr-toolkit/ 访问。
+单机模式
+
+将目录放到 Linux 服务器，确认 Java 8 可用后执行 sh deploy/start.sh。使用已有 Nginx 代理时，合并示例 location 后通过 /hr-toolkit/ 访问。
+
+主控与节点启动验证
+
+同一份 hr-toolkit-console.jar 可运行主控和节点。两者可以放在同一目录启动，各自使用独立的工作目录、日志目录和 PID 文件。
+
+1. 全新主控可以直接启动。首次启动时终端会显示“主控首次设置码”。打开主控页面，填入设置码、用户名和自定密码，保存后回到原登录页。未完成设置时，再运行一次 sh deploy/center.sh 可以查看当前设置码。设置码成功使用一次后失效，未使用的旧码在主控重启后失效。
+   管理员凭据的验证数据存于 center-work/center-admin.json。更新工具箱时保留原工作目录。已有 center.yml 登录账号可继续使用。
+2. 在 deploy/center.sh 中修改主控端口后执行 sh deploy/center.sh。本机可用默认回环 HTTP 入口。要从其他实施电脑访问，在同一个脚本设置 HR_TOOLKIT_HOST 为主控的内网监听地址，并设置下面两项。
+   HR_TOOLKIT_HTTPS_KEYSTORE 填 PKCS#12 服务器证书库路径，库中包含服务器私钥和证书链。使用实施电脑信任的证书。
+   HR_TOOLKIT_HTTPS_PASSWORD_FILE 填密码文件路径，由启动账号私有读取。文件中写一行 UTF-8 密码。两个路径都可以写绝对路径，或相对于 JAR 所在目录。
+   启动后访问 https://证书对应的内网域名或IP:端口/hr-toolkit/。更换证书或调整监听配置后，先执行 sh deploy/center.sh stop，再重新启动。
+3. 在 deploy/node.sh 中填写节点端口。主控与节点跨服务器时，填写主控可到达的节点内网地址。启动用 sh deploy/node.sh。未登记的节点首次启动时打印登记码。将实际节点地址和端口、登记码填入主控的服务器清单。业务路径等节点设置在进入工作台后初始化。
+4. 停止用 sh deploy/node.sh stop 或 sh deploy/center.sh stop。已有配置、登记关系与工作目录继续用于下次启动。
+
+启动和停止可在普通账号下执行。Java 8 不在 PATH 时，可在命令前设置 JAVA_BIN 为对应的 java 绝对路径。将程序放在不含冒号的 Linux 路径，以便 Java 8 加载 JAR。节点启动日志在 node-logs/bootstrap.log，主控启动日志在 center-logs/bootstrap.log。只在实施人员之间传递本次登记码。端口或目录改动在停止后生效。

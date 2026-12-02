@@ -76,6 +76,9 @@ public final class InitializationConnectionDiagnostics {
                 if (id == 2) { summary = "SSH 远端路径不存在，请核对 DM 安装目录和备份目录"; break; }
                 if (id == 3) { summary = "SSH 远端权限不足，请核对系统账号的目录访问权限"; break; }
             }
+            if (cause instanceof JSchException && (text.contains("reject hostkey") || text.contains("hostkey has been changed"))) {
+                summary = "SSH 主机指纹不匹配，请核对数据库服务器的主机身份"; break;
+            }
             if (cause instanceof JSchException && (text.contains("auth fail") || text.contains("auth cancel")
                     || text.contains("authentication failed") || text.contains("userauth fail"))) {
                 summary = "SSH 账号认证失败，请核对服务器系统账号及密码或专用密钥（不是数据库密码）"; break;

@@ -1,0 +1,157 @@
+package com.hrtoolkit.console.bootstrap;
+
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.config.YamlConfigStore;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import com.hrtoolkit.console.features.records.JsonExecutionRecordRepository;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.Proxy;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class MaintenanceProcessTest {
+    @TempDir Path directory;
+
+    @Test
+    void wakesTheObserverToRevokeOneWindowWhileTheWorkerStaysAvailable() throws Exception {
+        Path config = directory.resolve("observer.yml");
+        ToolkitConfig fixture = ToolkitConfig.defaults();
+        fixture.setInitializationState("READY");
+        fixture.getInitialization().setDatabaseVerified(true);
+        fixture.getInitialization().getDatabase().setType("DM");
+        new YamlConfigStore(config).save(fixture);
+        Path work = Files.createDirectory(directory.resolve("observer-work"));
+        String revoked = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        String other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        try (MaintenanceProcess worker = MaintenanceProcess.start(config, work)) {
+            assertThat(worker.sqlDebug(revoked, "fixture-operator", "view", null).path("total").asInt()).isZero();
+            worker.discardSqlDebug(revoked);
+            IllegalArgumentException rejection = null;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (rejection == null && System.nanoTime() < deadline) {
+                try {
+                    worker.sqlDebug(revoked, "fixture-operator", "view", null);
+                    Thread.sleep(25);
+                } catch (IllegalArgumentException denied) {
+                    rejection = denied;
+                }
+            }
+            assertThat(rejection).hasMessageContaining("授权");
+            assertThat(worker.sqlDebug(other, "fixture-operator", "view", null).path("total").asInt()).isZero();
+            assertThat(worker.isAlive()).isTrue();
+        }
+    }
+
+    @Test
+    void startsASeparateWorkerAndCallsTheOriginalMiddlewareService() throws Exception {
+        Path config = directory.resolve("toolkit.yml");
+        ToolkitConfig fixture = ToolkitConfig.defaults();
+        fixture.getInitialization().getRedis().setHost("fixture.invalid");
+        fixture.getInitialization().getRedis().setPort(16385);
+        new YamlConfigStore(config).save(fixture);
+
+        Path work = Files.createDirectory(directory.resolve("node-work"));
+        MaintenanceProcess worker = MaintenanceProcess.start(config, work);
+        try {
+            assertThat(worker.isAlive()).isTrue();
+            assertThat(work.resolve("maintenance")).isDirectory();
+            assertThat(worker.middlewareStatus().path("redis").path("host").asText())
+                    .isEqualTo("fixture.invalid");
+            assertThat(worker.middlewareStatus().path("redis").path("port").asInt()).isEqualTo(16385);
+            assertThat(worker.middlewareStatus().path("tomcat").path("status").asText())
+                    .isEqualTo("UNAVAILABLE");
+
+            HttpURLConnection unauthorized = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + worker.port() + "/middleware").openConnection(Proxy.NO_PROXY);
+            unauthorized.setConnectTimeout(2000);
+            unauthorized.setReadTimeout(2000);
+            try {
+                assertThat(unauthorized.getResponseCode()).isEqualTo(403);
+            } finally {
+                unauthorized.disconnect();
+            }
+        } finally {
+            worker.close();
+        }
+        assertThat(worker.isAlive()).isFalse();
+        assertThatThrownBy(worker::middlewareStatus).isInstanceOf(java.io.IOException.class);
+    }
+
+    @Test
+    void passesOnlyTheBoundRedisDatabaseToTheOriginalOperationAndPersistsItsRecord() throws Exception {
+        Path config = directory.resolve("redis.yml");
+        Path work = Files.createDirectory(directory.resolve("redis-work"));
+        ExecutorService redisFixture = Executors.newSingleThreadExecutor();
+        try (ServerSocket listener = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(6000);
+            ToolkitConfig fixture = ToolkitConfig.defaults();
+            fixture.getInitialization().setRedisEnabled(true);
+            fixture.getInitialization().setRedisVerified(true);
+            fixture.getInitialization().getRedis().setHost("127.0.0.1");
+            fixture.getInitialization().getRedis().setPort(listener.getLocalPort());
+            fixture.getInitialization().getRedis().setDatabase(4);
+            new YamlConfigStore(config).save(fixture);
+            Future<List<String>> commands = redisFixture.submit(() -> {
+                List<String> seen = new ArrayList<>();
+                for (String reply : Arrays.asList("+OK\r\n", "+PONG\r\n")) {
+                    try (Socket client = listener.accept()) {
+                        client.setSoTimeout(3000);
+                        BufferedReader input = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+                        assertThat(input.readLine()).isEqualTo("*2");
+                        assertThat(input.readLine()).isEqualTo("$6");
+                        assertThat(input.readLine()).isEqualTo("SELECT");
+                        assertThat(input.readLine()).isEqualTo("$1");
+                        seen.add(input.readLine());
+                        client.getOutputStream().write("+OK\r\n".getBytes(StandardCharsets.US_ASCII));
+                        assertThat(input.readLine()).isEqualTo("*1");
+                        assertThat(input.readLine()).startsWith("$");
+                        seen.add(input.readLine());
+                        client.getOutputStream().write(reply.getBytes(StandardCharsets.US_ASCII));
+                    }
+                }
+                return seen;
+            });
+            try (MaintenanceProcess worker = MaintenanceProcess.start(config, work)) {
+                assertThat(worker.flushRedis("fixture-operator").path("redis").path("lastMessage").asText())
+                        .isEqualTo("缓存清理成功");
+                assertThat(commands.get(6, TimeUnit.SECONDS)).containsExactly("4", "FLUSHDB", "4", "PING");
+            }
+            assertThat(new JsonExecutionRecordRepository(work.resolve("records")).load()).singleElement()
+                    .satisfies(record -> {
+                        assertThat(record.getResult()).isEqualTo("SUCCEEDED");
+                        assertThat(record.getExecutor()).isEqualTo("fixture-operator");
+                        assertThat(record.getOperation()).isEqualTo("清理 Redis 缓存");
+                    });
+        } finally {
+            redisFixture.shutdownNow();
+        }
+    }
+
+    @Test
+    void rejectsStartupWhenNodeConfigurationIsMissing() throws Exception {
+        Path work = Files.createDirectory(directory.resolve("unconfigured"));
+        assertThatThrownBy(() -> MaintenanceProcess.start(directory.resolve("absent.yml"), work))
+                .isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("维护进程");
+    }
+}

@@ -53,6 +53,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.Arrays;
 
 public final class HrToolkitApplication {
     private static final Logger LOG = LoggerFactory.getLogger(HrToolkitApplication.class);
@@ -61,9 +62,38 @@ public final class HrToolkitApplication {
     }
 
     public static void main(String[] args) throws Exception {
-        RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory());
-        RuntimeInstanceLock instanceLock = RuntimeInstanceLock.acquire(options.getWorkDir());
+        if (args.length > 0 && "--local-launcher".equals(args[0])) {
+            LinuxLauncher.run(Arrays.copyOfRange(args, 1, args.length));
+            return;
+        }
+        RuntimeOptions options = RuntimeOptions.parse(args, applicationDirectory(), ReleaseRole.read());
+        if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK
+                || options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_PLAN) {
+            DatabaseServerBackupTick.checkPrivateWorkDirectory(options.getWorkDir());
+        }
+        if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_PLAN) {
+            DatabaseServerBackupPlan.run(options, System.in, System.out);
+            return;
+        }
+        RuntimeInstanceLock instanceLock;
+        try { instanceLock = RuntimeInstanceLock.acquire(options.getWorkDir()); }
+        catch (RuntimeInstanceLock.AlreadyRunningException busy) {
+            if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK) return;
+            throw busy;
+        }
         try {
+        if (options.getRole() == RuntimeOptions.Role.CENTER) {
+            CenterProcess.run(options);
+            return;
+        }
+        if (options.getRole() == RuntimeOptions.Role.DATABASE_BACKUP_TICK) {
+            DatabaseServerBackupTick.run(options);
+            return;
+        }
+        if (options.getRole() != RuntimeOptions.Role.STANDALONE) {
+            NodeProcess.run(options);
+            return;
+        }
         RuntimeLayout layout = new RuntimeLayout(options.getConfigPath(), options.getWorkDir());
         layout.initialize();
 

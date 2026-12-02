@@ -1,5 +1,8 @@
 package com.hrtoolkit.console.features.database.upgrade;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -46,11 +49,12 @@ public final class DatabaseUpgradeView {
 
     public static final class DatabaseInfo {
         private final boolean verified;
-        private final String type, host, database, username;
+        private final String type, host, database, username, bindingRevision;
         private final int port;
-        public DatabaseInfo(boolean verified, String type, String host, int port, String database, String username) {
+        public DatabaseInfo(boolean verified, String type, String host, int port, String database, String username,
+                            String bindingRevision) {
             this.verified = verified; this.type = type; this.host = host; this.port = port;
-            this.database = database; this.username = username;
+            this.database = database; this.username = username; this.bindingRevision = bindingRevision;
         }
         public boolean isVerified() { return verified; }
         public String getType() { return type; }
@@ -58,6 +62,7 @@ public final class DatabaseUpgradeView {
         public int getPort() { return port; }
         public String getDatabase() { return database; }
         public String getUsername() { return username; }
+        public String getBindingRevision() { return bindingRevision; }
     }
 
     public static final class Upload {
@@ -76,7 +81,9 @@ public final class DatabaseUpgradeView {
 
     public static final class Stage {
         private final String key, status, message, updatedAt;
-        public Stage(String key, String status, String message, String updatedAt) {
+        @JsonCreator
+        public Stage(@JsonProperty("key") String key, @JsonProperty("status") String status,
+                     @JsonProperty("message") String message, @JsonProperty("updatedAt") String updatedAt) {
             this.key = key; this.status = status; this.message = message; this.updatedAt = updatedAt;
         }
         public String getKey() { return key; }
@@ -92,11 +99,19 @@ public final class DatabaseUpgradeView {
         private final List<String> failures;
         private final List<Stage> stages;
         private final boolean fullLogAvailable, failureLogAvailable;
-        public Job(String id, String mode, String status, String message, String begin, String end,
-                   String startedAt, String finishedAt, String currentScript, String errorCategory, String log,
-                   String strategy, int candidateScripts, int currentIndex, int total, int okCount,
-                   int skippedCount, int failedCount, List<String> failures, List<Stage> stages,
-                   boolean fullLogAvailable, boolean failureLogAvailable) {
+        @JsonCreator
+        public Job(@JsonProperty("id") String id, @JsonProperty("mode") String mode,
+                   @JsonProperty("status") String status, @JsonProperty("message") String message,
+                   @JsonProperty("begin") String begin, @JsonProperty("end") String end,
+                   @JsonProperty("startedAt") String startedAt, @JsonProperty("finishedAt") String finishedAt,
+                   @JsonProperty("currentScript") String currentScript, @JsonProperty("errorCategory") String errorCategory,
+                   @JsonProperty("log") String log, @JsonProperty("strategy") String strategy,
+                   @JsonProperty("candidateScripts") int candidateScripts, @JsonProperty("currentIndex") int currentIndex,
+                   @JsonProperty("total") int total, @JsonProperty("okCount") int okCount,
+                   @JsonProperty("skippedCount") int skippedCount, @JsonProperty("failedCount") int failedCount,
+                   @JsonProperty("failures") List<String> failures, @JsonProperty("stages") List<Stage> stages,
+                   @JsonProperty("fullLogAvailable") boolean fullLogAvailable,
+                   @JsonProperty("failureLogAvailable") boolean failureLogAvailable) {
             this.id = id; this.mode = mode; this.status = status; this.message = message;
             this.begin = begin; this.end = end; this.startedAt = startedAt; this.finishedAt = finishedAt;
             this.currentScript = currentScript; this.errorCategory = errorCategory; this.log = log;

@@ -1,11 +1,14 @@
 package com.hrtoolkit.console.platform.http;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.hrtoolkit.console.features.components.ApplicationComponentsService;
 import com.hrtoolkit.console.features.database.upgrade.DatabaseUpgradeService;
 import com.hrtoolkit.console.features.database.terminal.DatabaseTerminalService;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
+import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
 import com.hrtoolkit.console.features.files.FileTransferService;
 import com.hrtoolkit.console.features.terminal.TerminalService;
 import com.hrtoolkit.console.features.host.HostProbe;
@@ -25,6 +28,8 @@ import com.hrtoolkit.console.features.logs.LogCleanupService;
 import com.hrtoolkit.console.features.logs.LogSearchRequest;
 import com.hrtoolkit.console.features.notifications.NotificationService;
 import com.hrtoolkit.console.features.packages.PackageUpgradeService;
+import com.hrtoolkit.console.features.packages.PackageUpgradeView;
+import com.hrtoolkit.console.features.database.relations.DatabaseRelationsQuery;
 import com.hrtoolkit.console.features.records.ExecutionRecordFilter;
 import com.hrtoolkit.console.features.records.ExecutionRecordInput;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
@@ -35,8 +40,12 @@ import com.hrtoolkit.console.platform.auth.Session;
 import com.hrtoolkit.console.platform.auth.SecondaryUnlockService;
 import com.hrtoolkit.console.platform.auth.SecondaryPasswordRecoveryService;
 import com.hrtoolkit.console.platform.auth.SessionService;
+import com.hrtoolkit.console.platform.transport.NodeEnrollmentServer;
+import com.hrtoolkit.console.platform.transport.NodeRoutePolicy;
+import com.hrtoolkit.console.bootstrap.NodeMaintenance;
 import com.hrtoolkit.console.platform.auth.LoginPasswordRecoveryService;
 import com.hrtoolkit.console.platform.capability.CapabilityKey;
+import com.hrtoolkit.console.platform.capability.CapabilityDecision;
 import com.hrtoolkit.console.platform.capability.CapabilityService;
 import com.hrtoolkit.console.platform.capability.RiskOperationDeniedException;
 import com.hrtoolkit.console.platform.capability.RiskOperationGuard;
@@ -88,11 +97,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
-import java.io.ByteArrayOutputStream;
-import java.io.RandomAccessFile;
-import java.io.InputStream;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -104,10 +113,12 @@ import java.util.ArrayDeque;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -138,6 +149,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final LogCleanupService logCleanup;
     private final ExecutionRecordService records;
     private final MiddlewareControlService middleware;
+    private NodeMaintenance nodeMaintenance;
     private final FileTransferService files;
     private final TerminalService terminal;
     private final DatabaseUpgradeService databaseUpgrade;
@@ -153,7 +165,39 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final AtomicBoolean closing = new AtomicBoolean();
     private final ThreadPoolExecutor relationsExecutor=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
             new SynchronousQueue<Runnable>(),runnable->{Thread worker=new Thread(runnable,"hr-toolkit-relations");worker.setDaemon(true);return worker;},new ThreadPoolExecutor.AbortPolicy());
+    private final ThreadPoolExecutor nodeObserverExecutor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+            new SynchronousQueue<Runnable>(), runnable -> {
+                Thread worker = new Thread(runnable, "hr-toolkit-node-sql-observer");
+                worker.setDaemon(true);
+                return worker;
+            });
+    private final ThreadPoolExecutor nodeUpgradeExecutor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+            new SynchronousQueue<Runnable>(), runnable -> {
+                Thread worker = new Thread(runnable, "hr-toolkit-node-database-upgrade");
+                worker.setDaemon(true);
+                return worker;
+            });
     private final ConcurrentMap<String, SqlExecution> sqlExecutions = new ConcurrentHashMap<String, SqlExecution>();
+    private final ConcurrentMap<String, BackupDownloadPresence> backupDownloadPresence = new ConcurrentHashMap<>();
+
+    private static final class BackupDownloadPresence {
+        private static final long DEADLINE = TimeUnit.SECONDS.toNanos(9);
+        private long lastSeen = System.nanoTime();
+        private boolean completed;
+
+        synchronized boolean refresh() {
+            long now = System.nanoTime();
+            if (completed || now - lastSeen >= DEADLINE) return false;
+            lastSeen = now;
+            return true;
+        }
+
+        synchronized boolean finish(boolean expired) {
+            if (completed || (System.nanoTime() - lastSeen >= DEADLINE) != expired) return false;
+            completed = true;
+            return true;
+        }
+    }
     private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE, true);
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -294,6 +338,22 @@ public final class ToolkitHttpServer implements AutoCloseable {
         }
     }
 
+    public static ToolkitHttpServer nodeReadOnly(ToolkitConfig config, HostProbe hostProbe,
+            InitializationService initialization, CapabilityService capabilities, ResourceMetricsService metrics,
+            HostEnvironmentService hostEnvironment, ApplicationComponentsService components,
+            NotificationService notifications, LogCenterService logs, ExecutionRecordService records,
+            ConfigurationDriftService configurationDrift, NodeMaintenance nodeMaintenance) {
+        ToolkitHttpServer result = new ToolkitHttpServer("127.0.0.1", 0, "", config, null, null, null, hostProbe, initialization,
+                capabilities, metrics, hostEnvironment, components, notifications, logs, null, records, null,
+                null, null, null, null, null, null, null, configurationDrift);
+        result.nodeMaintenance = nodeMaintenance;
+        return result;
+    }
+
+    public void installNodeRoutes(io.netty.channel.ChannelPipeline pipeline) {
+        pipeline.addLast(new RequestHandler());
+    }
+
     public void awaitClose() throws InterruptedException {
         Channel current = channel;
         if (current != null) {
@@ -306,21 +366,24 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!closing.compareAndSet(false, true)) return;
         closeResource("SQL executor admission", sqlExecutor::shutdown);
         closeResource("SQL observer admission", debugExecutor::shutdownNow);
+        closeResource("Node observer admission", nodeObserverExecutor::shutdownNow);
+        closeResource("Node database upgrade admission", nodeUpgradeExecutor::shutdownNow);
         closeResource("Database relations admission", relationsExecutor::shutdownNow);
         if(databaseRelations!=null)closeResource("Database relations connections",databaseRelations::close);
         if(sqlDebug!=null)closeResource("SQL observer sampling",sqlDebug::close);
         Channel listener = channel; channel = null;
         if (listener != null) closeResource("HTTP listener", () -> listener.close().syncUninterruptibly());
         closeResource("HTTP connections", () -> connections.close().awaitUninterruptibly());
-        closeResource("SQL executions", this::closeSqlExecutions);
-        closeResource("log cleanup", logCleanup::close);
-        closeResource("middleware", middleware::close);
-        closeResource("file transfers", files::close);
-        closeResource("terminal", terminal::close);
+        if (databaseTerminal != null) closeResource("SQL executions", this::closeSqlExecutions);
+        if (logCleanup != null) closeResource("log cleanup", logCleanup::close);
+        if (middleware != null) closeResource("middleware", middleware::close);
+        if (nodeMaintenance != null) closeResource("node maintenance", nodeMaintenance::close);
+        if (files != null) closeResource("file transfers", files::close);
+        if (terminal != null) closeResource("terminal", terminal::close);
         closeResource("log searches", logs::close);
-        closeResource("database upgrade", databaseUpgrade::close);
-        closeResource("database backup", databaseBackup::close);
-        closeResource("package upgrade", packageUpgrade::close);
+        if (databaseUpgrade != null) closeResource("database upgrade", databaseUpgrade::close);
+        if (databaseBackup != null) closeResource("database backup", databaseBackup::close);
+        if (packageUpgrade != null) closeResource("package upgrade", packageUpgrade::close);
         closeResource("metrics", metrics::close);
         if (configurationDrift != null) closeResource("configuration drift", configurationDrift::close);
         if (platformSettings != null) closeResource("platform settings", platformSettings::close);
@@ -375,8 +438,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
         return view;
     }
     private void recordSqlDebugAction(Session session,String action,String outcome,String message) {
-        java.time.Instant at=java.time.Instant.now();
-        records.record(new ExecutionRecordInput("DATABASE_DEBUG","SQL调试",action,config.getInitialization().getDatabase().getDatabase(),session.getUsername(),outcome,message,null,Collections.<String,String>emptyMap(),Collections.<String,String>emptyMap(),Collections.<ExecutionStep>emptyList(),"",Collections.<String>emptyList(),Collections.<com.hrtoolkit.console.features.records.ExecutionArtifact>emptyList(),at,at));
+        com.hrtoolkit.console.features.database.debug.SqlDebugActionHistory.record(records,
+                config.getInitialization().getDatabase().getDatabase(), session.getUsername(), action, outcome, message);
     }
 
     public void setLoginPasswordRecovery(LoginPasswordRecoveryService service) { this.loginRecovery = service; }
@@ -422,22 +485,48 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 if (pending.size() >= 8) { context.close(); return; }
                 pending.add(request.retain()); return;
             }
+            String path = new QueryStringDecoder(request.uri()).rawPath();
+            if (nodeMaintenance != null && NodeRoutePolicy.isMaintenance(request.method().name(), path)
+                    && !NodeRoutePolicy.isScheduledBackupPresence(request.method().name(), path)) {
+                handleNodeMaintenance(context, request,
+                        NodeRoutePolicy.isUpgrade(request.method().name(), path) ? nodeUpgradeExecutor
+                                : NodeRoutePolicy.DATABASE_RELATIONS.equals(path) ? relationsExecutor
+                                : NodeRoutePolicy.SQL_DEBUG.equals(path) ? nodeObserverExecutor : debugExecutor);
+                return;
+            }
             handleRequest(context, request);
+        }
+
+        private void handleNodeMaintenance(ChannelHandlerContext context, FullHttpRequest request, Executor executor) {
+            request.retain();
+            try {
+                executor.execute(() -> {
+                    try {
+                        if (!closing.get() && context.channel().isActive()) handleRequest(context, request);
+                    } finally {
+                        request.release();
+                    }
+                });
+            } catch (RejectedExecutionException busy) {
+                request.release();
+                writeJson(context, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        error("MAINTENANCE_BUSY", "维护服务繁忙，请稍后重试"), false, null);
+            }
         }
 
         private void handleRequest(ChannelHandlerContext context, FullHttpRequest request) {
             boolean keepAlive = HttpUtil.isKeepAlive(request);
-            try (UsageRequestTracker.Binding ignored = trackUsage(request)) {
+            try (UsageRequestTracker.Binding ignored = trackUsage(context, request)) {
             try {
                 route(context, request, keepAlive);
             } catch (SecondaryUnlockService.UnlockDeniedException exception) {
                 writeJson(context,
-                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : HttpResponseStatus.UNAUTHORIZED,
+                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : secondaryPasswordRejected(),
                         error(exception.isRateLimited() ? "UNLOCK_RATE_LIMITED" : "INVALID_SECONDARY_PASSWORD",
                                 exception.getMessage()), keepAlive, null);
             } catch (SecondaryPasswordRecoveryService.RecoveryDeniedException exception) {
                 writeJson(context,
-                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : HttpResponseStatus.UNAUTHORIZED,
+                        exception.isRateLimited() ? HttpResponseStatus.TOO_MANY_REQUESTS : secondaryPasswordRejected(),
                         error(exception.isRateLimited() ? "RECOVERY_RATE_LIMITED" : "INVALID_SECURITY_ANSWER",
                                 exception.getMessage()), keepAlive, null);
             } catch (LoginPasswordRecoveryService.RecoveryException exception) {
@@ -456,16 +545,25 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
         }
 
-        private UsageRequestTracker.Binding trackUsage(FullHttpRequest request) {
+        private HttpResponseStatus secondaryPasswordRejected() {
+            // The operator is already authenticated. Send an authorization rejection across the node hop.
+            return nodeMaintenance == null ? HttpResponseStatus.UNAUTHORIZED : HttpResponseStatus.FORBIDDEN;
+        }
+
+        private UsageRequestTracker.Binding trackUsage(ChannelHandlerContext context, FullHttpRequest request) {
             try {
                 QueryStringDecoder decoder = new QueryStringDecoder(request.uri());
                 String path = decoder.path();
+                if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && belongsToBasePath(path)
+                        && NodeRoutePolicy.SQL_DEBUG.equals(stripBasePath(path))) {
+                    return UsageRequestTracker.activate(null);
+                }
                 if (HttpMethod.GET.equals(request.method()) && belongsToBasePath(path)
                         && "/api/database/relations".equals(stripBasePath(path))) {
                     String query = firstQueryParameter(decoder.parameters(), "query");
                     if (query == null || query.trim().isEmpty()) return UsageRequestTracker.activate(null);
                 }
-                String actor = currentSession(request).map(Session::getUsername).orElse("");
+                String actor = currentSession(context, request).map(Session::getUsername).orElse("");
                 return UsageRequestTracker.begin(usageJournal, request.method().name(),
                         belongsToBasePath(path) ? stripBasePath(path) : "", actor);
             } catch (IllegalArgumentException ignored) {
@@ -509,7 +607,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             });}catch(RejectedExecutionException error){completeSql(context,keepAlive,null,error);}
         }
 
-        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,String query,String direction,int depth,boolean refresh,boolean candidates,String analysis,boolean keepAlive) {
+        private void inspectRelations(ChannelHandlerContext context,String sessionId,String windowId,String unlockToken,
+                                      DatabaseRelationsQuery query,boolean keepAlive) {
             UsageRequestTracker.Scope scope=UsageRequestTracker.current();
             java.util.function.BooleanSupplier allowed=()->{
                 if(closing.get()||!context.channel().isActive())return false;
@@ -525,7 +624,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     Session session=sessions.find(sessionId).orElse(null);
                     riskOperations.require(session,windowId,unlockToken,CapabilityKey.DB_TERMINAL);
                     if(configurationDrift!=null&&configurationDrift.isAffected("DATABASE"))throw new RiskOperationDeniedException("CONFIG_DRIFT_DETECTED","数据库配置已变更，请重新验证");
-                    result=databaseRelations.inspect(query,direction,depth,refresh,candidates,analysis,allowed);
+                    result=query.inspect(databaseRelations,allowed);
                 }catch(Throwable error){failure=error;}
                 final Object response=result;final Throwable error=failure;
                 try {context.executor().execute(()->{
@@ -639,7 +738,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/bootstrap".equals(path)) {
-            Optional<Session> session = currentSession(request);
+            Optional<Session> session = currentSession(context, request);
             Map<String, Object> body = new LinkedHashMap<String, Object>();
             body.put("authenticated", session.isPresent());
             body.put("initializationState", config.getInitializationState());
@@ -758,16 +857,21 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/middleware".equals(path)) {
-            if (!requireSession(context, request, keepAlive).isPresent()) return;
-            writeJson(context, HttpResponseStatus.OK, middleware.view(), keepAlive, null);
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object view = nodeMaintenance == null ? middleware.view() : nodeMaintenance.middlewareStatus(session.get(),
+                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/middleware/tomcat/")) {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.TOMCAT_CONTROL);
             if (!session.isPresent()) return;
             String action = path.substring("/api/middleware/tomcat/".length()).toUpperCase(java.util.Locale.ROOT);
-            writeJson(context, HttpResponseStatus.OK,
-                    middleware.startTomcat(action, session.get().getUsername()), keepAlive, null);
+            Object result = nodeMaintenance == null ? middleware.startTomcat(action, session.get().getUsername())
+                    : nodeMaintenance.startTomcat(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                        request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), action);
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/middleware/redis/flush".equals(path)) {
@@ -778,8 +882,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!Boolean.TRUE.equals(body.get("confirmed"))) {
                 throw new IllegalArgumentException("请确认后再清理 Redis 缓存");
             }
-            writeJson(context, HttpResponseStatus.OK,
-                    middleware.flushRedis(session.get().getUsername()), keepAlive, null);
+            Object result = nodeMaintenance == null ? middleware.flushRedis(session.get().getUsername())
+                    : nodeMaintenance.flushRedis(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                        request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/files".equals(path)) {
@@ -859,6 +965,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, terminal.issueTicket(session.get().getUsername()), keepAlive, null);
             return;
         }
+        if (nodeMaintenance != null && NodeRoutePolicy.isDatabaseUpgrade(request.method().name(), path)) {
+            routeNodeDatabaseUpgrade(context, request, decoder, path, keepAlive);
+            return;
+        }
         if (HttpMethod.GET.equals(request.method()) && "/api/database/upgrade".equals(path)) {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
             writeJson(context, HttpResponseStatus.OK, databaseUpgrade.view(), keepAlive, null);
@@ -914,8 +1024,100 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/database/backup".equals(path)) {
-            if (!requireSession(context, request, keepAlive).isPresent()) return;
-            writeJson(context, HttpResponseStatus.OK, databaseBackup.view(), keepAlive, null); return;
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object view = nodeMaintenance == null ? databaseBackup.view() : nodeMaintenance.backupHistory(session.get(),
+                    request.headers().get(NodeRoutePolicy.WINDOW_HEADER), request.headers().get(NodeRoutePolicy.UNLOCK_HEADER),
+                    decoder.parameters().containsKey("poll"));
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
+        }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.BACKUP_SCHEDULE.equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object view = nodeMaintenance.backupSchedule(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
+        }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.BACKUP_AUTOMATIC_HISTORY.equals(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            Object history = nodeMaintenance.scheduledBackupHistory(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
+            writeJson(context, HttpResponseStatus.OK, history, keepAlive, null); return;
+        }
+        if (nodeMaintenance != null && NodeRoutePolicy.isScheduledBackupPresence(request.method().name(), path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+            String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+            if (!nodeMaintenance.hasBackupDownloadGrant(session.get(), window, token)) {
+                writeEmpty(context, HttpResponseStatus.FORBIDDEN, keepAlive, null);
+                return;
+            }
+            String key = backupDownloadKey(request, path, session.get(), window, token);
+            BackupDownloadPresence presence = key == null ? null : backupDownloadPresence.get(key);
+            writeEmpty(context, presence != null && presence.refresh()
+                    ? HttpResponseStatus.NO_CONTENT : HttpResponseStatus.GONE, keepAlive, null);
+            return;
+        }
+        if (nodeMaintenance != null && HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.isScheduledBackupDownload(path)) {
+            Optional<Session> session = requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
+            String suffix = path.substring(NodeRoutePolicy.BACKUP_AUTOMATIC_HISTORY.length() + 1);
+            boolean log = suffix.endsWith("/log");
+            String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+            String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+            String key = backupDownloadKey(request, path, session.get(), window, token);
+            Path receiver = nodeMaintenance.prepareScheduledBackupDownload(session.get(), window, token);
+            io.netty.channel.ChannelFutureListener disconnect =
+                    future -> ScheduledBackupSpool.cancel(receiver);
+            context.channel().closeFuture().addListener(disconnect);
+            boolean handedOff = false;
+            BackupDownloadPresence presence = null;
+            ScheduledFuture<?> watcher = null;
+            try {
+                if (key != null) {
+                    BackupDownloadPresence candidate = new BackupDownloadPresence();
+                    if (backupDownloadPresence.putIfAbsent(key, candidate) != null) {
+                        throw new IllegalArgumentException("该下载请求正在处理，请稍后重试");
+                    }
+                    presence = candidate;
+                    watcher = context.channel().eventLoop().scheduleAtFixedRate(() -> {
+                        if (candidate.finish(true)) ScheduledBackupSpool.cancel(receiver);
+                    }, 1, 1, TimeUnit.SECONDS);
+                }
+                Path file = nodeMaintenance.scheduledBackupArtifact(session.get(), window, token,
+                        suffix.substring(0, suffix.length() - 4), log, receiver);
+                if (presence != null && !presence.finish(false)) {
+                    throw new IllegalArgumentException("下载连接已中断，请重新下载");
+                }
+                if (!context.channel().isActive()) return;
+                writeFileDownload(context, file, log ? "text/plain; charset=utf-8" : "application/octet-stream", keepAlive, true,
+                        () -> ScheduledBackupSpool.release(file));
+                handedOff = true;
+            } finally {
+                if (watcher != null) watcher.cancel(false);
+                if (presence != null) backupDownloadPresence.remove(key, presence);
+                context.channel().closeFuture().removeListener(disconnect);
+                if (!handedOff) ScheduledBackupSpool.discard(receiver);
+            }
+            return;
+        }
+        if (nodeMaintenance != null && NodeRoutePolicy.isBackupMutation(request.method().name(), path)) {
+            // A stop changes the existing cron plan only. The worker still requires the window grant and trusted backup connection.
+            JsonNode scheduleChange = NodeRoutePolicy.BACKUP_SCHEDULE.equals(path)
+                    ? JSON.readTree(request.content().toString(StandardCharsets.UTF_8)) : null;
+            boolean stopping = scheduleChange != null
+                    && BooleanNode.FALSE.equals(scheduleChange.get("enabled"));
+            Optional<Session> session = stopping ? requireMutationSession(context, request, keepAlive)
+                    : requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
+            if (!session.isPresent()) return;
+            byte[] body = new byte[request.content().readableBytes()];
+            request.content().getBytes(request.content().readerIndex(), body);
+            Object view = nodeMaintenance.backupAction(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), request.method().name(),
+                    path.substring("/api/database".length()), body);
+            writeJson(context, HttpResponseStatus.OK, view, keepAlive, null); return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/database/backup/verify".equals(path)) {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
@@ -982,22 +1184,42 @@ public final class ToolkitHttpServer implements AutoCloseable {
             writeJson(context, HttpResponseStatus.OK, databaseBackup.view(), keepAlive, null); return;
         }
         if (HttpMethod.GET.equals(request.method()) && path.startsWith("/api/database/backup/records/")) {
-            if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_MODE).isPresent()) return;
+            Optional<Session> session = nodeMaintenance == null
+                    ? requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_BACKUP_MODE)
+                    : requireSession(context, request, keepAlive);
+            if (!session.isPresent()) return;
             String suffix = path.substring("/api/database/backup/records/".length());
-            if (suffix.endsWith("/dmp")) writeFileDownload(context, databaseBackup.backupFile(
-                    suffix.substring(0, suffix.length() - 4)), "application/octet-stream", keepAlive);
-            else if (suffix.endsWith("/log")) writeFileDownload(context, databaseBackup.logFile(
-                    suffix.substring(0, suffix.length() - 4)), "text/plain; charset=utf-8", keepAlive);
-            else throw new IllegalArgumentException("备份文件地址无效");
+            boolean log = suffix.endsWith("/log");
+            if (!log && !suffix.endsWith("/dmp")) throw new IllegalArgumentException("备份文件地址无效");
+            String id = suffix.substring(0, suffix.length() - 4);
+            Path artifact = nodeMaintenance == null ? (log ? databaseBackup.logFile(id) : databaseBackup.backupFile(id))
+                    : nodeMaintenance.backupArtifact(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                            request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), id, log);
+            writeFileDownload(context, artifact, log ? "text/plain; charset=utf-8" : "application/octet-stream",
+                    keepAlive, nodeMaintenance != null);
+            return;
+        }
+        if (nodeMaintenance != null && NodeRoutePolicy.isPackageUpgrade(request.method().name(), path)) {
+            routeNodePackageUpgrade(context, request, decoder, path, keepAlive);
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/packages".equals(path)) {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
             writeJson(context, HttpResponseStatus.OK, packageUpgrade.view(), keepAlive, null); return;
         }
-        if (HttpMethod.PUT.equals(request.method()) && "/api/packages/interface/settings".equals(path)) {
+        if (HttpMethod.PUT.equals(request.method()) && NodeRoutePolicy.INTERFACE_PACKAGE_SETTINGS.equals(path)) {
             Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.SETTINGS_WRITE);
             if (!session.isPresent()) return;
+            if (nodeMaintenance != null) {
+                InitializationModuleRequest.InterfaceInput input = JSON.convertValue(readObjectBody(request),
+                        InitializationModuleRequest.InterfaceInput.class);
+                ToolkitConfig.InterfacePackage updated = initialization.saveNodeInterfaceSettings(input);
+                PackageUpgradeView.InterfaceSettings settings = new PackageUpgradeView.InterfaceSettings(input.isEnabled(),
+                        updated.isVerified(), updated.getJarPath(), updated.getConfigPath(), updated.getStartCommand(),
+                        updated.getPort(), updated.getHealthUrl(), updated.getStartupTimeoutSeconds());
+                writeJson(context, HttpResponseStatus.OK, Collections.singletonMap("interfaceSettings", settings), keepAlive, null);
+                return;
+            }
             Map<String, Object> body = readObjectBody(request);
             writeJson(context, HttpResponseStatus.OK, packageUpgrade.saveInterfaceSettings(
                     Boolean.TRUE.equals(body.get("enabled")), nullableString(body.get("jarPath")),
@@ -1071,26 +1293,35 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT).isPresent()) return;
             writeFileDownload(context, packageUpgrade.injectedWar(), "application/java-archive", keepAlive); return;
         }
-        if (path.equals("/api/database/relations")) {
+        if (NodeRoutePolicy.DATABASE_RELATIONS.equals(path)) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
             if(!session.isPresent())return;
             if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
-            if(databaseRelations==null)throw new IllegalArgumentException("数据库关系服务未启用");
             String window=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
-            String analysis=firstQueryParameter(decoder.parameters(),"analysis");if(analysis==null)analysis="references";
-            if(!java.util.Arrays.asList("references","update").contains(analysis))throw new IllegalArgumentException("关系分析方式无效");
-            String rawDepth=firstQueryParameter(decoder.parameters(),"depth");int depth="update".equals(analysis)?4:1;
-            int maxDepth="update".equals(analysis)?6:3;
-            if(rawDepth!=null){try{depth=Integer.parseInt(rawDepth);}catch(NumberFormatException invalid){throw new IllegalArgumentException("关系层数必须为有效整数");}}
-            if(depth<1||depth>maxDepth)throw new IllegalArgumentException("关系层数超出允许范围");
-            boolean refresh=relationsBoolean(firstQueryParameter(decoder.parameters(),"refresh"),false);
-            boolean candidates=relationsBoolean(firstQueryParameter(decoder.parameters(),"candidates"),true);
-            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,request.headers().get("X-Unlock-Token"),firstQueryParameter(decoder.parameters(),"query"),firstQueryParameter(decoder.parameters(),"direction"),depth,refresh,candidates,analysis,keepAlive);return;
+            if (nodeMaintenance != null) {
+                String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+                String term = firstQueryParameter(decoder.parameters(), "query");
+                // The original page rechecks its binding periodically with an empty query.
+                JsonNode result = nodeMaintenance.databaseRelations(session.get(), window, token, decoder.rawQuery(),
+                        term != null && !term.trim().isEmpty());
+                byte[] response = JSON.writeValueAsBytes(result);
+                CapabilityDecision decision = capabilities.decision(CapabilityKey.DB_TERMINAL);
+                if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
+                if (!nodeMaintenance.isUnlocked(session.get(), window, token)) {
+                    throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+                }
+                UsageRequestTracker.responseBody(result);
+                writeBytes(context, HttpResponseStatus.OK, response, "application/json; charset=UTF-8", keepAlive);
+                return;
+            }
+            if(databaseRelations==null)throw new IllegalArgumentException("数据库关系服务未启用");
+            ((RequestHandler)context.handler()).inspectRelations(context,session.get().getToken(),window,
+                    request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), DatabaseRelationsQuery.parse(decoder.parameters()),keepAlive);
+            return;
         }
-        if (path.equals("/api/database/debug")) {
+        if (NodeRoutePolicy.SQL_DEBUG.equals(path)) {
             Optional<Session> session=requireRiskOperation(context,request,keepAlive,CapabilityKey.DB_TERMINAL);
             if(!session.isPresent())return;
-            if(sqlDebug==null)throw new IllegalArgumentException("SQL调试服务未启用");
             String debugWindow=requiredHeader(request,"X-Browser-Window-Id","浏览器窗口标识不能为空");
             String action="view";
             if(HttpMethod.POST.equals(request.method())) {
@@ -1098,6 +1329,20 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 action=String.valueOf(input.get("action"));
                 if(!"start".equals(action)&&!"stop".equals(action))throw new IllegalArgumentException("调试操作无效");
             } else if(!HttpMethod.GET.equals(request.method()))throw new IllegalArgumentException("请求方式无效");
+            if (nodeMaintenance != null) {
+                String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+                JsonNode result = nodeMaintenance.sqlDebug(session.get(), debugWindow, token, action,
+                        firstQueryParameter(decoder.parameters(), "q"));
+                byte[] response = JSON.writeValueAsBytes(result);
+                CapabilityDecision decision = capabilities.decision(CapabilityKey.DB_TERMINAL);
+                if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
+                if (!nodeMaintenance.isUnlocked(session.get(), debugWindow, token)) {
+                    throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+                }
+                writeBytes(context, HttpResponseStatus.OK, response, "application/json; charset=UTF-8", keepAlive);
+                return;
+            }
+            if(sqlDebug==null)throw new IllegalArgumentException("SQL调试服务未启用");
             ((RequestHandler)context.handler()).observeSql(context,session.get().getToken(),debugWindow,
                     request.headers().get("X-Unlock-Token"),action,firstQueryParameter(decoder.parameters(),"q"),keepAlive);return;
         }
@@ -1475,6 +1720,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
             String key = initPath.substring("/api/init/modules/".length(), initPath.length() - "/verify".length());
             InitializationModuleRequest moduleRequest = JSON.readValue(
                     request.content().toString(StandardCharsets.UTF_8), InitializationModuleRequest.class);
+            if (nodeMaintenance != null && "INTERFACE".equalsIgnoreCase(key) && moduleRequest.getInterfacePackage() != null
+                    && moduleRequest.getInterfacePackage().isEnabled()) {
+                com.hrtoolkit.console.features.packages.LinuxInterfacePackageRuntime.validateNodeStartup(moduleRequest.getInterfacePackage());
+            }
             Runnable backupVerification = null;
             if ("BACKUP".equalsIgnoreCase(key)) {
                 backupVerification = () -> {
@@ -1597,8 +1846,18 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     new TypeReference<Map<String, String>>() { });
-            SecondaryUnlockService.UnlockGrant grant = unlocks.unlock(
-                    session.get(), body.get("windowId"), body.get("password"));
+            String window = body.get("windowId");
+            String password = body.get("password");
+            SecondaryUnlockService.UnlockGrant grant;
+            try {
+                grant = nodeMaintenance == null ? unlocks.unlock(session.get(), window, password)
+                        : nodeMaintenance.unlock(session.get(), window, password);
+            } catch (IOException failure) {
+                LOG.warn("Could not enable node maintenance", failure);
+                writeJson(context, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        error("MAINTENANCE_UNAVAILABLE", failure.getMessage()), keepAlive, null);
+                return;
+            }
             Map<String, Object> response = new LinkedHashMap<String, Object>();
             response.put("unlocked", true);
             response.put("unlockToken", grant.getToken());
@@ -1611,8 +1870,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 return;
             }
             String windowId = firstQueryParameter(decoder.parameters(), "windowId");
-            boolean unlocked = unlocks.isUnlocked(
-                    session.get(), windowId, request.headers().get("X-Unlock-Token"));
+            String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+            boolean unlocked = nodeMaintenance == null ? unlocks.isUnlocked(session.get(), windowId, token)
+                    : nodeMaintenance.windowStatus(session.get(), windowId, token);
             writeJson(context, HttpResponseStatus.OK,
                     Collections.<String, Object>singletonMap("unlocked", unlocked), keepAlive, null);
             return;
@@ -1624,7 +1884,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     new TypeReference<Map<String, String>>() { });
-            unlocks.lock(session.get(), body.get("windowId"));
+            if (nodeMaintenance == null) unlocks.lock(session.get(), body.get("windowId"));
+            else nodeMaintenance.lock(session.get(), body.get("windowId"));
             writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive, null);
             return;
         }
@@ -1638,7 +1899,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 return;
             }
             writeJson(context, HttpResponseStatus.OK,
-                    Collections.<String, Object>singletonMap("question", recovery.question()), keepAlive, null);
+                    Collections.<String, Object>singletonMap("question", nodeMaintenance == null ? recovery.question() : nodeMaintenance.recoveryQuestion()), keepAlive, null);
             return;
         }
         if (HttpMethod.POST.equals(request.method()) && "/api/security/reset".equals(path)) {
@@ -1653,7 +1914,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
             }
             Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
                     new TypeReference<Map<String, String>>() { });
-            recovery.reset(session.get(), body.get("answer"), body.get("newPassword"), body.get("confirmation"));
+            if (nodeMaintenance == null) {
+                recovery.reset(session.get(), body.get("answer"), body.get("newPassword"), body.get("confirmation"));
+            } else {
+                nodeMaintenance.resetPassword(session.get(), body.get("answer"), body.get("newPassword"), body.get("confirmation"));
+            }
             writeEmpty(context, HttpResponseStatus.NO_CONTENT, keepAlive, null);
             return;
         }
@@ -1673,69 +1938,22 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     expiredSessionCookie(isSecureProxy(request)));
             return;
         }
-        if (HttpMethod.GET.equals(request.method()) && serveFrontend(context, path, keepAlive)) {
+        if (context.channel().attr(NodeEnrollmentServer.OPERATOR).get() == null
+                && HttpMethod.GET.equals(request.method()) && serveFrontend(context, path, keepAlive)) {
             return;
         }
         writeJson(context, HttpResponseStatus.NOT_FOUND, error("NOT_FOUND", "请求地址不存在"), keepAlive, null);
     }
 
     private boolean serveFrontend(ChannelHandlerContext context, String path, boolean keepAlive) throws Exception {
-        if (path.contains("..")) {
-            return false;
-        }
-        String relative = path.startsWith("/") ? path.substring(1) : path;
-        boolean clientRoute = relative.isEmpty() || relative.indexOf('.') < 0;
-        String resource = clientRoute ? "web/index.html" : "web/" + relative;
-        InputStream stream = ToolkitHttpServer.class.getClassLoader().getResourceAsStream(resource);
-        if (stream == null && clientRoute) {
-            stream = ToolkitHttpServer.class.getClassLoader().getResourceAsStream("web/index.html");
-        }
-        if (stream == null) {
-            return false;
-        }
-        try {
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = stream.read(buffer)) >= 0) {
-                output.write(buffer, 0, read);
-            }
-            byte[] bytes = output.toByteArray();
-            if (resource.endsWith("index.html")) {
-                bytes = prepareIndex(bytes);
-            }
-            writeBytes(context, HttpResponseStatus.OK, bytes, contentType(resource), keepAlive);
-            return true;
-        } finally {
-            stream.close();
-        }
-    }
-
-    private byte[] prepareIndex(byte[] source) {
-        String html = new String(source, StandardCharsets.UTF_8);
-        String runtimeBase = basePath.isEmpty() ? "/" : basePath + "/";
-        if (html.contains("<base href=\"/\"")) {
-            html = html.replace("<base href=\"/\"", "<base href=\"" + runtimeBase + "\"");
-        } else {
-            html = html.replace("<head>", "<head>\n    <base href=\"" + runtimeBase + "\" />");
-        }
-        html = html.replace("src=\"/assets/", "src=\"" + runtimeBase + "assets/")
-                .replace("href=\"/assets/", "href=\"" + runtimeBase + "assets/");
-        return html.getBytes(StandardCharsets.UTF_8);
-    }
-
-    private static String contentType(String resource) {
-        if (resource.endsWith(".html")) { return "text/html; charset=UTF-8"; }
-        if (resource.endsWith(".css")) { return "text/css; charset=UTF-8"; }
-        if (resource.endsWith(".js")) { return "text/javascript; charset=UTF-8"; }
-        if (resource.endsWith(".svg")) { return "image/svg+xml"; }
-        if (resource.endsWith(".png")) { return "image/png"; }
-        if (resource.endsWith(".ico")) { return "image/x-icon"; }
-        return "application/octet-stream";
+        BrowserAssets.Asset asset = BrowserAssets.load(path, basePath);
+        if (asset == null) return false;
+        writeBytes(context, HttpResponseStatus.OK, asset.content, asset.type, keepAlive);
+        return true;
     }
 
     private Optional<Session> requireSession(ChannelHandlerContext context, FullHttpRequest request, boolean keepAlive) {
-        Optional<Session> session = currentSession(request);
+        Optional<Session> session = currentSession(context, request);
         if (!session.isPresent()) {
             writeJson(context, HttpResponseStatus.UNAUTHORIZED,
                     error("AUTH_REQUIRED", "请先登录"), keepAlive, null);
@@ -1808,7 +2026,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!session.isPresent()) {
             return session;
         }
-        if (!sessions.isValidCsrf(session.get(), request.headers().get("X-CSRF-Token"))) {
+        // The center validates its browser session and CSRF token before the mutual TLS hop.
+        if (context.channel().attr(NodeEnrollmentServer.OPERATOR).get() == null
+                && !sessions.isValidCsrf(session.get(), request.headers().get("X-CSRF-Token"))) {
             writeJson(context, HttpResponseStatus.FORBIDDEN,
                     error("INVALID_CSRF", "请求校验失败"), keepAlive, null);
             return Optional.empty();
@@ -1822,12 +2042,98 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (!session.isPresent()) {
             return session;
         }
-        riskOperations.require(session.get(), request.headers().get("X-Browser-Window-Id"),
-                request.headers().get("X-Unlock-Token"), capability);
+        String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+        String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+        if (nodeMaintenance == null) {
+            riskOperations.require(session.get(), window, token, capability);
+        } else {
+            if (!nodeMaintenance.isUnlocked(session.get(), window, token)) {
+                throw new RiskOperationDeniedException("SECONDARY_UNLOCK_REQUIRED", "请先输入二级密码启用运维功能");
+            }
+            CapabilityDecision decision = capabilities.decision(capability);
+            if (!decision.isAvailable()) throw new RiskOperationDeniedException(decision.getReasonCode(), decision.getReason());
+        }
         return session;
     }
 
-    private Optional<Session> currentSession(FullHttpRequest request) {
+    private void routeNodeDatabaseUpgrade(ChannelHandlerContext context, FullHttpRequest request,
+                                          QueryStringDecoder decoder, String path, boolean keepAlive) throws IOException {
+        String method = request.method().name();
+        Optional<Session> session;
+        if ("GET".equals(method)) session = requireSession(context, request, keepAlive);
+        else if (path.endsWith("/cancel")) session = requireMutationSession(context, request, keepAlive);
+        else session = requireRiskOperation(context, request, keepAlive, CapabilityKey.DB_UPDATE);
+        if (!session.isPresent()) return;
+        String window = request.headers().get(NodeRoutePolicy.WINDOW_HEADER);
+        String token = request.headers().get(NodeRoutePolicy.UNLOCK_HEADER);
+        int size = request.content().readableBytes();
+        if (NodeRoutePolicy.isDatabaseUpgradeChunk(method, path)) {
+            if (size <= 0 || size > NodeRoutePolicy.UPGRADE_CHUNK_BYTES
+                    || !"application/octet-stream".equalsIgnoreCase(request.headers().get(HttpHeaderNames.CONTENT_TYPE))) {
+                throw new IllegalArgumentException("升级文件分片无效");
+            }
+        }
+        byte[] body = new byte[size];
+        request.content().getBytes(request.content().readerIndex(), body);
+        JsonNode result = nodeMaintenance.databaseUpgrade(session.get(), window, token, method, path,
+                decoder.rawQuery().isEmpty() ? null : decoder.rawQuery(), body);
+        if (NodeRoutePolicy.isDatabaseUpgradeLog(path)) {
+            writeFileDownload(context, nodeMaintenance.databaseUpgradeLog(result, path.endsWith("/failures")),
+                    "text/plain; charset=UTF-8", keepAlive, true);
+        } else {
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
+        }
+    }
+
+    private void routeNodePackageUpgrade(ChannelHandlerContext context, FullHttpRequest request,
+                                         QueryStringDecoder decoder, String path, boolean keepAlive) throws Exception {
+        String method = request.method().name();
+        String root = NodeRoutePolicy.PACKAGES;
+        Optional<Session> session;
+        if (NodeRoutePolicy.INJECTED_WAR.equals(path)) {
+            session = requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT);
+        } else if ("GET".equals(method)) {
+            session = requireSession(context, request, keepAlive);
+        } else if (path.endsWith("/cancel")) {
+            session = requireMutationSession(context, request, keepAlive);
+        } else {
+            String kind;
+            if (path.equals(root + "/upload/init") || path.endsWith("/rollback")) {
+                kind = nullableString(readObjectBody(request).get("kind"));
+            } else if (path.startsWith(root + "/upload/")) {
+                kind = requiredQueryParameter(decoder.parameters(), "kind", "程序包类型不能为空");
+            } else {
+                kind = path.substring(root.length() + 1, path.length() - "/start".length());
+            }
+            session = requireRiskOperation(context, request, keepAlive, packageCapability(kind));
+        }
+        if (!session.isPresent()) return;
+        int size = request.content().readableBytes();
+        if (NodeRoutePolicy.isUpgradeChunk(method, path)) {
+            if (size <= 0 || size > NodeRoutePolicy.UPGRADE_CHUNK_BYTES
+                    || !"application/octet-stream".equalsIgnoreCase(request.headers().get(HttpHeaderNames.CONTENT_TYPE))) {
+                throw new IllegalArgumentException("程序包分片无效");
+            }
+        }
+        byte[] body = new byte[size];
+        request.content().getBytes(request.content().readerIndex(), body);
+        JsonNode result = nodeMaintenance.packageUpgrade(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
+                request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), method, path,
+                decoder.rawQuery().isEmpty() ? null : decoder.rawQuery(), body);
+        if (NodeRoutePolicy.isPackageArtifact(path)) {
+            boolean injected = NodeRoutePolicy.INJECTED_WAR.equals(path);
+            String identity = injected ? result.path("identity").asText("") : null;
+            writeFileDownload(context, nodeMaintenance.packageArtifact(result, injected),
+                    injected ? "application/java-archive" : "text/plain; charset=UTF-8", keepAlive, true, () -> { }, identity);
+        } else {
+            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
+        }
+    }
+
+    private Optional<Session> currentSession(ChannelHandlerContext context, FullHttpRequest request) {
+        Session operator = context.channel().attr(NodeEnrollmentServer.OPERATOR).get();
+        if (operator != null) return Optional.of(operator);
+        if (sessions == null) return Optional.empty();
         String cookieHeader = request.headers().get(HttpHeaderNames.COOKIE);
         if (cookieHeader == null) {
             return Optional.empty();
@@ -1844,13 +2150,6 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private static String firstQueryParameter(Map<String, List<String>> parameters, String name) {
         List<String> values = parameters.get(name);
         return values == null || values.isEmpty() ? null : values.get(0);
-    }
-
-    private static boolean relationsBoolean(String value,boolean fallback) {
-        if(value==null)return fallback;
-        if("true".equals(value))return true;
-        if("false".equals(value))return false;
-        throw new IllegalArgumentException("关系查询开关参数必须是true或false");
     }
 
     private static String requiredQueryParameter(Map<String, List<String>> parameters, String name, String message) {
@@ -2003,10 +2302,30 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
-                                          boolean keepAlive, final boolean deleteAfter) {
+                                          boolean keepAlive, boolean noFollow) {
+        writeFileDownload(context, file, contentType, keepAlive, noFollow, () -> { });
+    }
+
+    private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
+                                          boolean keepAlive, boolean noFollow, Runnable completionAction) {
+        writeFileDownload(context, file, contentType, keepAlive, noFollow, completionAction, null);
+    }
+
+    private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
+                                          boolean keepAlive, boolean noFollow, Runnable completionAction,
+                                          String packageIdentity) {
+        FileChannel input;
         try {
-            final RandomAccessFile input = new RandomAccessFile(file.toFile(), "r");
-            long length = input.length();
+            input = noFollow ? FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+                    : FileChannel.open(file, StandardOpenOption.READ);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("文件下载失败：" + failure.getMessage());
+        }
+        try {
+            long length = input.size();
+            if (packageIdentity != null && !packageIdentity.equals(PackageUpgradeService.artifactIdentity(file))) {
+                throw new IOException("注入后的 WAR 已更新，请重新下载");
+            }
             DefaultHttpResponse response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
             response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
             response.headers().set(HttpHeaderNames.CONTENT_LENGTH, length);
@@ -2018,17 +2337,36 @@ public final class ToolkitHttpServer implements AutoCloseable {
             addSecurityHeaders(response);
             if (keepAlive) response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
             context.write(response);
-            ChannelFuture transferred = context.write(new io.netty.channel.DefaultFileRegion(input.getChannel(), 0, length));
-            UsageRequestTracker.fileResponse(transferred, 200, file.getFileName().toString(), length);
-            ChannelFuture completion = context.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
+            ChannelFuture completion;
+            if (context.pipeline().get(io.netty.handler.ssl.SslHandler.class) != null) {
+                completion = context.writeAndFlush(new io.netty.handler.codec.http.HttpChunkedInput(
+                        new io.netty.handler.stream.ChunkedNioFile(input, 0, length, 8192)));
+                UsageRequestTracker.fileResponse(completion, 200, file.getFileName().toString(), length);
+            } else {
+                ChannelFuture transferred = context.write(new io.netty.channel.DefaultFileRegion(input, 0, length));
+                UsageRequestTracker.fileResponse(transferred, 200, file.getFileName().toString(), length);
+                completion = context.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
+            }
             completion.addListener(future -> {
-                input.close();
-                if (deleteAfter) Files.deleteIfExists(file);
+                try { input.close(); }
+                finally {
+                    completionAction.run();
+                    if (!future.isSuccess()) context.close();
+                }
             });
             if (!keepAlive) completion.addListener(io.netty.channel.ChannelFutureListener.CLOSE);
         } catch (Exception exception) {
-            throw new IllegalArgumentException("日志下载失败：" + exception.getMessage());
+            try { input.close(); }
+            catch (IOException closeFailure) { exception.addSuppressed(closeFailure); }
+            throw new IllegalArgumentException("文件下载失败：" + exception.getMessage());
         }
+    }
+
+    private static String backupDownloadKey(FullHttpRequest request, String path, Session session, String window, String token) {
+        String id = request.headers().get(NodeRoutePolicy.BACKUP_DOWNLOAD_HEADER);
+        if (id == null) return null;
+        if (!id.matches(NodeRoutePolicy.BACKUP_DOWNLOAD_ID)) throw new IllegalArgumentException("下载标识无效");
+        return session.getToken() + ":" + window + ":" + token + ":" + id + ":" + path;
     }
 
     private static String safeDownloadName(String fileName) {

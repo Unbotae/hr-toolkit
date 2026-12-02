@@ -317,6 +317,8 @@ public class ToolkitConfig {
         private int sshPort = 22;
         private String username;
         private String privateKeyPath;
+        private String sshHostFingerprint;
+        private String sshHostKeyType;
         private String installationDirectory;
         private String dexpPath;
         private String dimpPath;
@@ -324,6 +326,7 @@ public class ToolkitConfig {
         private String localDirectory;
         private String verifiedAt;
         private BackupSchedule schedule = new BackupSchedule();
+        private BackupScheduleBinding scheduleBinding;
 
         public boolean isVerified() { return verified; }
         public void setVerified(boolean verified) { this.verified = verified; }
@@ -335,6 +338,10 @@ public class ToolkitConfig {
         public void setUsername(String username) { this.username = username; }
         public String getPrivateKeyPath() { return privateKeyPath; }
         public void setPrivateKeyPath(String privateKeyPath) { this.privateKeyPath = privateKeyPath; }
+        public String getSshHostFingerprint() { return sshHostFingerprint; }
+        public void setSshHostFingerprint(String fingerprint) { this.sshHostFingerprint = fingerprint; }
+        public String getSshHostKeyType() { return sshHostKeyType; }
+        public void setSshHostKeyType(String type) { this.sshHostKeyType = type; }
         public String getInstallationDirectory() { return installationDirectory; }
         public void setInstallationDirectory(String installationDirectory) { this.installationDirectory = installationDirectory; }
         public String getDexpPath() { return dexpPath; }
@@ -348,9 +355,17 @@ public class ToolkitConfig {
         public String getVerifiedAt() { return verifiedAt; }
         public void setVerifiedAt(String verifiedAt) { this.verifiedAt = verifiedAt; }
         public BackupSchedule getSchedule() { return schedule; }
+        public BackupScheduleBinding getScheduleBinding() { return scheduleBinding; }
+        public void setScheduleBinding(BackupScheduleBinding scheduleBinding) { this.scheduleBinding = scheduleBinding; }
         public void setSchedule(BackupSchedule schedule) {
             this.schedule = schedule == null ? new BackupSchedule() : schedule;
         }
+    }
+
+    public static class BackupScheduleBinding {
+        public String host, database, username;
+        public int port;
+        public boolean stopped;
     }
 
     public static class BackupSchedule {
@@ -363,6 +378,11 @@ public class ToolkitConfig {
         private String fileVersion;
         private String nextRunAt;
         private String lastRunAt;
+        private String retryAt;
+        private int failedAttempts;
+        private String timezone;
+        private String locale;
+        private String publicationId;
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -382,6 +402,16 @@ public class ToolkitConfig {
         public void setNextRunAt(String nextRunAt) { this.nextRunAt = nextRunAt; }
         public String getLastRunAt() { return lastRunAt; }
         public void setLastRunAt(String lastRunAt) { this.lastRunAt = lastRunAt; }
+        public String getRetryAt() { return retryAt; }
+        public void setRetryAt(String retryAt) { this.retryAt = retryAt; }
+        public int getFailedAttempts() { return failedAttempts; }
+        public void setFailedAttempts(int failedAttempts) { this.failedAttempts = failedAttempts; }
+        public String getTimezone() { return timezone; }
+        public void setTimezone(String timezone) { this.timezone = timezone; }
+        public String getLocale() { return locale; }
+        public void setLocale(String locale) { this.locale = locale; }
+        public String getPublicationId() { return publicationId; }
+        public void setPublicationId(String publicationId) { this.publicationId = publicationId; }
     }
 
     public static class Monitoring {

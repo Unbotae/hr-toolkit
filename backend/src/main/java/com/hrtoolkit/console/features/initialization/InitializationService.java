@@ -481,9 +481,63 @@ public final class InitializationService {
             throw new IllegalArgumentException("接口配置文件不可读取");
         if (value.getPort() == null || value.getPort() < 1 || value.getPort() > 65535)
             throw new IllegalArgumentException("请填写有效的接口监听端口");
-        config.getInitialization().setInterfacePackage(value);
-        value.setVerified(true);
+        config.getInitialization().setInterfacePackage(verifiedInterface(value));
         passModule(InitializationModuleKey.INTERFACE, "接口包配置已验证");
+    }
+
+    public synchronized ToolkitConfig.InterfacePackage saveNodeInterfaceSettings(InitializationModuleRequest.InterfaceInput input) throws IOException {
+        ToolkitConfig.Initialization initialization = config.getInitialization();
+        if (!"READY".equals(config.getInitializationState()) || !initialization.isBindingVerified()) {
+            throw new IllegalArgumentException("请先完成项目绑定");
+        }
+        ToolkitConfig.InterfacePackage previous = initialization.getInterfacePackage();
+        boolean previousEnabled = initialization.isInterfaceEnabled();
+        ToolkitConfig.ModuleState previousModule = initialization.getModules().get("INTERFACE");
+        ToolkitConfig.InterfacePackage next = verifiedInterface(input);
+        if (input.isEnabled()) {
+            Path jar = input.getJarPath() == null ? null : Paths.get(input.getJarPath());
+            Path application = input.getConfigPath() == null ? null : Paths.get(input.getConfigPath());
+            if (jar == null || !jar.isAbsolute() || jar.getParent() == null || !Files.isDirectory(jar.getParent())
+                    || !Files.isWritable(jar.getParent())) {
+                throw new IllegalArgumentException("接口包所在目录不存在或当前不可写");
+            }
+            if (application == null || !application.isAbsolute() || !Files.isRegularFile(application)
+                    || !Files.isReadable(application)) throw new IllegalArgumentException("接口配置文件不可读取");
+            if (input.getPort() == null || input.getPort() < 1 || input.getPort() > 65535)
+                throw new IllegalArgumentException("请填写有效的接口监听端口");
+            if (input.getStartupTimeoutSeconds() < 30 || input.getStartupTimeoutSeconds() > 1800)
+                throw new IllegalArgumentException("接口启动等待时间应为 30 至 1800 秒");
+            com.hrtoolkit.console.features.packages.LinuxInterfacePackageRuntime.validateNodeStartup(next);
+        } else {
+            next = verifiedInterface(previous);
+            next.setVerified(false);
+        }
+        initialization.setInterfacePackage(next);
+        initialization.setInterfaceEnabled(input.isEnabled());
+        initialization.getModules().put("INTERFACE", new ToolkitConfig.ModuleState(input.isEnabled() ? "PASSED" : "SKIPPED",
+                input.isEnabled() ? "接口包配置已验证" : "接口包功能已关闭", "", Instant.now().toString()));
+        try {
+            store.save(config);
+        } catch (IOException | RuntimeException failure) {
+            initialization.setInterfacePackage(previous);
+            initialization.setInterfaceEnabled(previousEnabled);
+            if (previousModule == null) initialization.getModules().remove("INTERFACE");
+            else initialization.getModules().put("INTERFACE", previousModule);
+            throw failure;
+        }
+        return next;
+    }
+
+    private static ToolkitConfig.InterfacePackage verifiedInterface(ToolkitConfig.InterfacePackage input) {
+        ToolkitConfig.InterfacePackage copy = new ToolkitConfig.InterfacePackage();
+        copy.setJarPath(input.getJarPath());
+        copy.setConfigPath(input.getConfigPath());
+        copy.setStartCommand(input.getStartCommand());
+        copy.setPort(input.getPort());
+        copy.setHealthUrl(input.getHealthUrl());
+        copy.setStartupTimeoutSeconds(input.getStartupTimeoutSeconds());
+        copy.setVerified(true);
+        return copy;
     }
 
     private void verifyInjection(InitializationPaths paths) throws IOException {

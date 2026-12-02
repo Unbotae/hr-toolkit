@@ -20,6 +20,7 @@ import java.util.UUID;
 public final class ExecutionRecordService {
     private final JsonExecutionRecordRepository repository;
     private final java.util.function.Consumer<ExecutionRecord> outcomeObserver;
+    private final boolean sharedReader;
     private final List<ExecutionRecord> records = new ArrayList<ExecutionRecord>();
 
     public ExecutionRecordService(JsonExecutionRecordRepository repository) {
@@ -28,19 +29,41 @@ public final class ExecutionRecordService {
 
     public ExecutionRecordService(JsonExecutionRecordRepository repository,
                                   java.util.function.Consumer<ExecutionRecord> outcomeObserver) {
+        this(repository, outcomeObserver, false);
+    }
+
+    public static ExecutionRecordService readSharedHistory(JsonExecutionRecordRepository repository) {
+        return new ExecutionRecordService(repository, record -> { }, true);
+    }
+
+    private ExecutionRecordService(JsonExecutionRecordRepository repository,
+                                   java.util.function.Consumer<ExecutionRecord> outcomeObserver, boolean sharedReader) {
         this.repository = repository;
         this.outcomeObserver = outcomeObserver;
-        try { records.addAll(repository.load()); }
-        catch (IOException exception) { throw new IllegalStateException("执行记录读取失败", exception); }
-        sortRecords();
+        this.sharedReader = sharedReader;
+        if (!sharedReader) records.addAll(loadSnapshot());
     }
 
     public synchronized ExecutionRecord record(ExecutionRecordInput input) {
+        return recordWithId(UUID.randomUUID().toString(), input);
+    }
+
+    public synchronized ExecutionRecord recordOnce(String id, ExecutionRecordInput input) {
+        requireWriter();
+        if (id == null || !id.matches("[A-Za-z0-9_-]{1,160}")) throw new IllegalArgumentException("执行记录编号无效");
+        for (ExecutionRecord record : records) {
+            if (id.equals(record.getId())) return record;
+        }
+        return recordWithId(id, input);
+    }
+
+    private ExecutionRecord recordWithId(String id, ExecutionRecordInput input) {
+        requireWriter();
         if (input == null || input.startedAt == null || input.finishedAt == null) {
             throw new IllegalArgumentException("执行记录内容不完整");
         }
         ExecutionRecord record = new ExecutionRecord();
-        record.setId(UUID.randomUUID().toString());
+        record.setId(id);
         record.setStartedAt(input.startedAt.toString());
         record.setFinishedAt(input.finishedAt.toString());
         record.setModule(text(input.module)); record.setFeature(text(input.feature));
@@ -57,7 +80,7 @@ public final class ExecutionRecordService {
         record.setLogAvailable(!log.isEmpty()); record.setLogBytes(log.getBytes(StandardCharsets.UTF_8).length);
         try { repository.append(record, log); }
         catch (IOException exception) { throw new IllegalStateException("执行记录保存失败", exception); }
-        records.add(record); sortRecords();
+        records.add(record); sortRecords(records);
         try { outcomeObserver.accept(record); }
         catch (RuntimeException failure) {
             org.slf4j.LoggerFactory.getLogger(ExecutionRecordService.class)
@@ -70,12 +93,13 @@ public final class ExecutionRecordService {
         ExecutionRecordFilter actual = filter == null
                 ? new ExecutionRecordFilter(null, null, null, null, null, null, null, 1, 50) : filter;
         List<ExecutionRecord> matches = new ArrayList<ExecutionRecord>();
-        for (ExecutionRecord record : records) if (matches(record, actual)) matches.add(record);
+        List<ExecutionRecord> snapshot = currentRecords();
+        for (ExecutionRecord record : snapshot) if (matches(record, actual)) matches.add(record);
         int from = Math.min(matches.size(), (actual.getPage() - 1) * actual.getPageSize());
         int to = Math.min(matches.size(), from + actual.getPageSize());
         return new ExecutionRecordPage(new ArrayList<ExecutionRecord>(matches.subList(from, to)), matches.size(),
-                actual.getPage(), actual.getPageSize(), facets(records, "module"), facets(records, "operation"),
-                facets(records, "executor"));
+                actual.getPage(), actual.getPageSize(), facets(snapshot, "module"), facets(snapshot, "operation"),
+                facets(snapshot, "executor"));
     }
 
     public synchronized ExecutionRecordDetail detail(String id) {
@@ -93,7 +117,7 @@ public final class ExecutionRecordService {
                 requested.getModule(), requested.getOperation(), requested.getResult(), requested.getExecutor(),
                 requested.getKeyword(), 1, 100);
         StringBuilder csv = new StringBuilder("\uFEFF时间,功能,操作,目标,执行人,结果,耗时,摘要\r\n");
-        for (ExecutionRecord record : records) {
+        for (ExecutionRecord record : currentRecords()) {
             if (!matches(record, all)) continue;
             csv.append(cell(record.getStartedAt())).append(',').append(cell(record.getFeature())).append(',')
                     .append(cell(record.getOperation())).append(',').append(cell(record.getTarget())).append(',')
@@ -105,6 +129,7 @@ public final class ExecutionRecordService {
     }
 
     public synchronized int prune(int retentionDays, Instant now) {
+        requireWriter();
         if (retentionDays < 1 || retentionDays > 3650) {
             throw new IllegalArgumentException("执行记录保留天数应为 1 至 3650");
         }
@@ -118,14 +143,34 @@ public final class ExecutionRecordService {
         if (removed.isEmpty()) return 0;
         try { repository.replace(kept, removed); }
         catch (IOException exception) { throw new IllegalStateException("执行记录保留清理失败", exception); }
-        records.clear(); records.addAll(kept); sortRecords(); return removed.size();
+        records.clear(); records.addAll(kept); sortRecords(records); return removed.size();
     }
 
     private ExecutionRecord find(String id) {
-        for (ExecutionRecord record : records) if (record.getId().equals(id)) return record;
+        for (ExecutionRecord record : currentRecords()) if (record.getId().equals(id)) return record;
         throw new IllegalArgumentException("执行记录不存在");
     }
-    private void sortRecords() { Collections.sort(records, Comparator.comparing(ExecutionRecord::getStartedAt).reversed()); }
+    private List<ExecutionRecord> currentRecords() {
+        return sharedReader ? loadSnapshot() : records;
+    }
+
+    private List<ExecutionRecord> loadSnapshot() {
+        try {
+            List<ExecutionRecord> snapshot = new ArrayList<>(repository.load());
+            sortRecords(snapshot);
+            return snapshot;
+        } catch (IOException exception) {
+            throw new IllegalStateException("执行记录读取失败", exception);
+        }
+    }
+
+    private void requireWriter() {
+        if (sharedReader) throw new IllegalStateException("常驻节点的执行记录仅供读取");
+    }
+
+    private static void sortRecords(List<ExecutionRecord> values) {
+        values.sort(Comparator.comparing(ExecutionRecord::getStartedAt).reversed());
+    }
     private static boolean matches(ExecutionRecord record, ExecutionRecordFilter filter) {
         Instant instant = Instant.parse(record.getStartedAt());
         ZoneId zone = ZoneId.systemDefault();

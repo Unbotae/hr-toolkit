@@ -25,14 +25,33 @@ import java.util.concurrent.TimeoutException;
 public final class LinuxInterfacePackageRuntime implements InterfacePackageRuntime {
     private final Path proc;
     private final SocketLinkReader socketLinks;
+    private final Path nodeStartupLog;
 
     public LinuxInterfacePackageRuntime() {
         this(Paths.get("/proc"), path -> Files.readSymbolicLink(path).toString());
     }
 
     LinuxInterfacePackageRuntime(Path proc, SocketLinkReader socketLinks) {
+        this(proc, socketLinks, null);
+    }
+
+    private LinuxInterfacePackageRuntime(Path proc, SocketLinkReader socketLinks, Path nodeStartupLog) {
+        this.nodeStartupLog = nodeStartupLog;
         this.proc = proc;
         this.socketLinks = socketLinks;
+    }
+
+    public static LinuxInterfacePackageRuntime forNode(Path work) {
+        return new LinuxInterfacePackageRuntime(Paths.get("/proc"), path -> Files.readSymbolicLink(path).toString(),
+                work.resolve("package-upgrade/jobs/interface-start.out"));
+    }
+
+    @Override public void validateStartup(ToolkitConfig.InterfacePackage config) {
+        if (nodeStartupLog != null) validateNodeStartup(config);
+    }
+
+    public static void validateNodeStartup(ToolkitConfig.InterfacePackage config) {
+        NodeInterfaceCommand.arguments(config);
     }
 
     interface SocketLinkReader { String read(Path path) throws IOException; }
@@ -56,7 +75,7 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
         } catch (Exception exception) {
             detail = "无法验证接口进程/端口归属：" + exception.getClass().getSimpleName() + ": " + exception.getMessage();
         }
-        boolean health = blank(config.getHealthUrl()) ? port : healthy(config.getHealthUrl());
+        boolean health = blank(config.getHealthUrl()) ? port : healthy(config.getHealthUrl(), nodeStartupLog != null);
         if (port && health && !blank(config.getHealthUrl())) {
             try {
                 Path jar = Paths.get(config.getJarPath());
@@ -170,7 +189,8 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
         List<String> pids = matchingPids(proc, Paths.get(config.getJarPath()));
         for (String pid : pids) {
             if (!matchingPids(proc, Paths.get(config.getJarPath())).contains(pid)) continue;
-            Result result = command("kill " + (force ? "-KILL " : "-TERM ") + pid);
+            Result result = command(new ProcessBuilder("kill", force ? "-KILL" : "-TERM", pid)
+                    .redirectErrorStream(true).start(), TimeUnit.SECONDS.toMillis(120));
             if (!blank(result.output)) listener.onLine(result.output);
             if (result.exit != 0 && matchingPids(proc, Paths.get(config.getJarPath())).contains(pid))
                 throw new IllegalStateException("接口进程无权停止或执行失败：" + result.output);
@@ -179,14 +199,27 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
     @Override public void start(ToolkitConfig.InterfacePackage config, Path workingDirectory, LineListener listener) throws Exception {
         if (config.getPort() == null || config.getPort() < 1 || config.getPort() > 65535)
             throw new IllegalArgumentException("接口启动前必须配置有效监听端口（1 至 65535），以验证目标进程归属");
-        Process process = new ProcessBuilder("/bin/sh", "-lc", config.getStartCommand())
-                .directory(workingDirectory.toFile()).redirectErrorStream(true).start();
-        Result started = command(process, TimeUnit.SECONDS.toMillis(120));
-        if (!blank(started.output)) listener.onLine(started.output);
-        if (started.exit != 0) throw new IllegalStateException("接口启动命令退出码 " + started.exit);
+        Process nodeProcess = null;
+        if (nodeStartupLog == null) {
+            Process process = new ProcessBuilder("/bin/sh", "-lc", config.getStartCommand())
+                    .directory(workingDirectory.toFile()).redirectErrorStream(true).start();
+            Result started = command(process, TimeUnit.SECONDS.toMillis(120));
+            if (!blank(started.output)) listener.onLine(started.output);
+            if (started.exit != 0) throw new IllegalStateException("接口启动命令退出码 " + started.exit);
+        } else {
+            ProcessBuilder builder = new ProcessBuilder(NodeInterfaceCommand.arguments(config))
+                    .directory(workingDirectory.toFile()).redirectErrorStream(true);
+            builder.redirectInput(new java.io.File("/dev/null"));
+            if (Files.isSymbolicLink(nodeStartupLog)) throw new IOException("接口启动日志路径不可用");
+            nodeProcess = builder.redirectOutput(ProcessBuilder.Redirect.appendTo(nodeStartupLog.toFile())).start();
+            listener.onLine("接口启动日志：" + nodeStartupLog);
+        }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.getStartupTimeoutSeconds());
         Status last = null;
         while (System.nanoTime() < deadline) {
+            if (nodeProcess != null && !nodeProcess.isAlive()) {
+                throw new IllegalStateException("接口进程已退出，退出码 " + nodeProcess.exitValue() + "，请查看 " + nodeStartupLog);
+            }
             Status status = status(config);
             last = status;
             if (status.isRunning() && status.isPortListening() && status.isHealthy()) return;
@@ -196,10 +229,7 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
                 + (last == null ? "未找到目标进程"
                 : !last.isRunning() || !last.isPortListening() ? last.getDetail() : "健康检查未通过"));
     }
-    private static Result command(String command) throws Exception {
-        Process process = new ProcessBuilder("/bin/sh", "-lc", command).redirectErrorStream(true).start();
-        return command(process, TimeUnit.SECONDS.toMillis(120));
-    }
+
     static Result command(Process process, long timeoutMillis) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         FutureTask<String> output = new FutureTask<String>(() -> read(process.getInputStream(), 256 * 1024));
@@ -236,7 +266,7 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
             cleanup.start();
         }
     }
-    private static boolean healthy(String address) { HttpURLConnection connection=null; try { connection=(HttpURLConnection)new URL(address).openConnection(); connection.setConnectTimeout(2500); connection.setReadTimeout(2500); int code=connection.getResponseCode(); return code>=200&&code<300; } catch(Exception ignored){return false;} finally {if(connection!=null)connection.disconnect();} }
+    private static boolean healthy(String address, boolean localOnly) { HttpURLConnection connection=null; try { connection=(HttpURLConnection)new URL(address).openConnection(java.net.Proxy.NO_PROXY); if(localOnly)connection.setInstanceFollowRedirects(false); connection.setConnectTimeout(2500); connection.setReadTimeout(2500); int code=connection.getResponseCode(); return code>=200&&code<300; } catch(Exception ignored){return false;} finally {if(connection!=null)connection.disconnect();} }
     private static String read(InputStream input,int limit)throws Exception{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buffer=new byte[4096];int read;while((read=input.read(buffer))>=0){if(out.size()<limit)out.write(buffer,0,Math.min(read,limit-out.size()));}return new String(out.toByteArray(), StandardCharsets.UTF_8);}
     private static String shell(String value){return "'"+(value==null?"":value).replace("'","'\"'\"'")+"'";} private static boolean blank(String value){return value==null||value.trim().isEmpty();}
     static final class Result{final int exit;final String output;Result(int exit,String output){this.exit=exit;this.output=output;}}

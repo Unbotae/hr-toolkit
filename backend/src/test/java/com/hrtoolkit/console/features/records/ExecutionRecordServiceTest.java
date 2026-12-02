@@ -90,6 +90,21 @@ class ExecutionRecordServiceTest {
         assertThat(Files.exists(temporaryDirectory.resolve("records/logs").resolve(boundary.getId() + ".log"))).isTrue();
     }
 
+    @Test
+    void residentReaderSeesRecordsWrittenByAnotherServiceWithoutRestarting() throws Exception {
+        Path root = temporaryDirectory.resolve("records");
+        ExecutionRecordService reader = ExecutionRecordService.readSharedHistory(new JsonExecutionRecordRepository(root));
+        assertThat(reader.query(null).getTotal()).isZero();
+
+        ExecutionRecord created = service().record(input("MIDDLEWARE", "启动 Tomcat", "isolated target",
+                "operator", "SUCCEEDED", "application ready", "2026-11-27T01:00:00Z"));
+
+        assertThat(reader.query(null).getRecords()).extracting(ExecutionRecord::getId).containsExactly(created.getId());
+        assertThat(reader.detail(created.getId()).getLog()).isEqualTo("application ready");
+        assertThat(reader.logFile(created.getId())).isRegularFile();
+        assertThat(new String(reader.exportCsv(null), StandardCharsets.UTF_8)).contains("启动 Tomcat", "operator");
+    }
+
     private ExecutionRecordService service() {
         return new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records")));
     }

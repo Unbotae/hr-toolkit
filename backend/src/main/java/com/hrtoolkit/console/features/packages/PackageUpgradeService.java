@@ -75,6 +75,8 @@ public final class PackageUpgradeService implements AutoCloseable {
     private final ExecutionRecordService executionRecords; private final Executor executor; private final Supplier<Instant> clock;
     private final List<StoredRecord> history = new ArrayList<StoredRecord>(); private final Map<String,Uploaded> ready = new LinkedHashMap<String,Uploaded>();
     private volatile Upload activeUpload; private volatile MutableJob activeJob;
+    private final PackageUpgradeView.Job previousJob;
+    private final boolean retainInterrupted;
 
     public PackageUpgradeService(ToolkitConfig config,Path workDirectory,MiddlewareRuntime middleware,
                                  InterfacePackageRuntime interfaceRuntime,ExecutionRecordService records,Executor executor,Supplier<Instant> clock){
@@ -83,11 +85,20 @@ public final class PackageUpgradeService implements AutoCloseable {
 
     public PackageUpgradeService(ToolkitConfig config,YamlConfigStore configStore,Path workDirectory,MiddlewareRuntime middleware,
                                  InterfacePackageRuntime interfaceRuntime,ExecutionRecordService records,Executor executor,Supplier<Instant> clock){
+        this(config, configStore, workDirectory, middleware, interfaceRuntime, records, executor, clock, false);
+    }
+
+    public PackageUpgradeService(ToolkitConfig config, YamlConfigStore configStore, Path workDirectory,
+                                 MiddlewareRuntime middleware, InterfacePackageRuntime interfaceRuntime,
+                                 ExecutionRecordService records, Executor executor, Supplier<Instant> clock,
+                                 boolean retainInterrupted) {
+        this.retainInterrupted = retainInterrupted;
         this.config=config;this.configStore=configStore;this.middleware=middleware;this.interfaceRuntime=interfaceRuntime;this.executionRecords=records;this.executor=executor;this.clock=clock;
-        this.root=workDirectory.resolve("package-upgrade");this.uploads=root.resolve("uploads");this.versions=root.resolve("versions");this.jobs=root.resolve("jobs");this.recordsFile=root.resolve("records.json");this.activeMarker=root.resolve("active-job.json");
+        this.root=workDirectory.toAbsolutePath().normalize().resolve("package-upgrade");this.uploads=root.resolve("uploads");this.versions=root.resolve("versions");this.jobs=root.resolve("jobs");this.recordsFile=root.resolve("records.json");this.activeMarker=root.resolve("active-job.json");
         try{Files.createDirectories(uploads);Files.createDirectories(versions);Files.createDirectories(jobs);if(Files.isRegularFile(recordsFile))history.addAll(JSON.readValue(recordsFile.toFile(),new TypeReference<List<StoredRecord>>(){}));}
         catch(IOException exception){throw new IllegalStateException("程序包升级工作目录初始化失败",exception);}
         recoverInterruptedJob();
+        previousJob = readPreviousJob();
         try {
             for (String name : Arrays.asList("frontend.uploading", "war.uploading", "interface.uploading", "inject.uploading",
                     "frontend.zip", "war.war", "interface.jar", "inject.war"))
@@ -101,17 +112,19 @@ public final class PackageUpgradeService implements AutoCloseable {
         }, 30, 30, TimeUnit.SECONDS);
     }
 
-    public synchronized PackageUpgradeView view(){
+    public synchronized PackageUpgradeView view() {
+        return view(activeJob == null ? previousJob : activeJob.view());
+    }
+
+    private PackageUpgradeView view(PackageUpgradeView.Job job) {
         try { cleanupExpiredUpload(); }
         catch (IllegalStateException failure) { /* Keep the failed cleanup visible with its cancellation action. */ }
-        Map<String,PackageUpgradeView.PackageState> states=new LinkedHashMap<String,PackageUpgradeView.PackageState>();
-        states.put("FRONTEND",state("FRONTEND","前端包升级",config.getInitialization().getPaths().isWorkDirectoriesVerified(),path(config.getInitialization().getPaths().getFrontendDirectory())));
-        states.put("WAR",state("WAR","后端 WAR 升级","TOMCAT".equalsIgnoreCase(config.getInitialization().getMiddlewareType())&&config.getInitialization().getPaths().isTomcatVerified(),warTarget()));
-        ToolkitConfig.InterfacePackage api=config.getInitialization().getInterfacePackage();states.put("INTERFACE",state("INTERFACE","接口 JAR 升级",config.getInitialization().isInterfaceEnabled()&&api.isVerified(),path(api.getJarPath())));
-        states.put("INJECT",state("INJECT","WAR 配置注入",config.getInitialization().getPaths().isWorkDirectoriesVerified()&&regular(path(config.getInitialization().getApplicationConfigPath())),injectTarget()));
+        ToolkitConfig current = retainInterrupted ? snapshotBinding() : config;
+        ToolkitConfig.InterfacePackage api = current.getInitialization().getInterfacePackage();
+        Map<String, PackageUpgradeView.PackageState> states = packageStates(current);
         List<PackageUpgradeView.Record> values=new ArrayList<PackageUpgradeView.Record>();for(StoredRecord record:history)values.add(record.view());
-        return new PackageUpgradeView(Collections.unmodifiableMap(states),activeJob==null?null:activeJob.view(),Collections.unmodifiableList(values),
-                new PackageUpgradeView.InterfaceSettings(config.getInitialization().isInterfaceEnabled(),api.isVerified(),api.getJarPath(),api.getConfigPath(),api.getStartCommand(),api.getPort(),api.getHealthUrl(),api.getStartupTimeoutSeconds()),clock.get().toString(),
+        return new PackageUpgradeView(Collections.unmodifiableMap(states), job,Collections.unmodifiableList(values),
+                new PackageUpgradeView.InterfaceSettings(current.getInitialization().isInterfaceEnabled(),api.isVerified(),api.getJarPath(),api.getConfigPath(),api.getStartCommand(),api.getPort(),api.getHealthUrl(),api.getStartupTimeoutSeconds()),clock.get().toString(),
                 pendingUpload());}
 
     public synchronized PackageUpgradeView.Upload beginUpload(String rawKind, String name, long size) {
@@ -119,7 +132,8 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     public synchronized PackageUpgradeView.Upload beginUpload(String rawKind, String name, long size, String id) {
-        if (closed) throw new IllegalArgumentException("程序包服务已关闭");
+        requireOpen();
+        requireNoUnconfirmedOperation();
         String kind = kind(rawKind);
         cleanupExpiredUpload();
         if (pendingUpload() != null) throw new IllegalArgumentException("已有程序包正在上传，可先取消旧上传再重新选择");
@@ -128,6 +142,9 @@ public final class PackageUpgradeService implements AutoCloseable {
             throw new IllegalArgumentException("上传会话编号无效");
         pruneCanceledUploads();
         if (canceledUploadIds.containsKey(id)) throw new IllegalArgumentException("该上传已取消，请重新选择程序包");
+        if (ready.values().stream().anyMatch(upload -> id.equals(upload.uploadId))) {
+            throw new IllegalArgumentException("上传会话编号已使用，请重新选择程序包");
+        }
         validateName(kind, name);
         if (size <= 0 || size > MAX_UPLOAD) throw new IllegalArgumentException("文件为空或超过 1.5 GB");
         Path temp = uploads.resolve(kind.toLowerCase() + ".uploading");
@@ -185,9 +202,17 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     public synchronized PackageUpgradeView acknowledgeUpload(String id) {
+        return acknowledgeUpload(id, () -> true);
+    }
+
+    public synchronized PackageUpgradeView acknowledgeUpload(String id, java.util.function.BooleanSupplier authorized) {
         cleanupExpiredUpload();
         for (Uploaded upload : ready.values()) {
             if (id.equals(upload.uploadId) && !upload.canceled) {
+                if (!authorized.getAsBoolean()) {
+                    cancelUpload(id);
+                    throw new IllegalArgumentException("程序包上传授权已收回");
+                }
                 upload.confirmed = true;
                 return view();
             }
@@ -306,30 +331,327 @@ public final class PackageUpgradeService implements AutoCloseable {
         config.getInitialization().getModules().put("INTERFACE",new ToolkitConfig.ModuleState("PASSED","接口包配置已验证","路径检查通过；未启动接口进程",clock.get().toString()));
         persistConfig();return view();
     }
-    public synchronized PackageUpgradeView start(String rawKind,boolean clearRedis,String executorName){String kind=kind(rawKind);requireReady(kind);requireAvailable(kind);requireIdle();MutableJob job=new MutableJob(kind,"UPGRADE",executorName,clock.get());writeActiveMarker(job);activeJob=job;ready.get(kind).uploadId=null;executor.execute(()->run(job,ready.get(kind).path,clearRedis,false));return view();}
-    
+    public synchronized PackageUpgradeView start(String rawKind, boolean clearRedis, String executorName) {
+        return start(rawKind, clearRedis, executorName, UUID.randomUUID().toString());
+    }
 
-    
+    public synchronized PackageUpgradeView start(String rawKind, boolean clearRedis, String executorName, String requestId) {
+        return start(rawKind, clearRedis, executorName, requestId, null, () -> { });
+    }
 
-    
+    public synchronized PackageUpgradeView start(String rawKind, boolean clearRedis, String executorName, String requestId,
+                                                 String expectedRevision, Runnable beforeAdmission) {
+        String kind = kind(rawKind);
+        String signature = "UPGRADE:" + kind + ":" + clearRedis
+                + (expectedRevision == null ? "" : ":" + expectedRevision);
+        PackageUpgradeView retry = previousRequest(requestId, signature);
+        if (retry != null) return retry;
+        requireReady(kind);
+        ToolkitConfig target = snapshotBinding();
+        requireAvailable(kind, target);
+        requireIdle();
+        Uploaded upload = ready.get(kind);
+        if (expectedRevision != null && !expectedRevision.equals(upload.sha256)) {
+            throw new IllegalArgumentException("待升级程序包已变更，请刷新并重新确认");
+        }
+        beforeAdmission.run();
+        submit(requestId, signature, kind, "UPGRADE", executorName, target, upload.path, clearRedis);
+        upload.uploadId = null;
+        if (retainInterrupted && expectedRevision != null) ready.remove(kind);
+        return view();
+    }
 
-    
+    public synchronized PackageUpgradeView rollback(String recordId, String executorName) {
+        StoredRecord source = record(recordId);
+        return rollback(recordId, source.kind, executorName, UUID.randomUUID().toString());
+    }
 
-    
+    public synchronized PackageUpgradeView rollback(String recordId, String rawKind, String executorName, String requestId) {
+        return rollback(recordId, rawKind, executorName, requestId, () -> { });
+    }
 
-    public synchronized PackageUpgradeView rollback(String recordId,String executorName){StoredRecord source=record(recordId);if("INJECT".equals(source.kind))throw new IllegalArgumentException("WAR 配置注入不支持回滚");if(!"SUCCEEDED".equals(source.status)||blank(source.packagePath)||!Files.isRegularFile(path(source.packagePath)))throw new IllegalArgumentException("该历史版本不可回滚，备份包可能已清理");requireAvailable(source.kind);requireIdle();MutableJob job=new MutableJob(source.kind,"ROLLBACK",executorName,clock.get());writeActiveMarker(job);activeJob=job;executor.execute(()->run(job,path(source.packagePath),false,true));return view();}
-    public Path log(String id){StoredRecord value=record(id);Path file=path(value.logPath);if(!Files.isRegularFile(file))throw new IllegalArgumentException("操作日志不存在");return file;}
-    public Path injectedWar(){Path file=injectTarget();if(!Files.isRegularFile(file))throw new IllegalArgumentException("注入后的 WAR 不存在");return file;}
+    public synchronized PackageUpgradeView rollback(String recordId, String rawKind, String executorName, String requestId,
+                                                    Runnable beforeAdmission) {
+        String kind = kind(rawKind);
+        String signature = "ROLLBACK:" + kind + ":" + recordId;
+        PackageUpgradeView retry = previousRequest(requestId, signature);
+        if (retry != null) return retry;
+        StoredRecord source = record(recordId);
+        if (!kind.equals(source.kind)) throw new IllegalArgumentException("回滚程序包类型不一致");
+        if ("INJECT".equals(kind)) throw new IllegalArgumentException("WAR 配置注入不支持回滚");
+        Path artifact = retainedArtifact(source);
+        if (!"SUCCEEDED".equals(source.status) || artifact == null) {
+            throw new IllegalArgumentException("该历史版本不可回滚，备份包可能已清理");
+        }
+        ToolkitConfig target = snapshotBinding();
+        requireAvailable(kind, target);
+        requireIdle();
+        beforeAdmission.run();
+        submit(requestId, signature, kind, "ROLLBACK", executorName, target, artifact, false);
+        return view();
+    }
 
-    private void run(MutableJob job,Path source,boolean clearRedis,boolean rollback){try{cleanupUnreferencedVersions(job.kind);if("FRONTEND".equals(job.kind))deployFrontend(job,source);else if("WAR".equals(job.kind))deployWar(job,source,clearRedis);else if("INTERFACE".equals(job.kind))deployInterface(job,source);else injectWar(job,source);job.finish("SUCCEEDED",rollback?"版本回滚完成":"程序包操作完成",clock.get());}
-        catch(Exception e){String failure=message(e);job.line("执行失败："+failure);job.failRunningStages(failure,clock.get());job.finish("FAILED",failure,clock.get());}finally{store(job,source);clearActiveMarker();}}
+    private PackageUpgradeView previousRequest(String id, String signature) {
+        requireOpen();
+        if (id == null || !id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+            throw new IllegalArgumentException("程序包请求编号无效");
+        }
+        if (activeJob != null && activeJob.id.equals(id)) {
+            if (!signature.equals(activeJob.signature)) throw requestConflict();
+            return view();
+        }
+        for (StoredRecord record : history) {
+            if (!id.equals(record.id)) continue;
+            if (!signature.equals(record.requestSignature)) throw requestConflict();
+            return view(restoreJob(record));
+        }
+        requireNoUnconfirmedOperation();
+        return null;
+    }
 
-    private void recoverInterruptedJob(){if(!Files.isRegularFile(activeMarker))return;try{Map<String,String> marker=JSON.readValue(activeMarker.toFile(),new TypeReference<Map<String,String>>(){});Instant started=parseInstant(marker.get("startedAt"),clock.get());Instant finished=clock.get();String id=blank(marker.get("id"))?UUID.randomUUID().toString():marker.get("id");String kind=blank(marker.get("kind"))?"UNKNOWN":marker.get("kind");String operation=blank(marker.get("operation"))?"UPGRADE":marker.get("operation");String executorName=blank(marker.get("executor"))?"system":marker.get("executor");String summary="工作台进程退出，程序包任务未正常结束；系统未自动回滚";Path log=jobs.resolve(id+".log");Files.write(log,summary.getBytes(StandardCharsets.UTF_8));StoredRecord record=new StoredRecord();record.id=id;record.kind=kind;record.operation=operation;record.status="INTERRUPTED";record.version="-";record.logPath=log.toString();record.startedAt=started.toString();record.finishedAt=finished.toString();record.message=summary;history.add(0,record);persist();executionRecords.record(new ExecutionRecordInput("PACKAGE","程序包升级",operation,kind,executorName,"INTERRUPTED",summary,"INTERRUPTED",Collections.<String,String>emptyMap(),Collections.<String,String>emptyMap(),Collections.singletonList(new ExecutionStep("任务恢复检查","INTERRUPTED",finished.toString(),summary)),summary,Collections.<String>emptyList(),Collections.singletonList(new ExecutionArtifact("操作日志","LOG",log.toString(),size(log),true)),started,finished));Files.deleteIfExists(activeMarker);}catch(Exception exception){throw new IllegalStateException("程序包中断任务恢复失败",exception);}}
-    private void writeActiveMarker(MutableJob job){Map<String,String> marker=new LinkedHashMap<String,String>();marker.put("id",job.id);marker.put("kind",job.kind);marker.put("operation",job.operation);marker.put("executor",job.executor);marker.put("startedAt",job.startedAt.toString());Path temp=activeMarker.resolveSibling(activeMarker.getFileName()+".tmp");try{JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(),marker);try{Files.move(temp,activeMarker,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}catch(IOException exception){Files.move(temp,activeMarker,StandardCopyOption.REPLACE_EXISTING);}}catch(IOException exception){throw new IllegalArgumentException("程序包任务状态保存失败",exception);}}
+    private static IllegalArgumentException requestConflict() {
+        return new IllegalArgumentException("程序包请求编号已对应另一项操作");
+    }
+
+    private void requireOpen() {
+        if (closed) throw new IllegalArgumentException("程序包服务已关闭");
+    }
+
+    private void requireNoUnconfirmedOperation() {
+        if (retainInterrupted && Files.exists(activeMarker) && (activeJob == null || !activeJob.running())) {
+            throw new IllegalArgumentException("有程序包任务待核查，请查看执行记录");
+        }
+    }
+
+    private ToolkitConfig snapshotBinding() {
+        if (retainInterrupted && configStore != null) {
+            try {
+                return configStore.load();
+            } catch (IOException failure) {
+                throw new IllegalStateException("无法读取节点当前配置", failure);
+            }
+        }
+        ToolkitConfig target = new ToolkitConfig();
+        target.setInitializationState(config.getInitializationState());
+        target.setInitialization(JSON.convertValue(config.getInitialization(), ToolkitConfig.Initialization.class));
+        return target;
+    }
+
+    private void submit(String id, String signature, String kind, String operation, String executorName,
+                        ToolkitConfig target, Path source, boolean clearRedis) {
+        MutableJob job = new MutableJob(id, signature, kind, operation, executorName, clock.get(),
+                retainInterrupted ? jobs.resolve(id + ".log") : null);
+        MutableJob previous = activeJob;
+        writeActiveMarker(job);
+        activeJob = job;
+        try {
+            executor.execute(() -> run(job, target, source, clearRedis));
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            activeJob = previous;
+            clearActiveMarker();
+            throw new IllegalArgumentException("程序包任务尚未受理，请稍后重试", rejected);
+        }
+    }
+
+    public synchronized Path log(String id) { return checkedLog(record(id)); }
+    public synchronized Path injectedWar() {
+        ToolkitConfig binding = retainInterrupted ? snapshotBinding() : config;
+        Path file = injectTarget(binding);
+        if (!retainInterrupted) {
+            if (!regular(file)) throw new IllegalArgumentException("注入后的 WAR 不存在");
+            return file;
+        }
+        return path(injectedArtifact().get("path"));
+    }
+
+    public synchronized Map<String, String> injectedArtifact() {
+        ToolkitConfig binding = snapshotBinding();
+        requireAvailable("INJECT", binding);
+        Path file = injectTarget(binding);
+        Path application = path(binding.getInitialization().getApplicationConfigPath());
+        for (StoredRecord record : history) {
+            if (!"INJECT".equals(record.kind)) continue;
+            if ("SUCCEEDED".equals(record.status) && file != null && file.equals(path(record.injectedPath))
+                    && application.equals(path(record.injectedConfig))
+                    && record.injectedIdentity != null) {
+                try {
+                    if (record.injectedIdentity.equals(artifactIdentity(file))) {
+                        Map<String, String> download = new LinkedHashMap<>();
+                        download.put("path", file.toString());
+                        download.put("identity", record.injectedIdentity);
+                        return download;
+                    }
+                } catch (IOException unavailable) {
+                    // The last generated output can have been removed or replaced.
+                }
+            }
+            break;
+        }
+        throw new IllegalArgumentException("当前绑定没有可下载的已生成 WAR，请重新执行配置注入");
+    }
+
+    public static String artifactIdentity(Path file) throws IOException {
+        BasicFileAttributes data = Files.readAttributes(file, BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (!data.isRegularFile()) throw new IOException("程序包产物不可用");
+        return String.valueOf(data.fileKey()) + ":" + data.size() + ":" + data.lastModifiedTime();
+    }
+
+    private void run(MutableJob job, ToolkitConfig target, Path source, boolean clearRedis) {
+        String status = "SUCCEEDED";
+        boolean interrupted = false;
+        String summary = "ROLLBACK".equals(job.operation) ? "版本回滚完成" : "程序包操作完成";
+        try {
+            cleanupUnreferencedVersions(job.kind);
+            if ("FRONTEND".equals(job.kind)) deployFrontend(job, target, source);
+            else if ("WAR".equals(job.kind)) deployWar(job, target, source, clearRedis);
+            else if ("INTERFACE".equals(job.kind)) deployInterface(job, target, source);
+            else injectWar(job, target, source);
+        } catch (Exception failure) {
+            interrupted = retainInterrupted && (failure instanceof InterruptedException || Thread.currentThread().isInterrupted());
+            status = interrupted ? "INTERRUPTED" : "FAILED";
+            summary = interrupted ? "程序包任务已中断，请查看日志并核查现场" : message(failure);
+            if (interrupted) Thread.interrupted();
+            job.line(interrupted ? summary + "：" + message(failure) : "执行失败：" + summary);
+            job.failRunningStages(summary, clock.get());
+        }
+        Path retained = null;
+        if ("SUCCEEDED".equals(status) && !"INJECT".equals(job.kind)) {
+            try {
+                retained = retain(job.kind, source, job.startedAt);
+            } catch (IOException failure) {
+                job.line("版本包保留失败：" + message(failure));
+            }
+        }
+        synchronized (this) {
+            job.finish(status, summary, clock.get());
+            try {
+                store(job, source, retained);
+                if (!interrupted) clearActiveMarker();
+            } catch (RuntimeException failure) {
+                LOG.error("程序包结果或日志保存失败，保留任务标记", failure);
+                job.finish("INTERRUPTED", "程序包任务结果无法确认，请查看日志并核查现场", clock.get());
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private PackageUpgradeView.Job readPreviousJob() {
+        for (StoredRecord record : history) {
+            if (!"BASELINE".equals(record.operation)) return restoreJob(record);
+        }
+        return null;
+    }
+
+    private PackageUpgradeView.Job restoreJob(StoredRecord record) {
+        return new PackageUpgradeView.Job(record.id, record.kind, record.operation, record.status, record.message,
+                readJobLog(record), record.startedAt, record.finishedAt,
+                record.stages == null ? Collections.emptyList() : record.stages);
+    }
+
+    private String readJobLog(StoredRecord record) {
+        try {
+            Path artifact = checkedLog(record);
+            try (InputStream input = Files.newInputStream(artifact);
+                 ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                int remaining = 1024 * 1024;
+                while (remaining > 0) {
+                    int read = input.read(buffer, 0, Math.min(remaining, buffer.length));
+                    if (read < 0) break;
+                    bytes.write(buffer, 0, read);
+                    remaining -= read;
+                }
+                String log = new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+                return remaining == 0 && input.read() >= 0 ? log + "\n日志较长，请下载查看完整内容。" : log;
+            }
+        } catch (IOException | IllegalArgumentException unavailable) {
+            LOG.warn("无法读取程序包操作日志", unavailable);
+            return "";
+        }
+    }
+
+    private Path checkedLog(StoredRecord record) {
+        Path file = path(record.logPath);
+        if (file == null || !jobs.equals(file.getParent()) || Files.isSymbolicLink(jobs)
+                || !file.getFileName().toString().matches("[a-f0-9-]{36}\\.log")
+                || !Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("操作日志不存在");
+        }
+        return file;
+    }
+
+    private void recoverInterruptedJob() {
+        if (!Files.isRegularFile(activeMarker)) return;
+        try {
+            Map<String, String> marker = JSON.readValue(activeMarker.toFile(), new TypeReference<Map<String, String>>() { });
+            String id = marker.get("id");
+            if (id == null || !id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+                throw new IOException("任务标记中的编号无效");
+            }
+            String actor = blank(marker.get("executor")) ? "system" : marker.get("executor");
+            for (StoredRecord existing : history) {
+                if (!id.equals(existing.id)) continue;
+                recordExecution(existing, actor, readJobLog(existing));
+                if (!retainInterrupted || !"INTERRUPTED".equals(existing.status)) clearActiveMarker();
+                return;
+            }
+            String summary = "工作台进程退出，程序包任务未正常结束，请查看日志并核查现场";
+            Instant finished = clock.get();
+            Path log = jobs.resolve(id + ".log");
+            Files.write(log, (summary + System.lineSeparator()).getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            StoredRecord record = new StoredRecord();
+            record.id = id;
+            record.kind = marker.get("kind");
+            record.operation = marker.get("operation");
+            record.requestSignature = marker.get("requestSignature");
+            record.status = "INTERRUPTED";
+            record.version = "-";
+            record.logPath = log.toString();
+            record.startedAt = parseInstant(marker.get("startedAt"), finished).toString();
+            record.finishedAt = finished.toString();
+            record.message = summary;
+            record.stages = Collections.singletonList(new PackageUpgradeView.Stage(
+                    "RECOVERY", "任务恢复检查", "INTERRUPTED", summary, record.finishedAt));
+            history.add(0, record);
+            persist();
+            recordExecution(record, actor, readJobLog(record));
+            if (!retainInterrupted) clearActiveMarker();
+        } catch (IOException | RuntimeException failure) {
+            throw new IllegalStateException("程序包中断任务恢复失败", failure);
+        }
+    }
+
+    private void writeActiveMarker(MutableJob job) {
+        Map<String, String> marker = new LinkedHashMap<>();
+        marker.put("id", job.id);
+        marker.put("kind", job.kind);
+        marker.put("operation", job.operation);
+        marker.put("requestSignature", job.signature);
+        marker.put("executor", job.executor);
+        marker.put("startedAt", job.startedAt.toString());
+        try {
+            writeJsonAtomically(activeMarker, marker);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("程序包任务状态保存失败", failure);
+        }
+    }
+
+    private static void writeJsonAtomically(Path file, Object value) throws IOException {
+        Path temp = Files.createTempFile(file.getParent(), ".package-upgrade-", ".tmp");
+        try {
+            JSON.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), value);
+            replaceFile(temp, file);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
     private void clearActiveMarker(){try{Files.deleteIfExists(activeMarker);}catch(IOException exception){throw new IllegalStateException("程序包任务状态清理失败",exception);}}
     private static Instant parseInstant(String value,Instant fallback){try{return Instant.parse(value);}catch(Exception ignored){return fallback;}}
-    private void deployFrontend(MutableJob job, Path source) throws Exception {
-        Path target = requiredDirectory(config.getInitialization().getPaths().getFrontendDirectory(), "前端部署目录不可用");
+    private void deployFrontend(MutableJob job, ToolkitConfig binding, Path source) throws Exception {
+        Path target = requiredDirectory(binding.getInitialization().getPaths().getFrontendDirectory(), "前端部署目录不可用");
         Path parent = target.getParent();
         if (parent == null || Files.isSymbolicLink(target)) throw new IOException("前端替换目标必须为实际部署目录");
         Path old = target.resolveSibling(target.getFileName() + ".hr-toolkit-old-" + job.id);
@@ -367,9 +689,9 @@ public final class PackageUpgradeService implements AutoCloseable {
         }
     }
 
-    private void deployWar(MutableJob job, Path source, boolean clearRedis) throws Exception {
-        Path target = warTarget();
-        ToolkitConfig.Redis redis = clearRedis ? verifiedRedisTarget() : null;
+    private void deployWar(MutableJob job, ToolkitConfig binding, Path source, boolean clearRedis) throws Exception {
+        Path target = warTarget(binding);
+        ToolkitConfig.Redis redis = clearRedis ? verifiedRedisTarget(binding) : null;
         Path webapps = target.getParent();
         Files.createDirectories(webapps);
         job.stage("UPLOAD", "SUCCEEDED", "WAR 包已上传", clock.get());
@@ -380,7 +702,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         Path staged = stageReplacement(source, target);
         try {
             job.stage("STOP", "RUNNING", "正在停止 Tomcat", clock.get());
-            MiddlewareRuntime.TomcatOperation tomcat = middleware.bindTomcat(config);
+            MiddlewareRuntime.TomcatOperation tomcat = middleware.bindTomcat(binding);
             tomcat.run("STOP", stopListener(job));
             job.stage("STOP", "SUCCEEDED", "Tomcat 已停止", clock.get());
             job.stage("DEPLOY", "RUNNING", "正在清理旧展开目录并替换 WAR", clock.get());
@@ -396,6 +718,7 @@ public final class PackageUpgradeService implements AutoCloseable {
                     middleware.flushRedis(redis);
                     job.stage("CACHE", "SUCCEEDED", "Redis 缓存已清理", clock.get());
                 } catch (Exception failure) {
+                    if (retainInterrupted && failure instanceof InterruptedException) throw failure;
                     cacheFailed = true;
                     job.stage("CACHE", "FAILED", "Redis 缓存清理未完成，继续启动 Tomcat：" + message(failure), clock.get());
                 }
@@ -416,8 +739,8 @@ public final class PackageUpgradeService implements AutoCloseable {
         }
     }
 
-    private ToolkitConfig.Redis verifiedRedisTarget() {
-        ToolkitConfig.Initialization initialization = config.getInitialization();
+    private ToolkitConfig.Redis verifiedRedisTarget(ToolkitConfig binding) {
+        ToolkitConfig.Initialization initialization = binding.getInitialization();
         if (!initialization.isRedisEnabled() || !initialization.isRedisVerified()) return null;
         ToolkitConfig.Redis bound = initialization.getRedis();
         ToolkitConfig.Redis target = new ToolkitConfig.Redis();
@@ -450,8 +773,9 @@ public final class PackageUpgradeService implements AutoCloseable {
         }
     }
 
-    private void deployInterface(MutableJob job, Path source) throws Exception {
-        ToolkitConfig.InterfacePackage cfg = config.getInitialization().getInterfacePackage();
+    private void deployInterface(MutableJob job, ToolkitConfig binding, Path source) throws Exception {
+        ToolkitConfig.InterfacePackage cfg = binding.getInitialization().getInterfacePackage();
+        interfaceRuntime.validateStartup(cfg);
         Path target = path(cfg.getJarPath());
         Files.createDirectories(target.getParent());
         job.stage("UPLOAD", "SUCCEEDED", "JAR 包已上传", clock.get());
@@ -475,22 +799,91 @@ public final class PackageUpgradeService implements AutoCloseable {
         }
     }
 
-    private void injectWar(MutableJob job,Path source)throws Exception{Path application=path(config.getInitialization().getApplicationConfigPath());if(!Files.isRegularFile(application))throw new IllegalArgumentException("外置 application.yml 不存在");Path output=injectTarget();Files.createDirectories(output.getParent());job.stage("UPLOAD","SUCCEEDED","WAR 包结构检查通过",clock.get());job.stage("INJECT","RUNNING","正在写入 WEB-INF/classes/application.yml",clock.get());inject(source,application,output);job.stage("INJECT","SUCCEEDED","配置文件已注入",clock.get());job.stage("VERIFY","RUNNING","正在校验输出 WAR",clock.get());Validation check=validate("INJECT",output);String configHash=sha256(application);String injectedHash=sha256ZipEntry(output,"WEB-INF/classes/application.yml");if(!configHash.equals(injectedHash))throw new IllegalStateException("注入后的 application.yml 与外置配置不一致");job.line("输入 WAR SHA-256: "+sha256(source));job.line("配置文件 SHA-256: "+configHash);job.line("输出 WAR SHA-256: "+check.sha256);job.line("输出位置: "+output);job.stage("VERIFY","SUCCEEDED","输出 WAR 和配置内容校验通过",clock.get());}
+    private void injectWar(MutableJob job, ToolkitConfig binding, Path source)throws Exception{Path application=path(binding.getInitialization().getApplicationConfigPath());if(!Files.isRegularFile(application))throw new IllegalArgumentException("外置 application.yml 不存在");Path output=injectTarget(binding);Files.createDirectories(output.getParent());job.stage("UPLOAD","SUCCEEDED","WAR 包结构检查通过",clock.get());job.stage("INJECT","RUNNING","正在写入 WEB-INF/classes/application.yml",clock.get());inject(source,application,output);job.stage("INJECT","SUCCEEDED","配置文件已注入",clock.get());job.stage("VERIFY","RUNNING","正在校验输出 WAR",clock.get());Validation check=validate("INJECT",output);String configHash=sha256(application);String injectedHash=sha256ZipEntry(output,"WEB-INF/classes/application.yml");if(!configHash.equals(injectedHash))throw new IllegalStateException("注入后的 application.yml 与外置配置不一致");job.line("输入 WAR SHA-256: "+sha256(source));job.line("配置文件 SHA-256: "+configHash);job.line("输出 WAR SHA-256: "+check.sha256);job.line("输出位置: "+output);job.stage("VERIFY","SUCCEEDED","输出 WAR 和配置内容校验通过",clock.get());
+        job.injectedPath = output;
+        job.injectedConfig = application;
+    }
 
     private MiddlewareRuntime.OperationListener stopListener(final MutableJob job){return new MiddlewareRuntime.OperationListener(){@Override public void onStage(String key,String status,String message){job.line(message);}@Override public void onLog(String line){job.line(line);}};}
     private MiddlewareRuntime.OperationListener listener(final MutableJob job){return new MiddlewareRuntime.OperationListener(){@Override public void onStage(String key,String status,String message){job.stage("RUNTIME_"+key,status,message,clock.get());}@Override public void onLog(String line){job.line(line);}};}
-    private PackageUpgradeView.PackageState state(String kind,String label,boolean available,Path current){Uploaded upload=ready.get(kind);if(upload!=null&&(upload.canceled||!upload.confirmed))upload=null;String version=current!=null&&Files.exists(current)?VERSION.format(modified(current)):"-";return new PackageUpgradeView.PackageState(kind,label,available,current==null?"":current.toString(),version,current!=null&&Files.exists(current)?"文件时间":"未识别",upload==null?null:upload.name,upload==null?null:upload.version,upload==null?null:upload.at.toString(),upload!=null,null);}
-    private void store(MutableJob job,Path source){Path log=jobs.resolve(job.id+".log");try{Files.write(log,job.log.toString().getBytes(StandardCharsets.UTF_8));}catch(IOException ignored){}
-        StoredRecord record=new StoredRecord();record.id=job.id;record.kind=job.kind;record.operation=job.operation;record.status=job.status;record.version=version(source);record.startedAt=job.startedAt.toString();record.finishedAt=job.finishedAt==null?null:job.finishedAt.toString();record.message=job.message;record.logPath=log.toString();record.sizeBytes=size(source);
-        if("SUCCEEDED".equals(job.status)&&!"INJECT".equals(job.kind)){try{Path retained=retain(job.kind,source,job.startedAt);record.packagePath=retained.toString();}catch(Exception e){job.line("版本包保留失败："+message(e));}}history.add(0,record);
+    private PackageUpgradeView.PackageState state(String kind,String label,boolean available,Path current){Uploaded upload=ready.get(kind);if(upload!=null&&(upload.canceled||!upload.confirmed))upload=null;String version=current!=null&&Files.exists(current)?VERSION.format(modified(current)):"-";return new PackageUpgradeView.PackageState(kind,label,available,current==null?"":current.toString(),version,current!=null&&Files.exists(current)?"文件时间":"未识别",upload==null?null:upload.name,upload==null?null:upload.version,upload==null?null:upload.at.toString(),upload!=null,null,upload==null?null:upload.sha256);}
+    private void store(MutableJob job, Path source, Path retained) { Path log = jobs.resolve(job.id + ".log");
+        StoredRecord record=new StoredRecord();record.id=job.id;record.kind=job.kind;record.operation=job.operation;record.status=job.status;record.version=version(source);record.startedAt=job.startedAt.toString();record.finishedAt=job.finishedAt==null?null:job.finishedAt.toString();record.message=job.message;record.logPath=log.toString();record.sizeBytes=size(source);record.stages=job.view().getStages();record.requestSignature=job.signature;
+        if (retained != null) record.packagePath = retained.toString();
+        if (job.injectedPath != null && "SUCCEEDED".equals(job.status)) {
+            record.injectedPath = job.injectedPath.toString();
+            record.injectedConfig = job.injectedConfig.toString();
+            try {
+                record.injectedIdentity = artifactIdentity(job.injectedPath);
+            } catch (IOException failure) {
+                throw new IllegalStateException("无法登记注入后的 WAR 文件", failure);
+            }
+        }
+        history.add(0, record);
         if("INJECT".equals(job.kind))for(StoredRecord previous:history)if("INJECT".equals(previous.kind))previous.packagePath=null;
-        if(("SUCCEEDED".equals(job.status)||"FAILED".equals(job.status))&&job.previousPackage!=null&&Files.isRegularFile(job.previousPackage)){StoredRecord baseline=new StoredRecord();baseline.id=UUID.randomUUID().toString();baseline.kind=job.kind;baseline.operation="BASELINE";baseline.status="SUCCEEDED";baseline.version=job.previousVersion;baseline.packagePath=job.previousPackage.toString();baseline.logPath=log.toString();baseline.sizeBytes=size(job.previousPackage);baseline.startedAt=job.startedAt.toString();baseline.finishedAt=job.startedAt.toString();baseline.message="SUCCEEDED".equals(job.status)?"升级前版本":"失败任务保留的升级前版本";history.add(Math.min(1,history.size()),baseline);}
-        try{trimVersions(job.kind);}catch(IOException e){job.line("历史版本清理失败："+message(e));}persist();
-        List<ExecutionStep> steps=new ArrayList<ExecutionStep>();for(PackageUpgradeView.Stage s:job.stages)steps.add(new ExecutionStep(s.getLabel(),s.getStatus(),s.getUpdatedAt(),s.getMessage()));List<ExecutionArtifact> artifacts=new ArrayList<ExecutionArtifact>();if(record.packagePath!=null)artifacts.add(new ExecutionArtifact("版本包","PACKAGE",record.packagePath,size(path(record.packagePath)),Files.isRegularFile(path(record.packagePath))));artifacts.add(new ExecutionArtifact("操作日志","LOG",log.toString(),size(log),Files.isRegularFile(log)));
-        executionRecords.record(new ExecutionRecordInput("PACKAGE","程序包升级",job.operation,job.kind,job.executor,job.status,job.message,"FAILED".equals(job.status)?"TOOL":null,Collections.<String,String>emptyMap(),Collections.<String,String>emptyMap(),steps,job.log.toString(),Collections.<String>emptyList(),artifacts,job.startedAt,job.finishedAt));}
+        if(job.previousPackage!=null&&Files.isRegularFile(job.previousPackage)){StoredRecord baseline=new StoredRecord();baseline.id=UUID.randomUUID().toString();baseline.kind=job.kind;baseline.operation="BASELINE";baseline.status="SUCCEEDED";baseline.version=job.previousVersion;baseline.packagePath=job.previousPackage.toString();baseline.logPath=log.toString();baseline.sizeBytes=size(job.previousPackage);baseline.startedAt=job.startedAt.toString();baseline.finishedAt=job.startedAt.toString();baseline.message="SUCCEEDED".equals(job.status)?"升级前版本":"异常任务保留的升级前版本";history.add(Math.min(1,history.size()),baseline);}
+        try { if (!"INTERRUPTED".equals(job.status)) trimVersions(job.kind); }
+        catch (IOException failure) { job.line("历史版本清理失败：" + message(failure)); }
+        String output = job.view().getLog();
+        try {
+            Files.write(log, output.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException failure) {
+            throw new IllegalStateException("程序包任务日志保存失败", failure);
+        }
+        persist();
+        recordExecution(record, job.executor, output);
+    }
+
+    private void recordExecution(StoredRecord record, String actor, String output) {
+        List<ExecutionStep> steps = new ArrayList<>();
+        if (record.stages != null) {
+            for (PackageUpgradeView.Stage stage : record.stages) {
+                steps.add(new ExecutionStep(stage.getLabel(), stage.getStatus(), stage.getUpdatedAt(), stage.getMessage()));
+            }
+        }
+        List<ExecutionArtifact> artifacts = new ArrayList<>();
+        if (record.packagePath != null) {
+            Path file = path(record.packagePath);
+            artifacts.add(new ExecutionArtifact("版本包", "PACKAGE", record.packagePath, size(file), Files.isRegularFile(file)));
+        }
+        Path log = path(record.logPath);
+        artifacts.add(new ExecutionArtifact("操作日志", "LOG", record.logPath, size(log), Files.isRegularFile(log)));
+        String error = "FAILED".equals(record.status) ? "TOOL" : "INTERRUPTED".equals(record.status) ? "INTERRUPTED" : null;
+        executionRecords.recordOnce(record.id, new ExecutionRecordInput("PACKAGE", "程序包升级", record.operation,
+                record.kind, actor, record.status, record.message, error, Collections.emptyMap(), Collections.emptyMap(),
+                steps, output, Collections.emptyList(), artifacts, Instant.parse(record.startedAt), Instant.parse(record.finishedAt)));
+    }
+
     private Path retain(String kind,Path source,Instant at)throws IOException{Path dir=versions.resolve(kind.toLowerCase());Files.createDirectories(dir);String ext="FRONTEND".equals(kind)?".zip":"INTERFACE".equals(kind)?".jar":".war";String stamp=RETAINED_FILE_TIME.format(at);Path target=dir.resolve(kind.toLowerCase()+"_"+stamp+ext+".bak");int suffix=1;while(Files.exists(target)){target=dir.resolve(kind.toLowerCase()+"_"+stamp+"_"+suffix+ext+".bak");suffix++;}try{Files.copy(source,target);return target;}catch(IOException exception){Files.deleteIfExists(target);throw exception;}}
-    private void trimVersions(String kind)throws IOException{List<StoredRecord> successful=new ArrayList<StoredRecord>();for(StoredRecord r:history)if(kind.equals(r.kind)&&"SUCCEEDED".equals(r.status)&&r.packagePath!=null)successful.add(r);successful.sort(Comparator.comparing((StoredRecord r)->r.finishedAt==null?"":r.finishedAt).reversed());for(int i=2;i<successful.size();i++){Files.deleteIfExists(path(successful.get(i).packagePath));successful.get(i).packagePath=null;}cleanupUnreferencedVersions(kind);}
-    private void cleanupUnreferencedVersions(String kind)throws IOException{Path dir=versions.resolve(kind.toLowerCase());if(!Files.isDirectory(dir))return;Set<String> referenced=new HashSet<String>();for(StoredRecord record:history)if(kind.equals(record.kind)&&record.packagePath!=null)referenced.add(path(record.packagePath).toString());try(java.nio.file.DirectoryStream<Path> stream=Files.newDirectoryStream(dir)){for(Path file:stream)if(Files.isRegularFile(file)&&!referenced.contains(file.toAbsolutePath().normalize().toString()))Files.deleteIfExists(file);}}
+    private void trimVersions(String kind) throws IOException {
+        List<StoredRecord> successful = new ArrayList<>();
+        for (StoredRecord record : history) {
+            if (!kind.equals(record.kind) || !"SUCCEEDED".equals(record.status) || record.packagePath == null) continue;
+            if (retainedArtifact(record) == null) record.packagePath = null;
+            else successful.add(record);
+        }
+        successful.sort(Comparator.comparing((StoredRecord record) -> record.finishedAt == null ? "" : record.finishedAt).reversed());
+        for (int index = 2; index < successful.size(); index++) {
+            StoredRecord record = successful.get(index);
+            Path file = retainedArtifact(record);
+            if (file != null) Files.deleteIfExists(file);
+            record.packagePath = null;
+        }
+        cleanupUnreferencedVersions(kind);
+    }
+
+    private Path retainedArtifact(StoredRecord record) {
+        Path directory = versions.resolve(kind(record.kind).toLowerCase(java.util.Locale.ROOT));
+        Path file = path(record.packagePath);
+        if (file == null || !directory.equals(file.getParent()) || Files.isSymbolicLink(versions)
+                || Files.isSymbolicLink(directory) || !Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        return file;
+    }
+
+    private void cleanupUnreferencedVersions(String kind)throws IOException{Path dir=versions.resolve(kind.toLowerCase());if(Files.isSymbolicLink(versions)||!Files.isDirectory(dir,java.nio.file.LinkOption.NOFOLLOW_LINKS))return;Set<String> referenced=new HashSet<String>();for(StoredRecord record:history)if(kind.equals(record.kind)&&record.packagePath!=null)referenced.add(path(record.packagePath).toString());try(java.nio.file.DirectoryStream<Path> stream=Files.newDirectoryStream(dir)){for(Path file:stream)if(Files.isRegularFile(file)&&!referenced.contains(file.toAbsolutePath().normalize().toString()))Files.deleteIfExists(file);}}
     private Path backupFile(Path target,String kind,Instant at)throws IOException{return Files.isRegularFile(target)?retain(kind,target,at.minusMillis(1)):null;}
     private Path backupDirectory(Path target,String kind,Instant at)throws IOException{if(!Files.isDirectory(target))return null;Path temp=versions.resolve(kind.toLowerCase()).resolve("current-"+System.nanoTime()+".zip");Files.createDirectories(temp.getParent());zipDirectory(target,temp);Path retained=retain(kind,temp,at.minusMillis(1));Files.deleteIfExists(temp);return retained;}
     private Validation validate(String kind, Path file) throws Exception {
@@ -575,7 +968,30 @@ public final class PackageUpgradeService implements AutoCloseable {
 
     private static void inject(Path war,Path config,Path output)throws IOException{Path temp=output.resolveSibling(output.getFileName()+".tmp");try(ZipInputStream in=new ZipInputStream(Files.newInputStream(war));ZipOutputStream out=new ZipOutputStream(Files.newOutputStream(temp))){ZipEntry entry;byte[] buffer=new byte[8192];boolean replaced=false;while((entry=in.getNextEntry())!=null){String name=entry.getName();if("WEB-INF/classes/application.yml".equals(name)){if(!replaced){out.putNextEntry(new ZipEntry(name));Files.copy(config,out);out.closeEntry();replaced=true;}continue;}out.putNextEntry(new ZipEntry(name));int read;while((read=in.read(buffer))>=0)out.write(buffer,0,read);out.closeEntry();}if(!replaced){out.putNextEntry(new ZipEntry("WEB-INF/classes/application.yml"));Files.copy(config,out);out.closeEntry();}}Files.move(temp,output,StandardCopyOption.REPLACE_EXISTING);}
     private static void zipDirectory(Path root,Path zip)throws IOException{try(ZipOutputStream out=new ZipOutputStream(Files.newOutputStream(zip))){Files.walkFileTree(root,new SimpleFileVisitor<Path>(){@Override public FileVisitResult visitFile(Path file,BasicFileAttributes attrs)throws IOException{ZipEntry entry=new ZipEntry(root.relativize(file).toString().replace('\\','/'));entry.setTime(attrs.lastModifiedTime().toMillis());out.putNextEntry(entry);Files.copy(file,out);out.closeEntry();return FileVisitResult.CONTINUE;}});}}
-    private void requireAvailable(String kind){PackageUpgradeView.PackageState state=view().getPackages().get(kind);if(state==null||!state.isAvailable())throw new IllegalArgumentException(state==null?"程序包类型无效":state.getLabel()+"当前不可用");}private void requireReady(String kind){if(!ready.containsKey(kind)||ready.get(kind).canceled||!ready.get(kind).confirmed)throw new IllegalArgumentException("请先上传程序包");}private void requireIdle(){cleanupExpiredUpload();if(pendingUpload()!=null)throw new IllegalArgumentException("请先结束程序包上传");if(Files.exists(activeMarker)||(activeJob!=null&&activeJob.running()))throw new IllegalArgumentException("已有程序包任务正在执行");}
+    private Map<String, PackageUpgradeView.PackageState> packageStates(ToolkitConfig binding) {
+        ToolkitConfig.Initialization initialization = binding.getInitialization();
+        ToolkitConfig.Paths paths = initialization.getPaths();
+        ToolkitConfig.InterfacePackage api = initialization.getInterfacePackage();
+        boolean verified = !retainInterrupted
+                || "READY".equals(binding.getInitializationState()) && !initialization.isRevalidationPending();
+        Map<String, PackageUpgradeView.PackageState> states = new LinkedHashMap<>();
+        states.put("FRONTEND", state("FRONTEND", "前端包升级", verified && paths.isWorkDirectoriesVerified(),
+                path(paths.getFrontendDirectory())));
+        states.put("WAR", state("WAR", "后端 WAR 升级", verified && paths.isTomcatVerified()
+                && "TOMCAT".equalsIgnoreCase(initialization.getMiddlewareType()), warTarget(binding)));
+        states.put("INTERFACE", state("INTERFACE", "接口 JAR 升级", verified && initialization.isInterfaceEnabled()
+                && api.isVerified(), path(api.getJarPath())));
+        states.put("INJECT", state("INJECT", "WAR 配置注入", verified && paths.isWorkDirectoriesVerified()
+                && regular(path(initialization.getApplicationConfigPath())), injectTarget(binding)));
+        return states;
+    }
+
+    private void requireAvailable(String kind, ToolkitConfig binding) {
+        PackageUpgradeView.PackageState state = packageStates(binding).get(kind);
+        if (!state.isAvailable()) throw new IllegalArgumentException(state.getLabel() + "当前不可用");
+    }
+
+    private void requireReady(String kind){if(!ready.containsKey(kind)||ready.get(kind).canceled||!ready.get(kind).confirmed)throw new IllegalArgumentException("请先上传程序包");}private void requireIdle(){cleanupExpiredUpload();if(pendingUpload()!=null)throw new IllegalArgumentException("请先结束程序包上传");if(Files.exists(activeMarker)||(activeJob!=null&&activeJob.running()))throw new IllegalArgumentException("已有程序包任务正在执行");}
     private Upload requireUpload(String id) {
         cleanupExpiredUpload();
         if (activeUpload == null || !activeUpload.id.equals(id)) throw new IllegalArgumentException("上传已中断或结束，请重新上传");
@@ -601,9 +1017,15 @@ public final class PackageUpgradeService implements AutoCloseable {
         finally { if (executor instanceof ExecutorService) ((ExecutorService) executor).shutdownNow(); }
     }
     private StoredRecord record(String id){for(StoredRecord r:history)if(r.id.equals(id))return r;throw new IllegalArgumentException("程序包记录不存在");}
-    private Path warTarget(){String home=config.getInitialization().getPaths().getTomcatHome();return blank(home)?null:path(home).resolve("webapps").resolve("longshine.war");}private Path injectTarget(){String dir=config.getInitialization().getPaths().getInjectionDirectory();return blank(dir)?null:path(dir).resolve("longshine.war");}
+    private static Path warTarget(ToolkitConfig binding){String home=binding.getInitialization().getPaths().getTomcatHome();return blank(home)?null:path(home).resolve("webapps").resolve("longshine.war");}private static Path injectTarget(ToolkitConfig binding){String dir=binding.getInitialization().getPaths().getInjectionDirectory();return blank(dir)?null:path(dir).resolve("longshine.war");}
     private static Path requiredDirectory(String value,String message){Path path=path(value);if(path==null||!Files.isDirectory(path))throw new IllegalArgumentException(message);return path;}private static Path path(String value){return blank(value)?null:Paths.get(value).toAbsolutePath().normalize();}
-    private void persist(){try{JSON.writerWithDefaultPrettyPrinter().writeValue(recordsFile.toFile(),history);}catch(IOException e){throw new IllegalStateException("程序包记录写入失败",e);}}
+    private void persist() {
+        try {
+            writeJsonAtomically(recordsFile, history);
+        } catch (IOException failure) {
+            throw new IllegalStateException("程序包记录写入失败", failure);
+        }
+    }
     private void persistConfig(){if(configStore==null)return;try{configStore.save(config);}catch(IOException exception){throw new IllegalArgumentException("接口包设置保存失败",exception);}}
     private static void deleteTree(Path path)throws IOException{if(path==null||!Files.exists(path))return;Files.walkFileTree(path,new SimpleFileVisitor<Path>(){@Override public FileVisitResult visitFile(Path file,BasicFileAttributes attrs)throws IOException{Files.delete(file);return FileVisitResult.CONTINUE;}@Override public FileVisitResult postVisitDirectory(Path dir,IOException exc)throws IOException{Files.delete(dir);return FileVisitResult.CONTINUE;}});}
     private static List<Path> list(Path dir)throws IOException{List<Path> values=new ArrayList<Path>();try(java.nio.file.DirectoryStream<Path> stream=Files.newDirectoryStream(dir)){for(Path path:stream)values.add(path);}return values;}private static Instant modified(Path path){try{return Files.getLastModifiedTime(path).toInstant();}catch(IOException e){return Instant.EPOCH;}}private static String version(Path path){return path==null||!Files.exists(path)?"-":VERSION.format(modified(path));}
@@ -634,6 +1056,97 @@ public final class PackageUpgradeService implements AutoCloseable {
             return new PackageUpgradeView.Upload(id, state, message, uploaded, total, kind, name);
         }
     }
-    public static final class StoredRecord{public String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;public long sizeBytes;public StoredRecord(){}PackageUpgradeView.Record view(){return new PackageUpgradeView.Record(id,kind,operation,status,version,packagePath,logPath,sizeBytes,startedAt,finishedAt,message);}}
-private static final class MutableJob{final String id=UUID.randomUUID().toString(),kind,operation,executor;final Instant startedAt;final List<PackageUpgradeView.Stage> stages=new ArrayList<PackageUpgradeView.Stage>();final StringBuilder log=new StringBuilder();volatile String status="RUNNING",message="任务进行中";volatile Instant finishedAt;volatile Path previousPackage;volatile String previousVersion;MutableJob(String kind,String operation,String executor,Instant startedAt){this.kind=kind;this.operation=operation;this.executor=executor;this.startedAt=startedAt;}synchronized void stage(String key,String status,String message,Instant at){String label=label(key);for(int i=0;i<stages.size();i++)if(stages.get(i).getKey().equals(key)){stages.set(i,new PackageUpgradeView.Stage(key,label,status,message,at.toString()));log.append(label).append("：").append(message).append(System.lineSeparator());return;}stages.add(new PackageUpgradeView.Stage(key,label,status,message,at.toString()));log.append(label).append("：").append(message).append(System.lineSeparator());}synchronized void failRunningStages(String failure,Instant at){for(int i=0;i<stages.size();i++){PackageUpgradeView.Stage stage=stages.get(i);if("RUNNING".equals(stage.getStatus()))stages.set(i,new PackageUpgradeView.Stage(stage.getKey(),stage.getLabel(),"FAILED",failure,at.toString()));else if("WAITING".equals(stage.getStatus()))stages.set(i,new PackageUpgradeView.Stage(stage.getKey(),stage.getLabel(),"SKIPPED","前序步骤失败，未执行",at.toString()));}}synchronized void line(String value){log.append(value).append(System.lineSeparator());}void finish(String status,String message,Instant at){this.status=status;this.message=message;this.finishedAt=at;}boolean running(){return "RUNNING".equals(status);}PackageUpgradeView.Job view(){return new PackageUpgradeView.Job(id,kind,operation,status,message,log.toString(),startedAt.toString(),finishedAt==null?null:finishedAt.toString(),new ArrayList<PackageUpgradeView.Stage>(stages));}static String label(String key){Map<String,String> labels=new LinkedHashMap<String,String>();labels.put("RUNTIME_TOMCAT","Tomcat 启动");labels.put("RUNTIME_APPLICATION","HR 应用启动");labels.put("UPLOAD","程序包上传");labels.put("BACKUP","备份当前版本");labels.put("PREPARE","准备部署内容");labels.put("STOP","停止现有进程");labels.put("DEPLOY","部署新版本");labels.put("CACHE","清理缓存");labels.put("START","启动与验证");labels.put("INJECT","注入配置文件");labels.put("VERIFY","结果校验");return labels.containsKey(key)?labels.get(key):key;}}
+    public static final class StoredRecord{public String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;public long sizeBytes;public String requestSignature, injectedPath, injectedConfig, injectedIdentity;public List<PackageUpgradeView.Stage> stages;public StoredRecord(){}PackageUpgradeView.Record view(){return new PackageUpgradeView.Record(id,kind,operation,status,version,packagePath,logPath,sizeBytes,startedAt,finishedAt,message);}}
+    private static final class MutableJob {
+        final String id, signature, kind, operation, executor;
+        final Instant startedAt;
+        final Path recoveryLog;
+        final List<PackageUpgradeView.Stage> stages = new ArrayList<>();
+        final StringBuilder log = new StringBuilder();
+        volatile String status = "RUNNING";
+        private String message = "任务进行中";
+        private Instant finishedAt;
+        Path previousPackage, injectedPath, injectedConfig;
+        String previousVersion;
+
+        MutableJob(String id, String signature, String kind, String operation, String executor, Instant startedAt,
+                   Path recoveryLog) {
+            this.id = id;
+            this.signature = signature;
+            this.kind = kind;
+            this.operation = operation;
+            this.executor = executor;
+            this.startedAt = startedAt;
+            this.recoveryLog = recoveryLog;
+        }
+
+        synchronized void stage(String key, String status, String message, Instant at) {
+            String label = label(key);
+            PackageUpgradeView.Stage value = new PackageUpgradeView.Stage(key, label, status, message, at.toString());
+            for (int index = 0; index < stages.size(); index++) {
+                if (stages.get(index).getKey().equals(key)) {
+                    stages.set(index, value);
+                    line(label + "：" + message);
+                    return;
+                }
+            }
+            stages.add(value);
+            line(label + "：" + message);
+        }
+
+        synchronized void failRunningStages(String failure, Instant at) {
+            for (int index = 0; index < stages.size(); index++) {
+                PackageUpgradeView.Stage step = stages.get(index);
+                if ("RUNNING".equals(step.getStatus())) {
+                    stages.set(index, new PackageUpgradeView.Stage(step.getKey(), step.getLabel(), "FAILED", failure, at.toString()));
+                } else if ("WAITING".equals(step.getStatus())) {
+                    stages.set(index, new PackageUpgradeView.Stage(step.getKey(), step.getLabel(), "SKIPPED", "前序步骤失败，未执行", at.toString()));
+                }
+            }
+        }
+
+        synchronized void line(String value) {
+            String entry = value + System.lineSeparator();
+            log.append(entry);
+            if (recoveryLog != null) {
+                try {
+                    Files.write(recoveryLog, entry.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE,
+                            StandardOpenOption.APPEND, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                } catch (IOException failure) {
+                    LOG.warn("无法追加程序包任务日志", failure);
+                }
+            }
+        }
+
+        synchronized void finish(String status, String message, Instant at) {
+            this.message = message;
+            this.finishedAt = at;
+            this.status = status;
+        }
+
+        boolean running() { return "RUNNING".equals(status); }
+
+        synchronized PackageUpgradeView.Job view() {
+            return new PackageUpgradeView.Job(id, kind, operation, status, message, log.toString(), startedAt.toString(),
+                    finishedAt == null ? null : finishedAt.toString(), new ArrayList<>(stages));
+        }
+
+        static String label(String key) {
+            switch (key) {
+                case "RUNTIME_TOMCAT": return "Tomcat 启动";
+                case "RUNTIME_APPLICATION": return "HR 应用启动";
+                case "UPLOAD": return "程序包上传";
+                case "BACKUP": return "备份当前版本";
+                case "PREPARE": return "准备部署内容";
+                case "STOP": return "停止现有进程";
+                case "DEPLOY": return "部署新版本";
+                case "CACHE": return "清理缓存";
+                case "START": return "启动与验证";
+                case "INJECT": return "注入配置文件";
+                case "VERIFY": return "结果校验";
+                default: return key;
+            }
+        }
+    }
+
 }
