@@ -483,8 +483,6 @@ public final class PackageUpgradeService implements AutoCloseable {
             }
             boolean installed = planned && digest.equals(origin.sha256);
             boolean oldVersion = digest.equals(origin.initialWarHash);
-            if ("RETRY".equals(action) && installed && !oldVersion)
-                throw new IllegalArgumentException("新 WAR 已就位，请只重启验证或先回退旧版本后重试");
             if (!installed && ("RESTART".equals(action) || !oldVersion)) {
                 throw new IllegalArgumentException("当前 WAR 与本次任务不符，请核对现场");
             }

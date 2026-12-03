@@ -609,6 +609,28 @@ class PackageUpgradeServiceTest {
     }
 
     @Test
+    void failedRestartAndRetryKeepTheOriginalWarAvailableForRollback() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("batch-app"));
+        Path war = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
+        Files.write(war, new byte[]{1});
+        java.util.List<String> actions = new java.util.ArrayList<>();
+        String original;
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, true)) {
+            original = uploadWar(service);
+            for (String action : java.util.Arrays.asList("RESTART", "RETRY")) {
+                PackageUpgradeView result = service.recoverWar(original, action, "qa", uuid(), () -> {});
+                assertThat(result.getActiveJob().getStatus()).isEqualTo("FAILED");
+                assertThat(war).hasBinaryContent(new byte[]{2});
+            }
+        }
+        try (PackageUpgradeService service = warService(home, Runnable::run, actions, false)) {
+            assertThat(service.recoverWar(original, "ROLLBACK", "qa", uuid(), () -> {}).getActiveJob().getStatus())
+                    .isEqualTo("SUCCEEDED");
+            assertThat(war).hasBinaryContent(new byte[]{1});
+        }
+    }
+
+    @Test
     void endedBatchCleanupLeavesFailedWarRestoreRetryAndHistoryLabelsIntact() throws Exception {
         Path home = Files.createDirectories(temporaryDirectory.resolve("cleanup-app"));
         Path deployed = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
