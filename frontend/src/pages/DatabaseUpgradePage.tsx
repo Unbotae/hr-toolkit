@@ -1,6 +1,7 @@
 import { AlertCircle, AlertTriangle, Check, Database, Download, FileUp, LoaderCircle, Play, RotateCcw, SearchCheck, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type DatabaseUpgradeUpload, type DatabaseUpgradeView } from "../api/client";
+import { requestId } from "../features/packages/packageRequests";
 import "./database-upgrade.css";
 
 const CHUNK_BYTES = 512 * 1024;
@@ -30,6 +31,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const [confirmExecute, setConfirmExecute] = useState(false);
   const [executeError, setExecuteError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const intent = useRef<{ key: string; id: string } | null>(null);
   const uploadId = useRef<string | null>(null);
 
   const load = useCallback(async (quiet = false) => {
@@ -71,7 +73,13 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   };
   const start = async (mode: "PREFLIGHT" | "EXECUTE") => {
     setSubmitting(true); setError(null); if (mode === "EXECUTE") setExecuteError(null);
-    try { setData(await api.startDatabaseUpgrade(mode, begin, end, csrfToken, windowId, unlockToken));
+    try {
+      const binding = data?.database.bindingRevision;
+      if (!binding) throw new Error("请刷新页面并核对数据库连接后重试");
+      const key = JSON.stringify([mode, begin, end, binding, data.file.sha256]);
+      if (intent.current?.key !== key) intent.current = { key, id: requestId() };
+      setData(await api.startDatabaseUpgrade(mode, begin, end, csrfToken, windowId, unlockToken, intent.current.id, binding));
+      intent.current = null;
       setConfirmExecute(false); }
     catch (reason) { const message = reason instanceof Error ? reason.message : "数据库升级启动失败";
       setError(message); if (mode === "EXECUTE") setExecuteError(message); }

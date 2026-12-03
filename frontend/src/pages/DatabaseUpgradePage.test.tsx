@@ -9,7 +9,7 @@ const readyView: DatabaseUpgradeView = {
     sizeBytes: 7340032, sha256: "a".repeat(64), uploadedAt: "2026-09-27T10:00:00Z", scriptCount: 2996,
     minDate: "2024-01-01 00:00:00", maxDate: "2026-09-27 10:00:00",
     groups: [{ type: "dm", count: 2996, minDate: "2024-01-01 00:00:00", maxDate: "2026-09-27 10:00:00" }], error: null },
-  database: { verified: true, type: "dm", host: "127.0.0.1", port: 5236, database: "DM8", username: "HR3" },
+  database: { bindingRevision: "binding-a", verified: true, type: "dm", host: "127.0.0.1", port: 5236, database: "DM8", username: "HR3" },
   job: null,
   polledAt: "2026-09-27T10:00:00Z",
 };
@@ -38,10 +38,10 @@ describe("DatabaseUpgradePage", () => {
     fireEvent.change(begin, { target: { value: "2026-10-28" } });
     fireEvent.change(end, { target: { value: "2026-10-28" } });
     await userEvent.click(screen.getByRole("button", { name: "脚本预检" }));
-    expect(start).toHaveBeenCalledWith("PREFLIGHT", "2026-10-28", "2026-10-28", "csrf", "window-a", "unlock");
+    expect(start).toHaveBeenCalledWith("PREFLIGHT", "2026-10-28", "2026-10-28", "csrf", "window-a", "unlock", expect.stringMatching(/^[a-f0-9-]{36}$/), "binding-a");
     await userEvent.click(screen.getByRole("button", { name: "执行升级" }));
     await userEvent.click(screen.getByRole("button", { name: "确认执行" }));
-    expect(start).toHaveBeenLastCalledWith("EXECUTE", "2026-10-28", "2026-10-28", "csrf", "window-a", "unlock");
+    expect(start).toHaveBeenLastCalledWith("EXECUTE", "2026-10-28", "2026-10-28", "csrf", "window-a", "unlock", expect.stringMatching(/^[a-f0-9-]{36}$/), "binding-a");
   });
 
   const completedJob: NonNullable<DatabaseUpgradeView["job"]> = {
@@ -139,7 +139,7 @@ describe("DatabaseUpgradePage", () => {
     expect(screen.getByRole("dialog", { name: "确认执行数据库升级" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "确认执行" }));
     await waitFor(() => expect(api.startDatabaseUpgrade).toHaveBeenCalledWith(
-      "EXECUTE", "", "", "csrf", "window-a", "unlock"));
+      "EXECUTE", "", "", "csrf", "window-a", "unlock", expect.stringMatching(/^[a-f0-9-]{36}$/), "binding-a"));
   });
 
   it("cancels the server upload session when a chunk fails", async () => {

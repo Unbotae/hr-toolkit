@@ -492,7 +492,7 @@ export type DatabaseUpgradeView = {
   file: { present: boolean; valid: boolean; name: string; path: string; sizeBytes: number; sha256: string;
     uploadedAt: string | null; scriptCount: number; minDate: string | null; maxDate: string | null;
     groups: DatabaseUpgradeGroup[]; error: string | null };
-  database: { verified: boolean; type: string; host: string; port: number; database: string; username: string };
+  database: { bindingRevision: string; verified: boolean; type: string; host: string; port: number; database: string; username: string };
   job: DatabaseUpgradeJob | null;
   polledAt: string;
 };
@@ -754,9 +754,9 @@ export const api = {
     request<DatabaseUpgradeView>("api/database/upgrade/file", { method: "DELETE",
       headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   startDatabaseUpgrade: (mode: "PREFLIGHT" | "EXECUTE", begin: string, end: string,
-                         csrfToken: string, windowId: string, unlockToken: string) =>
+                         csrfToken: string, windowId: string, unlockToken: string, intentId: string, bindingRevision: string) =>
     request<DatabaseUpgradeView>("api/database/upgrade/start", { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ mode, begin: begin || null, end: end || null }) }),
+      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({ mode, begin: begin || null, end: end || null, intentId, bindingRevision }) }),
   downloadDatabaseUpgradeLog: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/log`),
   downloadDatabaseUpgradeFailures: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/failures`),
   databaseTerminalStatus: (csrfToken: string, windowId: string, unlockToken: string) =>
