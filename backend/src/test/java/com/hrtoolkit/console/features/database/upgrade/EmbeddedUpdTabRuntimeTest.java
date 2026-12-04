@@ -38,6 +38,41 @@ class EmbeddedUpdTabRuntimeTest {
         assertThat(new String(Files.readAllBytes(sentinel), StandardCharsets.UTF_8)).isEqualTo("unrelated");
     }
 
+    @Test
+    void packagedDamengHistoryExcludesLongFailureMessagesAndRefusesUnreadableHistory() throws Exception {
+        Path archive = temporaryDirectory.resolve("runtime.tar.gz");
+        try (java.io.InputStream resource = EmbeddedUpdTabRuntime.class.getResourceAsStream("/embedded/updtab-runner-runtime.tar.gz")) {
+            Files.copy(resource, archive);
+        }
+        Path runtime = Files.createDirectory(temporaryDirectory.resolve("runtime"));
+        EmbeddedUpdTabRuntime.extractTarGz(archive, runtime);
+        try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[]{runtime.resolve("app/updtab-runner.jar").toUri().toURL()}, getClass().getClassLoader());
+             java.sql.Connection db = java.sql.DriverManager.getConnection("jdbc:h2:mem:runnerhistory");
+             java.sql.Statement sql = db.createStatement()) {
+            Class<?> runner = loader.loadClass("com.longshine.updtab.UpdTabRunner");
+            java.lang.reflect.Method history = runner.getDeclaredMethod("loadExecutedMd5",java.sql.Connection.class,String.class,boolean.class);
+            history.setAccessible(true);
+            assertThatThrownBy(() -> history.invoke(null,db,"dm",false)).hasCauseInstanceOf(java.sql.SQLException.class);
+            sql.execute("CREATE TABLE YSYSSQLUPDATELOG(MD5CODE varchar(64), MSG clob)");
+            sql.execute("INSERT INTO YSYSSQLUPDATELOG VALUES ('ok',NULL),('empty',''),('failed',repeat('e',18000))");
+            assertThat((java.util.Set<?>)history.invoke(null,db,"dm",false)).isEqualTo(new java.util.HashSet<>(java.util.Arrays.asList("ok","empty")));
+            sql.execute("CREATE TABLE YSYSSQLUPDATETIME(EXETIME timestamp,SQL_DATE timestamp)");
+            sql.execute("INSERT INTO YSYSSQLUPDATETIME VALUES (current_timestamp,TIMESTAMP '2026-11-10 14:07:10')");
+            java.lang.reflect.Method advance = runner.getDeclaredMethod("advanceDmWatermark",java.sql.Connection.class,String.class);
+            advance.setAccessible(true); advance.invoke(null,db,"2026-09-20 10:00:00");
+            try (java.sql.ResultSet old = sql.executeQuery("SELECT SQL_DATE FROM YSYSSQLUPDATETIME")) {
+                assertThat(old.next()).isTrue();
+                assertThat(old.getTimestamp(1)).isEqualTo(java.sql.Timestamp.valueOf("2026-11-10 14:07:10"));
+            }
+            advance.invoke(null,db,"2026-11-18 10:00:00");
+            try (java.sql.ResultSet newer = sql.executeQuery("SELECT SQL_DATE FROM YSYSSQLUPDATETIME")) {
+                assertThat(newer.next()).isTrue();
+                assertThat(newer.getTimestamp(1)).isEqualTo(java.sql.Timestamp.valueOf("2026-11-18 10:00:00"));
+                assertThat(newer.next()).isFalse();
+            }
+        }
+    }
+
     private Path tar(String name, String content) throws Exception {
         Path file = temporaryDirectory.resolve("archive-" + Math.abs(name.hashCode()) + ".tar.gz");
         byte[] data = content.getBytes(StandardCharsets.UTF_8);
