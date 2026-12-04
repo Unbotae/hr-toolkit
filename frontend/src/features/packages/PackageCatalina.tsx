@@ -34,6 +34,7 @@ export default function PackageCatalina({
           setLog(
             body.path +
               "\n" +
+              (body.reason ? "任务结果：" + body.reason + "\n" : "") +
               (body.truncated ? "（最近 128 KiB）\n" : "") +
               body.text,
           );
@@ -47,7 +48,7 @@ export default function PackageCatalina({
   return (
     <section className="package-catalina">
       <header>
-        <h3>Tomcat 启动日志 · catalina.out</h3>
+        <h3>Tomcat 启动日志</h3>
         <button type="button" onClick={() => refresh((n) => n + 1)}>
           刷新日志
         </button>

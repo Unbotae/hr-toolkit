@@ -920,7 +920,9 @@ public final class PackageUpgradeService implements AutoCloseable {
             } catch (Exception failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
                 Path log = webapps.getParent().resolve("logs/catalina.out");
-                throw new IllegalStateException("WAR 已替换，后端启动异常。请在日志查看中打开 catalina.out，或查看 " + log);
+                String location = Files.isRegularFile(log, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        ? log.toString() : "本次任务的 Tomcat 服务日志";
+                throw new IllegalStateException("WAR 已替换，后端启动异常：" + message(failure) + "。请查看" + location);
             }
             job.stage("START", "SUCCEEDED", "Tomcat 已启动，HR 后端已响应", clock.get());
         } finally {

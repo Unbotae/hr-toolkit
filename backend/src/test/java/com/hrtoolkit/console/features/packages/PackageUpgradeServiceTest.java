@@ -498,6 +498,7 @@ class PackageUpgradeServiceTest {
         try (PackageUpgradeService service = warService(home, Runnable::run, actions, true)) {
             failed = uploadWar(service);
             assertThat(service.view().getActiveJob().getStatus()).isEqualTo("FAILED");
+            assertThat(service.view().getActiveJob().getMessage()).contains("not ready").doesNotContain("catalina.out");
             assertThat(target).hasBinaryContent(new byte[] {2});
         }
         try (PackageUpgradeService service = warService(home, Runnable::run, actions, false)) {
