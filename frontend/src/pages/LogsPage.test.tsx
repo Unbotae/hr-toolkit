@@ -66,6 +66,30 @@ describe("LogsPage", () => {
     expect(api.logChunk).toHaveBeenCalledWith(errorSource.id, -1);
   });
 
+  it("scrolls the selected hit into view when several realtime lines match", async () => {
+    vi.spyOn(api, "logSources").mockResolvedValue({ sources: [errorSource], polledAt: "" });
+    vi.spyOn(api, "logChunk").mockResolvedValue(chunk("hit alpha\nseparator\nhit beta\nhit gamma\n"));
+    const previous = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    const visited: Array<string | null> = [];
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: function (this: HTMLElement) { visited.push(this.querySelector("code")?.textContent ?? null); },
+    });
+    try {
+      const user = userEvent.setup();
+      render(<LogsPage csrfToken="csrf" />);
+      await screen.findByText("hit alpha");
+      await user.type(screen.getByRole("searchbox", { name: "日志内查找" }), "hit");
+      await user.click(screen.getByRole("button", { name: "下一个匹配" }));
+      expect(visited[visited.length - 1]).toBe("hit beta");
+      await user.click(screen.getByRole("button", { name: "上一个匹配" }));
+      expect(visited[visited.length - 1]).toBe("hit alpha");
+    } finally {
+      if (previous) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", previous);
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
   it("adds a local marker, finds matching lines and enables marker download", async () => {
     vi.spyOn(api, "logSources").mockResolvedValue({ sources: [errorSource], polledAt: "2026-09-26T10:00:00Z" });
     vi.spyOn(api, "logChunk").mockResolvedValue(chunk("alpha\nfailed request\nomega\n"));

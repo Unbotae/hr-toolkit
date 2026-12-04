@@ -46,7 +46,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
   const nextLineId = useRef(1);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const markerRef = useRef<HTMLDivElement>(null);
-  const matchRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const activeMatchRef = useRef<HTMLDivElement | null>(null);
 
   const selected = useMemo(() => sources.find((source) => source.id === selectedId) ?? null, [sources, selectedId]);
   const groups = useMemo(() => {
@@ -138,7 +138,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
     setMatchIndex((current) => matchedLineIds.length === 0 ? 0 : Math.min(current, matchedLineIds.length - 1));
   }, [matchedLineIds]);
   useEffect(() => {
-    const target = matchRefs.current[matchIndex];
+    const target = activeMatchRef.current;
     if (matchedLineIds.length > 0 && target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ block: "center" });
     }
@@ -194,7 +194,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
     return <>{text.slice(0, at)}<mark>{text.slice(at, at + needle.length)}</mark>{text.slice(at + needle.length)}</>;
   };
 
-  let matchCursor = -1;
+  const activeMatchId = matchedLineIds[matchIndex];
   return (
     <section className={readClient ? "logs-page logs-embedded" : "logs-page"} aria-label="日志中心">
       {!readClient && <div className="logs-tabs" role="tablist" aria-label="日志功能">
@@ -248,11 +248,10 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
             {!selected && !loadingSources && <div className="log-empty">选择日志后开始查看</div>}
             {selected && !reading && lines.length === 0 && !error && <div className="log-empty">当前日志暂无内容</div>}
             {lines.map((line, index) => {
-              const matched = !line.marker && matchedLineIds.includes(line.id);
-              if (matched) matchCursor++;
+              const activeMatch = line.id === activeMatchId;
               return line.marker ? <div key={line.id} className="log-marker" ref={line.id === markerId ? markerRef : undefined}><span>{line.text}</span></div>
-                : <div key={line.id} className={`log-line${matched && matchCursor === matchIndex ? " is-current-match" : ""}`}
-                    ref={matched ? (element) => { matchRefs.current[matchCursor] = element; } : undefined}>
+                : <div key={line.id} className={`log-line${activeMatch ? " is-current-match" : ""}`}
+                    ref={activeMatch ? activeMatchRef : undefined}>
                     {showLineNumbers && <span className="log-line__number">{index + 1}</span>}<code>{renderText(line.text)}</code>
                   </div>;
             })}
