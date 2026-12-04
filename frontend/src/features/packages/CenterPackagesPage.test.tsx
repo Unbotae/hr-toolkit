@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import CenterPackagesPage from "./CenterPackagesPage";
@@ -100,4 +100,58 @@ test("WAR keeps incompatible nodes visible and disabled and preserves click orde
   );
   await userEvent.click(screen.getByRole("button", { name: "创建批次" }));
   await waitFor(() => expect(posts[0].nodes).toEqual([b, a]));
+});
+
+test("reopened batch row shows confirmed bytes and switches to the reported node stage", async () => {
+  const attempt = { id: b, command: "START", status: "PENDING", startedAt: "2026-12-04T00:00:00Z",
+    transferredBytes: 1048576, forwarding: true, nodeStage: "", submissionPossible: false };
+  const batch = {id:a, kind:"WAR", name:"sample.war", state:"RUNNING", size:4194304, index:0,
+    createdAt:attempt.startedAt, targets:[{nodeId:b,name:"测试系统",ip:"127.0.0.1",attempts:[attempt]}]};
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(
+    url.endsWith("/history") ? {nodes:[],records:[]} : [batch]
+  ))));
+  const page = render(<CenterPackagesPage page="batch" nodes={[]} />);
+  const bar = await screen.findByRole("progressbar",{name:"转发到测试系统"});
+  expect(bar).toHaveAttribute("value","1048576");
+  expect(bar).toHaveAttribute("max","4194304");
+  expect(screen.getByText(/1 MiB.*4 MiB.*25%/)).toBeVisible();
+  page.unmount();
+  Object.assign(attempt,{status:"RUNNING",forwarding:false,transferredBytes:4194304,submissionPossible:true,nodeStage:"停止 Tomcat"});
+  render(<CenterPackagesPage page="batch" nodes={[]} />);
+  expect(await screen.findByText(/节点执行.*停止 Tomcat/)).toBeVisible();
+  expect(screen.queryByRole("progressbar")).toBeNull();
+});
+
+test("a stopped transfer keeps its last receipt without carrying progress into a recovery action", async () => {
+  const batch = {id:a,kind:"FRONTEND",name:"sample.zip",size:4,index:0,state:"CHECK",createdAt:"2026-12-04T00:00:00Z",
+    targets:[{nodeId:b,name:"节点 B",ip:"127.0.0.1",attempts:[
+      {id:"first",command:"START",status:"PENDING",message:"连接中断",transferredBytes:2},
+      {id:"second",command:"ROLLBACK",status:"PENDING"}
+    ]}]};
+  vi.stubGlobal("fetch",vi.fn(async(url:string)=>new Response(JSON.stringify(url.endsWith("/history")?{nodes:[],records:[]}:[batch]))));
+  render(<CenterPackagesPage page="batch" nodes={[]} />);
+  expect(await screen.findByText(/节点已接收.*2 B.*4 B.*50%/)).toBeVisible();
+  expect(screen.getAllByText(/50%/)).toHaveLength(1);
+  expect(screen.queryByRole("progressbar")).toBeNull();
+});
+
+test("a slower older refresh does not send the displayed receipt backwards", async () => {
+  const first = { id:a,kind:"FRONTEND",name:"pkg.zip",state:"RUNNING",size:8,index:0,createdAt:"2026-12-04T00:00:00Z",
+    targets:[{nodeId:b,name:"节点 B",ip:"127.0.0.1",attempts:[{id:a,command:"START",status:"PENDING",transferredBytes:1,forwarding:true}]}]};
+  const latest = JSON.parse(JSON.stringify(first));
+  latest.targets[0].attempts[0].transferredBytes = 6;
+  let release!: (response:Response)=>void;
+  const earlier = new Promise<Response>(resolve=>{release=resolve;});
+  let count = 0;
+  vi.stubGlobal("fetch",vi.fn(async(url:string)=>{
+    if(url.endsWith("/history")) return new Response(JSON.stringify({nodes:[],records:[]}));
+    if (++count === 1) return earlier;
+    return new Response(JSON.stringify([latest]));
+  }));
+  render(<CenterPackagesPage page="batch" nodes={[]} />);
+  await userEvent.click(screen.getByRole("button",{name:"刷新"}));
+  const bar=await screen.findByRole("progressbar");
+  expect(bar).toHaveAttribute("value","6");
+  await act(async()=>{release(new Response(JSON.stringify([first])));await earlier;});
+  expect(bar).toHaveAttribute("value","6");
 });

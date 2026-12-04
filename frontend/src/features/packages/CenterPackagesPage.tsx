@@ -1,5 +1,5 @@
 import PackageCatalina from "./PackageCatalina";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { browserWindowId } from "../../app/unlockSession";
 import { browserScope } from "../center/scope";
 import { jsonHeaders, packageRequest, requestId } from "./packageRequests";
@@ -46,6 +46,9 @@ type Target = {
     status: string;
     message?: string;
     submissionPossible?: boolean;
+    transferredBytes?: number | null;
+    forwarding?: boolean;
+    nodeStage?: string;
     warning?: string;
     startedAt: string;
   }[];
@@ -59,6 +62,7 @@ type Batch = {
   createdAt: string;
   cleanedAt?: string;
   index: number;
+  size?: number;
   targets: Target[];
 };
 type Props = {
@@ -104,6 +108,22 @@ const labels: Record<string, string> = {
   DEPLOY: "部署",
 };
 const label = (s: string) => labels[s] || s;
+function byteSize(value: number) {
+  if (value < 1024) return value + " B";
+  if (value < 1048576) return (value / 1024).toLocaleString("zh-CN", { maximumFractionDigits: 1 }) + " KiB";
+  return (value / 1048576).toLocaleString("zh-CN", { maximumFractionDigits: 1 }) + " MiB";
+}
+function TransferProgress({ attempt, total, node }: { attempt: Target["attempts"][number]; total?: number; node: string }) {
+  const bytes = attempt.transferredBytes;
+  if (bytes == null || !total) return null;
+  const percent = Math.floor(bytes * 100 / total);
+  const running = attempt.forwarding && bytes < total;
+  const label = running ? "正在转发" : attempt.forwarding ? "等待程序包确认" : "节点已接收";
+  return <div className="pkg-transfer" title={bytes.toLocaleString("zh-CN") + " / " + total.toLocaleString("zh-CN") + " 字节"}>
+    <span>{label}　{byteSize(bytes)} / {byteSize(total)} · {percent}%</span>
+    {running && <progress aria-label={"转发到" + node} value={bytes} max={total} />}
+  </div>;
+}
 const when = (s?: string) => (s ? new Date(s).toLocaleString() : "—");
 const message = (e: unknown) => (e instanceof Error ? e.message : "请求失败");
 function controls(b: Batch) {
@@ -158,11 +178,14 @@ export default function CenterPackagesPage({
       null,
     ),
     [password, setPassword] = useState("");
+  const refreshVersion = useRef(0);
   const reload = useCallback(async () => {
+    const version = ++refreshVersion.current;
     const [latest, batches] = await Promise.all([
       packageRequest<Journal>(root + "history"),
       packageRequest<Batch[]>(root + "batches"),
     ]);
+    if (version !== refreshVersion.current) return;
     setData(latest);
     setList(batches);
   }, []);
@@ -180,6 +203,7 @@ export default function CenterPackagesPage({
     void poll();
     return () => {
       active = false;
+      ++refreshVersion.current;
       clearTimeout(timer);
     };
   }, [reload]);
@@ -431,6 +455,8 @@ export default function CenterPackagesPage({
                           <div key={a.id}>
                             {label(a.command)} · {label(a.status)}　
                             {when(a.startedAt)}　{a.message}
+                            <TransferProgress attempt={a} total={batch.size} node={t.name} />
+                            {a.nodeStage && a.status === "RUNNING" && <small>节点执行 · {a.nodeStage}</small>}
                             {a.warning && (
                               <small className="pkg-yellow">{a.warning}</small>
                             )}

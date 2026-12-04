@@ -11,6 +11,14 @@ import java.util.*;
 public final class PackageBatchService {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final Path root;
+    private final Map<String, Transfer> liveTransfers = new HashMap<>();
+
+    private static final class Transfer {
+        final String attempt;
+        final long bytes;
+        Transfer(String attempt, long bytes) { this.attempt = attempt; this.bytes = bytes; }
+    }
+
     public PackageBatchService(Path work) throws IOException {
         root = work.toAbsolutePath().normalize().resolve("package-batches");
         Files.createDirectories(root);
@@ -19,6 +27,10 @@ public final class PackageBatchService {
     public static class Attempt {
         public String id, command, status, message, startedAt, finishedAt, previousState, warning;
         public boolean submissionPossible;
+        public Long transferredBytes;
+        @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public boolean forwarding;
+        public String nodeStage;
     }
 
     public static class Target {
@@ -165,6 +177,8 @@ public final class PackageBatchService {
         Attempt a = last(batch.targets.get(batch.index));
         if (a == null || !requestId.equals(a.id) || !("RUNNING".equals(batch.state) || "CHECK".equals(batch.state))) return batch;
         a.submissionPossible = false;
+        a.forwarding = false;
+        a.nodeStage = null;
         a.message = reason;
         if ("FAILED".equals(a.previousState) || "RECOVERED".equals(a.previousState)) {
             a.status = "NOT_ADMITTED";
@@ -181,6 +195,7 @@ public final class PackageBatchService {
         Attempt a = last(b.targets.get(b.index));
         if (a == null || !requestId.equals(a.id) || !("RUNNING".equals(b.state) || "CHECK".equals(b.state))) throw bad("当前操作已结束");
         a.submissionPossible = true;
+        a.forwarding = false;
         save(b);
     }
 
@@ -189,6 +204,8 @@ public final class PackageBatchService {
         Attempt last = last(b.targets.get(b.index));
         if (last != null && requestId.equals(last.id) && ("RUNNING".equals(b.state) || "CHECK".equals(b.state))) {
             b.state = "CHECK";
+            last.forwarding = false;
+            last.nodeStage = null;
             last.message = message;
             return save(b);
         }
@@ -200,6 +217,10 @@ public final class PackageBatchService {
     }
 
     public synchronized Batch observe(String id, String requestId, String status, String message, String warning) throws IOException {
+        return observe(id, requestId, status, message, warning, null);
+    }
+
+    public synchronized Batch observe(String id, String requestId, String status, String message, String warning, String nodeStage) throws IOException {
         Batch b = get(id);
         Attempt a = last(b.targets.get(b.index));
         if (a == null || !requestId.equals(a.id) || !("RUNNING".equals(b.state) || "CHECK".equals(b.state))) return b;
@@ -211,9 +232,12 @@ public final class PackageBatchService {
         } else if ("FAILED".equals(status) || "INTERRUPTED".equals(status)) {
             b.state = "FAILED";
         } else return b;
-        if (status.equals(a.status) && Objects.equals(message, a.message) && "RUNNING".equals(previousState)
+        String nextStage = "RUNNING".equals(status) ? (nodeStage == null ? a.nodeStage : nodeStage) : null;
+        if (status.equals(a.status) && Objects.equals(message, a.message) && Objects.equals(nextStage, a.nodeStage) && "RUNNING".equals(previousState)
                 && "RUNNING".equals(b.state)) return b;
         a.status = status;
+        a.forwarding = false;
+        a.nodeStage = nextStage;
         a.message = message;
         a.warning = warning;
         if (!"RUNNING".equals(b.state)) a.finishedAt = Instant.now().toString();
@@ -260,7 +284,26 @@ public final class PackageBatchService {
     public synchronized Batch get(String id) throws IOException {
         Path f = directory(id).resolve("batch.json");
         if (!Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS)) throw bad("批次不存在");
-        return JSON.readValue(f.toFile(), Batch.class);
+        Batch b = JSON.readValue(f.toFile(), Batch.class);
+        Transfer latest = liveTransfers.get(id);
+        if (latest != null) {
+            Attempt a = last(b.targets.get(b.index));
+            if (a != null && latest.attempt.equals(a.id)) {
+                a.transferredBytes = latest.bytes;
+                a.forwarding = !a.submissionPossible && a.finishedAt == null && "PENDING".equals(a.status);
+            }
+        }
+        return b;
+    }
+
+    // Chunk acknowledgements live in memory. The next normal state transition checkpoints the last receipt.
+    public synchronized void transferred(String batchId, String attemptId, long confirmedBytes) {
+        liveTransfers.put(batchId, new Transfer(attemptId, confirmedBytes));
+    }
+
+    public synchronized void finishTransfer(String batchId, String attemptId) {
+        Transfer latest = liveTransfers.get(batchId);
+        if (latest != null && latest.attempt.equals(attemptId)) liveTransfers.remove(batchId);
     }
 
     public Path artifact(String id) {

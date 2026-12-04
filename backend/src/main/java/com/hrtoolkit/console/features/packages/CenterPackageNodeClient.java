@@ -21,6 +21,14 @@ public final class CenterPackageNodeClient {
         this.transport = transport;
     }
 
+    static long confirmedOffset(JsonNode receipt, String upload, long expected) throws IOException {
+        JsonNode bytes = receipt.path("uploadedBytes");
+        if (!upload.equals(receipt.path("id").asText()) || !bytes.isIntegralNumber()
+                || !bytes.canConvertToLong() || bytes.longValue() != expected)
+            throw new IOException("节点分块回执与当前上传位置不一致，请核对当前台");
+        return expected;
+    }
+
     JsonNode history(String node, Session session) throws IOException {
         return call(node, session, Collections.emptyMap(), "GET", ROOT + "/history", null, null);
     }
@@ -42,7 +50,7 @@ public final class CenterPackageNodeClient {
     }
 
     JsonNode dispatch(PackageBatchService.Dispatch work, Path artifact, Session session, Map<String, String> grant,
-            Runnable beforeAdmission) throws IOException {
+            Runnable beforeAdmission, java.util.function.LongConsumer transferred) throws IOException {
         String node = work.target.nodeId, command = work.attempt.command, kind = work.batch.kind;
         grant = new HashMap<>(grant);
         grant.put(NodeRoutePolicy.PACKAGE_BATCH_HEADER, work.batch.id);
@@ -61,6 +69,7 @@ public final class CenterPackageNodeClient {
                     work.batch.name).put("size", work.batch.size);
             call(node, session, grant, "POST", ROOT + "/upload/init", null, JSON.writeValueAsBytes(init));
             opened = true;
+            transferred.accept(0);
             MessageDigest digest = PackageBatchService.sha256();
             long offset = 0;
             try (InputStream in = Files.newInputStream(artifact, LinkOption.NOFOLLOW_LINKS)) {
@@ -69,9 +78,10 @@ public final class CenterPackageNodeClient {
                 while ((n = in.read(buffer)) != -1) {
                     if (n == 0) continue;
                     if (offset + n> work.batch.size) throw new IOException("留档程序包长度已改变");
-                    call(node, session, grant, "POST", path + "chunk", query + "&offset=" + offset,
+                    JsonNode receipt = call(node, session, grant, "POST", path + "chunk", query + "&offset=" + offset,
                             n == buffer.length ? buffer : Arrays.copyOf(buffer, n));
-                    offset += n;
+                    offset = confirmedOffset(receipt, upload, offset + n);
+                    transferred.accept(offset);
                     digest.update(buffer, 0, n);
                 }
             }

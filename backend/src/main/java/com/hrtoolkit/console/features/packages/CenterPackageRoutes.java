@@ -135,7 +135,7 @@ public final class CenterPackageRoutes implements AutoCloseable {
                     } catch (IOException fault) {
                         throw new UncheckedIOException(fault);
                     }
-                });
+                }, bytes -> batches.transferred(id, request, bytes));
                 record = find(current, request);
             }
             if (record == null) throw new IOException("待核对节点的任务受理结果");
@@ -143,9 +143,15 @@ public final class CenterPackageRoutes implements AutoCloseable {
             int polls = 0;
             while ("RUNNING".equals(record.path("status").asText())) {
                 TimeUnit.SECONDS.sleep(2);
-                JsonNode view = client.history(node, session);
-                cache(job.target, view);
-                record = find(++polls % 15 == 0 && grant != null ? client.activeView(node, session, grant) : view, request);
+                // Reuse the existing poll: alternate live deployment stages with the cold node journal.
+                JsonNode view;
+                if (grant != null && ++polls % 2 == 1) {
+                    view = client.activeView(node, session, grant);
+                } else {
+                    view = client.history(node, session);
+                    cache(job.target, view);
+                }
+                record = find(view, request);
                 if (record == null) throw new IOException("节点任务记录暂不可读取");
                 observe(job, record);
             }
@@ -162,6 +168,7 @@ public final class CenterPackageRoutes implements AutoCloseable {
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
             unavailable(id, request, failure);
         } finally {
+            batches.finishTransfer(id, request);
             active.remove(id);
         }
     }
@@ -181,11 +188,21 @@ public final class CenterPackageRoutes implements AutoCloseable {
 
     private void observe(PackageBatchService.Dispatch job, JsonNode r) throws IOException {
         batches.observe(job.batch.id, job.attempt.id, r.path("status").asText(), r.path("message").asText(),
-                r.path("warning").asText(null));
+                r.path("warning").asText(null), r.path("nodeStage").asText(null));
     }
 
-    private static JsonNode find(JsonNode view, String id) {
-        for (JsonNode r : view.path("records")) if (id.equals(r.path("id").asText())) return r;
+    static JsonNode find(JsonNode view, String id) {
+        JsonNode active = view.path("activeJob");
+        for (JsonNode record : view.path("records")) {
+            if (!id.equals(record.path("id").asText())) continue;
+            if (record.isObject() && id.equals(active.path("id").asText()) && "RUNNING".equals(active.path("status").asText())) {
+                for (JsonNode stage : active.path("stages")) {
+                    if ("RUNNING".equals(stage.path("status").asText()))
+                        return ((ObjectNode)record).deepCopy().put("nodeStage", stage.path("label").asText());
+                }
+            }
+            return record;
+        }
         return null;
     }
 
