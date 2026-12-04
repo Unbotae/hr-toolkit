@@ -32,6 +32,7 @@ public interface DmBackupRuntime {
                                             String operationId) throws Exception {
         return () -> { };
     }
+    default String dexpHelp(ToolkitConfig.DatabaseBackup connection) throws Exception { return ""; }
     RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception;
     RunResult restore(RestoreCommand command, LineListener listener) throws Exception;
 

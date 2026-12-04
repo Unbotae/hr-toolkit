@@ -82,7 +82,7 @@ class DatabaseBackupServiceTest {
         assertThat(first.getRecords()).hasSize(1);
         assertThat(first.getRecords().get(0).getKind()).isEqualTo("SCHEMA_AUTO");
         assertThat(first.getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
-        assertThat(first.getRecords().get(0).getCommand()).contains("FILE_VERSION='9'", "CONFIG_FILE=");
+        assertThat(first.getRecords().get(0).getCommand()).contains("FILE_VERSION='9'", "CONFIG_FILE=", "PARALLEL='1'", "TABLE_PARALLEL='1'");
         assertThat(first.getSettings().getLastRunAt()).isEqualTo(due.plusSeconds(200).toString());
         assertThat(runServerSchedule(store, runtime, due.plusSeconds(240)).getRecords()).hasSize(1);
         assertThat(runtime.attempts).isEqualTo(1);
@@ -324,7 +324,7 @@ class DatabaseBackupServiceTest {
         assertThat(completed.getRecords()).hasSize(1);
         assertThat(completed.getRecords().get(0).getStatus()).isEqualTo("SUCCEEDED");
         assertThat(completed.getRecords().get(0).getSizeBytes()).isGreaterThan(0L);
-        assertThat(runtime.lastCommand.getCommand()).contains("SCHEMAS='HR3'");
+        assertThat(runtime.lastCommand.getCommand()).contains("SCHEMAS='HR3'", "PARALLEL='1'", "TABLE_PARALLEL='1'");
         assertThat(new String(Files.readAllBytes(temporaryDirectory.resolve("hr-toolkit.yml")), StandardCharsets.UTF_8))
                 .doesNotContain("server-secret");
     }
@@ -805,6 +805,7 @@ class DatabaseBackupServiceTest {
     }
 
     private final class FakeRuntime implements DmBackupRuntime {
+        @Override public String dexpHelp(ToolkitConfig.DatabaseBackup connection) { return "PARALLEL    workers\nTABLE_PARALLEL    workers per table"; }
         BackupCommand lastCommand;
         Path lastLocalTarget;
         VerificationRequest lastVerificationRequest;

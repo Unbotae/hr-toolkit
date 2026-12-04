@@ -26,14 +26,11 @@ import java.util.Base64;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
-import java.util.regex.Pattern;
 
 public final class JschDmBackupRuntime implements DmBackupRuntime {
     private static final int CONNECT_TIMEOUT = 15_000;
     private static final int CHANNEL_CONNECT_TIMEOUT = 60_000;
     private static final int VERIFY_TIMEOUT = 10_000;
-    private static final Pattern FINISHED_WITH_WARNINGS = Pattern.compile(
-            "(?i)terminate export success with [1-9][0-9]* warnings?\\.?");
     private final Path knownHosts;
     private final PinnedHost pinnedHost;
 
@@ -131,6 +128,16 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     }
 
     @Override
+    public String dexpHelp(com.hrtoolkit.console.platform.config.ToolkitConfig.DatabaseBackup connection) throws Exception {
+        Session session = keySession(connection);
+        try {
+            String path = connection.getDexpPath();
+            ExecResult result = exec(session, withToolEnvironment(path, shell(path) + " HELP 2>&1"), null, VERIFY_TIMEOUT);
+            return result.exitCode == 0 ? result.output : "";
+        } finally { session.disconnect(); }
+    }
+
+    @Override
     public RunResult execute(BackupCommand command, Path localTarget, LineListener listener) throws Exception {
         Session session = keySession(command.getConnection());
         try {
@@ -164,9 +171,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
                 + withToolEnvironment(command.getConnection().getDexpPath(), nativeWithCredentialFd(command.getCommand())) + " 2>&1", listener, command.connectionInput());
         try {
             long size = remoteSize(session, command.getRemoteDmp());
-            String output = result.output.trim();
-            String finalLine = output.substring(output.lastIndexOf('\n') + 1).trim();
-            if (size <= 0 || !verifiedExportExit(result.exitCode, finalLine)) {
+            if (!completeTrustedExport(result.exitCode, size)) {
                 return new RunResult(result.exitCode == 0 ? 1 : result.exitCode, size);
             }
             Files.createDirectories(localTarget.getParent());
@@ -377,9 +382,10 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
                 || value.contains("successfully exported no.");
     }
 
-    static boolean verifiedExportExit(int exitCode, String finalLine) {
-        return exitCode == 0 || exitCode > 0 && exitCode < 128 && FINISHED_WITH_WARNINGS.matcher(finalLine).matches();
+    static boolean completeTrustedExport(int nativeExit, long dmpSize) {
+        return nativeExit == 0 && dmpSize > 0;
     }
+
     private static String[] discoverNativeTools(Session session, String installationDirectory) throws Exception {
         if (blank(installationDirectory)) throw new IllegalArgumentException("DM 安装目录不能为空");
         String root = installationDirectory.trim().replaceAll("/+$", "");

@@ -44,10 +44,11 @@ class JschDmBackupRuntimeCommandTest {
     }
 
     @Test
-    void trustedExportsRequireTheNativeTerminalResultRatherThanProgress() {
-        assertThat(JschDmBackupRuntime.verifiedExportExit(137, "successfully exported NO.1 SCHEMA : GD")).isFalse();
-        assertThat(JschDmBackupRuntime.verifiedExportExit(1, "successfully exported NO.1 SCHEMA : GD")).isFalse();
-        assertThat(JschDmBackupRuntime.verifiedExportExit(137, "terminate export success with 3 warnings")).isFalse();
-        assertThat(JschDmBackupRuntime.verifiedExportExit(1, "terminate export success with 3 warnings")).isTrue();
+    void trustedExportsRejectPartialFilesRegardlessOfTheNativeLogLanguage() {
+        assertThat(JschDmBackupRuntime.completeTrustedExport(137, 2048)).isFalse();
+        assertThat(JschDmBackupRuntime.completeTrustedExport(1, 2048)).isFalse();
+        assertThat(JschDmBackupRuntime.completeTrustedExport(2, 2048)).isFalse();
+        assertThat(JschDmBackupRuntime.completeTrustedExport(0, 0)).isFalse();
+        assertThat(JschDmBackupRuntime.completeTrustedExport(0, 2048)).isTrue();
     }
 }

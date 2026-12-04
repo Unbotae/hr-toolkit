@@ -7,6 +7,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class DmBackupCommandBuilderTest {
     @Test
+    void schemaLimitsOnlyUseOptionsAdvertisedByTheInstalledClient() {
+        java.util.List<String> options = new java.util.ArrayList<>();
+        DmBackupCommandBuilder.addSupportedSchemaThreadLimits(options, "SOME_OPTION Example: PARALLEL=4\nPARALLELISM other");
+        assertThat(options).isEmpty();
+        DmBackupCommandBuilder.addSupportedSchemaThreadLimits(options, "  PARALLEL threads\nPARALLEL threads");
+        assertThat(options).containsExactly("PARALLEL=1");
+        options.clear();
+        DmBackupCommandBuilder.addSupportedSchemaThreadLimits(options, "table_parallel = table workers");
+        assertThat(options).containsExactly("TABLE_PARALLEL=1");
+    }
+
+    @Test
     void buildsSchemaAndTableCommandsWithoutFullDatabaseExport() {
         ToolkitConfig.Database database = new ToolkitConfig.Database();
         database.setHost("10.0.0.8"); database.setPort(5236); database.setUsername("HR3");

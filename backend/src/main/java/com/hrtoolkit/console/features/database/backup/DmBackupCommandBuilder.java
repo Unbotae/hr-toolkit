@@ -43,6 +43,16 @@ public final class DmBackupCommandBuilder {
         return args;
     }
 
+    static void addSupportedSchemaThreadLimits(List<String> arguments, String help) {
+        for (String line : help.split("\\r?\\n")) {
+            String option = line.trim().split("[\\s=|]+", 2)[0].toUpperCase(java.util.Locale.ROOT);
+            if ("PARALLEL".equals(option) || "TABLE_PARALLEL".equals(option)) {
+                String argument = option + "=1";
+                if (!arguments.contains(argument)) arguments.add(argument);
+            }
+        }
+    }
+
     static String renderExport(List<String> arguments, boolean quoteTool) {
         String tool = arguments.get(0);
         StringBuilder command = new StringBuilder(quoteTool ? shell(tool) : tool);

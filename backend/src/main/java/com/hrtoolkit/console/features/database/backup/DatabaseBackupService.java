@@ -617,16 +617,20 @@ public final class DatabaseBackupService implements AutoCloseable {
                 ? remote(input.remoteDirectory, ".staging-" + job.id) : input.remoteDirectory;
         String remoteDmp = remote(exportDirectory, dmp), remoteLog = remote(exportDirectory, log);
         String tool = backup.getDexpPath();
+        boolean table = job.kind.startsWith("TABLE");
         List<String> arguments = DmBackupCommandBuilder.exportArguments(tool, database, job.target, dmp,
-                exportDirectory, log, input.fileVersion, job.kind.startsWith("TABLE"));
-        String command = DmBackupCommandBuilder.renderExport(arguments, true);
+                exportDirectory, log, input.fileVersion, table);
         job.password = database.getPassword();
-        job.command = command;
-        job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
-        job.stage("EXPORT", "RUNNING", "正在远端导出", clock.get());
         Path localLog = root.resolve("logs").resolve(log);
         long size = 0L;
         try {
+            if (!table) {
+                DmBackupCommandBuilder.addSupportedSchemaThreadLimits(arguments, runtime.dexpHelp(backup));
+            }
+            String command = DmBackupCommandBuilder.renderExport(arguments, true);
+            job.command = command;
+            job.stage("PRECHECK", "SUCCEEDED", "运行条件检查通过", clock.get());
+            job.stage("EXPORT", "RUNNING", "正在远端导出", clock.get());
             DmBackupRuntime.RunResult result = runtime.execute(new DmBackupRuntime.BackupCommand(backup, command,
                     remoteDmp, remoteLog, DmBackupCommandBuilder.connectionInput(database)), local, job::line);
             if (result.getExitCode() != 0) throw new IllegalStateException("dexp 退出码 " + result.getExitCode());
