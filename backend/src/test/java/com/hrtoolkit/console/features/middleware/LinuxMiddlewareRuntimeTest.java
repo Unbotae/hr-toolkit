@@ -20,6 +20,31 @@ class LinuxMiddlewareRuntimeTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void missingTomcatProcessHasNoRuntimeUserEvenWhenToolkitHasOne() {
+        ToolkitConfig config = ToolkitConfig.defaults();
+        config.getInitialization().getPaths().setTomcatHome(temporaryDirectory.resolve("unused-tomcat").toString());
+        assertThat(new LinuxMiddlewareRuntime(temporaryDirectory).tomcatStatus(config).getUser()).isNull();
+    }
+
+    @Test
+    void attributesTheEffectiveUidOnlyToTheUniquelyMatchingCatalinaBase() throws Exception {
+        Path home = temporaryDirectory.resolve("tomcat");
+        Path proc = Files.createDirectory(temporaryDirectory.resolve("proc"));
+        writeProcess(proc, "21", home.resolveSibling("tomcat2"), "42003");
+        writeProcess(proc, "22", home, "42001");
+        assertThat(LinuxMiddlewareRuntime.tomcatProcessUser(proc, home)).isEqualTo("UID 42001");
+        writeProcess(proc, "23", home, "42002");
+        assertThat(LinuxMiddlewareRuntime.tomcatProcessUser(proc, home)).isNull();
+    }
+
+    private static void writeProcess(Path proc, String pid, Path home, String uid) throws Exception {
+        Path process = Files.createDirectory(proc.resolve(pid));
+        String command = "java\0-Dcatalina.base=" + home + "\0org.apache.catalina.startup.Bootstrap\0start\0";
+        Files.write(process.resolve("cmdline"), command.getBytes(StandardCharsets.UTF_8));
+        Files.write(process.resolve("status"), ("Uid:\t8\t" + uid + "\t9\t9\n").getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
     void doesNotMatchAPrefixDirectoryOrSharedCatalinaHomeWithDifferentBase() {
         Path home = temporaryDirectory.resolve("tomcat").toAbsolutePath().normalize();
         assertThat(LinuxMiddlewareRuntime.isTomcatCommandLine("java -Dcatalina.base=" + home

@@ -37,8 +37,53 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
 
     @Override
     public TomcatStatus tomcatStatus(ToolkitConfig config) {
-        TomcatObservation value = componentProbe.tomcat(config.getInitialization().getPaths().getTomcatHome());
-        return new TomcatStatus(value.getStatus(), value.getPort(), System.getProperty("user.name"), value.getError());
+        String home = config.getInitialization().getPaths().getTomcatHome();
+        TomcatObservation value = componentProbe.tomcat(home);
+        String user = "UNAVAILABLE".equals(value.getStatus()) ? null
+                : tomcatProcessUser(Paths.get("/proc"), Paths.get(home).toAbsolutePath().normalize());
+        return new TomcatStatus(value.getStatus(), value.getPort(), user, value.getError());
+    }
+
+    static String tomcatProcessUser(Path proc, Path home) {
+        String user = null;
+        boolean matched = false;
+        try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(proc, "[0-9]*")) {
+            for (Path entry : entries) {
+                Path cmdline = entry.resolve("cmdline");
+                if (!matchesProcess(cmdline, home)) continue;
+                if (matched) return null;
+                matched = true;
+                user = effectiveUser(entry);
+                if (!matchesProcess(cmdline, home)) return null;
+            }
+        } catch (IOException | SecurityException unavailable) {
+            return null;
+        }
+        return user;
+    }
+
+    private static boolean matchesProcess(Path cmdline, Path home) {
+        try {
+            return TomcatLifecycle.matches(new String(Files.readAllBytes(cmdline), StandardCharsets.UTF_8), home);
+        } catch (IOException unavailable) {
+            return false; // A process can exit or be hidden during enumeration.
+        }
+    }
+
+    private static String effectiveUser(Path entry) throws IOException {
+        for (String line : Files.readAllLines(entry.resolve("status"), StandardCharsets.ISO_8859_1)) {
+            if (!line.startsWith("Uid:")) continue;
+            String[] fields = line.trim().split("\\s+");
+            if (fields.length < 3 || !fields[2].matches("[0-9]+")) return null;
+            String uid = fields[2];
+            // Non-dumpable processes can have root-owned proc entries despite a non-root effective UID.
+            if (entry.getFileSystem().supportedFileAttributeViews().contains("unix")
+                    && uid.equals(String.valueOf(Files.getAttribute(entry, "unix:uid")))) {
+                return Files.getOwner(entry).getName();
+            }
+            return "UID " + uid;
+        }
+        return null;
     }
 
     @Override
