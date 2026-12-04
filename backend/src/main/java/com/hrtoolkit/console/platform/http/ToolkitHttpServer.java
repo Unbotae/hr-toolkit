@@ -549,6 +549,9 @@ public final class ToolkitHttpServer implements AutoCloseable {
             } catch (RiskOperationDeniedException exception) {
                 writeJson(context, HttpResponseStatus.FORBIDDEN,
                         error(exception.getReasonCode(), exception.getMessage()), keepAlive, null);
+            } catch (DatabaseBackupService.TableLookupUnavailable failure) {
+                writeJson(context, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        error(DatabaseBackupService.TableLookupUnavailable.CODE, failure.getMessage(), true), keepAlive, null);
             } catch (IllegalArgumentException exception) {
                 writeJson(context, HttpResponseStatus.BAD_REQUEST,
                         error("VALIDATION_ERROR", exception.getMessage()), keepAlive, null);
@@ -2338,10 +2341,14 @@ public final class ToolkitHttpServer implements AutoCloseable {
     }
 
     private static Map<String, Object> error(String code, String message) {
+        return error(code, message, false);
+    }
+
+    private static Map<String, Object> error(String code, String message, boolean retryable) {
         Map<String, Object> details = new LinkedHashMap<String, Object>();
         details.put("code", code);
         details.put("message", message);
-        details.put("retryable", false);
+        details.put("retryable", retryable);
         return Collections.<String, Object>singletonMap("error", details);
     }
 

@@ -776,6 +776,25 @@ class DatabaseBackupServiceTest {
         }
     }
 
+    @Test
+    void lookupResourceFailureIsRetryableAndDoesNotExposeTheJdbcDiagnosticOrCreateAJob() throws Exception {
+        ToolkitConfig config = configured();
+        config.getDatabaseBackup().setVerified(true);
+        config.getDatabaseBackup().setPrivateKeyPath(Files.createFile(temporaryDirectory.resolve("lookup-key.vault")).toString());
+        YamlConfigStore store = new YamlConfigStore(temporaryDirectory.resolve("lookup.yml"));
+        store.save(config);
+        ExecutionRecordService records = new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records")));
+        try (DatabaseBackupService service = DatabaseBackupService.manualMaintenance(config, store, temporaryDirectory,
+                new FakeRuntime(), records, Runnable::run, Instant::now,
+                (db,user,password) -> {throw new java.sql.SQLException("protected text", "HY001", -42);})) {
+            assertThatThrownBy(() -> service.startTableBackup("A01","9","operator"))
+                    .isInstanceOf(DatabaseBackupService.TableLookupUnavailable.class)
+                    .hasMessageContaining("-42").hasMessageNotContaining("protected text");
+            assertThat(service.view().isRunning()).isFalse();
+            assertThat(service.view().getRecords()).isEmpty();
+        }
+    }
+
     private static ToolkitConfig configured() {
         ToolkitConfig config = ToolkitConfig.defaults(); config.setInitializationState("READY");
         config.getInitialization().setDatabaseVerified(true); config.getInitialization().setDatabaseType("DM");

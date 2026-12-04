@@ -259,6 +259,14 @@ public final class MaintenanceProcess implements AutoCloseable {
                 try (OutputStream output = request.getOutputStream()) { output.write(body); }
             }
             int status = request.getResponseCode();
+            if (status == HttpURLConnection.HTTP_UNAVAILABLE) {
+                try (InputStream response = request.getErrorStream()) {
+                    JsonNode error = response == null ? null : JSON.readTree(response);
+                    if (error != null && DatabaseBackupService.TableLookupUnavailable.CODE.equals(error.path("code").asText())) {
+                        throw new DatabaseBackupService.TableLookupUnavailable(error.path("message").asText());
+                    }
+                }
+            }
             if (status == HttpURLConnection.HTTP_BAD_REQUEST) {
                 try (InputStream response = request.getErrorStream()) {
                     JsonNode error = response == null ? null : JSON.readTree(response);
@@ -635,6 +643,9 @@ public final class MaintenanceProcess implements AutoCloseable {
             } else {
                 request.sendResponseHeaders(404, -1);
             }
+        } catch (DatabaseBackupService.TableLookupUnavailable failure) {
+            json(request, 503, JSON.createObjectNode().put("code", DatabaseBackupService.TableLookupUnavailable.CODE)
+                    .put("message", failure.getMessage()));
         } catch (IllegalArgumentException failure) {
             json(request, 400, Collections.singletonMap("message", failure.getMessage()));
         } finally {

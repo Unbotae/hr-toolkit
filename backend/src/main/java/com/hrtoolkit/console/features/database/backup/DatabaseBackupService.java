@@ -832,16 +832,28 @@ public final class DatabaseBackupService implements AutoCloseable {
                 }
             }
         } catch (IllegalArgumentException exception) { throw exception; }
-        catch (Exception exception) { throw new IllegalArgumentException("表存在性校验失败：" + message(exception), exception); }
+        catch (java.sql.SQLException unavailable) {
+            throw new TableLookupUnavailable("达梦未完成表查验，备份尚未开始。请检查数据库连接、资源及元数据读取权限（达梦错误码 "
+                    + unavailable.getErrorCode() + "）");
+        } catch (Exception unavailable) {
+            throw new TableLookupUnavailable("无法连接达梦查验表，备份尚未开始。请核对当前数据库连接后重试");
+        }
     }
 
-    private static void verifyVisibleDmTable(Connection connection, String schema, String table, String username,
+    public static final class TableLookupUnavailable extends RuntimeException {
+        public static final String CODE = "BACKUP_TABLE_LOOKUP_UNAVAILABLE";
+        public TableLookupUnavailable(String message) { super(message); }
+    }
+
+    static void verifyVisibleDmTable(Connection connection, String schema, String table, String username,
                                             String qualified) throws java.sql.SQLException {
         boolean ownSchema = schema.equalsIgnoreCase(username);
-        String query = ownSchema ? "SELECT 1 FROM USER_TABLES WHERE TABLE_NAME=?"
+        String query = ownSchema ? "SELECT 1 FROM DUAL WHERE OBJECT_ID(?, 'U') IS NOT NULL"
                 : "SELECT 1 FROM ALL_TABLES WHERE TABLE_NAME=? AND OWNER=?";
         try (PreparedStatement statement = connection.prepareStatement(query)) {
-            statement.setString(1, table);
+            statement.setQueryTimeout(5);
+            statement.setMaxRows(1);
+            statement.setString(1, ownSchema ? schema + "." + table : table);
             if (!ownSchema) statement.setString(2, schema);
             try (ResultSet tables = statement.executeQuery()) {
                 if (!tables.next()) throw new IllegalArgumentException("数据库中未找到表 " + qualified);
