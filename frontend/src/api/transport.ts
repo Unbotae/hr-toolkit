@@ -3,7 +3,7 @@ export class ConnectionError extends Error {
 }
 
 function isAborted(error: unknown) {
-  return error instanceof Error && error.name === "AbortError";
+  return typeof error === "object" && error !== null && "name" in error && error.name === "AbortError";
 }
 
 function httpMessage(status: number, code?: string) {
