@@ -1,3 +1,4 @@
+import { fetchService } from "../../api/transport";
 import { useEffect, useState } from "react";
 import { browserScope, serviceUrl } from "../center/scope";
 
@@ -23,7 +24,7 @@ export default function PackageCatalina({
       : serviceUrl(path);
     void (async () => {
       try {
-        const response = await fetch(url, {
+        const response = await fetchService(url, {
           credentials: "same-origin",
           signal: abort.signal,
         });

@@ -1,3 +1,4 @@
+import { fetchService } from "../../api/transport";
 import { serviceUrl } from "../center/scope";
 
 export function requestId() {
@@ -19,7 +20,7 @@ export async function packageRequest<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const response = await fetch(serviceUrl(path), {
+  const response = await fetchService(serviceUrl(path), {
     credentials: "same-origin",
     ...options,
   });

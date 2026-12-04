@@ -1,3 +1,4 @@
+import { fetchService } from "../../api/transport";
 import {
   api,
   SESSION_EXPIRED_EVENT,
@@ -57,7 +58,7 @@ function nodeRoot(base: string, id: string) {
   return centerPath(base) + "/nodes/" + id + "/api/";
 }
 async function response(url: string, init: RequestInit = {}) {
-  const r = await fetch(url, { credentials: "same-origin", ...init });
+  const r = await fetchService(url, { credentials: "same-origin", ...init });
   if (!r.ok) {
     const error = await r.json().catch(() => null);
     if (r.status === 401 && error?.error?.code === "AUTH_REQUIRED")

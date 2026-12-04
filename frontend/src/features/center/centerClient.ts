@@ -1,3 +1,4 @@
+import { fetchService } from "../../api/transport";
 import {
   SESSION_EXPIRED_EVENT,
   type ExecutionRecordPage,
@@ -19,7 +20,7 @@ const post = (body: object, csrf?: string): RequestInit => ({
   body: JSON.stringify(body),
 });
 async function call(url: string, options?: RequestInit) {
-  const response = await fetch(url, { credentials: "same-origin", ...options });
+  const response = await fetchService(url, { credentials: "same-origin", ...options });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     if (response.status === 401 && body?.error?.code === "AUTH_REQUIRED")

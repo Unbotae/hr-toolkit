@@ -110,7 +110,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
         <RotateCcw size={15} className={loading ? "is-spinning" : undefined} /></button></header>
     {error && <div className="db-upgrade-error" role="alert"><AlertCircle size={15} />{error}</div>}
     {loading && !data ? <div className="db-upgrade-loading"><LoaderCircle size={18} className="is-spinning" />正在读取</div> : data && <>
-      {data.sharedResult && <section className="db-shared-result"><h2>共享数据库最近一次正式升级</h2><p><strong>{data.sharedResult.nodeName || data.sharedResult.nodeId}</strong> · {new Date(data.sharedResult.finishedAt || data.sharedResult.startedAt).toLocaleString()} · {data.sharedResult.status}</p><p>共 {data.sharedResult.total} 条，成功 {data.sharedResult.okCount} 条，跳过 {data.sharedResult.skippedCount} 条，失败 {data.sharedResult.failedCount} 条</p></section>}
+      {data.sharedResult && <section className="db-shared-result"><h2>共享数据库最近一次正式升级</h2><p><strong>{data.sharedResult.nodeName || data.sharedResult.nodeId}</strong> · {new Date(data.sharedResult.finishedAt || data.sharedResult.startedAt).toLocaleString()} · {({SUCCEEDED:"成功",FAILED:"失败",RUNNING:"执行中",INTERRUPTED:"已中断",PENDING:"待执行"} as Record<string,string>)[data.sharedResult.status] ?? "状态未知"}</p><p>共 {data.sharedResult.total} 条，成功 {data.sharedResult.okCount} 条，跳过 {data.sharedResult.skippedCount} 条，失败 {data.sharedResult.failedCount} 条</p></section>}
       <section className="db-upgrade-setup">
         <div className="db-file-pane">
           <header><strong>升级文件</strong><div>

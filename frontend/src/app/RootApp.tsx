@@ -54,7 +54,10 @@ export function RootApp() {
 
   const b=state.bootstrap;
   const scope=browserScope();
-  const loggedOut=()=>{clearUnlockToken();void loadBootstrap();};
+  const loggedOut=()=>{
+    clearUnlockToken();
+    setState({kind:"ready",bootstrap:{...b,authenticated:false,csrfToken:undefined}});
+  };
   if(b.mode==="center" && b.initializationState==="UNINITIALIZED") return <Credentials setup onSaved={()=>void loadBootstrap()}/>;
   if (!state.bootstrap.authenticated) {
     return <LoginPage recoveryEnabled={!b.mode} onAuthenticated={(bootstrap) => scope.nodeId ? void loadBootstrap() : setState({ kind: "ready", bootstrap })} />;
@@ -65,7 +68,7 @@ export function RootApp() {
     return <><NodeReturn enabled={b.mode==="node"} name={b.nodeName}/><InitializationPage centerManaged={b.mode==="node"} csrfToken={state.bootstrap.csrfToken ?? ""} onCompleted={() => void loadBootstrap()} /></>;
   }
 
-  return <App username={b.username} nodeName={b.mode==="node"?b.nodeName||"系统工作台":undefined} csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={() => void loadBootstrap()} />;
+  return <App username={b.username} nodeName={b.mode==="node"?b.nodeName||"系统工作台":undefined} csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={loggedOut} />;
 }
 
 function NodeReturn({enabled,name}:{enabled:boolean;name?:string}){return enabled?<header className="center-top"><a href={new URL("#/site/systems",browserScope().base).href}>返回现场工作台</a><strong>{name}</strong></header>:null;}

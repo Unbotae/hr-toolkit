@@ -1,3 +1,4 @@
+import { ConnectionError, fetchService } from "./transport";
 import {browserWindowId,storedUnlockToken} from "../app/unlockSession";
 import {browserScope,serviceUrl} from "../features/center/scope";
 export type BootstrapState = {
@@ -602,7 +603,7 @@ function nodeGrantHeaders(path:string):Record<string,string> {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(apiUrl(path), {
+  const response = await fetchService(apiUrl(path), {
     credentials: "same-origin",
     ...init,
     headers: {
@@ -652,7 +653,7 @@ async function packageUploadRequest<T>(path: string, init: RequestInit, timeoutM
 }
 
 async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
-  const response = await fetch(apiUrl(path), { credentials: "same-origin", ...init,
+  const response = await fetchService(apiUrl(path), { credentials: "same-origin", ...init,
     headers: { Accept: "application/octet-stream", ...nodeGrantHeaders(path), ...init?.headers } });
   if (!response.ok) {
     let message = "下载失败";
@@ -684,8 +685,16 @@ function operationHeaders(csrfToken: string, settingsMode: boolean, windowId?: s
 
 export const api = {
   bootstrap: () => request<BootstrapState>("api/bootstrap"),
-  logout: (csrfToken: string) => request<void>("api/auth/logout", { method: "POST",
-    headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({}) }),
+  logout: async (csrfToken: string) => {
+    try {
+      await request<void>("api/auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrfToken }, body: JSON.stringify({}) });
+    } catch (error) {
+      if (error instanceof Error && "status" in error && error.status === 401 &&
+          "code" in error && error.code === "AUTH_REQUIRED") return;
+      if (error instanceof ConnectionError) throw new Error("未能确认退出，请检查网络或主控连接后重试");
+      throw error;
+    }
+  },
   capabilities: () => request<CapabilitySnapshot>("api/capabilities"),
   resourceMetrics: (range: ResourceMetrics["range"]) =>
     request<ResourceMetrics>(`api/metrics?range=${encodeURIComponent(range)}`),
