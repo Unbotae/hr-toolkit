@@ -1,4 +1,5 @@
 import { AlertCircle, Check, Download, Eye, FileArchive, FileInput, LoaderCircle, PanelsTopLeft, Plug, RotateCcw, RotateCw, UploadCloud, X } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type InitializationProject, type PackageKind, type PackageUpgradeView } from "../api/client";
 import PackageCatalina from "../features/packages/PackageCatalina";
@@ -38,11 +39,22 @@ type UploadTask = {
 export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = "", windowId = "", onRequireUnlock = () => undefined }: {
   csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
 }) {
-  const [view, setView] = useState<PackageUpgradeView | null>(null); const [requestedKind, setKind] = useState<PackageKind>("FRONTEND");
+  const [view, setView] = useState<PackageUpgradeView | null>(null);
+  const [params, setParams] = useSearchParams();
+  const tabKey = "hr-package-kind:" + window.location.pathname;
+  const savedKind = params.get("kind") ?? window.sessionStorage.getItem(tabKey);
+  const requestedKind = tabs.find(tab => tab.kind === savedKind)?.kind ?? "FRONTEND";
+  const setKind = (next: PackageKind) => {
+    const updated = new URLSearchParams(params);
+    updated.set("kind", next);
+    setParams(updated, { replace: true });
+  };
   const [middleware, setMiddleware] = useState<MiddlewareDiscovery>({ status: "LOADING" });
   const middlewareGeneration = useRef(0);
   const middlewareKind = middleware.status === "READY" ? middleware.type === "TOMCAT" ? "WAR" : "INJECT" : null;
-  const kind = (requestedKind === "WAR" || requestedKind === "INJECT") && requestedKind !== middlewareKind ? "FRONTEND" : requestedKind;
+  const needsMiddleware = requestedKind === "WAR" || requestedKind === "INJECT";
+  const waitingForKind = needsMiddleware && middleware.status === "LOADING";
+  const kind = needsMiddleware && requestedKind !== middlewareKind ? "FRONTEND" : requestedKind;
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null); const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<PackageUpgradeView["records"][number] | null>(null);
@@ -112,8 +124,10 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
   const visibleTabs = tabs.filter((tab) => tab.kind === "FRONTEND" || tab.kind === "INTERFACE"
     || tab.kind === middlewareKind);
   useEffect(() => {
-    if (requestedKind !== kind) setKind(kind);
-  }, [requestedKind, kind]);
+    if (!needsMiddleware || middleware.status === "READY") {
+      window.sessionStorage.setItem(tabKey, kind);
+    }
+  }, [needsMiddleware, middleware.status, tabKey, kind]);
   useEffect(() => { if (!view?.activeJob || view.activeJob.status !== "RUNNING") return;
     const timer = window.setInterval(() => void load(true), 1000); return () => window.clearInterval(timer); }, [view?.activeJob?.status, load]);
   const requireUnlock = () => { if (unlocked) return true; onRequireUnlock(); return false; };
@@ -267,7 +281,7 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
         type="button" role="tab" id={`package-tab-${tab.kind}`} aria-controls={`package-panel-${tab.kind}`} aria-selected={kind === tab.kind} tabIndex={kind === tab.kind ? 0 : -1}
         className={kind === tab.kind ? "is-active" : ""} onClick={() => setKind(tab.kind)} title={version.detail}>
         <Icon size={16} aria-hidden="true"/><span className="package-tab-copy"><strong>{tab.label}</strong><small>当前 <span>{version.label}</span></small></span></button>; })}</nav>
-      {loading && !view ? <div className="package-loading"><LoaderCircle className="is-spinning" size={18}/>正在读取</div> : state && <div className="package-body" role="tabpanel" id={`package-panel-${kind}`} aria-labelledby={`package-tab-${kind}`}>
+      {(waitingForKind || (loading && !view)) ? <div className="package-loading"><LoaderCircle className="is-spinning" size={18}/>正在读取</div> : state && <div className="package-body" role="tabpanel" id={`package-panel-${kind}`} aria-labelledby={`package-tab-${kind}`}>
         <section className="package-operation">
           <header><div><span className="package-symbol"><FileArchive size={19}/></span><div><h2>{state.label}</h2><p>{state.currentPath || "尚未配置当前包路径"}</p></div></div>
             <span className={state.available ? "is-ready" : "is-disabled"}>{state.available ? "可用" : "当前不可用"}</span></header>

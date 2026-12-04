@@ -1,4 +1,5 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { BrowserRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api/client";
@@ -14,7 +15,12 @@ const view = { packages: { FRONTEND: { kind:"FRONTEND",label:"前端包升级",a
   INTERFACE: { kind:"INTERFACE",label:"接口 JAR 升级",available:false,currentPath:"",currentVersion:"-",versionSource:"未识别",uploadedName:null,uploadedVersion:null,uploadedAt:null,uploadedValid:false,error:null },
   INJECT: { kind:"INJECT",label:"WAR 配置注入",available:true,currentPath:"/work/longshine.war",currentVersion:"-",versionSource:"未识别",uploadedName:null,uploadedVersion:null,uploadedAt:null,uploadedValid:false,error:null } }, activeJob:null,records:[],polledAt:"2026-09-27T13:30:00Z" } as const;
 
+function renderPage() {
+  return render(<BrowserRouter><PackageUpgradePage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window"/></BrowserRouter>);
+}
+
 beforeEach(() => {
+  window.history.replaceState(null, "", "/packages");
   vi.mocked(api.initializationDraft).mockResolvedValue({ project: { middlewareType: "TOMCAT" } } as never);
   vi.mocked(api.acknowledgePackageUpload).mockResolvedValue(view as never);
 });
@@ -24,7 +30,7 @@ test("cancels a stranded upload discovered after refresh", async () => {
   vi.mocked(api.packageUpgrade).mockResolvedValueOnce({ ...view, activeUpload } as never).mockResolvedValue(view as never);
   vi.mocked(api.cancelPackageUpload).mockResolvedValue({ ...activeUpload, state: "CANCELED" } as never);
   const user = userEvent.setup();
-  render(<PackageUpgradePage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window"/>);
+  renderPage();
   await user.click(await screen.findByRole("button", { name: "取消旧上传" }));
   expect(api.cancelPackageUpload).toHaveBeenCalledWith("FRONTEND", "old-id", "csrf", "window", "unlock");
   await waitFor(() => expect(screen.queryByRole("button", { name: "取消旧上传" })).not.toBeInTheDocument());
@@ -40,7 +46,7 @@ test("cancels on upload failure and restarts the next file from zero", async () 
   vi.mocked(api.cancelPackageUpload).mockResolvedValue({ state: "CANCELED" } as never);
   vi.mocked(api.completePackageUpload).mockResolvedValue(view as never);
   const user = userEvent.setup();
-  const { container } = render(<PackageUpgradePage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window"/>);
+  const { container } = renderPage();
   await screen.findByRole("button", { name: "选择程序包" });
   const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
   const file = new File(["package content"], "webapp.zip", { type: "application/zip" });
@@ -61,7 +67,7 @@ test.each(["pagehide", "offline", "cancel"])("aborts the active request and canc
     new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })));
   vi.mocked(api.cancelPackageUpload).mockResolvedValue({ state: "CANCELED" } as never);
   const user = userEvent.setup();
-  const { container } = render(<PackageUpgradePage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window"/>);
+  const { container } = renderPage();
   await screen.findByRole("button", { name: "选择程序包" });
   await user.upload(container.querySelector<HTMLInputElement>('input[type="file"]')!,
     new File(["package"], "webapp.zip", { type: "application/zip" }));
@@ -78,7 +84,7 @@ test("cleans up a known upload ID even if the initialization response is lost", 
   vi.mocked(api.beginPackageUpload).mockRejectedValueOnce(new Error("响应丢失"));
   vi.mocked(api.cancelPackageUpload).mockResolvedValue({ state: "CANCELED" } as never);
   const user = userEvent.setup();
-  const { container } = render(<PackageUpgradePage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window"/>);
+  const { container } = renderPage();
   await screen.findByRole("button", { name: "选择程序包" });
   await user.upload(container.querySelector<HTMLInputElement>('input[type="file"]')!,
     new File(["package"], "webapp.zip", { type: "application/zip" }));
@@ -87,4 +93,40 @@ test("cleans up a known upload ID even if the initialization response is lost", 
   const id = beginCalls[beginCalls.length - 1][6]?.uploadId;
   expect(id).toMatch(/^[0-9a-f-]{36}$/);
   expect(api.cancelPackageUpload).toHaveBeenCalledWith("FRONTEND", id, "csrf", "window", "unlock");
+});
+
+test("restores the node's tab after a refresh, a new menu visit, and delayed middleware discovery", async () => {
+  vi.mocked(api.packageUpgrade).mockResolvedValue(view as never);
+  const entry = "/site/nodes/node-a/packages";
+  window.history.replaceState(null, "", entry + "?from=tools");
+  const mounted = renderPage();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("tab", {name: /后端 WAR 升级/}));
+  const link = new URL(window.location.href);
+  expect(link.searchParams.get("kind")).toBe("WAR");
+  expect(link.searchParams.get("from")).toBe("tools");
+  expect(link.pathname).toBe(entry);
+  mounted.unmount();
+  let finish!: (draft: never) => void;
+  vi.mocked(api.initializationDraft).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const refreshed = renderPage();
+  await act(async () => finish({project: {middlewareType: "TOMCAT"}} as never));
+  expect(await screen.findByRole("tab", {name: /后端 WAR 升级/, selected: true})).toBeInTheDocument();
+  refreshed.unmount();
+  window.history.replaceState(null, "", entry);
+  const returned = renderPage();
+  expect(await screen.findByRole("tab", {name: /后端 WAR 升级/, selected: true})).toBeInTheDocument();
+  returned.unmount();
+  window.history.replaceState(null, "", "/site/nodes/node-b/packages");
+  renderPage();
+  await screen.findByRole("tab", {name: /后端 WAR 升级/});
+  expect(screen.getByRole("tab", {name: /前端包升级/, selected: true})).toBeInTheDocument();
+});
+
+test.each(["invalid", "INJECT"])("opens the frontend panel for unavailable or invalid kind %s", async (kind) => {
+  vi.mocked(api.packageUpgrade).mockResolvedValue(view as never);
+  window.history.replaceState(null, "", "/packages?kind=" + kind);
+  renderPage();
+  await screen.findByRole("tab", {name: /后端 WAR 升级/});
+  expect(screen.getByRole("tab", {name: /前端包升级/, selected: true})).toBeInTheDocument();
 });
