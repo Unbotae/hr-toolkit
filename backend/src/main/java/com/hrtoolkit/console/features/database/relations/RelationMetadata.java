@@ -79,7 +79,34 @@ final class RelationMetadata {
                 if (objects.containsKey(source) && objects.containsKey(target) && seen.add(source + ":" + target))
                     edges.add(edge(source, target, "DEPENDENCY", "SYS.SYSDEPENDENCIES", "", null, "resolved"));
             }
-        } catch (SQLException e) { partial("无法完整读取原生依赖字典，请检查元数据权限或查询超时。"); }
+        } catch (SQLException e) {
+            // DM -5504 is returned for SYS catalog access with a normal application account.
+            if (e.getErrorCode() == -5504 && !expired()) accessibleDependencies(connection, schema, seen);
+            else partial("无法完整读取原生依赖字典，请检查元数据权限或查询超时。");
+        }
+    }
+
+    private void accessibleDependencies(Connection connection, String schema, Set<String> seen) {
+        String sql = "SELECT NAME,TYPE,REFERENCED_NAME,REFERENCED_TYPE FROM ALL_DEPENDENCIES "
+                + "WHERE OWNER=? AND REFERENCED_OWNER=? ORDER BY NAME,TYPE,REFERENCED_NAME,REFERENCED_TYPE";
+        Map<List<String>, Node> byNameAndType = new HashMap<>();
+        for (Node node : objects.values()) {
+            List<String> key = Arrays.asList(node.name, node.type);
+            // A name and type may only be used when they identify one loaded object.
+            byNameAndType.put(key, byNameAndType.containsKey(key) ? null : node);
+        }
+        try (PreparedStatement statement = prepare(connection, sql, ROW_LIMIT + 1, schema, schema);
+             ResultSet rows = statement.executeQuery()) {
+            int count = 0;
+            while (rows.next()) {
+                if (expired()) break;
+                if (++count > ROW_LIMIT) { partial("原生依赖读取达到 20000 行上限，未覆盖其余依赖。"); break; }
+                Node source = byNameAndType.get(Arrays.asList(rows.getString(1), rows.getString(2)));
+                Node target = byNameAndType.get(Arrays.asList(rows.getString(3), rows.getString(4)));
+                if (source != null && target != null && seen.add(source.id + ":" + target.id))
+                    edges.add(edge(source.id, target.id, "DEPENDENCY", "ALL_DEPENDENCIES", "", null, "resolved"));
+            }
+        } catch (SQLException denied) { partial("无法完整读取原生依赖字典，请检查元数据权限或查询超时。"); }
     }
 
     private void columns(Connection connection, String schema) {

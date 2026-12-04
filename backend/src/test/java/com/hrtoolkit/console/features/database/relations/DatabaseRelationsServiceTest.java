@@ -87,6 +87,15 @@ class DatabaseRelationsServiceTest {
         assertThat(f.connections).isZero();
     }
 
+    @Test void ordinaryDmUserUsesOwnerScopedDeclaredDependenciesWhenSystemCatalogIsDenied() {
+        Fixture f = new Fixture(); f.denyCatalog = true;
+        Map<String, Object> graph = f.inspect("P", "downstream");
+        assertThat(list(graph, "edges")).anySatisfy(e -> assertThat(e).containsEntry("source","object:2")
+                .containsEntry("target","object:1").containsEntry("kind","DEPENDENCY")
+                .containsEntry("evidence","ALL_DEPENDENCIES").containsEntry("confidence","resolved"));
+        assertThat(graph.get("warnings").toString()).doesNotContain("无法完整读取原生依赖字典");
+    }
+
     @Test void failureIsExplicitPartialAndDoesNotLeakJdbcSecrets() {
         Fixture f = new Fixture(); f.failDependencies = true;
         Map<String, Object> graph = f.inspect("EMP", "both");
@@ -768,7 +777,7 @@ class DatabaseRelationsServiceTest {
         List<Object[]> columns = rows(row("EMP", "ID"), row("DEPT", "ID"));
         List<Object[]> triggers = rows();
         List<Object[]> sources = rows(row("P", "PROC", 1, "BEGIN SELECT ID FROM EMP; END;"));
-        boolean failDependencies, failConnection, failSource;
+        boolean denyCatalog, failDependencies, failConnection, failSource;
         int connections;
         Object service;
         Fixture() {
@@ -813,8 +822,13 @@ class DatabaseRelationsServiceTest {
                     case "executeQuery":
                         if (query.contains("SYS.SYSDEPENDENCIES")) {
                             assertThat(query).contains("A.OWNER=?", "B.OWNER=?");
+                            if (denyCatalog) throw new SQLException("denied", "42000", -5504);
                             if (failDependencies) throw new SQLException("secret");
                             return result(dependencies);
+                        }
+                        if (query.contains("ALL_DEPENDENCIES")) {
+                            assertThat(query).contains("OWNER=?", "REFERENCED_OWNER=?");
+                            return result(rows(row("P","PROCEDURE","EMP","TABLE")));
                         }
                         if (query.contains("ALL_TAB_COLUMNS")) return result(columns);
                         if (query.contains("ALL_TRIGGERS")) {
