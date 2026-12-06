@@ -114,16 +114,15 @@ export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
         </button>
       </header>
 
-      <ServerPageTabs />
-
       <div className="resource-toolbar">
-        {error && <span className="resource-error" role="alert">{error}</span>}
-        {data?.historyError && <span className="resource-error" role="alert">{data.historyError}</span>}
+        <ServerPageTabs />
         <div className="segmented-control" aria-label="数据范围">
           {ranges.map((item) => <button key={item.value} type="button" aria-label={item.label} aria-pressed={range === item.value} onClick={() => setRange(item.value)}>{item.label.replace("过去 ", "")}</button>)}
         </div>
       </div>
 
+      {error && <span className="resource-error" role="alert">{error}</span>}
+      {data?.historyError && <span className="resource-error" role="alert">{data.historyError}</span>}
       {loading && !data ? <div className="resource-loading">正在读取资源数据</div> : data && <div className="resource-layout">
         <div className="trend-column">
           <section className="metric-panel" aria-label="CPU 使用率">

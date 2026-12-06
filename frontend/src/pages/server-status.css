@@ -11,7 +11,7 @@
 .page-tabs a[aria-selected="true"]::after { content: ""; position: absolute; height: 2px; left: 0; right: 0; bottom: -1px; background: var(--color-primary); border-radius: 2px 2px 0 0; }
 
 .resource-toolbar { min-height: 52px; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 12px; }
-.resource-toolbar .resource-error { margin-right: auto; color: var(--color-danger); font-size: 12px; overflow-wrap: anywhere; }
+.resource-page .resource-error { margin-right: auto; color: var(--color-danger); font-size: 12px; overflow-wrap: anywhere; }
 .resource-page .segmented-control { display: inline-flex; padding: 3px; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface); }
 .resource-page .segmented-control button { min-height: 28px; padding: 0 12px; border: 0; border-radius: 4px; background: transparent; color: var(--color-text-secondary); font-size: 12px; }
 .resource-page .segmented-control button:hover { background: var(--color-surface-subtle); }
@@ -77,15 +77,49 @@
 .resource-loading { min-height: 160px; display: grid; place-items: center; color: var(--color-text-secondary); font-size: 13px; }
 .resource-page .refresh-button .is-spinning { animation: resource-refresh .7s linear infinite; }
 @keyframes resource-refresh { to { transform: rotate(360deg); } }
-@media (max-width: 860px) {
-  .resource-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "trends" "storage" "logs"; grid-template-rows: auto auto auto; }
-  .resource-page .trend-column { grid-template-rows: repeat(2, auto); }
-  .resource-page .metric-panel .trend-chart { height: 180px; min-height: 180px; }
+.resource-toolbar {
+  min-height: 40px;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 2px;
+  margin-bottom: 12px;
 }
-@media (max-width: 560px) {
-  .resource-page .page-heading > div { align-items: flex-start; flex-direction: column; gap: 2px; }
-  .resource-page .sample-time { white-space: normal; }
-  .resource-page .segmented-control { width: 100%; }
-  .resource-page .segmented-control button { flex: 1; }
+.resource-toolbar .page-tabs { border: 0; }
+.main-content:has(> .resource-page) {
+  height: calc(100dvh - var(--topbar-height));
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 12px;
+}
+.resource-page { flex: 1; min-height: 0; }
+.resource-layout {
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 12px;
+}
+.resource-page .trend-column { min-height: 0; gap: 12px; }
+.resource-page .log-growth { min-height: 0; }
+.resource-page .metric-panel .trend-chart,
+.resource-page .log-growth .trend-chart { height: 0; min-height: 0; }
+@media (max-height: 800px), (max-width: 1100px) {
+  .resource-page .page-heading { min-height: 32px; margin-bottom: 4px; }
+  .resource-page .metric-panel > header,
+  .resource-page .storage-panel > header,
+  .resource-page .log-growth__heading { min-height: 36px; padding-block: 2px; }
+  .resource-page .metric-title { padding-block: 3px; }
+  .resource-page .disk-selector, .resource-page .storage-summary { padding-block: 5px; }
+  .resource-page .disk-facts, .resource-page .disk-capacity-label { margin-block: 4px; }
+  .resource-page .disk-metadata { padding-block: 4px; }
+}
+@media (max-width: 600px) {
+  .resource-page .sample-time { font-size: 10px; }
+  .resource-toolbar { gap: 2px; }
+  .resource-toolbar .page-tabs { gap: 8px; }
+  .resource-toolbar .segmented-control button { padding-inline: 5px; }
+  .resource-layout { gap: 6px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .resource-page .disk-metadata { grid-template-columns: 1fr; gap: 0; }
+  .resource-page .disk-facts { gap: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { .resource-page .is-spinning { animation: none; } }
