@@ -24,7 +24,7 @@ export async function packageRequest<T>(
     credentials: "same-origin",
     ...options,
   });
-  const data = await response.json();
+  const data = await response.json(path.endsWith("/action") ? ["BATCH_UNLOCK_REQUIRED"] : []);
   if (!response.ok) throw new Error(data?.error?.message || "程序包请求失败");
   return data as T;
 }

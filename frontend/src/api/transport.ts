@@ -24,10 +24,11 @@ export async function fetchService(url: string, init: RequestInit) {
   }
   return {
     ok: response.ok, status: response.status, headers: response.headers,
-    async json() {
+    async json(protocolMessages: readonly string[] = []) {
       try {
         const data = await response.json();
         if (!response.ok && data?.error && typeof data.error === "object" &&
+            !protocolMessages.includes(data.error.message) &&
             !/[\u3400-\u9fff]/.test(String(data.error.message ?? ""))) {
           data.error.message = httpMessage(response.status, data.error.code);
         }

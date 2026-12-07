@@ -8,6 +8,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+test("prompts for the batch password and resumes the same target after the center challenge", async () => {
+  const batch = { id: a, name: "app.zip", kind: "FRONTEND", state: "READY", index: 0,
+    createdAt: "2026-12-01T00:00:00Z", targets: [{ nodeId: b, name: "HR2", ip: "127.0.0.2", attempts: [] }] };
+  const actions: Array<{ nodeId: string; password?: string; windowId: string }> = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/action")) {
+      const action = JSON.parse(String(init?.body));
+      actions.push(action);
+      if (!action.password) return Response.json({ error: { code: "INVALID_REQUEST", message: "BATCH_UNLOCK_REQUIRED" } }, { status: 400 });
+      return Response.json(batch);
+    }
+    return Response.json(url.endsWith("/history") ? { nodes: [], records: [] } : [batch]);
+  }));
+  render(<CenterPackagesPage page="batch" nodes={[]} csrfToken="csrf" />);
+  await userEvent.selectOptions(screen.getByLabelText("包类型"), "FRONTEND");
+  await userEvent.click(await screen.findByRole("button", { name: "开始升级" }));
+  await userEvent.type(await screen.findByLabelText("二级密码"), "test-password");
+  await userEvent.click(screen.getByRole("button", { name: "验证并继续" }));
+  await waitFor(() => expect(actions).toHaveLength(2));
+  expect(actions.map(x => x.nodeId)).toEqual([b, b]);
+  expect(actions[1]).toMatchObject({ password: "test-password", windowId: actions[0].windowId });
+});
 test("cleanup is exposed only after the batch ends and refresh retains the recorded result", async () => {
   const archived = {
     id: a,
