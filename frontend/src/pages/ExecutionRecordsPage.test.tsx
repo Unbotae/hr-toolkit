@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type ExecutionRecord } from "../api/client";
@@ -17,6 +17,21 @@ const cleanupRecord: ExecutionRecord = {
 
 describe("ExecutionRecordsPage", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("keeps details closed when the requested record arrives after dismissal", async () => {
+    vi.spyOn(api, "executionRecords").mockResolvedValue({
+      records: [cleanupRecord], total: 1, page: 1, pageSize: 50,
+      modules: [], operations: [], executors: [],
+    });
+    let finish!: (value: Awaited<ReturnType<typeof api.executionRecord>>) => void;
+    vi.spyOn(api, "executionRecord").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const user = userEvent.setup();
+    render(<ExecutionRecordsPage />);
+    await user.click(await screen.findByRole("button", { name: "查看详情" }));
+    await user.click(screen.getByRole("button", { name: "关闭详情" }));
+    await act(async () => { finish({ record: cleanupRecord, log: "ok" }); });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
 
   it("keeps the table in its flexible row and wraps controls without clipping them", () => {
     expect(recordsCss).toMatch(/\.records-table-wrap\s*\{[^}]*grid-row:\s*3\s*;/);

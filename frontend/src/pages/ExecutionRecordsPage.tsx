@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Clipboard, Download, FileDown, RefreshCw, Search, X } from "lucide-react";
 import { api, type ExecutionRecord, type ExecutionRecordDetail, type ExecutionRecordFilters, type ExecutionRecordPage } from "../api/client";
 import "./execution-records.css";
@@ -24,13 +24,31 @@ export function ExecutionRecordsPage() {
 
   const applyFilters = () => setFilters({ ...draft, page: 1, pageSize: 50 });
   const reset = () => { setDraft(EMPTY_FILTERS); setFilters(EMPTY_FILTERS); };
-  const openDetail = async (record: ExecutionRecord) => {
-    setDetailLoading(true); setError(null);
-    try { setDetail(await api.executionRecord(record.id)); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "执行记录详情读取失败"); }
-    finally { setDetailLoading(false); }
+  const detailRequest = useRef(0);
+  const closeDetail = () => {
+    detailRequest.current++;
+    setDetail(null);
+    setDetailLoading(false);
   };
-  useEffect(()=>{const id=new URLSearchParams(window.location.search).get("record");if(!id)return;let active=true;setDetailLoading(true);api.executionRecord(id).then(result=>{if(active)setDetail(result);},e=>{if(active)setError(e.message);}).finally(()=>{if(active)setDetailLoading(false);});return()=>{active=false;};},[]);
+  const openDetail = useCallback(async (id: string) => {
+    const request = ++detailRequest.current;
+    setDetail(null);
+    setDetailLoading(true);
+    setError(null);
+    try {
+      const next = await api.executionRecord(id);
+      if (request === detailRequest.current) setDetail(next);
+    } catch (reason) {
+      if (request === detailRequest.current) setError(reason instanceof Error ? reason.message : "执行记录详情读取失败");
+    } finally {
+      if (request === detailRequest.current) setDetailLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("record");
+    if (id) void openDetail(id);
+    return () => { detailRequest.current++; };
+  }, [openDetail]);
   const downloadBlob = (blob: Blob, name: string) => {
     const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
     anchor.href = url; anchor.download = name; anchor.click(); URL.revokeObjectURL(url);
@@ -71,13 +89,13 @@ export function ExecutionRecordsPage() {
         {loading && <div className="records-state">正在读取执行记录</div>}
         {!loading && page?.records.length === 0 && <div className="records-state">暂无符合条件的执行记录</div>}
         {!loading && page?.records.map((record) => <RecordRow key={record.id} record={record}
-          onDetail={() => void openDetail(record)} onLog={() => void downloadLog(record)} onCopy={() => void copyId(record.id)} />)}
+          onDetail={() => void openDetail(record.id)} onLog={() => void downloadLog(record)} onCopy={() => void copyId(record.id)} />)}
       </div>
     </div>
     <footer className="records-footer"><span>共 {page?.total ?? 0} 条</span><div><button className="icon-button" aria-label="上一页" disabled={(page?.page ?? 1) <= 1} onClick={() => setFilters({ ...filters, page: (page?.page ?? 1) - 1 })}><ChevronLeft size={16} /></button><span>{page?.page ?? 1} / {totalPages}</span><button className="icon-button" aria-label="下一页" disabled={(page?.page ?? 1) >= totalPages} onClick={() => setFilters({ ...filters, page: (page?.page ?? 1) + 1 })}><ChevronRight size={16} /></button></div><button className="icon-button" aria-label="刷新执行记录" onClick={() => void load(filters)}><RefreshCw size={15} /></button></footer>
-    {(detail || detailLoading) && <div className="record-drawer-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetail(null); }}>
+    {(detail || detailLoading) && <div className="record-drawer-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDetail(); }}>
       <aside className="record-drawer" role="dialog" aria-modal="true" aria-label="执行记录详情">
-        <header><div><strong>执行记录详情</strong>{detail && <span>{detail.record.id}</span>}</div><button className="icon-button" aria-label="关闭详情" onClick={() => setDetail(null)}><X size={17} /></button></header>
+        <header><div><strong>执行记录详情</strong>{detail && <span>{detail.record.id}</span>}</div><button className="icon-button" aria-label="关闭详情" onClick={closeDetail}><X size={17} /></button></header>
         {detailLoading && <div className="records-state">正在读取详情</div>}
         {detail && <RecordDetail detail={detail} onDownload={() => void downloadLog(detail.record)} onCopy={() => void copyId(detail.record.id)} />}
       </aside>
