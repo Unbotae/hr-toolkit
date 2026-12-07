@@ -45,4 +45,11 @@
 .package-upload-status button { min-height: 34px; padding: 0 11px; border: 1px solid var(--color-border-strong); border-radius: 4px; background: #fff; color: var(--color-text); font-size: 12px; }
 .package-upload-status button:disabled { opacity: .5; cursor: not-allowed; }
 .package-upload-status button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.package-current-tag { margin-left: 6px; padding: 2px 5px; border-radius: 4px; background: var(--color-primary-soft); color: var(--color-primary); }
+.package-page .package-record-fields { display: flex; flex-wrap: wrap; gap: 1px 16px; }
+.package-page .package-actions { flex-wrap: wrap; }
+.package-page .package-actions button { width: auto; padding: 0 8px; display: inline-flex; gap: 4px; align-items: center; }
+.package-page .package-operation>header>span, .package-page .package-progress>header>span { padding: 4px 9px; font-size: 13px; }
+.package-page .package-stages article.is-succeeded i { background: var(--color-primary); border-color: var(--color-primary); }
+.package-page .package-stages article.is-succeeded:not(:last-child):after { background: var(--color-primary-border); }
 .package-upload-notice { margin-bottom: 10px; padding: 9px 11px; font-size: 12px; color: var(--color-text-secondary); background: var(--color-primary-soft); }

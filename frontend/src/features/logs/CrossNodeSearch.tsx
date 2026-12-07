@@ -11,9 +11,10 @@ import {
   type LogSearchRequest,
   type LogSearchView,
 } from "../../api/client";
-import { type LogNode, type LogReadClient } from "./centerLogClient";
+import { logNodeHost, type LogNode, type LogReadClient } from "./centerLogClient";
 
 type Props = {
+  initialScope?: string;
   nodes: LogNode[];
   client: (id: string) => LogReadClient;
   csrfToken: string;
@@ -49,7 +50,7 @@ async function download(api: LogReadClient, hit: LogSearchHit) {
   }
 }
 
-export function CrossNodeSearch({ nodes, client, csrfToken, onOpen }: Props) {
+export function CrossNodeSearch({ initialScope = "", nodes, client, csrfToken, onOpen }: Props) {
   const [sources, setSources] = useState<Source[]>([]);
   const [request, setRequest] = useState<LogSearchRequest>(() => ({
     keyword: "",
@@ -59,7 +60,7 @@ export function CrossNodeSearch({ nodes, client, csrfToken, onOpen }: Props) {
     caseSensitive: false,
     exact: false,
   }));
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(initialScope);
   const [progress, setProgress] = useState<Progress[]>([]);
   const [active, setActive] = useState(false);
   const [error, setError] = useState("");
@@ -94,11 +95,6 @@ export function CrossNodeSearch({ nodes, client, csrfToken, onOpen }: Props) {
       if (!open) return;
       setSources(list);
       setLoading(false);
-      const types = [...new Set(list.flatMap((s) => s.types))].sort();
-      setRequest((current) => ({
-        ...current,
-        type: types.includes(current.type) ? current.type : types[0] || "",
-      }));
     });
     return () => {
       open = false;
@@ -119,6 +115,14 @@ export function CrossNodeSearch({ nodes, client, csrfToken, onOpen }: Props) {
   );
   const visible = sources.filter((s) => !selected || s.node.id === selected);
   const types = [...new Set(visible.flatMap((s) => s.types))].sort();
+  useEffect(() => {
+    if (loading) return;
+    const available = sources.filter((s) => !selected || s.node.id === selected).flatMap((s) => s.types).sort();
+    setRequest((current) => {
+      const type = available.includes(current.type) ? current.type : available[0] || "";
+      return type === current.type ? current : { ...current, type };
+    });
+  }, [sources, selected, loading]);
   const change = <K extends keyof LogSearchRequest>(
     k: K,
     v: LogSearchRequest[K],
@@ -249,11 +253,6 @@ export function CrossNodeSearch({ nodes, client, csrfToken, onOpen }: Props) {
             onChange={(e) => {
               const id = e.target.value;
               setSelected(id);
-              const choices = sources
-                .filter((s) => !id || s.node.id === id)
-                .flatMap((s) => s.types);
-              if (!choices.includes(request.type))
-                change("type", choices[0] || "");
             }}
           >
             <option value="">全部系统</option>
@@ -389,7 +388,7 @@ export function CrossNodeSearch({ nodes, client, csrfToken, onOpen }: Props) {
         {progress.map(({ node, view, message: detail }) => (
           <section key={node.id} aria-label={node.name + "检索结果"}>
             <h3>
-              {node.name} <small>{node.address}</small>
+              {node.name} <small>{logNodeHost(node.address)}</small>
             </h3>
             <p>
               {detail ||

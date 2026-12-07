@@ -93,7 +93,7 @@ class ToolkitHttpServerTest {
     void packageUploadCancellationRequiresUnlockAndDoesNotAffectANewerUpload() throws Exception {
         config.setInitializationState("READY");
         config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
-        Path frontend = Files.createDirectories(temporaryDirectory.resolve("package-frontend"));
+        Path frontend = Files.createDirectories(temporaryDirectory.resolve("webapp"));
         config.getInitialization().getPaths().setFrontendDirectory(frontend.toString());
         Response login = request("POST", "/api/auth/login", "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
         String cookie = login.cookie(), csrf = (String) login.json().get("csrfToken");
@@ -140,6 +140,20 @@ class ToolkitHttpServerTest {
         Response confirmed = requestWithUnlockToken("POST", acknowledge, "{}", cookie, csrf, unlock);
         assertThat(confirmed.status).isEqualTo(200);
         assertThat(JSON.readTree(confirmed.body).path("packages").path("FRONTEND").path("uploadedValid").asBoolean()).isTrue();
+        Response deployment = requestWithUnlockToken("POST", "/api/packages/FRONTEND/start", "{}", cookie, csrf, unlock);
+        assertThat(deployment.status).isEqualTo(200);
+        String record = JSON.readTree(deployment.body).path("activeJob").path("id").asText();
+        String download = "/api/packages/records/" + record + "/file?kind=FRONTEND";
+        assertThat(request("GET", download, null, cookie, csrf).status).isEqualTo(403);
+        HttpURLConnection artifact = open("GET", download, null, cookie, csrf, unlock, null);
+        assertThat(artifact.getResponseCode()).isEqualTo(200);
+        assertThat(artifact.getHeaderField("Content-Disposition")).contains("webapp.zip");
+        try (java.io.DataInputStream data = new java.io.DataInputStream(artifact.getInputStream())) {
+            byte[] received = new byte[bytes.size()];
+            data.readFully(received);
+            assertThat(received).isEqualTo(bytes.toByteArray());
+            assertThat(data.read()).isEqualTo(-1);
+        } finally { artifact.disconnect(); }
     }
     private static final ObjectMapper JSON = new ObjectMapper();
 

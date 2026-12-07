@@ -6,7 +6,7 @@ import {DatabaseRelationsPage} from "./DatabaseRelationsPage";
 import type {DatabaseRelationsView} from "../api/client";
 import type {RelationsView} from "./DatabaseRelationsPage.helpers";
 
-vi.mock("../api/client", () => ({api: {databaseRelations: vi.fn(), databaseRelationsContext: vi.fn()}}));
+vi.mock("../api/client", () => ({api: {databaseRelations: vi.fn(), databaseRelationsContext: vi.fn(), databaseRelationSource: vi.fn()}}));
 const props = () => ({csrfToken: "c", unlockToken: "u", windowId: crypto.randomUUID()});
 const impact = () => ({schema: "SC", bindingId: "b", query: "A01.A0190", rootId: "f", analysis: "update" as const,
   nodes: [
@@ -237,6 +237,19 @@ describe("update impact workspace", () => {
     await ready(); const graph = await query();
     expect(within(graph).getAllByRole("button", {name: /^对象 /})).toHaveLength(4);
     expect(within(graph).getAllByRole("button", {name: /^关系 /})).toHaveLength(4);
+  });
+  it("reads a selected trigger's source and returns to the same graph selection", async () => {
+    vi.mocked(api.databaseRelationSource).mockResolvedValue({bindingId:"b",source:"CREATE TRIGGER TR_A01",truncated:false});
+    await ready();
+    const graph = await query();
+    const trigger = within(graph).getByRole("button", {name:"对象 TR_A01 · 触发器"});
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", {name:"查看 SQL"}));
+    expect(await screen.findByText("CREATE TRIGGER TR_A01")).toBeInTheDocument();
+    expect(api.databaseRelationSource).toHaveBeenCalledWith("c",expect.any(String),"u","t");
+    fireEvent.click(screen.getByRole("button", {name:"返回关系图"}));
+    expect(trigger).toHaveAttribute("aria-pressed","true");
+    expect(screen.getByLabelText("查询对象")).toHaveValue("A01.A0190");
   });
   it("reserves a compact two-row top and a flexible full-width graph", () => {
     expect(css).toContain("grid-template-rows:24px 28px");

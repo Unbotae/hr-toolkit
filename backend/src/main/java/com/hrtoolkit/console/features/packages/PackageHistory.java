@@ -47,11 +47,17 @@ public final class PackageHistory {
         boolean ready = "READY".equals(config.getInitializationState()) && !init.isRevalidationPending();
         out.put("middleware", init.getMiddlewareType());
         out.put("ready", ready);
-        out.put("frontend", ready && init.getPaths().isWorkDirectoriesVerified() && passed(init, "WORKSPACE") && passed(init,
+        out.put("frontend", ready && isFrontendTarget(init.getPaths().getFrontendDirectory()) && init.getPaths().isWorkDirectoriesVerified() && passed(init, "WORKSPACE") && passed(init,
                 "FRONTEND"));
         out.put("war", ready && init.getPaths().isTomcatVerified() && "TOMCAT".equalsIgnoreCase(init.getMiddlewareType())
                 && passed(init, "WAR") && passed(init, "MIDDLEWARE"));
         return out;
+    }
+
+    public static boolean isFrontendTarget(String value) {
+        if (value == null || value.trim().isEmpty()) return false;
+        Path name = Paths.get(value).toAbsolutePath().normalize().getFileName();
+        return name != null && "webapp".equals(name.toString());
     }
 
     static boolean passed(ToolkitConfig.Initialization init, String key) {

@@ -68,6 +68,9 @@ public final class PackageUpgradeView {
         private final long sizeBytes;
         private final String packageName, sha256, baselineRecordId, targetPath, warning, recoveryOf, applicationName, batchId;
         private final boolean warReplaced;
+        private boolean downloadable;
+        void setDownloadable(boolean value) { downloadable = value; }
+        public boolean isDownloadable() { return downloadable; }
 
         public Record(String id, String kind, String operation, String status, String version, String packagePath,
                       String logPath, long sizeBytes, String startedAt, String finishedAt, String message) {

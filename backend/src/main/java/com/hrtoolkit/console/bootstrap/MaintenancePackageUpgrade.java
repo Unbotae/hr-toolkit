@@ -64,6 +64,7 @@ final class MaintenancePackageUpgrade implements AutoCloseable {
         String path = uri.rawPath();
         if (ROOT.equals(path)) return service.view();
         if (NodeRoutePolicy.INJECTED_WAR.equals(path)) return service.injectedArtifact();
+        if (NodeRoutePolicy.isPackageVersion(path)) return service.versionArtifact(recordId(path), query(uri, "kind"));
         if ("GET".equals(method)) return artifact(service.log(recordId(path)));
         if ((UPLOAD + "init").equals(path)) {
             JsonNode body = object(bytes);

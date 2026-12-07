@@ -851,7 +851,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 return;
             }
             String requestedRange = firstQueryParameter(decoder.parameters(), "range");
-            MetricRange range = MetricRange.parse(requestedRange == null ? "60s" : requestedRange);
+            MetricRange range = MetricRange.parse(requestedRange == null ? "10m" : requestedRange);
             writeJson(context, HttpResponseStatus.OK, metrics.view(range), keepAlive, null);
             return;
         }
@@ -860,7 +860,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                 return;
             }
             metrics.refresh();
-            writeJson(context, HttpResponseStatus.OK, metrics.view(MetricRange.SIXTY_SECONDS), keepAlive, null);
+            writeJson(context, HttpResponseStatus.OK, metrics.view(MetricRange.TEN_MINUTES), keepAlive, null);
             return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/host/environment".equals(path)) {
@@ -1357,6 +1357,15 @@ public final class ToolkitHttpServer implements AutoCloseable {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
             String id = path.substring("/api/packages/records/".length(), path.length() - "/log".length());
             writeFileDownload(context, packageUpgrade.log(id), "text/plain; charset=utf-8", keepAlive); return;
+        }
+        if (HttpMethod.GET.equals(request.method()) && NodeRoutePolicy.isPackageVersion(path)) {
+            String kind = requiredQueryParameter(decoder.parameters(), "kind", "程序包类型不能为空");
+            if (!requireRiskOperation(context, request, keepAlive, packageCapability(kind)).isPresent()) return;
+            String id = path.substring("/api/packages/records/".length(), path.lastIndexOf('/'));
+            Map<String,String> artifact = packageUpgrade.versionArtifact(id, kind);
+            writeFileDownload(context, java.nio.file.Paths.get(artifact.get("path")), "application/octet-stream", keepAlive,
+                    true, () -> {}, artifact.get("identity"), artifact.get("name"));
+            return;
         }
         if (HttpMethod.GET.equals(request.method()) && "/api/packages/injected/download".equals(path)) {
             if (!requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT).isPresent()) return;
@@ -2169,7 +2178,10 @@ public final class ToolkitHttpServer implements AutoCloseable {
         String method = request.method().name();
         String root = NodeRoutePolicy.PACKAGES;
         Optional<Session> session;
-        if (NodeRoutePolicy.INJECTED_WAR.equals(path)) {
+        if (NodeRoutePolicy.isPackageVersion(path)) {
+            String kind = requiredQueryParameter(decoder.parameters(), "kind", "程序包类型不能为空");
+            session = requireRiskOperation(context, request, keepAlive, packageCapability(kind));
+        } else if (NodeRoutePolicy.INJECTED_WAR.equals(path)) {
             session = requireRiskOperation(context, request, keepAlive, CapabilityKey.PACKAGE_INJECT);
         } else if ("GET".equals(method)) {
             session = requireSession(context, request, keepAlive);
@@ -2209,7 +2221,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
         JsonNode result = nodeMaintenance.packageUpgrade(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
                 request.headers().get(NodeRoutePolicy.UNLOCK_HEADER), method, path,
                 decoder.rawQuery().isEmpty() ? null : decoder.rawQuery(), body);
-        if (NodeRoutePolicy.isPackageArtifact(path)) {
+        if (NodeRoutePolicy.isPackageVersion(path)) {
+            String kind = requiredQueryParameter(decoder.parameters(), "kind", "程序包类型不能为空");
+            writeFileDownload(context, nodeMaintenance.retainedPackage(result, kind), "application/octet-stream", keepAlive,
+                    true, () -> {}, result.path("identity").asText(), result.path("name").asText());
+        } else if (NodeRoutePolicy.isPackageArtifact(path)) {
             boolean injected = NodeRoutePolicy.INJECTED_WAR.equals(path);
             String identity = injected ? result.path("identity").asText("") : null;
             writeFileDownload(context, nodeMaintenance.packageArtifact(result, injected),
@@ -2407,6 +2423,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private static void writeFileDownload(ChannelHandlerContext context, final Path file, String contentType,
                                           boolean keepAlive, boolean noFollow, Runnable completionAction,
                                           String packageIdentity) {
+        writeFileDownload(context, file, contentType, keepAlive, noFollow, completionAction, packageIdentity, null);
+    }
+
+    private static void writeFileDownload(ChannelHandlerContext context, Path file, String contentType,
+                                          boolean keepAlive, boolean noFollow, Runnable completionAction,
+                                          String packageIdentity, String downloadName) {
         FileChannel input;
         try {
             input = noFollow ? FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
@@ -2423,7 +2445,8 @@ public final class ToolkitHttpServer implements AutoCloseable {
             response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
             response.headers().set(HttpHeaderNames.CONTENT_LENGTH, length);
             response.headers().set(HttpHeaderNames.CONTENT_DISPOSITION,
-                    "attachment; filename=\"" + safeDownloadName(file.getFileName().toString()) + "\"");
+                    downloadName == null ? "attachment; filename=\"" + safeDownloadName(file.getFileName().toString()) + "\""
+                    : "attachment; filename*=UTF-8''" + java.net.URLEncoder.encode(safeDownloadName(downloadName), "UTF-8").replace("+", "%20"));
             response.headers().set("X-Content-Type-Options", "nosniff");
             response.headers().set("X-Frame-Options", "DENY");
             response.headers().set("Cache-Control", "no-store");

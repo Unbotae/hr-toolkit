@@ -26,7 +26,7 @@ public final class DatabaseRelationsQuery {
         String analysis = first(parameters, "analysis");
         if (analysis == null) analysis = "references";
         boolean update = "update".equals(analysis);
-        if (!update && !"references".equals(analysis)) throw new IllegalArgumentException("关系分析方式无效");
+        if (!update && !"references".equals(analysis) && !"source".equals(analysis)) throw new IllegalArgumentException("关系分析方式无效");
         String levels = first(parameters, "depth");
         int depth;
         try {

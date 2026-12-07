@@ -8,6 +8,8 @@ public interface MiddlewareRuntime {
     void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception;
     void flushRedis(ToolkitConfig.Redis config) throws Exception;
 
+    default com.fasterxml.jackson.databind.JsonNode lastCatalina(ToolkitConfig config) { return null; }
+
     default TomcatOperation bindTomcat(ToolkitConfig config) throws Exception {
         return (action, listener) -> operateTomcat(config, action, listener);
     }

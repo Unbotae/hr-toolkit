@@ -6,7 +6,7 @@ import { ServerPageTabs } from "../components/ServerPageTabs";
 import "./server-status.css";
 
 const ranges: Array<{ value: ResourceMetrics["range"]; label: string }> = [
-  { value: "60s", label: "过去 60 秒" },
+  { value: "10m", label: "过去 10 分钟" },
   { value: "1h", label: "过去 1 小时" },
   { value: "24h", label: "过去 24 小时" },
 ];
@@ -41,13 +41,16 @@ function mountLabel(mountPoint: string) {
 }
 
 export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
-  const [range, setRange] = useState<ResourceMetrics["range"]>("60s");
+  const [range, setRange] = useState<ResourceMetrics["range"]>("10m");
   const [data, setData] = useState<ResourceMetrics | null>(null);
   const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestSequence = useRef(0);
+
+  const selectedRange = useRef(range);
+  selectedRange.current = range;
 
   const load = async (requestedRange: ResourceMetrics["range"]) => {
     const sequence = ++requestSequence.current;
@@ -76,7 +79,7 @@ export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
     setError(null);
     try {
       await api.refreshResourceMetrics(csrfToken);
-      await load(range);
+      await load(selectedRange.current);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "资源刷新失败");
     } finally {
@@ -123,21 +126,21 @@ export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
 
       {error && <span className="resource-error" role="alert">{error}</span>}
       {data?.historyError && <span className="resource-error" role="alert">{data.historyError}</span>}
-      {loading && !data ? <div className="resource-loading">正在读取资源数据</div> : data && <div className="resource-layout">
+      {loading && data?.range !== range ? <div className="resource-loading">正在读取资源数据</div> : data?.range === range && <div className="resource-layout">
         <div className="trend-column">
           <section className="metric-panel" aria-label="CPU 使用率">
             <header><div className="metric-title"><Cpu size={18} /><h2>CPU 使用率</h2><span>{data.cpuCores} 核</span></div><strong>{data.current.cpuPercent === null ? "-" : `${data.current.cpuPercent}%`}</strong></header>
             {data.current.cpuError && data.cpuSeries.length === 0
               ? <div className="metric-empty metric-empty--error">{data.current.cpuError}</div>
               : data.cpuSeries.length === 0 ? <div className="metric-empty">尚无 CPU 趋势</div>
-                : <TrendChart points={data.cpuSeries} startAt={data.startAt} endAt={data.endAt} gapThresholdMillis={data.gapThresholdMillis} range={data.range} color="var(--chart-cpu, var(--color-primary))" />}
+                : <TrendChart fill="currentColor" points={data.cpuSeries} startAt={data.startAt} endAt={data.endAt} gapThresholdMillis={data.gapThresholdMillis} range={data.range} color="var(--chart-cpu, var(--color-primary))" />}
           </section>
           <section className="metric-panel" aria-label="内存使用率">
             <header><div className="metric-title"><MemoryStick size={18} /><h2>内存使用率</h2><span>{formatBytes(data.current.memoryUsedBytes)} / {formatBytes(data.current.memoryTotalBytes, 0)}</span></div><strong>{data.current.memoryPercent === null ? "-" : `${data.current.memoryPercent}%`}</strong></header>
             {data.current.memoryError && data.memorySeries.length === 0
               ? <div className="metric-empty metric-empty--error">{data.current.memoryError}</div>
               : data.memorySeries.length === 0 ? <div className="metric-empty">尚无内存趋势</div>
-                : <TrendChart points={data.memorySeries} startAt={data.startAt} endAt={data.endAt} gapThresholdMillis={data.gapThresholdMillis} range={data.range} color="var(--chart-memory, var(--color-cyan))" />}
+                : <TrendChart fill="currentColor" points={data.memorySeries} startAt={data.startAt} endAt={data.endAt} gapThresholdMillis={data.gapThresholdMillis} range={data.range} color="var(--chart-memory, var(--color-cyan))" />}
           </section>
         </div>
 
@@ -166,7 +169,7 @@ export function ServerStatusPage({ csrfToken }: { csrfToken: string }) {
         <section className={`log-growth${logChart ? " log-growth--history" : ""}`} aria-label="应用日志占用">
           <header className="log-growth__heading"><h2><DatabaseZap size={16} />应用日志占用</h2><strong aria-label={`当前占用 ${formatBytes(data.logUsage.bytes)}`} title="当前占用">{formatBytes(data.logUsage.bytes)}</strong></header>
           {data.logUsage.error ? <div className="metric-empty metric-empty--error" role="alert">{data.logUsage.error}</div> : logChart
-            ? <TrendChart points={logChart.points} startAt={logChart.startAt} endAt={logChart.endAt} gapThresholdMillis={129_600_000} range="days" maxValue={logChart.maxValue} color="var(--chart-log-size, var(--color-success))" unit={logChart.unit} />
+            ? <TrendChart fill="currentColor" points={logChart.points} startAt={logChart.startAt} endAt={logChart.endAt} gapThresholdMillis={129_600_000} range="days" maxValue={logChart.maxValue} color="var(--chart-log-size, var(--color-success))" unit={logChart.unit} />
             : <div className="log-no-history">暂无历史数据</div>}
         </section>
       </div>}

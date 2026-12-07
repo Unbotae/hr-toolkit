@@ -123,3 +123,24 @@
   .resource-page .disk-facts { gap: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { .resource-page .is-spinning { animation: none; } }
+.resource-page .metric-panel,
+.resource-page .log-growth,
+.resource-page .storage-panel { border:1px solid #d8e2ee; border-radius:9px; background:#fff; }
+.resource-page .chart-grid { stroke:#dae4ed; stroke-dasharray:3 4; }
+.resource-page .metric-panel { color:#397bf1; }
+.resource-page .metric-panel:nth-child(2) { color:#089aab; }
+.resource-page .log-growth { color:#07886f; }
+.resource-page .trend-chart polygon { opacity:.14; }
+.resource-page .metric-panel header,.resource-page .log-growth header { color:#18334d; background:linear-gradient(100deg,#f1f6ff,white 72%); border-radius:8px 8px 0 0; }
+.resource-page .metric-panel:nth-child(2) header,.resource-page .log-growth header { background:linear-gradient(100deg,#edf8f7,white 72%); }
+.resource-page .metric-panel header strong,.resource-page .log-growth header strong { font-variant-numeric:tabular-nums; letter-spacing:-.04em; }
+
+:is(.host-environment-page,.application-components-page) .resource-toolbar { justify-content: flex-start; }
+.host-actions, .host-actions > div { display: flex; align-items: center; gap: 8px; }
+@media (max-height: 800px), (max-width: 1100px) {
+  :is(.host-environment-page,.application-components-page) .page-heading { min-height: 32px; margin-bottom: 4px; }
+  .host-environment-page .host-actions button, .resource-page .refresh-button { min-height: 30px; height: 30px; }
+}
+@media (max-width: 600px) {
+  .host-environment-page .page-heading { flex-wrap: wrap; }
+}

@@ -367,6 +367,7 @@ public final class CenterHttpServer implements AutoCloseable {
                     state.put("mode", "node");
                     state.put("initializationState", remote.path("initializationState").asText("UNINITIALIZED"));
                     state.put("nodeName", endpoint.name());
+                    state.put("nodeHost", endpoint.address().getHost());
                     responseStarted = true;
                     sendJson(request, 200, state);
                     return;

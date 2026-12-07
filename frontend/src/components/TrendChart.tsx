@@ -10,7 +10,7 @@ type TrendChartProps = {
   startAt: number;
   endAt: number;
   gapThresholdMillis: number;
-  range: "60s" | "1h" | "24h" | "days";
+  range: "60s" | "10m" | "1h" | "24h" | "days";
   maxValue?: number;
 };
 

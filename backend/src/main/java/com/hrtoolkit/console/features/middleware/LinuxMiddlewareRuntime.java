@@ -27,7 +27,17 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
     private static final long APPLICATION_TIMEOUT_MILLIS = 900000L;
     private final RuntimeComponentProbe componentProbe;
 
-    public LinuxMiddlewareRuntime(Path workDirectory) { this.componentProbe = new RuntimeComponentProbe(workDirectory); }
+    private final Path workDirectory;
+
+    public LinuxMiddlewareRuntime(Path workDirectory) {
+        this.workDirectory = workDirectory;
+        this.componentProbe = new RuntimeComponentProbe(workDirectory);
+    }
+
+    @Override
+    public com.fasterxml.jackson.databind.JsonNode lastCatalina(ToolkitConfig config) {
+        return CatalinaExcerpt.latest(workDirectory, config.getInitialization().getPaths().getTomcatHome());
+    }
 
     static long applicationTimeoutMillis(ToolkitConfig config) {
         int seconds = config.getInitialization().getPaths().getTomcatStartupTimeoutSeconds();
@@ -98,14 +108,37 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
 
     @Override
     public void operateTomcat(ToolkitConfig config, String action, OperationListener listener) throws Exception {
-        bindTomcat(config).run(action, listener);
+        bindTomcat(config, "MIDDLEWARE").run(action, listener);
     }
 
     @Override
     public TomcatOperation bindTomcat(ToolkitConfig config) throws Exception {
+        return bindTomcat(config, "WAR");
+    }
+
+    private TomcatOperation bindTomcat(ToolkitConfig config, String source) throws Exception {
         Path home = Paths.get(config.getInitialization().getPaths().getTomcatHome()).toAbsolutePath().normalize();
         TomcatLifecycle lifecycle = new TomcatLifecycle(home, new TomcatLifecycle.NativePlatform());
-        return (action, listener) -> operateTomcat(config, home, lifecycle, action, listener);
+        return (action, listener) -> {
+            CatalinaExcerpt excerpt = new CatalinaExcerpt(workDirectory, home, action, source,
+                    lifecycle.managedUnit(), TomcatJournal::readEntries);
+            String state = "FAILED";
+            try {
+                operateTomcat(config, home, lifecycle, action, new OperationListener() {
+                    @Override public void onStage(String key, String status, String message) {
+                        excerpt.refresh("RUNNING");
+                        listener.onStage(key, status, message);
+                    }
+                    @Override public void onLog(String line) {
+                        excerpt.refresh("RUNNING");
+                        listener.onLog(line);
+                    }
+                });
+                state = "SUCCEEDED";
+            } finally {
+                excerpt.refresh(state);
+            }
+        };
     }
 
     private void operateTomcat(ToolkitConfig config, Path home, TomcatLifecycle lifecycle, String action,

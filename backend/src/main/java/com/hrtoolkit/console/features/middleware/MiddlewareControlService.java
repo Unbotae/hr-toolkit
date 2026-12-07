@@ -57,7 +57,8 @@ public final class MiddlewareControlService implements AutoCloseable {
                         tomcat.getStatus(), tomcat.getPort(), tomcat.getUser(), tomcat.getError()),
                 new MiddlewareControlView.Redis(redisAvailable, initialization.getRedis().getHost(),
                         initialization.getRedis().getPort(), initialization.getRedis().getDatabase(),
-                        redis.getStatus(), redis.getError(), redisMessage), snapshot(operation), clock.get().toString());
+                        redis.getStatus(), redis.getError(), redisMessage), snapshot(operation), clock.get().toString(),
+                tomcatAvailable ? runtime.lastCatalina(config) : null);
     }
 
     public synchronized MiddlewareControlView startTomcat(String rawAction, String executorName) {

@@ -218,6 +218,9 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
   const [limit, setLimit] = useState(memory.limit ?? (memory.analysis === "references" ? MAX_NODES : 48));
   const [listMode, setListMode] = useState<"nodes" | "edges">(memory.listMode ?? "edges");
   const [viewPane, setViewPane] = useState<ViewPane>(memory.viewPane ?? "graph");
+  const [source, setSource] = useState<{text:string; loading?:boolean; truncated?:boolean; error?:boolean} | null>(null);
+  const sourceEpoch = useRef(0);
+  const closeSource = () => { sourceEpoch.current++; setSource(null); };
   const [selection, setSelection] = useState<Selection>(memory.selection ?? null);
   const [zoom, setZoom] = useState(memory.zoom ?? 1);
   const autoFit = useRef(memory.zoom === undefined);
@@ -262,7 +265,27 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
   const evidence = view?.edges.map((edge, index) => ({edge, index})).filter(({edge, index}) => selection &&
     ("edge" in selection ? isSelectedEdge(edge, index) : edge.source === selection.node || edge.target === selection.node)) ?? [];
 
+  const openSource = async () => {
+    if (!selectedNode) return;
+    const epoch = ++sourceEpoch.current;
+    setSource({text:"正在读取源码", loading:true});
+    setViewPane("graph");
+    try {
+      const result = await api.databaseRelationSource(csrfToken, windowId, unlockToken, selectedNode.id);
+      if (!alive.current || epoch !== sourceEpoch.current) return;
+      if (result.bindingId !== bindingId) {
+        onRevoke(Object.assign(new Error("数据库绑定已变化，请重新校验"), {code:"BINDING_CHANGED"}));
+        return;
+      }
+      setSource({text:result.source || "当前对象没有可读取的源码", truncated:result.truncated});
+    } catch (reason) {
+      if (!alive.current || epoch !== sourceEpoch.current) return;
+      if (revokesAccess(reason)) onRevoke(reason);
+      else setSource({text:errorMessage(reason), error:true});
+    }
+  };
   const invalidate = () => {
+    closeSource();
     version.current++;
     busy.current = false;
     setPending(false); setView(null); setError(""); setSelection(null); setFilter(""); setNodeFilter("");
@@ -298,6 +321,7 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
   const load = async (requestedQuery = query, refresh = false) => {
     const nextQuery = requestedQuery.trim();
     if (!nextQuery || busy.current) return;
+    closeSource();
     const requestVersion = ++version.current;
     busy.current = true;
     setQuery(nextQuery); setPending(true); setError(""); setView(null); setSelection(null); setFilter(""); setNodeFilter("");
@@ -351,7 +375,7 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
   const activate = (event: KeyboardEvent<SVGGElement>, next: Selection) => {
     if (event.key === "Enter" || event.key === " ") {event.preventDefault(); select(next);}
   };
-  const select = (next: Selection) => {setSelection(next); setProofOpen(!!next);};
+  const select = (next: Selection) => {closeSource(); setSelection(next); setProofOpen(!!next);};
   const changeAnalysis = (next: Analysis) => {
     if (next === analysis) return;
     invalidate(); setAnalysis(next); setDepth(next === "update" ? 4 : 1); setListsOpen(false); setProofOpen(false); setObjectType(""); setLimit(next === "update" ? 48 : MAX_NODES); setViewPane("graph");
@@ -479,7 +503,7 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
             </section>}
           </div>
         </section>
-          <div className="db-rel-panel-heading db-rel-view-bar"><h2>{analysis === "update" ? "修改影响链" : "关系图"}</h2>
+          <div className="db-rel-panel-heading db-rel-view-bar" hidden={!!source}><h2>{analysis === "update" ? "修改影响链" : "关系图"}</h2>
             <div className="db-rel-panel-toggles">
               <button type="button" title="对象与关系清单" aria-label="对象与关系清单" aria-expanded={listsOpen} onClick={() => setListsOpen(value => !value)}><List size={16}/></button>
               <button type="button" title="关系证据" aria-label="打开证据" aria-expanded={proofOpen} onClick={() => {setProofOpen(value => !value); setViewPane("graph");}}><PanelRight size={16}/></button>
@@ -502,7 +526,12 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
             <button type="button" title="适应画布" aria-label="适应画布" onClick={fit}><Focus size={16}/></button>
           </div></div>
         <section id={`${paneId}-graph`} className="db-rel-graph" aria-label="关系图">
-          <div className="db-rel-viewport" ref={viewport} tabIndex={0} aria-label="关系图滚动区域" onKeyDown={event => {if (event.key === "Escape") select(null);}}>
+          {source && <section className="db-rel-source" aria-label="对象源码">
+            <header><strong>{selectedNode?.name}</strong><button type="button" onClick={closeSource}><ArrowLeft size={14}/>返回关系图</button></header>
+            {source.truncated && <p>源码超出读取上限，已显示前段内容。</p>}
+            <pre tabIndex={0} aria-busy={!!source.loading} role={source.error ? "alert" : undefined}>{source.text}</pre>
+          </section>}
+          <div className="db-rel-viewport" hidden={!!source} ref={viewport} tabIndex={0} aria-label="关系图滚动区域" onKeyDown={event => {if (event.key === "Escape") select(null);}}>
             {graph && <svg aria-label="数据库对象关系图" width={graph.width * zoom} height={graph.height * zoom} viewBox={`0 0 ${graph.width} ${graph.height}`}>
               <defs><marker id={markerId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z"/></marker></defs>
               {graph.edges.map(edge => {
@@ -540,6 +569,7 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
             {selectedNode && <div className="db-rel-object"><h3>{selectedNode.name}</h3><span>{typeLabel(selectedNode.type)}{nodeOperationsLabel(selectedNode) ? ` · ${nodeOperationsLabel(selectedNode)}` : ""}</span>
               {selectedNode.type === "UNRESOLVED" && <p>目标表与字段未解析，不能据此确定实际写入对象。</p>}
               {!!selectedNode.columns?.length && <p><code>{selectedNode.columns.join(", ")}</code></p>}
+              {["TRIGGER","PROCEDURE","FUNCTION"].includes(selectedNode.type) && <button type="button" disabled={source?.loading} onClick={() => void openSource()}>查看 SQL</button>}
               {selectedNode.type !== "UNRESOLVED" && <button type="button" disabled={pending} onClick={() => void load(selectedNode.name)}><Search size={14}/>查询此对象</button>}</div>}
             {selectedNode && !evidence.length && <p className="db-rel-empty">该对象没有返回关系证据</p>}
             {evidence.some(({edge}) => /^WRITE_(UPDATE|INSERT|DELETE|MERGE)$/.test(edge.kind)) && <p className="db-rel-proof-note">静态推导，未执行；影响行数未知</p>}

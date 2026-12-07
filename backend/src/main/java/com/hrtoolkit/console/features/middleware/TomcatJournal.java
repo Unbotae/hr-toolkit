@@ -12,6 +12,11 @@ public final class TomcatJournal {
     private TomcatJournal() { }
 
     public static String read(Path home, String unit, Instant start, Instant finish) throws Exception {
+        String text = readEntries(home, unit, start, finish);
+        return text.isEmpty() ? "本次尝试时段没有可见日志，请检查该服务日志的保留时间和工具台账号的 journal 读取权限。" : text;
+    }
+
+    static String readEntries(Path home, String unit, Instant start, Instant finish) throws Exception {
         TomcatLifecycle.NativePlatform platform = new TomcatLifecycle.NativePlatform();
         String active = new TomcatLifecycle(home, platform).managedUnit();
         List<String> args = arguments(unit, active, start, finish);
@@ -23,7 +28,7 @@ public final class TomcatJournal {
             throw new IOException("工具台账号没有完整读取该服务 journal 的权限");
         }
         return text.trim().isEmpty() || text.trim().equals("-- No entries --")
-                ? "本次尝试时段没有可见日志，请检查该服务日志的保留时间和工具台账号的 journal 读取权限。" : text;
+                ? "" : text;
     }
 
     static List<String> arguments(String recorded, String actual, Instant start, Instant finish) throws IOException {

@@ -64,7 +64,7 @@
   .middleware-workspace { grid-template-rows: auto auto; }
 }
 
-@container middleware (max-width: 980px) {
+@container middleware (max-width: 650px) {
   .middleware-workspace { grid-template-rows: auto auto; overflow: auto; }
   .tomcat-operation-grid { grid-template-columns: 1fr; }
   .catalina-panel { height: 280px; }
@@ -84,3 +84,29 @@
   .redis-fact, .redis-result { grid-column: 2 / -1; }
   .redis-clear { grid-column: 2 / -1; width: 100%; }
 }
+
+.middleware-service { min-width: 0; min-height: 0; overflow-y: auto; }
+.middleware-service .middleware-facts { display: flex; flex-direction: column; gap: 9px; padding: 8px 0 12px; background: transparent; }
+.middleware-service .middleware-facts > div { display: grid; grid-template-columns: 66px minmax(0, 1fr); align-items: baseline; }
+.middleware-service .middleware-facts code { white-space: normal; overflow-wrap: anywhere; }
+.middleware-service .middleware-actions { margin: 12px 0 18px; flex-wrap: wrap; }
+.middleware-service .component-unavailable { margin-inline: 0; }
+.tomcat-operation-grid { grid-template-columns: minmax(220px,.75fr) minmax(0,1.25fr); }
+.catalina-panel { background: #101b2a; border-color: #293a50; color: #dce8f6; }
+.catalina-panel header { color: #e3edf9; background: #192638; border-color: #304057; }
+.catalina-panel header small { color: #a9bbcf; }
+.catalina-panel header button { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid #506278; border-radius: 5px; color: #e3edf9; background: transparent; }
+.catalina-panel header button:disabled { color: #92a4b8; }
+.catalina-panel pre { color: #dfebf9; overflow-wrap: anywhere; }
+.catalina-empty { flex: 1; display: grid; place-content: center; color: #acbbcc; font-size: 13px; }
+@container middleware (max-width: 650px) {
+  .tomcat-operation-grid { grid-template-columns: 1fr; }
+}
+
+.main-content[data-node-workbench] .middleware-workspace { padding-top: 0; }
+@media (min-width: 768px) and (max-width: 1180px) {
+  .middleware-page { min-height: calc(100dvh - var(--topbar-height) - 42px); }
+}
+
+.catalina-panel header strong { min-width: 0; overflow-wrap: anywhere; }
+.catalina-panel header button { flex-shrink: 0; }

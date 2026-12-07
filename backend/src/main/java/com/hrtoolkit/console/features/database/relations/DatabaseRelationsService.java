@@ -24,7 +24,7 @@ public final class DatabaseRelationsService implements AutoCloseable {
 
     public Map<String, Object> inspect(String query, String direction, int depth, boolean refresh,
                                        boolean candidates, String analysis, BooleanSupplier authorized) {
-        if (!Arrays.asList("references","update").contains(analysis)) throw new IllegalArgumentException("关系分析方式无效");
+        if (!Arrays.asList("references","update","source").contains(analysis)) throw new IllegalArgumentException("关系分析方式无效");
         if (depth < 1 || depth > ("update".equals(analysis)?6:3)) throw new IllegalArgumentException("关系深度超出范围");
         boolean acquired = false;
         try {
@@ -90,6 +90,20 @@ public final class DatabaseRelationsService implements AutoCloseable {
         if (schema.startsWith("\"") && schema.endsWith("\"") && schema.length() > 1)
             schema = schema.substring(1, schema.length() - 1).replace("\"\"", "\"");
         else schema = schema.toUpperCase(Locale.ROOT);
+        if ("source".equals(analysis)) {
+            if (!"DM".equals(type) || schema.isEmpty()) throw new IllegalArgumentException("当前绑定不支持读取达梦对象源码");
+            if (!term.matches("object:[0-9]{1,18}")) throw new IllegalArgumentException("源码对象编号无效");
+            try (Connection connection = connector.connect(() -> runtime.connect(db, db.getUsername(), db.getPassword()))) {
+                require(authorized);
+                return RelationMetadata.objectSource(connection, schema, Long.parseLong(term.substring(7)));
+            } catch (java.sql.SQLException e) {
+                throw new IllegalArgumentException("读取对象源码失败，请检查字典权限或查询超时");
+            } catch (RuntimeException e) { throw e; }
+            catch (Exception e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                throw new IllegalArgumentException("无法连接当前绑定数据库");
+            }
+        }
         Map<String, Object> result = new LinkedHashMap<String, Object>();
         List<Map<String, Object>> nodes = new ArrayList<Map<String, Object>>(), edges = new ArrayList<Map<String, Object>>();
         List<String> warnings = new ArrayList<String>();

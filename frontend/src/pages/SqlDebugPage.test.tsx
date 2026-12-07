@@ -17,6 +17,27 @@ const captured = () => ({running:false,database:"TEST",username:"TEST",startedAt
  {id:"legacy",time:"10:21",session:"43",sql:"select legacy",parameters:"未采集",durationMs:3,result:"执行中",nestedSql:["legacy-fragment"]},
 ]});
 
+it("keeps the original SQL and inspector settings across single-line and full-page views", async () => {
+ const view=captured(), sql="SELECT A01\r\n   FROM A\nWHERE id = ?";
+ view.rows[0].sql=sql;
+ vi.spyOn(api,"sqlDebug").mockResolvedValue(view);
+ render(<SqlDebugPage csrfToken="c" windowId="w" unlockToken="u"/>);
+ fireEvent.click(await screen.findByRole("button",{name:"展开记录 1"}));
+ const original=screen.getByRole("region",{name:"SQL 原文"});
+ expect(original.querySelectorAll("code")).toHaveLength(3);
+ fireEvent.click(screen.getByLabelText("自动换行"));
+ expect(original.querySelectorAll("code")).toHaveLength(1);
+ expect(original).toHaveTextContent("SELECT A01 FROM A WHERE id = ?");
+ const raw=screen.getByRole("tab",{name:"原始信息"});
+ fireEvent.click(raw);
+ fireEvent.click(screen.getByRole("button",{name:"完整信息"}));
+ fireEvent.click(screen.getByRole("button",{name:"返回"}));
+ expect(raw).toHaveAttribute("aria-selected","true");
+ fireEvent.click(screen.getByRole("tab",{name:"SQL"}));
+ expect(screen.getByLabelText("自动换行")).not.toBeChecked();
+ expect(screen.getByRole("button",{name:"收起记录 1"})).toBeInTheDocument();
+});
+
 it.each([
  ["ENTRY","入口","入口参数原文"],
  ["METHOD","过程或函数","子调用参数"],

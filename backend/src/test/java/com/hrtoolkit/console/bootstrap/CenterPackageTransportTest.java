@@ -110,7 +110,7 @@ class CenterPackageTransportTest {
         volatile int grants;
         Fixture(Path dir, PeerIdentity center, CenterNodeRegistry registry, Session session) throws Exception {
             work = Files.createDirectories(dir.resolve("work"));
-            site = Files.createDirectories(dir.resolve("site"));
+            site = Files.createDirectories(dir.resolve("webapp"));
             Files.write(site.resolve("current.txt"), "old".getBytes("UTF-8"));
             Path identity = dir.resolve("identity");
             PeerIdentity self = PeerIdentity.loadOrCreate(identity);

@@ -124,16 +124,16 @@ export function HostEnvironmentPage({ csrfToken }: { csrfToken: string }) {
 
   return (
     <div className="host-environment-page">
-      <header className="page-heading"><div><h1>主机环境</h1></div></header>
-      <ServerPageTabs />
-      <div className="environment-toolbar">
-        {data && <span>上次采集时间 <time dateTime={data.collectedAt}>{formatTime(data.collectedAt)}</time></span>}
+      <header className="page-heading"><div><h1>主机环境</h1>
+        {data && <span className="sample-time">最近采集 <time dateTime={data.collectedAt}>{formatTime(data.collectedAt)}</time></span>}</div>
+        <div className="host-actions">
         {copyError && <span className="environment-copy-error" role="alert">复制失败，请重试</span>}
         <div>
           <button type="button" className="secondary-button" disabled={!data || loading} onClick={() => void copySummary()}><Clipboard size={15} />{copiedSummary ? "已复制" : "复制环境摘要"}</button>
           <button type="button" className="icon-button" aria-label="重新识别主机环境" title="重新识别主机环境" disabled={loading} onClick={() => void refresh()}><RefreshCw size={16} className={loading ? "is-spinning" : ""} /></button>
         </div>
-      </div>
+      </div></header>
+      <div className="resource-toolbar"><ServerPageTabs /></div>
 
       {loading && !data ? <div className="environment-loading"><RefreshCw size={18} className="is-spinning" />正在识别主机环境</div>
         : error && !data ? <div className="environment-load-error" role="alert"><span>{error}</span><button type="button" onClick={() => void refresh()}>重试</button></div>

@@ -93,6 +93,8 @@ class MetricHistoryRepositoryTest {
 
     @Test
     void mapsPublicRangeNamesToFixedWindowsAndBuckets() {
+        assertThat(MetricRange.parse("10m").getDurationMillis()).isEqualTo(600_000L);
+        assertThat(MetricRange.parse("10m").getBucketMillis()).isZero();
         assertThat(MetricRange.parse("60s").getDurationMillis()).isEqualTo(60_000L);
         assertThat(MetricRange.parse("1h").getBucketMillis()).isEqualTo(60_000L);
         assertThat(MetricRange.parse("24h").getBucketMillis()).isEqualTo(300_000L);

@@ -222,6 +222,13 @@ public final class DatabaseUpgradeService implements AutoCloseable {
         ToolkitConfig.Database database = JSON.convertValue(config.getInitialization().getDatabase(), ToolkitConfig.Database.class);
         String databaseType = normalizedType();
         String fileHash = file.getSha256();
+        String signature = JSON.valueToTree(Arrays.asList(admitted.getBindingRevision(), fileHash, begin, end)).toString();
+        String key = UUID.nameUUIDFromBytes(signature.getBytes(StandardCharsets.UTF_8)).toString();
+        next.previewRecord = dataDirectory.resolve("preflight-" + key + ".json");
+        if ("EXECUTE".equals(mode)) {
+            boolean matched = Files.isRegularFile(next.previewRecord);
+            next.stage("PREFLIGHT", matched ? "SUCCEEDED" : "SKIPPED", matched ? "同一数据库、文件和日期范围已通过预检" : "未单独预检", clock.get());
+        }
         try { Files.createDirectory(next.directory); }
         catch (IOException exception) { throw new IllegalArgumentException("任务目录创建失败", exception); }
         try { writeActiveMarker(next, database, databaseType, fileHash); }
@@ -262,7 +269,6 @@ public final class DatabaseUpgradeService implements AutoCloseable {
                 }
             });
             exit = result.getExitCode(); failure = result.getFailureLog();
-            target.stage("DATABASE", "SUCCEEDED", "数据库连接完成", clock.get());
             if (exit == 0) target.finish("SUCCEEDED", "PREFLIGHT".equals(target.mode) ? "脚本预检完成" : "数据库升级完成", null, clock.get());
             else if (retainUncertainExecution && "EXECUTE".equals(target.mode) && !target.runnerReportedSummary) {
                 target.finish("INTERRUPTED", "执行结果需核查，请查看原始日志", "INTERRUPTED", clock.get());
@@ -284,6 +290,7 @@ public final class DatabaseUpgradeService implements AutoCloseable {
             Map<String,String> binding=lastBinding(database,databaseType,fileHash,target.executor);
             saveSharedResult(savedJob,binding);
             record(savedJob,binding);
+            if ("PREFLIGHT".equals(target.mode) && "SUCCEEDED".equals(target.status)) writeState(target.previewRecord, target.id);
             if (!"INTERRUPTED".equals(target.status)) clearActiveMarker();
         } catch (IOException | RuntimeException failureToSave) {
             target.append("结果保存失败：" + message(failureToSave));
@@ -559,20 +566,28 @@ public final class DatabaseUpgradeService implements AutoCloseable {
         private volatile boolean finalized;
         private DatabaseUpgradeView.DatabaseInfo target;
         private boolean runnerReportedSummary;
+        private Path previewRecord;
         private volatile Instant finishedAt; private volatile int candidate, current, total, ok, skipped, failed;
         private MutableJob(String id, String mode, String begin, String end, String executor, Instant startedAt, Path directory) {
             this.id = id; this.mode = mode; this.begin = begin; this.end = end; this.executor = executor;
             this.startedAt = startedAt; this.directory = directory;
             this.strategy = "PREFLIGHT".equals(mode) ? "仅读取候选脚本，不写入数据库" : "继续执行后续脚本；安全忽略对象已存在错误";
             stage("FILE", "WAITING", "等待文件检查", startedAt); stage("DATABASE", "WAITING", "等待数据库连接", startedAt);
-            stage("PARSE", "WAITING", "等待脚本解析", startedAt); stage("EXECUTE", "WAITING", "等待执行", startedAt);
+            stage("PARSE", "WAITING", "等待脚本解析", startedAt);
+            stage("PREFLIGHT", "WAITING", "等待预检", startedAt); stage("EXECUTE", "WAITING", "等待正式升级", startedAt);
             stage("SUMMARY", "WAITING", "等待结果汇总", startedAt);
         }
         private synchronized void line(String line, Instant at) {
-            append(line); Matcher candidateMatcher = CANDIDATE.matcher(line);
+            append(line);
+            if (line.startsWith("customerTag=")) {
+                stage("DATABASE", "SUCCEEDED", "数据库连接完成", at);
+                stage("PARSE", "RUNNING", "正在解析候选脚本", at);
+            }
+            Matcher candidateMatcher = CANDIDATE.matcher(line);
             if (candidateMatcher.find()) { candidate = Integer.parseInt(candidateMatcher.group(1)); total = candidate;
+                stage("DATABASE", "SUCCEEDED", "数据库连接完成", at);
                 stage("PARSE", "SUCCEEDED", "识别 " + candidate + " 条候选脚本", at);
-                stage("EXECUTE", "RUNNING", "PREFLIGHT".equals(mode) ? "正在预检脚本" : "正在逐条执行", at); return; }
+                stage("PREFLIGHT".equals(mode) ? "PREFLIGHT" : "EXECUTE", "RUNNING", "PREFLIGHT".equals(mode) ? "正在预检脚本" : "正在逐条执行", at); return; }
             Matcher scriptMatcher = SCRIPT.matcher(line);
             if (scriptMatcher.find()) { current = Integer.parseInt(scriptMatcher.group(1)); total = Integer.parseInt(scriptMatcher.group(2)); currentScript = scriptMatcher.group(3).trim(); return; }
             if (line.trim().startsWith("failed:")) failures.add((currentScript.isEmpty() ? "未知脚本" : currentScript) + "：" + line.trim().substring(7).trim());
@@ -589,6 +604,16 @@ public final class DatabaseUpgradeService implements AutoCloseable {
         }
         private synchronized void finish(String state, String text, String category, Instant at) {
             status = state; message = text; errorCategory = category; finishedAt = at;
+            if (!"SUCCEEDED".equals(state)) {
+                for (int index = 0; index < stages.size(); index++) {
+                    DatabaseUpgradeView.Stage step = stages.get(index);
+                    if ("RUNNING".equals(step.getStatus())) stage(step.getKey(), "FAILED", text, at);
+                }
+            }
+            if ("PREFLIGHT".equals(mode)) {
+                stage("PREFLIGHT", "SUCCEEDED".equals(state) ? "SUCCEEDED" : "FAILED", text, at);
+                return;
+            }
             stage("EXECUTE", "SUCCEEDED".equals(state) ? "SUCCEEDED" : "FAILED", text, at);
             stage("SUMMARY", "SUCCEEDED".equals(state) ? "SUCCEEDED" : "FAILED", text, at);
         }

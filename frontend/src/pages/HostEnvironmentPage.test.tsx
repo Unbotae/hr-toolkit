@@ -50,7 +50,7 @@ describe("HostEnvironmentPage", () => {
     expect(screen.getByText("1.8.0_412")).toBeInTheDocument();
     expect(screen.queryByText("cat /etc/os-release")).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "采集命令" })).not.toBeInTheDocument();
-    expect(screen.getByText(/上次采集时间/)).toBeInTheDocument();
+    expect(screen.getByText(/最近采集/)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "存储空间" })).toBeInTheDocument();
     expect(screen.getByText("系统根目录 /")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "主机环境" })).toHaveAttribute("aria-selected", "true");

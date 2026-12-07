@@ -38,6 +38,11 @@ export type RegisteredNode = {
   address: string;
   registered: boolean;
 };
+export function logNodeHost(address: string) {
+  try { return new URL(address).hostname; }
+  catch { return address; }
+}
+
 export type LogNode = RegisteredNode & {
   available: boolean;
   reason: string;

@@ -97,6 +97,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         this.root=workDirectory.toAbsolutePath().normalize().resolve("package-upgrade");this.uploads=root.resolve("uploads");this.versions=root.resolve("versions");this.jobs=root.resolve("jobs");this.recordsFile=root.resolve("records.json");this.activeMarker=root.resolve("active-job.json");
         try{Files.createDirectories(uploads);Files.createDirectories(versions);Files.createDirectories(jobs);if(Files.isRegularFile(recordsFile))history.addAll(JSON.readValue(recordsFile.toFile(),new TypeReference<List<StoredRecord>>(){}));}
         catch(IOException exception){throw new IllegalStateException("程序包升级工作目录初始化失败",exception);}
+        associateLegacyBinding();
         recoverInterruptedJob();
         previousJob = readPreviousJob();
         try {
@@ -122,7 +123,15 @@ public final class PackageUpgradeService implements AutoCloseable {
         ToolkitConfig current = retainInterrupted ? snapshotBinding() : config;
         ToolkitConfig.InterfacePackage api = current.getInitialization().getInterfacePackage();
         Map<String, PackageUpgradeView.PackageState> states = packageStates(current);
-        List<PackageUpgradeView.Record> values=new ArrayList<PackageUpgradeView.Record>();for(StoredRecord record:history)values.add(record.view());
+        Set<String> selected = availableVersions();
+        List<PackageUpgradeView.Record> values = new ArrayList<>();
+        for (StoredRecord record : history) {
+            PackageUpgradeView.Record row = record.view();
+            PackageUpgradeView.PackageState state = states.get(record.kind);
+            row.setDownloadable(selected.contains(record.id) && state != null
+                    && matchesBinding(record, current, state) && retainedArtifact(record) != null);
+            values.add(row);
+        }
         return new PackageUpgradeView(Collections.unmodifiableMap(states), job,Collections.unmodifiableList(values),
                 new PackageUpgradeView.InterfaceSettings(current.getInitialization().isInterfaceEnabled(),api.isVerified(),api.getJarPath(),api.getConfigPath(),api.getStartCommand(),api.getPort(),api.getHealthUrl(),api.getStartupTimeoutSeconds()),clock.get().toString(),
                 pendingUpload());}
@@ -390,7 +399,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         }
         ToolkitConfig target = snapshotBinding();
         requireAvailable(kind, target);
-        if (source.targetPath != null && !source.targetPath.equals(packageStates(target).get(kind).getCurrentPath())) {
+        if (source.targetPath != null && !matchesBinding(source, target, packageStates(target).get(kind))) {
             throw new IllegalArgumentException("当前绑定与历史版本部署路径不同");
         }
         requireIdle();
@@ -452,7 +461,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         }
         ToolkitConfig binding = snapshotBinding();
         requireAvailable(kind, binding);
-        if (!origin.targetPath.equals(packageStates(binding).get(kind).getCurrentPath()))
+        if (!matchesBinding(origin, binding, packageStates(binding).get(kind)))
             throw new IllegalArgumentException("程序包部署路径已改变，拒绝恢复其他目标");
         if("WAR".equals(kind)) requireRecoveryTarget(origin, binding, action);
         StoredRecord artifact = origin;
@@ -564,6 +573,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         attempt.status = "RUNNING";
         attempt.message = "程序包任务已受理";
         attempt.packageName = blank(packageName) ? source.getFileName().toString() : packageName;
+        attempt.bindingConfig = target.getInitialization().getApplicationConfigPath();
         attempt.targetPath = packageStates(target).get(kind).getCurrentPath();
         attempt.recoveryOf = failed == null ? null : failed.id;
         attempt.baselineRecordId = failed == null ? null : failed.baselineRecordId;
@@ -612,6 +622,60 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     public synchronized Path log(String id) { return checkedLog(record(id)); }
+    public synchronized Map<String, String> versionArtifact(String id, String requestedKind) throws IOException {
+        StoredRecord row = record(id);
+        String kind = kind(requestedKind);
+        if (!kind.equals(row.kind) || !availableVersions().contains(id))
+            throw new IllegalArgumentException("该记录没有可下载的程序包");
+        ToolkitConfig binding = snapshotBinding();
+        if (!matchesBinding(row, binding, packageStates(binding).get(kind)))
+            throw new IllegalArgumentException("该版本不属于当前节点绑定");
+        Path file = retainedArtifact(row);
+        if (file == null) throw new IllegalArgumentException("该版本包文件已清理");
+        Map<String,String> result = new LinkedHashMap<>();
+        result.put("path", file.toString());
+        String identity = artifactIdentity(file);
+        try {
+            if (!blank(row.sha256) && !row.sha256.equals(sha256(file))) throw new IOException("留档程序包内容已变化");
+        } catch (IOException failure) { throw failure; }
+        catch (Exception failure) { throw new IOException("无法核对留档程序包", failure); }
+        result.put("identity", identity);
+        result.put("name", downloadName(row));
+        return result;
+    }
+
+    private static boolean matchesBinding(StoredRecord row, ToolkitConfig binding, PackageUpgradeView.PackageState state) {
+        return state.getCurrentPath().equals(row.targetPath) && java.util.Objects.equals(row.bindingConfig,
+                binding.getInitialization().getApplicationConfigPath());
+    }
+
+    private void associateLegacyBinding() {
+        String configPath = config.getInitialization().getApplicationConfigPath();
+        if (blank(configPath)) return;
+        String name = config.getInitialization().getApplicationName();
+        Map<String,PackageUpgradeView.PackageState> states = packageStates(config);
+        boolean changed = false;
+        for (StoredRecord row : history) {
+            PackageUpgradeView.PackageState state = states.get(row.kind);
+            if (row.bindingConfig == null && state != null && state.getCurrentPath().equals(row.targetPath)
+                    && (blank(row.applicationName) || java.util.Objects.equals(name, row.applicationName))) {
+                row.bindingConfig = configPath;
+                changed = true;
+            }
+        }
+        if (changed) persist();
+    }
+
+    private static String historyBinding(StoredRecord row) {
+        return row.kind + "|" + row.targetPath + "|" + (row.bindingConfig == null ? "" : row.bindingConfig);
+    }
+
+    private static String downloadName(StoredRecord row) {
+        if (!blank(row.packageName) && !row.packageName.endsWith(".bak")) return row.packageName;
+        if ("FRONTEND".equals(row.kind)) return "webapp.zip";
+        return path(row.targetPath).getFileName().toString();
+    }
+
     public synchronized Path injectedWar() {
         ToolkitConfig binding = retainInterrupted ? snapshotBinding() : config;
         Path file = injectTarget(binding);
@@ -828,6 +892,8 @@ public final class PackageUpgradeService implements AutoCloseable {
     private static Instant parseInstant(String value,Instant fallback){try{return Instant.parse(value);}catch(Exception ignored){return fallback;}}
     private void deployFrontend(MutableJob job, ToolkitConfig binding, Path source) throws Exception {
         Path target = requiredDirectory(binding.getInitialization().getPaths().getFrontendDirectory(), "前端部署目录不可用");
+        if (!PackageHistory.isFrontendTarget(target.toString()))
+            throw new IOException("前端部署目录末级必须为 webapp，请核对节点绑定");
         Path parent = target.getParent();
         if (parent == null || Files.isSymbolicLink(target)) throw new IOException("前端替换目标必须为实际部署目录");
         Path old = target.resolveSibling(target.getFileName() + ".hr-toolkit-old-" + job.id);
@@ -1008,10 +1074,28 @@ public final class PackageUpgradeService implements AutoCloseable {
         baseline.status = "SUCCEEDED";
         baseline.version = job.previousVersion;
         baseline.packagePath = job.previousPackage.toString();
-        baseline.packageName = "WAR".equals(job.kind) ? "longshine.war" : job.previousPackage.getFileName().toString();
+        baseline.applicationName = job.attempt.applicationName;
+        baseline.packageName = "FRONTEND".equals(job.kind) ? "webapp.zip" : path(job.attempt.targetPath).getFileName().toString();
         baseline.sha256 = sha256(job.previousPackage);
+        // A directory snapshot can use a different ZIP wrapper or compression than the uploaded file.
+        // Reuse the original bytes when the installed files still match that package.
+        for (StoredRecord previous : history) {
+            if (!historyBinding(job.attempt).equals(historyBinding(previous))
+                    || !"SUCCEEDED".equals(previous.status) || "BASELINE".equals(previous.operation)) continue;
+            Path original = retainedArtifact(previous);
+            if (original != null && (baseline.sha256.equals(previous.sha256) || "FRONTEND".equals(job.kind)
+                    && zipContents(original, true).equals(zipContents(job.previousPackage, false)))) {
+                baseline.packagePath = original.toString();
+                baseline.packageName = previous.packageName;
+                baseline.sha256 = previous.sha256;
+                Files.delete(job.previousPackage);
+                job.previousPackage = original;
+            }
+            break;
+        }
         if ("WAR".equals(job.kind) && !baseline.sha256.equals(job.attempt.initialWarHash))
             throw new IllegalStateException("备份内容与升级前 WAR 不符，已停止部署");
+        baseline.bindingConfig = job.attempt.bindingConfig;
         baseline.targetPath = job.attempt.targetPath;
         baseline.logPath = job.attempt.logPath;
         baseline.sizeBytes = Files.size(job.previousPackage);
@@ -1043,9 +1127,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             }
         }
         if("INJECT".equals(job.kind))for(StoredRecord previous:history)if("INJECT".equals(previous.kind))previous.packagePath=null;
-        // Baselines are recorded before the first deployment mutation.
-        try { if (!"INTERRUPTED".equals(job.status)) trimVersions(job.kind); }
-        catch (IOException failure) { job.line("历史版本清理失败：" + message(failure)); }
+        if (!"INTERRUPTED".equals(job.status)) trimVersions(job.kind);
         String output = job.view().getLog();
         try {
             Files.write(log, output.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE,
@@ -1054,6 +1136,14 @@ public final class PackageUpgradeService implements AutoCloseable {
             throw new IllegalStateException("程序包任务日志保存失败", failure);
         }
         persist();
+        if (!"INTERRUPTED".equals(job.status)) {
+            try { cleanupUnreferencedVersions(job.kind); }
+            catch (IOException failure) {
+                String problem = "历史版本文件清理失败：" + message(failure);
+                record.warning = blank(record.warning) ? problem : record.warning + "；" + problem;
+                persist();
+            }
+        }
         recordExecution(record, job.executor, output);
     }
 
@@ -1078,42 +1168,53 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     private Path retain(String kind,Path source,Instant at)throws IOException{Path dir=versions.resolve(kind.toLowerCase());Files.createDirectories(dir);String ext="FRONTEND".equals(kind)?".zip":"INTERFACE".equals(kind)?".jar":".war";String stamp=RETAINED_FILE_TIME.format(at);Path target=dir.resolve(kind.toLowerCase()+"_"+stamp+ext+".bak");int suffix=1;while(Files.exists(target)){target=dir.resolve(kind.toLowerCase()+"_"+stamp+"_"+suffix+ext+".bak");suffix++;}try{Files.copy(source,target);return target;}catch(IOException exception){Files.deleteIfExists(target);throw exception;}}
-    private void trimVersions(String kind) throws IOException {
-        Set<String> recoveryBaselines = new HashSet<>();
-        for (StoredRecord entry : history) {
-            if (kind.equals(entry.kind) && entry.baselineRecordId != null &&
-                    ("FAILED".equals(entry.status) || "INTERRUPTED".equals(entry.status))) {
-                recoveryBaselines.add(entry.baselineRecordId);
-            }
+    // A baseline is a deployment snapshot. Only the initial snapshot represents an
+    // additional version; subsequent snapshots also exist for failure recovery.
+    private Set<String> availableVersions() {
+        Map<String,StoredRecord> initial = new LinkedHashMap<>();
+        for (StoredRecord row : history) {
+            if ("BASELINE".equals(row.operation)) initial.put(historyBinding(row), row);
         }
-        List<StoredRecord> successful = new ArrayList<>();
-        for (StoredRecord record : history) {
-            if (!kind.equals(record.kind) || !"SUCCEEDED".equals(record.status) || record.packagePath == null) continue;
-            if (retainedArtifact(record) == null) record.packagePath = null;
-            else successful.add(record);
+        Map<String, Set<String>> seen = new LinkedHashMap<>();
+        Set<String> selected = new HashSet<>();
+        for (StoredRecord row : history) {
+            if ("INJECT".equals(row.kind) || !"SUCCEEDED".equals(row.status)) continue;
+            String key = historyBinding(row);
+            if ("BASELINE".equals(row.operation) && initial.get(key) != row) continue;
+            Set<String> hashes = seen.computeIfAbsent(key, ignored -> new HashSet<>());
+            if (hashes.size() < 2 && hashes.add(blank(row.sha256) ? row.id : row.sha256)) selected.add(row.id);
         }
-        successful.sort(Comparator.comparing((StoredRecord record) -> PackageHistory.timestamp(record.finishedAt)).reversed());
-        for (int index = 2; index < successful.size(); index++) {
-            StoredRecord record = successful.get(index);
-            if (recoveryBaselines.contains(record.id)) continue;
-            Path file = retainedArtifact(record);
-            if (file != null) Files.deleteIfExists(file);
-            record.packagePath = null;
+        return selected;
+    }
+
+    private void trimVersions(String kind) {
+        Set<String> keep = availableVersions();
+        Set<String> targets = new HashSet<>();
+        for (StoredRecord latest : history) {
+            if (!kind.equals(latest.kind) || "BASELINE".equals(latest.operation) || !targets.add(historyBinding(latest))) continue;
+            if ("SUCCEEDED".equals(latest.status) && !("ROLLBACK".equals(latest.operation) && latest.recoveryOf != null)) continue;
+            StoredRecord origin = latest.recoveryOf == null ? latest : record(latest.recoveryOf);
+            keep.add(origin.id);
+            keep.add(origin.baselineRecordId);
+            keep.add(latest.id);
+            keep.add(latest.baselineRecordId);
         }
-        cleanupUnreferencedVersions(kind);
+        for (StoredRecord row : history) {
+            if (kind.equals(row.kind) && !keep.contains(row.id)) row.packagePath = null;
+        }
     }
 
     private Path retainedArtifact(StoredRecord record) {
         Path directory = versions.resolve(kind(record.kind).toLowerCase(java.util.Locale.ROOT));
         Path file = path(record.packagePath);
-        if (file == null || !directory.equals(file.getParent()) || Files.isSymbolicLink(versions)
+        if (file == null || !directory.equals(file.getParent()) || Files.isSymbolicLink(root) || Files.isSymbolicLink(versions)
                 || Files.isSymbolicLink(directory) || !Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return null;
         }
         return file;
     }
 
-    private void cleanupUnreferencedVersions(String kind)throws IOException{Path dir=versions.resolve(kind.toLowerCase());if(Files.isSymbolicLink(versions)||!Files.isDirectory(dir,java.nio.file.LinkOption.NOFOLLOW_LINKS))return;Set<String> referenced=new HashSet<String>();for(StoredRecord record:history)if(kind.equals(record.kind)&&record.packagePath!=null)referenced.add(path(record.packagePath).toString());try(java.nio.file.DirectoryStream<Path> stream=Files.newDirectoryStream(dir)){for(Path file:stream)if(Files.isRegularFile(file)&&!referenced.contains(file.toAbsolutePath().normalize().toString()))Files.deleteIfExists(file);}}
+    private void cleanupUnreferencedVersions(String kind)throws IOException{Path dir=versions.resolve(kind.toLowerCase());if(Files.isSymbolicLink(root)||Files.isSymbolicLink(versions)||!Files.isDirectory(dir,java.nio.file.LinkOption.NOFOLLOW_LINKS))return;Set<String> referenced=new HashSet<String>();for(StoredRecord record:history)if(kind.equals(record.kind)&&record.packagePath!=null)referenced.add(path(record.packagePath).toString());try(java.nio.file.DirectoryStream<Path> stream=Files.newDirectoryStream(dir)){for(Path file:stream)if(Files.isRegularFile(file)&&!referenced.contains(file.toAbsolutePath().normalize().toString()))Files.deleteIfExists(file);}}
     private Path backupFile(Path target,String kind,Instant at)throws IOException{return Files.isRegularFile(target)?retain(kind,target,at.minusMillis(1)):null;}
     private Path backupDirectory(Path target,String kind,Instant at)throws IOException{if(!Files.isDirectory(target))return null;Path temp=versions.resolve(kind.toLowerCase()).resolve("current-"+System.nanoTime()+".zip");Files.createDirectories(temp.getParent());zipDirectory(target,temp);Path retained=retain(kind,temp,at.minusMillis(1));Files.deleteIfExists(temp);return retained;}
     private Validation validate(String kind, Path file) throws Exception {
@@ -1164,6 +1265,29 @@ public final class PackageUpgradeService implements AutoCloseable {
         return name;
     }
 
+    private static Map<String,String> zipContents(Path file, boolean stripWrapper) throws IOException {
+        Map<String,String> files = new LinkedHashMap<>();
+        try (ZipFile zip = new ZipFile(file.toFile(), zipCharset(file))) {
+            java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                if (entry.isDirectory()) continue;
+                String name = zipPath(entry);
+                if (stripWrapper && name.startsWith("webapp/")) name = name.substring("webapp/".length());
+                try (InputStream data = zip.getInputStream(entry)) {
+                    MessageDigest digest;
+                    try { digest = MessageDigest.getInstance("SHA-256"); }
+                    catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+                    byte[] buf = new byte[8192];
+                    int count;
+                    while ((count = data.read(buf)) >= 0) digest.update(buf, 0, count);
+                    files.put(name, hex(digest.digest()));
+                }
+            }
+        }
+        return files;
+    }
+
     private static void extractFrontend(Path zip, Path output) throws IOException {
         unzip(zip, output, zipCharset(zip));
         Path wrapper = output.resolve("webapp");
@@ -1197,7 +1321,7 @@ public final class PackageUpgradeService implements AutoCloseable {
     }
 
     private static void inject(Path war,Path config,Path output)throws IOException{Path temp=output.resolveSibling(output.getFileName()+".tmp");try(ZipInputStream in=new ZipInputStream(Files.newInputStream(war));ZipOutputStream out=new ZipOutputStream(Files.newOutputStream(temp))){ZipEntry entry;byte[] buffer=new byte[8192];boolean replaced=false;while((entry=in.getNextEntry())!=null){String name=entry.getName();if("WEB-INF/classes/application.yml".equals(name)){if(!replaced){out.putNextEntry(new ZipEntry(name));Files.copy(config,out);out.closeEntry();replaced=true;}continue;}out.putNextEntry(new ZipEntry(name));int read;while((read=in.read(buffer))>=0)out.write(buffer,0,read);out.closeEntry();}if(!replaced){out.putNextEntry(new ZipEntry("WEB-INF/classes/application.yml"));Files.copy(config,out);out.closeEntry();}}Files.move(temp,output,StandardCopyOption.REPLACE_EXISTING);}
-    private static void zipDirectory(Path root,Path zip)throws IOException{try(ZipOutputStream out=new ZipOutputStream(Files.newOutputStream(zip))){Files.walkFileTree(root,new SimpleFileVisitor<Path>(){@Override public FileVisitResult visitFile(Path file,BasicFileAttributes attrs)throws IOException{ZipEntry entry=new ZipEntry(root.relativize(file).toString().replace('\\','/'));entry.setTime(attrs.lastModifiedTime().toMillis());out.putNextEntry(entry);Files.copy(file,out);out.closeEntry();return FileVisitResult.CONTINUE;}});}}
+    private static void zipDirectory(Path root,Path zip)throws IOException{try(ZipOutputStream out=new ZipOutputStream(Files.newOutputStream(zip))){Files.walkFileTree(root,new SimpleFileVisitor<Path>(){@Override public FileVisitResult visitFile(Path file,BasicFileAttributes attrs)throws IOException{if(!attrs.isRegularFile())throw new IOException("前端目录包含非普通文件，无法留档："+file.getFileName());ZipEntry entry=new ZipEntry(root.relativize(file).toString().replace('\\','/'));entry.setTime(attrs.lastModifiedTime().toMillis());out.putNextEntry(entry);Files.copy(file,out);out.closeEntry();return FileVisitResult.CONTINUE;}});}}
     private Map<String, PackageUpgradeView.PackageState> packageStates(ToolkitConfig binding) {
         ToolkitConfig.Initialization initialization = binding.getInitialization();
         ToolkitConfig.Paths paths = initialization.getPaths();
@@ -1205,7 +1329,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         boolean verified = !retainInterrupted
                 || "READY".equals(binding.getInitializationState()) && !initialization.isRevalidationPending();
         Map<String, PackageUpgradeView.PackageState> states = new LinkedHashMap<>();
-        states.put("FRONTEND", state("FRONTEND", "前端包升级", verified && paths.isWorkDirectoriesVerified() && PackageHistory.passed(initialization, "WORKSPACE") && PackageHistory.passed(initialization, "FRONTEND"),
+        states.put("FRONTEND", state("FRONTEND", "前端包升级", verified && PackageHistory.isFrontendTarget(paths.getFrontendDirectory()) && paths.isWorkDirectoriesVerified() && PackageHistory.passed(initialization, "WORKSPACE") && PackageHistory.passed(initialization, "FRONTEND"),
                 path(paths.getFrontendDirectory())));
         states.put("WAR", state("WAR", "后端 WAR 升级", verified && paths.isTomcatVerified()
                 && PackageHistory.passed(initialization, "WAR") && PackageHistory.passed(initialization, "MIDDLEWARE")
@@ -1219,6 +1343,8 @@ public final class PackageUpgradeService implements AutoCloseable {
 
     private void requireAvailable(String kind, ToolkitConfig binding) {
         PackageUpgradeView.PackageState state = packageStates(binding).get(kind);
+        if ("FRONTEND".equals(kind) && !PackageHistory.isFrontendTarget(state.getCurrentPath()))
+            throw new IllegalArgumentException("前端部署目录末级必须为 webapp，请核对节点绑定");
         if (!state.isAvailable()) throw new IllegalArgumentException(state.getLabel() + "当前不可用");
     }
 
@@ -1260,7 +1386,7 @@ public final class PackageUpgradeService implements AutoCloseable {
     private void persistConfig(){if(configStore==null)return;try{configStore.save(config);}catch(IOException exception){throw new IllegalArgumentException("接口包设置保存失败",exception);}}
     private static void deleteTree(Path path)throws IOException{if(path==null||!Files.exists(path))return;Files.walkFileTree(path,new SimpleFileVisitor<Path>(){@Override public FileVisitResult visitFile(Path file,BasicFileAttributes attrs)throws IOException{Files.delete(file);return FileVisitResult.CONTINUE;}@Override public FileVisitResult postVisitDirectory(Path dir,IOException exc)throws IOException{Files.delete(dir);return FileVisitResult.CONTINUE;}});}
     private static List<Path> list(Path dir)throws IOException{List<Path> values=new ArrayList<Path>();try(java.nio.file.DirectoryStream<Path> stream=Files.newDirectoryStream(dir)){for(Path path:stream)values.add(path);}return values;}private static Instant modified(Path path){try{return Files.getLastModifiedTime(path).toInstant();}catch(IOException e){return Instant.EPOCH;}}private static String version(Path path){return path==null||!Files.exists(path)?"-":VERSION.format(modified(path));}
-    private static String extension(String name){int dot=name.toLowerCase().lastIndexOf('.');return dot<0?"":name.substring(dot).toLowerCase();}private static void validateName(String kind,String name){String ext=extension(name);if("FRONTEND".equals(kind)&&!".zip".equals(ext))throw new IllegalArgumentException("请选择 webapp.zip");if(("WAR".equals(kind)||"INJECT".equals(kind))&&!".war".equals(ext))throw new IllegalArgumentException("请选择 WAR 文件");if("INTERFACE".equals(kind)&&!".jar".equals(ext))throw new IllegalArgumentException("请选择 JAR 文件");}private static String kind(String value){String result=value==null?"":value.trim().toUpperCase();if(!result.equals("FRONTEND")&&!result.equals("WAR")&&!result.equals("INTERFACE")&&!result.equals("INJECT"))throw new IllegalArgumentException("程序包类型无效");return result;}
+    private static String extension(String name){int dot=name.toLowerCase().lastIndexOf('.');return dot<0?"":name.substring(dot).toLowerCase();}private static void validateName(String kind,String name){if(name==null || name.length()>200 || name.indexOf(47)>=0 || name.indexOf(92)>=0 || name.chars().anyMatch(Character::isISOControl))throw new IllegalArgumentException("程序包文件名无效");String ext=extension(name);if("FRONTEND".equals(kind)&&!".zip".equals(ext))throw new IllegalArgumentException("请选择 webapp.zip");if(("WAR".equals(kind)||"INJECT".equals(kind))&&!".war".equals(ext))throw new IllegalArgumentException("请选择 WAR 文件");if("INTERFACE".equals(kind)&&!".jar".equals(ext))throw new IllegalArgumentException("请选择 JAR 文件");}private static String kind(String value){String result=value==null?"":value.trim().toUpperCase();if(!result.equals("FRONTEND")&&!result.equals("WAR")&&!result.equals("INTERFACE")&&!result.equals("INJECT"))throw new IllegalArgumentException("程序包类型无效");return result;}
     private static String sha256(Path path)throws Exception{MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream in=Files.newInputStream(path)){byte[] buffer=new byte[8192];int read;while((read=in.read(buffer))>=0)digest.update(buffer,0,read);}return hex(digest.digest());}private static String sha256ZipEntry(Path zipPath,String entryName)throws Exception{MessageDigest digest=MessageDigest.getInstance("SHA-256");try(ZipFile zip=new ZipFile(zipPath.toFile())){ZipEntry entry=zip.getEntry(entryName);if(entry==null||entry.isDirectory())throw new IllegalStateException("输出 WAR 中未找到 application.yml");try(InputStream in=zip.getInputStream(entry)){byte[] buffer=new byte[8192];int read;while((read=in.read(buffer))>=0)digest.update(buffer,0,read);}}return hex(digest.digest());}private static String hex(byte[] digest){StringBuilder out=new StringBuilder();for(byte value:digest)out.append(String.format("%02x",value&255));return out.toString();}private static boolean regular(Path path){return path!=null&&Files.isRegularFile(path);}private static long size(Path path){try{return path!=null&&Files.isRegularFile(path)?Files.size(path):0;}catch(IOException e){return 0;}}private static String message(Throwable t){Throwable v=t;while(v.getCause()!=null)v=v.getCause();return v.getMessage()==null?v.getClass().getSimpleName():v.getMessage();}private static boolean blank(String v){return v==null||v.trim().isEmpty();}
     private static final class Validation{final String version,sha256;Validation(String version,String sha256){this.version=version;this.sha256=sha256;}}private static final class Uploaded {
         final String kind, name, version, sha256;
@@ -1291,7 +1417,7 @@ public final class PackageUpgradeService implements AutoCloseable {
         public String id,kind,operation,status,version,packagePath,logPath,startedAt,finishedAt,message;
         public long sizeBytes;
         public String requestSignature, injectedPath, injectedConfig, injectedIdentity;
-        public String batchId, applicationName, packageName, sha256, baselineRecordId, targetPath, initialWarHash, warning, recoveryOf, executor;
+        public String bindingConfig, batchId, applicationName, packageName, sha256, baselineRecordId, targetPath, initialWarHash, warning, recoveryOf, executor;
         public boolean warReplaced, replacementPlanned;
         public List<PackageUpgradeView.Stage> stages;
         public StoredRecord() { }

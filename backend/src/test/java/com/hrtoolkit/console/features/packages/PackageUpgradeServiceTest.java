@@ -226,7 +226,7 @@ class PackageUpgradeServiceTest {
 
     @Test
     void queuedFrontendUpgradeKeepsItsAdmittedDirectory() throws Exception {
-        Path original = Files.createDirectory(temporaryDirectory.resolve("original-site"));
+        Path original = Files.createDirectories(temporaryDirectory.resolve("original-site/webapp"));
         Path rebound = Files.createDirectory(temporaryDirectory.resolve("rebound-site"));
         Files.write(original.resolve("old.txt"), new byte[] {1});
         Files.write(rebound.resolve("untouched.txt"), new byte[] {2});
@@ -249,7 +249,7 @@ class PackageUpgradeServiceTest {
 
     @Test
     void exposesCompletedJobAndOriginalLogAfterRestart() throws Exception {
-        Path site = Files.createDirectory(temporaryDirectory.resolve("restart-site"));
+        Path site = Files.createDirectories(temporaryDirectory.resolve("restart-site/webapp"));
         Files.write(site.resolve("old.txt"), new byte[] {1});
         ToolkitConfig config = frontendConfig(site);
         Path work = temporaryDirectory.resolve("restart-work");
@@ -273,7 +273,7 @@ class PackageUpgradeServiceTest {
 
     @Test
     void retriesTheSameRequestWithoutReapplyingPackagesAcrossRestart() throws Exception {
-        Path site = Files.createDirectory(temporaryDirectory.resolve("retry-site"));
+        Path site = Files.createDirectories(temporaryDirectory.resolve("retry-site/webapp"));
         Files.write(site.resolve("old.txt"), new byte[] {1});
         ToolkitConfig config = frontendConfig(site);
         Path work = temporaryDirectory.resolve("retry-work");
@@ -298,7 +298,7 @@ class PackageUpgradeServiceTest {
 
     @Test
     void interruptedNodeJobRetainsItsOperationFenceAndExistingLog() throws Exception {
-        Path site = Files.createDirectory(temporaryDirectory.resolve("interrupted-site"));
+        Path site = Files.createDirectories(temporaryDirectory.resolve("interrupted-site/webapp"));
         Files.write(site.resolve("old.txt"), new byte[] {1});
         ToolkitConfig config = frontendConfig(site);
         Path work = temporaryDirectory.resolve("interrupted-work");
@@ -330,7 +330,7 @@ class PackageUpgradeServiceTest {
 
     @Test
     void refusesRollbackFromAnOutsideHistoryArtifactAndDoesNotDeleteIt() throws Exception {
-        Path site = Files.createDirectory(temporaryDirectory.resolve("stale-site"));
+        Path site = Files.createDirectories(temporaryDirectory.resolve("stale-site/webapp"));
         ToolkitConfig config = frontendConfig(site);
         Path work = temporaryDirectory.resolve("stale-work");
         Path outside = zip("unrelated.txt", "private data");
@@ -360,7 +360,7 @@ class PackageUpgradeServiceTest {
 
     @Test
     void nodeAdmissionUsesTheVerifiedPersistedBinding() throws Exception {
-        Path site = Files.createDirectory(temporaryDirectory.resolve("persisted-site"));
+        Path site = Files.createDirectories(temporaryDirectory.resolve("persisted-site/webapp"));
         Path stale = Files.createDirectory(temporaryDirectory.resolve("stale-binding"));
         ToolkitConfig config = frontendConfig(stale);
         config.getInitialization().getPaths().setWorkDirectoriesVerified(false);
@@ -411,7 +411,7 @@ class PackageUpgradeServiceTest {
 
     @Test
     void terminalResultWinsWhenAnOldOperationMarkerRemains() throws Exception {
-        Path site = Files.createDirectory(temporaryDirectory.resolve("terminal-site"));
+        Path site = Files.createDirectories(temporaryDirectory.resolve("terminal-site/webapp"));
         ToolkitConfig config = frontendConfig(site);
         Path work = temporaryDirectory.resolve("terminal-work");
         Path marker = work.resolve("package-upgrade/active-job.json");
@@ -719,8 +719,129 @@ class PackageUpgradeServiceTest {
         return config;
     }
 
+    @Test void downloadsOnlyTheTwoDistinctInstalledOriginalsIncludingFirstBaseline() throws Exception {
+        Path target = Files.createDirectories(temporaryDirectory.resolve("rotate/webapp"));
+        Files.write(target.resolve("current.txt"), new byte[]{1});
+        Path a = zip("webapp/current.txt", "A"), b = zip("webapp/current.txt", "B"), c = zip("webapp/current.txt", "C");
+        try (PackageUpgradeService service = service(target)) {
+            uploadFrontend(service, a);
+            String aid = service.start("FRONTEND", false, "fixture").getActiveJob().getId();
+            PackageUpgradeView.Record baseline = service.view().getRecords().get(1);
+            assertThat(baseline.isDownloadable()).isTrue();
+            assertThat(service.versionArtifact(baseline.getId(), "FRONTEND").get("name")).isEqualTo("webapp.zip");
+            uploadFrontend(service, b);
+            assertThat(service.versionArtifact(aid, "FRONTEND").get("name")).isEqualTo("webapp.zip");
+            String bid = service.start("FRONTEND", false, "fixture").getActiveJob().getId();
+            uploadFrontend(service, b);
+            bid = service.start("FRONTEND", false, "fixture").getActiveJob().getId();
+            Path old = java.nio.file.Paths.get(service.versionArtifact(aid, "FRONTEND").get("path"));
+            assertThat(old).hasBinaryContent(Files.readAllBytes(a));
+            Path collision = temporaryDirectory.resolve("collision.zip");
+            try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(collision))) {
+                for (String name : new String[]{"webapp/current.txt", "current.txt"}) {
+                    zip.putNextEntry(new ZipEntry(name));
+                    zip.write(1);
+                    zip.closeEntry();
+                }
+            }
+            uploadFrontend(service, collision);
+            PackageUpgradeView.Job failed = service.start("FRONTEND", false, "fixture").getActiveJob();
+            assertThat(failed.getStatus()).isEqualTo("FAILED");
+            assertThatThrownBy(() -> service.versionArtifact(failed.getId(), "FRONTEND")).hasMessageContaining("可下载");
+            assertThat(java.nio.file.Paths.get(service.versionArtifact(bid, "FRONTEND").get("path"))).hasBinaryContent(Files.readAllBytes(b));
+            assertThat(java.nio.file.Paths.get(service.versionArtifact(aid, "FRONTEND").get("path"))).hasBinaryContent(Files.readAllBytes(a));
+            uploadFrontend(service, c);
+            String cid = service.start("FRONTEND", false, "fixture").getActiveJob().getId();
+            assertThat(old).doesNotExist();
+            assertThatThrownBy(() -> service.versionArtifact(aid, "FRONTEND")).hasMessageContaining("可下载");
+            assertThat(java.nio.file.Paths.get(service.versionArtifact(bid, "FRONTEND").get("path"))).hasBinaryContent(Files.readAllBytes(b));
+            assertThat(java.nio.file.Paths.get(service.versionArtifact(cid, "FRONTEND").get("path"))).hasBinaryContent(Files.readAllBytes(c));
+            assertThat(service.log(aid)).isRegularFile();
+            String rolled = service.rollback(bid, "fixture").getActiveJob().getId();
+            assertThat(java.nio.file.Paths.get(service.versionArtifact(rolled, "FRONTEND").get("path"))).hasBinaryContent(Files.readAllBytes(b));
+            assertThat(service.view().getRecords().stream().filter(PackageUpgradeView.Record::isDownloadable).count()).isEqualTo(2);
+        }
+    }
+
+    @Test void jarAndWarRetainTheOriginalBytesAndFilenameIndependently() throws Exception {
+        Path work = temporaryDirectory.resolve("both-versions");
+        Path home = Files.createDirectories(temporaryDirectory.resolve("tomcat/webapps")).getParent();
+        Path deployedWar = home.resolve("webapps/longshine.war");
+        Path deployedJar = temporaryDirectory.resolve("api.jar");
+        Files.copy(zip("WEB-INF/old.txt", "old"), deployedWar);
+        Files.copy(zip("old.class", "old"), deployedJar);
+        ToolkitConfig config = frontendConfig(temporaryDirectory.resolve("webapp"));
+        config.getInitialization().setMiddlewareType("TOMCAT");
+        config.getInitialization().getPaths().setTomcatHome(home.toString());
+        config.getInitialization().getPaths().setTomcatVerified(true);
+        config.getInitialization().setInterfaceEnabled(true);
+        config.getInitialization().getInterfacePackage().setVerified(true);
+        config.getInitialization().getInterfacePackage().setJarPath(deployedJar.toString());
+        try (PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records"))), Runnable::run, Instant::now)) {
+            for (String kind : java.util.Arrays.asList("WAR", "INTERFACE")) {
+                String name = "WAR".equals(kind) ? "业务发布.war" : "接口更新.jar";
+                Path previous = null;
+                for (int i = 0; i < 3; i++) {
+                    byte[] bytes = Files.readAllBytes(zip("WAR".equals(kind) ? "WEB-INF/version.txt" : "version.txt", String.valueOf(i)));
+                    String upload = service.beginUpload(kind, name, bytes.length).getId();
+                    service.appendUpload(upload, 0, bytes);
+                    service.completeUpload(upload);
+                    PackageUpgradeView.Job done = service.start(kind, false, "fixture").getActiveJob();
+                    assertThat(done.getStatus()).as(done.getMessage()).isEqualTo("SUCCEEDED");
+                    java.util.Map<String,String> file = service.versionArtifact(done.getId(), kind);
+                    assertThat(file.get("name")).isEqualTo(name);
+                    Path actual = java.nio.file.Paths.get(file.get("path"));
+                    assertThat(actual).hasBinaryContent(bytes);
+                    if (i == 0) previous = actual;
+                }
+                assertThat(previous).doesNotExist();
+            }
+            assertThat(service.view().getRecords().stream().filter(PackageUpgradeView.Record::isDownloadable).count()).isEqualTo(4);
+        }
+    }
+
+    @Test void adoptsExistingVersionRecordsForTheirConfiguredApplicationBeforeRotation() throws Exception {
+        Path target = Files.createDirectories(temporaryDirectory.resolve("legacy-data/webapp"));
+        Path configFile = Files.write(temporaryDirectory.resolve("application.yml"), new byte[]{1});
+        ToolkitConfig config = frontendConfig(target);
+        config.getInitialization().setApplicationConfigPath(configFile.toString());
+        config.getInitialization().setApplicationName("existing-app");
+        Path work = temporaryDirectory.resolve("legacy-records");
+        ExecutionRecordService audit = new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("audit")));
+        Path a = zip("webapp/current.txt", "A");
+        String aid;
+        try (PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                audit, Runnable::run, Instant::now)) {
+            uploadFrontend(service, a);
+            aid = service.start("FRONTEND", false, "fixture").getActiveJob().getId();
+        }
+        Path journal = work.resolve("package-upgrade/records.json");
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.fasterxml.jackson.databind.JsonNode oldRows = mapper.readTree(journal.toFile());
+        for (com.fasterxml.jackson.databind.JsonNode row : oldRows)
+            ((com.fasterxml.jackson.databind.node.ObjectNode) row).remove("bindingConfig");
+        mapper.writeValue(journal.toFile(), oldRows);
+        try (PackageUpgradeService service = new PackageUpgradeService(config, work, new FakeMiddleware(), new FakeInterface(),
+                audit, Runnable::run, Instant::now)) {
+            assertThat(java.nio.file.Paths.get(service.versionArtifact(aid, "FRONTEND").get("path"))).hasBinaryContent(Files.readAllBytes(a));
+            uploadFrontend(service, zip("webapp/current.txt", "B"));
+            service.start("FRONTEND", false, "fixture");
+            assertThat(service.view().getRecords().stream().filter(PackageUpgradeView.Record::isDownloadable).count()).isEqualTo(2);
+            config.getInitialization().setApplicationConfigPath(temporaryDirectory.resolve("other.yml").toString());
+            assertThatThrownBy(() -> service.versionArtifact(aid, "FRONTEND")).hasMessageContaining("当前节点绑定");
+        }
+    }
+
+    @Test void refusesLegacyFrontendDirectoryBeforeDeployment() throws Exception {
+        try (PackageUpgradeService service = service(temporaryDirectory.resolve("legacy"))) {
+            uploadFrontend(service, zip("webapp/current.txt", "new"));
+            assertThatThrownBy(() -> service.start("FRONTEND", false, "fixture")).hasMessageContaining("末级必须为 webapp");
+        }
+    }
+
     @Test void frontendFailureCanRecoverItsOwnPreUpgradeContentsThenRetryTheOriginalZip() throws Exception {
-        Path site=Files.createDirectories(temporaryDirectory.resolve("recoverable-site"));
+        Path site=Files.createDirectories(temporaryDirectory.resolve("recoverable-site/webapp"));
         Files.write(site.resolve("current.txt"),"old".getBytes(StandardCharsets.UTF_8));
         String original;
         try(PackageUpgradeService service=service(site)) {

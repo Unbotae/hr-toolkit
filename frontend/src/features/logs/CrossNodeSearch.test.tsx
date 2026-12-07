@@ -104,3 +104,20 @@ test("a stop acknowledgement remains pending until each node reports STOPPED", a
   complete(view("STOPPED"));
   expect(await screen.findByText(/已停止/)).toBeInTheDocument();
 });
+
+test("节点入口默认只检索当前服务器，可手动扩大范围", async () => {
+  const first = stubClient("COMPLETED");
+  const second = stubClient("COMPLETED");
+  render(<CrossNodeSearch initialScope={b} nodes={nodes} client={(id) => id === a ? first : second}
+    csrfToken="token" onOpen={() => {}} />);
+  expect(screen.getByLabelText("检索范围")).toHaveValue(b);
+  await find();
+  await screen.findByRole("region", { name: "系统乙检索结果" });
+  expect(first.startLogSearch).not.toHaveBeenCalled();
+  expect(second.startLogSearch).toHaveBeenCalledOnce();
+  await waitFor(() => expect(screen.getByLabelText("检索范围")).toBeEnabled());
+  fireEvent.change(screen.getByLabelText("检索范围"), { target: { value: "" } });
+  await find();
+  await screen.findByRole("region", { name: "系统甲检索结果" });
+  expect(first.startLogSearch).toHaveBeenCalledOnce();
+});

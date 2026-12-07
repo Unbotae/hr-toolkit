@@ -103,6 +103,8 @@ public final class CapabilityService {
             case DB_RESTORE_TABLE:
                 return databaseBackupDecision(key, initialization);
             case PACKAGE_FRONTEND:
+                if (!com.hrtoolkit.console.features.packages.PackageHistory.isFrontendTarget(paths.getFrontendDirectory()))
+                    return unavailable(key, "FRONTEND_PATH_NOT_VERIFIED", "前端部署目录末级必须为 webapp，请核对节点绑定", "paths.frontend", "paths.work");
                 return paths.isWorkDirectoriesVerified() && writableDirectory(paths.getFrontendDirectory())
                         ? available(key, "paths.frontend", "paths.work")
                         : unavailable(key, "FRONTEND_PATH_NOT_VERIFIED", "前端部署目录尚未验证",

@@ -6,7 +6,7 @@ import "./database-upgrade.css";
 
 const CHUNK_BYTES = 512 * 1024;
 const stages = [{ key: "FILE", label: "升级文件" }, { key: "DATABASE", label: "数据库连接" },
-  { key: "PARSE", label: "脚本解析" }, { key: "EXECUTE", label: "脚本执行" },
+  { key: "PARSE", label: "脚本解析" }, { key: "PREFLIGHT", label: "脚本预检" }, { key: "EXECUTE", label: "脚本执行" },
   { key: "SUMMARY", label: "结果汇总" }];
 
 function bytes(value: number) {
@@ -32,6 +32,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const [executeError, setExecuteError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const intent = useRef<{ key: string; id: string } | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const uploadId = useRef<string | null>(null);
 
   const load = useCallback(async (quiet = false) => {
@@ -101,8 +102,9 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
   const usable = Boolean(data?.file.valid && data.database.verified && !busy);
   const progress = job?.total ? Math.min(100, Math.round(job.currentIndex / job.total * 100)) : 0;
   const scriptWarning = Boolean(job?.finishedAt && job.status === "FAILED" && job.errorCategory === "SCRIPT" && job.failedCount > 0);
+  const preview = job?.mode === "PREFLIGHT";
   const resultClass = scriptWarning ? "warning" : job?.status.toLowerCase();
-  const resultMessage = scriptWarning ? `执行结束 · ${job!.failedCount} 条失败` : job?.message;
+  const resultMessage = scriptWarning ? `${preview ? "预检结束" : "执行结束"} · ${job!.failedCount} 条失败` : job?.message;
 
   return <div className="db-upgrade-page">
     <header className="page-heading db-upgrade-heading"><div><h1>数据库升级</h1></div>
@@ -115,8 +117,9 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
         <div className="db-file-pane">
           <header><strong>升级文件</strong><div>
             {data.file.present && <button type="button" aria-label="移除升级文件" onClick={() => void remove()} disabled={busy}><Trash2 size={14} /></button>}
-            <label className="db-file-select"><FileUp size={14} />选择文件<input aria-label="选择升级文件" type="file" accept=".db" disabled={busy}
-              onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void chooseFile(file); event.currentTarget.value = ""; }} /></label>
+            <button type="button" className="db-file-select" disabled={busy} onClick={() => requireRisk(() => fileInput.current?.click())}><FileUp size={14} />{data.file.present ? "重新上传" : "上传文件"}</button>
+            <input ref={fileInput} hidden aria-label="选择升级文件" type="file" accept=".db" disabled={busy}
+              onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void chooseFile(file); event.currentTarget.value = ""; }} />
           </div></header>
           {upload ? <div className="db-uploading"><span><LoaderCircle size={15} className="is-spinning" />正在上传</span>
             <div><i style={{ width: `${upload.totalBytes ? upload.uploadedBytes / upload.totalBytes * 100 : 0}%` }} /></div>
@@ -132,7 +135,7 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
           <header><strong>执行参数</strong><span className={data.database.verified ? "is-verified" : "is-unverified"}>
             {data.database.verified ? "连接已验证" : "连接未验证"}</span></header>
           <div className="db-target"><Database size={17} /><div>{data.database.verified ? <>
-            <span>{data.database.type.toUpperCase()} · {data.database.database}</span>
+            <span>数据库：{data.database.type.toUpperCase() === "DM" ? "达梦" : data.database.type.toUpperCase() === "MYSQL" ? "MySQL" : data.database.type}　库名：{data.database.database || "未配置"}</span>
             <strong>{data.database.username}@{data.database.host}:{data.database.port}</strong></> : <>
             <span>当前目标</span><strong>尚未绑定并验证数据库</strong></>}</div></div>
           <div className="db-date-fields"><label>开始日期<input type="date" value={begin} onChange={(e) => setBegin(e.target.value)} /></label>
@@ -146,18 +149,21 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
         <header><strong>执行状态</strong>{job && <span role="status" className={`db-job-status is-${resultClass}`}>
           {scriptWarning ? <AlertTriangle size={15} /> : job.status === "FAILED" ? <AlertCircle size={15} /> : null}{resultMessage}</span>}</header>
         {!job ? <div className="db-job-empty">暂无执行任务</div> : <div className="db-job-content">
-          <div className="db-stage-list">{stages.map((item) => { const state = job.stages.find((value) => value.key === item.key);
+          <div className="db-stage-list">{stages.map((item) => { // Older preview records reported dry-run progress under EXECUTE and SUMMARY.
+            const key = preview && item.key === "PREFLIGHT" && !job.stages.some(stage => stage.key === "PREFLIGHT") ? "EXECUTE" : item.key;
+            const pendingExecution = preview && ["EXECUTE","SUMMARY"].includes(item.key);
+            const state = pendingExecution ? undefined : job.stages.find((value) => value.key === key);
             const status = state?.status ?? "WAITING";
-            const warningStage = scriptWarning && status === "FAILED" && (item.key === "EXECUTE" || item.key === "SUMMARY");
-            const stageMessage = warningStage ? item.key === "EXECUTE"
-              ? job.mode === "PREFLIGHT" ? "脚本预检结束" : "脚本执行结束"
-              : `${job.failedCount} 条脚本未通过` : state?.message ?? "等待执行";
+            const warningStage = scriptWarning && status === "FAILED" && ["PREFLIGHT","EXECUTE","SUMMARY"].includes(item.key);
+            const stageMessage = warningStage ? item.key !== "SUMMARY"
+              ? preview ? "脚本预检结束" : "脚本执行结束"
+              : `${job.failedCount} 条脚本未通过` : state?.message ?? (item.key === "SUMMARY" ? "等待执行结果" : "等待执行");
             return <div className={`db-stage is-${warningStage ? "warning" : status.toLowerCase()}`} key={item.key}>
               <span>{warningStage ? <AlertTriangle size={14} /> : status === "RUNNING" ? <LoaderCircle size={14} className="is-spinning" /> : status === "SUCCEEDED" ? <Check size={14} /> : status === "FAILED" ? <X size={14} /> : null}</span>
               <div><b>{item.label}</b><small>{stageMessage}</small></div></div>; })}</div>
-          <div className="db-job-main"><div className="db-progress-summary"><div><span>执行进度</span><strong>{job.currentIndex} / {job.total || job.candidateScripts}</strong></div>
+          <div className="db-job-main"><div className="db-progress-summary"><div><span>{preview ? "预检进度" : "执行进度"}</span><strong>{job.currentIndex} / {job.total || job.candidateScripts}</strong></div>
             <div className="db-progress-track"><i style={{ width: `${progress}%` }} /></div>
-            <div className={`db-counters${scriptWarning ? " has-errors" : ""}`} aria-label="脚本结果统计"><span>成功 <b>{job.okCount}</b></span><span>跳过 <b>{job.skippedCount}</b></span><span>失败 <b>{job.failedCount}</b></span></div>
+            <div className={`db-counters${scriptWarning ? " has-errors" : ""}`} aria-label="脚本结果统计"><span>{preview ? "预检通过" : "成功"} <b>{job.okCount}</b></span><span>跳过 <b>{job.skippedCount}</b></span><span>失败 <b>{job.failedCount}</b></span></div>
             </div>
             <pre>{job.log || "等待运行时输出"}</pre><footer><span>{job.currentScript || job.strategy}</span><div>
               {job.fullLogAvailable && <button type="button" onClick={() => void downloadArtifact("full", job.id)}><Download size={13} />完整日志</button>}

@@ -25,6 +25,21 @@ beforeEach(() => {
   vi.mocked(api.acknowledgePackageUpload).mockResolvedValue(view as never);
 });
 
+test("shows the original version name and only offers the saved files for download", async () => {
+  const current = {id:"current", kind:"FRONTEND", operation:"UPGRADE", status:"SUCCEEDED", version:"202612071130",
+    packageName:"webapp.zip", sha256:"internal-content-hash", startedAt:"2026-12-07T11:00:00", finishedAt:"2026-12-07T11:30:00",
+    downloadable:true, applicationName:"人力系统", targetPath:"/webapp", message:"升级成功"};
+  vi.mocked(api.packageUpgrade).mockResolvedValue({...view, records:[current, {...current,id:"removed",downloadable:false}]} as never);
+  render(<BrowserRouter><PackageUpgradePage csrfToken="csrf" unlocked windowId="w" unlockToken="t" nodeHost="10.0.0.12"/></BrowserRouter>);
+  const button = await screen.findByRole("button", {name:"下载程序包"});
+  const article = button.closest("article")!;
+  expect([...article.querySelectorAll("button")].map(action => action.textContent)).toEqual(["详情","下载日志","下载程序包"]);
+  expect(within(article).getByText("升级系统：人力系统")).toBeInTheDocument();
+  expect(within(article).getByText("升级服务器：10.0.0.12")).toBeInTheDocument();
+  expect(screen.getByText("2026/12/07")).toBeInTheDocument();
+  expect(screen.queryByText("internal-content-hash")).not.toBeInTheDocument();
+});
+
 test("cancels a stranded upload discovered after refresh", async () => {
   const activeUpload = { id: "old-id", kind: "FRONTEND", name: "webapp.zip", state: "UPLOADING", message: "上传中", uploadedBytes: 10, totalBytes: 100 };
   vi.mocked(api.packageUpgrade).mockResolvedValueOnce({ ...view, activeUpload } as never).mockResolvedValue(view as never);

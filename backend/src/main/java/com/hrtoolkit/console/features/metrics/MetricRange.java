@@ -2,6 +2,7 @@ package com.hrtoolkit.console.features.metrics;
 
 public enum MetricRange {
     SIXTY_SECONDS("60s", 60_000L, 0L, 15_000L),
+    TEN_MINUTES("10m", 600_000L, 0L, 15_000L),
     ONE_HOUR("1h", 3_600_000L, 60_000L, 150_000L),
     TWENTY_FOUR_HOURS("24h", 86_400_000L, 300_000L, 750_000L);
 

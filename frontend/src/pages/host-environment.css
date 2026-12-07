@@ -1,11 +1,7 @@
 .host-environment-page { min-width: 0; display: flex; flex-direction: column; }
-.environment-toolbar { min-height: 54px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
-.environment-toolbar > span { color: var(--color-text-secondary); font-size: 12px; }
-.environment-toolbar time { margin-left: 8px; font-variant-numeric: tabular-nums; }
-.environment-toolbar > div { margin-left: auto; display: flex; gap: 8px; align-items: center; }
-.environment-toolbar .secondary-button { min-height: 34px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--color-border); border-radius: 4px; background: var(--color-surface); color: var(--color-text-secondary); font-size: 12px; }
-.environment-toolbar button:hover:not(:disabled) { color: var(--color-primary); background: var(--color-primary-soft); }
-.environment-toolbar button:disabled { cursor: not-allowed; opacity: .55; }
+.host-actions .secondary-button { min-height: 34px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--color-border); border-radius: 4px; background: var(--color-surface); color: var(--color-text-secondary); font-size: 12px; }
+.host-actions button:hover:not(:disabled) { color: var(--color-primary); background: var(--color-primary-soft); }
+.host-actions button:disabled { cursor: not-allowed; opacity: .55; }
 .environment-layout { min-width: 0; }
 .environment-facts-panel { min-width: 0; background: var(--color-surface); }
 .environment-facts-panel > section + section { border-top: 1px solid var(--color-border); }
@@ -34,7 +30,7 @@
 .environment-loading, .environment-load-error { min-height: 160px; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--color-text-secondary); font-size: 13px; }
 .environment-load-error { flex-direction: column; color: var(--color-danger); }
 .environment-load-error button { min-height: 34px; padding: 0 14px; border: 1px solid var(--color-border); border-radius: 4px; color: var(--color-text-secondary); background: var(--color-surface); }
-.environment-toolbar .is-spinning, .environment-loading .is-spinning { animation: environment-refresh .8s linear infinite; }
+.host-actions .is-spinning, .environment-loading .is-spinning { animation: environment-refresh .8s linear infinite; }
 @keyframes environment-refresh { to { transform: rotate(360deg); } }
 @media (max-width: 1180px) { .environment-facts-grid--hardware { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 700px) {

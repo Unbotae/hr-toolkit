@@ -9,10 +9,13 @@ public final class MiddlewareControlView {
     private final Redis redis;
     private final Operation operation;
     private final String collectedAt;
+    private final com.fasterxml.jackson.databind.JsonNode catalina;
 
-    public MiddlewareControlView(Tomcat tomcat, Redis redis, Operation operation, String collectedAt) {
+    public MiddlewareControlView(Tomcat tomcat, Redis redis, Operation operation, String collectedAt, com.fasterxml.jackson.databind.JsonNode catalina) {
+        this.catalina = catalina;
         this.tomcat = tomcat; this.redis = redis; this.operation = operation; this.collectedAt = collectedAt;
     }
+    public com.fasterxml.jackson.databind.JsonNode getCatalina() { return catalina; }
     public Tomcat getTomcat() { return tomcat; }
     public Redis getRedis() { return redis; }
     public Operation getOperation() { return operation; }

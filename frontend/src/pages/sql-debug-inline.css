@@ -41,9 +41,12 @@
 .sql-debug-sql-scroll { flex:1; min-height:0; overflow:auto; background:#fcfdff; overscroll-behavior:contain; }
 .sql-debug-sql-scroll pre { min-width:100%; width:max-content; margin:0; padding:10px 14px 16px 0; font:13px/1.85 "Cascadia Mono",Consolas,monospace; counter-reset:sql-line; }
 .sql-debug-sql-scroll pre.wrap { width:100%; white-space:pre-wrap; overflow-wrap:anywhere; }
-.sql-debug-code-line { display:inline-grid; grid-template-columns:42px minmax(0,1fr); width:100%; vertical-align:top; counter-increment:sql-line; }
+.sql-debug-page { position:relative; }
+.sql-debug-inline.is-full { position:absolute; inset:0; z-index:4; height:auto; }
+.sql-debug-inline-heading button + button { margin-left:0; }
+.sql-debug-code-line { display:grid; grid-template-columns:42px minmax(0,1fr); width:100%; vertical-align:top; counter-increment:sql-line; }
 .sql-debug-code-line::before { content:counter(sql-line); padding-right:12px; text-align:right; font-size:10px; color:#6a7b93; user-select:none; }
-.sql-debug-code-line code { color:#243854; font:inherit; }
+.sql-debug-code-line code { white-space:inherit; overflow-wrap:inherit; color:#243854; font:inherit; }
 .sql-debug-sql-scroll pre { white-space:pre; }
 .sql-debug-parameters { border-left:1px solid var(--color-border); }
 .sql-debug-parameters .sql-debug-editor-toolbar { justify-content:space-between; }

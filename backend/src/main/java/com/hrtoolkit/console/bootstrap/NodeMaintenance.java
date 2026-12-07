@@ -399,6 +399,18 @@ public final class NodeMaintenance implements AutoCloseable {
                 });
     }
 
+    public Path retainedPackage(JsonNode result, String kind) throws IOException {
+        if (!java.util.Arrays.asList("WAR", "FRONTEND", "INTERFACE").contains(kind)) throw new IOException("程序包类型无效");
+        String relative = "package-upgrade/versions/" + kind.toLowerCase(java.util.Locale.ROOT);
+        Path directory = work.toAbsolutePath().normalize().resolve(relative);
+        Path file = Paths.get(result.path("path").asText()).toAbsolutePath().normalize();
+        if (!directory.equals(file.getParent()) || !Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                || !directory.toRealPath().equals(work.toRealPath().resolve(relative))) {
+            throw new IOException("版本包不在节点版本目录中");
+        }
+        return file;
+    }
+
     public Path packageArtifact(JsonNode result, boolean injection) throws IOException {
         Path file = Paths.get(result.path("path").asText()).toAbsolutePath().normalize();
         if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {

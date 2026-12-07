@@ -20,7 +20,7 @@ function renderApp(initialEntry = "/server/status") {
   });
   vi.spyOn(api, "capabilities").mockResolvedValue(capabilitySnapshot);
   vi.spyOn(api, "resourceMetrics").mockResolvedValue({
-    range: "60s", startAt: 0, endAt: 60_000, gapThresholdMillis: 15_000, cpuCores: 4,
+    range: "10m", startAt: 0, endAt: 600_000, gapThresholdMillis: 15_000, cpuCores: 4,
     current: { timestamp: 60_000, cpuPercent: 10, memoryPercent: 20, memoryUsedBytes: 20, memoryTotalBytes: 100, cpuError: null, memoryError: null },
     cpuSeries: [], memorySeries: [], disks: [], selectedDiskId: null, diskError: null,
     logUsage: { bytes: null, sampledAt: null, error: "应用日志目录未配置" }, logSeries: [], historyError: null,

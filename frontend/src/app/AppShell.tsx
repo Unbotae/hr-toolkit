@@ -118,7 +118,7 @@ export function AppShell(props: AppShellProps) {
             <button className="icon-button" type="button" aria-label="退出登录" title="退出" onClick={props.onLogout}><LogOut size={18} /></button>
           </div>
         </header>
-        <main className="main-content">{props.children}</main>
+        <main className="main-content" data-node-workbench={props.centerHome ? "" : undefined}>{props.children}</main>
       </div>
     </div>
   );

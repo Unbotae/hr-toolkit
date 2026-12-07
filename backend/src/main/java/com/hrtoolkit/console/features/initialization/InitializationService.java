@@ -344,6 +344,7 @@ public final class InitializationService {
         verifyWritable(paths.getPackageDirectory(), "升级包目录");
         verifyWritable(paths.getInjectionDirectory(), "WAR 注入目录");
         if (notBlank(paths.getFrontendDirectory())) {
+            verifyFrontendName(paths.getFrontendDirectory());
             verifyWritable(paths.getFrontendDirectory(), "前端部署目录");
         }
         boolean tomcat = "TOMCAT".equals(config.getInitialization().getMiddlewareType());
@@ -435,9 +436,15 @@ public final class InitializationService {
         config.getInitialization().getPaths().setWorkDirectoriesVerified(true);
     }
 
+    private static void verifyFrontendName(String value) {
+        if (!com.hrtoolkit.console.features.packages.PackageHistory.isFrontendTarget(value))
+            throw new IllegalArgumentException("前端部署目录末级必须为 webapp，请核对节点绑定");
+    }
+
     private void verifyOptionalWritable(InitializationPaths paths, String label) throws IOException {
         String value = paths == null ? config.getInitialization().getPaths().getFrontendDirectory() : paths.getFrontendDirectory();
         if (!notBlank(value)) throw new IllegalArgumentException(label + "未填写");
+        verifyFrontendName(value);
         verifyWritable(value, label);
         config.getInitialization().getPaths().setFrontendDirectory(value);
     }

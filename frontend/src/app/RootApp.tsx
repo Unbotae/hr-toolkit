@@ -68,7 +68,7 @@ export function RootApp() {
     return <><NodeReturn enabled={b.mode==="node"} name={b.nodeName}/><InitializationPage centerManaged={b.mode==="node"} csrfToken={state.bootstrap.csrfToken ?? ""} onCompleted={() => void loadBootstrap()} /></>;
   }
 
-  return <App username={b.username} nodeName={b.mode==="node"?b.nodeName||"系统工作台":undefined} csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={loggedOut} />;
+  return <App nodeHost={b.nodeHost} username={b.username} nodeName={b.mode==="node"?b.nodeName||"系统工作台":undefined} csrfToken={state.bootstrap.csrfToken ?? ""} onLoggedOut={loggedOut} />;
 }
 
 function NodeReturn({enabled,name}:{enabled:boolean;name?:string}){return enabled?<header className="center-top"><a href={new URL("#/site/systems",browserScope().base).href}>返回现场工作台</a><strong>{name}</strong></header>:null;}

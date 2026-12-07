@@ -85,7 +85,7 @@ export function ApplicationComponentsPage({ csrfToken }: { csrfToken: string }) 
 
   return <div className="application-components-page">
     <header className="page-heading"><div><h1>应用组件</h1></div></header>
-    <ServerPageTabs />
+    <div className="resource-toolbar"><ServerPageTabs /></div>
 
     {loading && !data ? <div className="components-loading"><RefreshCw size={18} className="is-spinning" />正在检查组件状态</div>
       : error && !data ? <div className="components-load-error" role="alert"><span>{error}</span><button type="button" onClick={() => void refresh()}>重试</button></div>

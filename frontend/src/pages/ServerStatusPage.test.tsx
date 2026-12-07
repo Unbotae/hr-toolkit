@@ -9,8 +9,8 @@ const now = Date.UTC(2026, 8, 24, 10, 0, 0);
 
 function metrics(overrides: Partial<ResourceMetrics> = {}): ResourceMetrics {
   return {
-    range: "60s",
-    startAt: now - 60_000,
+    range: "10m",
+    startAt: now - 600_000,
     endAt: now,
     gapThresholdMillis: 15_000,
     cpuCores: 8,
@@ -50,15 +50,18 @@ describe("ServerStatusPage", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it("loads real values and requests strict ranges", async () => {
-    const resourceMetrics = vi.spyOn(api, "resourceMetrics").mockResolvedValue(metrics());
+    const resourceMetrics = vi.spyOn(api, "resourceMetrics").mockImplementation(async (range) => metrics({ range }));
     const user = userEvent.setup();
     renderPage();
 
     expect(await screen.findByText("27%")).toBeInTheDocument();
+    expect(resourceMetrics).toHaveBeenCalledWith("10m");
     expect(screen.getByText("8 核")).toBeInTheDocument();
     expect(screen.getByText(/10\.2 GB \/ 16 GB/)).toBeInTheDocument();
     expect(screen.getByText("暂无历史数据")).toBeInTheDocument();
 
+    await user.click(screen.getByRole("button", { name: "过去 1 小时" }));
+    await waitFor(() => expect(resourceMetrics).toHaveBeenLastCalledWith("1h"));
     await user.click(screen.getByRole("button", { name: "过去 24 小时" }));
     await waitFor(() => expect(resourceMetrics).toHaveBeenLastCalledWith("24h"));
   });

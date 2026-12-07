@@ -590,7 +590,7 @@ export default function CenterPackagesPage({
                       )}
                     </td>
                     <td>
-                      {r.batchId ? "批次 " + r.batchId.slice(0, 8) : "单机"}
+                      {r.batchId ? "中控统一升级" : "本服务器升级"}
                     </td>
                     <td>{label(r.operation)}</td>
                     <td>
@@ -664,7 +664,7 @@ export default function CenterPackagesPage({
           <p>{detail.message}</p>
           {detail.warning && <p className="pkg-yellow">{detail.warning}</p>}
           <p>SHA-256　{detail.sha256 || "—"}</p>
-          <p>{detail.batchId ? "批次 " + detail.batchId : "单机操作"}</p>
+          <p>{detail.batchId ? "中控统一升级 · 批次 " + detail.batchId : "本服务器升级"}</p>
           {detail.kind === "WAR" &&
             ["FAILED", "INTERRUPTED"].includes(detail.status) && (
               <PackageCatalina nodeId={detail.nodeId} recordId={detail.id} />

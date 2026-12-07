@@ -57,6 +57,25 @@ class DatabaseUpgradeServiceTest {
         assertThat(job.getStatus()).isEqualTo("SUCCEEDED");
         assertThat(job.getCandidateScripts()).isEqualTo(2);
         assertThat(job.getMessage()).contains("预检完成");
+        assertThat(job.getStages()).extracting(DatabaseUpgradeView.Stage::getStatus)
+                .containsExactly("SUCCEEDED", "SUCCEEDED", "SUCCEEDED", "SUCCEEDED", "WAITING", "WAITING");
+        DatabaseUpgradeService reopened = service(runtime, direct());
+        assertThat(reopened.start("EXECUTE", "2026-01-01 00:00:00", "", "admin").getJob()
+                .getStages().get(3).getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(reopened.start("EXECUTE", "", "", "admin").getJob()
+                .getStages().get(3).getStatus()).isEqualTo("SKIPPED");
+        ToolkitConfig other = configured();
+        other.getInitialization().getDatabase().setUsername("OTHER");
+        DatabaseUpgradeService rebound = new DatabaseUpgradeService(other, temporaryDirectory.resolve("work"), runtime,
+                records(), direct(), Instant::now);
+        assertThat(rebound.start("EXECUTE", "2026-01-01 00:00:00", "", "admin").getJob()
+                .getStages().get(3).getStatus()).isEqualTo("SKIPPED");
+        byte[] replacement = "replaced".getBytes(StandardCharsets.UTF_8);
+        DatabaseUpgradeView.Upload upload = reopened.beginUpload("UpdTabSql.db", replacement.length, "admin");
+        reopened.appendUpload(upload.getId(), 0L, replacement);
+        reopened.completeUpload(upload.getId());
+        assertThat(reopened.start("EXECUTE", "2026-01-01 00:00:00", "", "admin").getJob()
+                .getStages().get(3).getStatus()).isEqualTo("SKIPPED");
     }
 
     @Test void dateOnlyRangeCoversMidnightAndTheWholeLastDayForNativeExclusiveLowerBound() throws Exception {

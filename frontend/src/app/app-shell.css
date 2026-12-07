@@ -199,3 +199,20 @@
   .unlock-dialog__actions > span { display: none; }
   .text-button { grid-column: 1 / -1; justify-self: start; }
 }
+
+.main-content[data-node-workbench] { --heading-space: 16px; --heading-height: 40px; padding-top: var(--heading-space); }
+.main-content[data-node-workbench] :is(.db-upgrade-page,.sql-debug-page,.db-rel-page) { --heading-flow-gap: 12px; }
+.main-content[data-node-workbench] :is(.page-heading,.center-log-heading,.sql-debug-heading,.db-rel-heading,.center-packages > header):has(h1) {
+  display: flex; align-items: center; min-height: var(--heading-height); flex-shrink: 0;
+  margin-block: 0 calc(var(--heading-space) - var(--heading-flow-gap, 0px)); padding-block: 0;
+}
+.main-content[data-node-workbench] :is(.page-heading,.center-log-heading,.sql-debug-heading,.db-rel-heading,.center-packages > header) h1 {
+  margin: 0; font-size: 24px; line-height: 30px; font-weight: 650; letter-spacing: -.02em;
+}
+.main-content[data-node-workbench] > .records-page { height: calc(100dvh - var(--topbar-height) - 40px - var(--heading-height) - var(--heading-space)); }
+@media (max-height: 800px), (max-width: 1100px) {
+  .main-content[data-node-workbench] { --heading-height: 32px; }
+}
+
+.main-content[data-node-workbench] .center-packages { max-width: none; margin: 0; }
+.main-content[data-node-workbench] .center-packages > header + section { margin-top: 0; }

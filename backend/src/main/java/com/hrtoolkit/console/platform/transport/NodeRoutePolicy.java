@@ -51,6 +51,8 @@ public final class NodeRoutePolicy {
             + "/upload/" + SCHEDULED_BACKUP_ID + "/(?:chunk|complete|acknowledge|cancel)");
     private static final Pattern PACKAGE_START = Pattern.compile(PACKAGES + "/(?:FRONTEND|WAR|INTERFACE|INJECT)/start");
     private static final Pattern PACKAGE_ROLLBACK = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/(?:rollback|recover)");
+    private static final Pattern PACKAGE_VERSION = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/file");
+    public static boolean isPackageVersion(String path) { return PACKAGE_VERSION.matcher(path).matches(); }
     private static final Pattern PACKAGE_LOG = Pattern.compile(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/log");
     private static final Pattern DATABASE_UPGRADE_UPLOAD = Pattern.compile(DATABASE_UPGRADE
             + "/upload/" + SCHEDULED_BACKUP_ID + "/(?:chunk|complete|cancel)");
@@ -114,7 +116,7 @@ public final class NodeRoutePolicy {
     }
 
     public static boolean isPackageArtifact(String path) {
-        return PACKAGE_LOG.matcher(path).matches() || INJECTED_WAR.equals(path);
+        return isPackageVersion(path) || PACKAGE_LOG.matcher(path).matches() || INJECTED_WAR.equals(path);
     }
 
     public static boolean isDatabaseUpgrade(String method, String path) {

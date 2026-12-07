@@ -2,7 +2,8 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { LoaderCircle, LockKeyhole } from "lucide-react";
-import {browserScope} from "../features/center/scope";
+import { CenterLogsPage } from "../features/logs/CenterLogsPage";
+import {browserScope, nodePage} from "../features/center/scope";
 import CenterPackagesPage from "../features/packages/CenterPackagesPage";
 import { AppShell } from "./AppShell";
 import { buildNavigation, referenceItem, routeTitles } from "./navigation";
@@ -33,7 +34,8 @@ import type { CapabilitySnapshot, NotificationView } from "../api/client";
 import { browserWindowId, clearUnlockToken, storedUnlockToken, storeUnlockToken } from "./unlockSession";
 import "./app-shell.css";
 
-export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefined }: { csrfToken: string; username?: string;nodeName?: string; onLoggedOut?: () => void }) {
+export function App({ csrfToken, nodeName, nodeHost, username, onLoggedOut = () => undefined }: { csrfToken: string; username?: string;nodeName?: string;nodeHost?: string; onLoggedOut?: () => void }) {
+  const scope = browserScope();
   const location = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(() => window.localStorage.getItem("hr-shell-collapsed") === "true");
@@ -239,11 +241,13 @@ export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefin
           <Route path="/server/status" element={<ServerStatusPage csrfToken={csrfToken} />} />
           <Route path="/server/environment" element={<HostEnvironmentPage csrfToken={csrfToken} />} />
           <Route path="/server/components" element={<ApplicationComponentsPage csrfToken={csrfToken} />} />
-          <Route path="/logs" element={nodeName && !capabilities?.["logs.read"]?.available ? <section className="log-empty"><h1>日志中心</h1><p>{capabilityStatus==="loading"?"正在核对日志模块":capabilities?.["logs.read"]?.reason || "日志模块未验证"}</p><button onClick={()=>navigate("/settings")}>前往节点设置</button></section> : <LogsPage csrfToken={csrfToken} unlocked={unlocked}
+          <Route path="/logs" element={scope.nodeId ? <CenterLogsPage key={scope.nodeId} basePath={scope.base.pathname} nodeId={scope.nodeId} csrfToken={csrfToken}
+            nodeUnlockToken={unlocked ? storedUnlockToken() || "" : ""} onNodeUnlock={() => setUnlockOpen(true)}
+            onOpenSettings={(id) => window.location.assign(nodePage(id, "settings"))} /> : <LogsPage csrfToken={csrfToken} unlocked={unlocked}
             unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />} />
           {nodeName && <Route path="/upgrades" element={<CenterPackagesPage page="upgrades" nodes={[]} csrfToken={csrfToken}/>}/>}
-          <Route path="/records" element={<ExecutionRecordsPage />} />
+          <Route path="/records" element={<>{nodeName && <header className="page-heading"><h1>执行记录</h1></header>}<ExecutionRecordsPage /></>} />
           <Route path="/reference/linux" element={<LinuxReferencePage />} />
           <Route path="/operations/middleware" element={riskPage("中间件控制", <MiddlewareControlPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
@@ -265,7 +269,7 @@ export function App({ csrfToken, nodeName, username, onLoggedOut = () => undefin
           <Route path="/database/backup" element={riskPage("数据库备份", <DatabaseBackupPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
-          <Route path="/packages" element={riskPage("程序包升级", <PackageUpgradePage csrfToken={csrfToken}
+          <Route path="/packages" element={riskPage("程序包升级", <PackageUpgradePage nodeName={nodeName} nodeHost={nodeHost} csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
           <Route path="/settings" element={<SettingsPage key={location.search} csrfToken={csrfToken}

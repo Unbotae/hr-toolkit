@@ -27,7 +27,7 @@ describe("MiddlewareControlPage", () => {
     expect(redis.nextElementSibling).toBe(tomcat);
     expect(operate).not.toHaveBeenCalled();
     expect(flush).not.toHaveBeenCalled();
-    expect(screen.getByText("启动或重启 Tomcat 后在此显示日志。")).toBeInTheDocument();
+    expect(screen.getByText("暂无执行日志")).toBeInTheDocument();
   });
 
   it("shows independent Tomcat and Redis status in one workbench", async () => {
@@ -45,6 +45,7 @@ describe("MiddlewareControlPage", () => {
   it("confirms a restart and displays operation stages and catalina output", async () => {
     vi.spyOn(api, "middlewareStatus").mockResolvedValue(view());
     vi.spyOn(api, "operateTomcat").mockResolvedValue(view({
+      catalina: { text: "Server startup in 42183 ms", source: "MIDDLEWARE", action: "RESTART", startedAt: "2026-09-27T02:00:01Z", state: "SUCCEEDED" },
       operation: {
         id: "op-1", action: "RESTART", status: "SUCCEEDED", message: "重启 Tomcat 完成",
         startedAt: "2026-09-27T02:00:00Z", finishedAt: "2026-09-27T02:00:10Z",
@@ -53,7 +54,7 @@ describe("MiddlewareControlPage", () => {
           { key: "APPLICATION", status: "SUCCEEDED", message: "HR 应用已响应", updatedAt: "2026-09-27T02:00:09Z" },
           { key: "FRONTEND", status: "SUCCEEDED", message: "前端入口文件已就绪", updatedAt: "2026-09-27T02:00:10Z" },
         ],
-        log: "Server startup in 42183 ms",
+        log: "Running startup script",
       },
     }));
     const user = userEvent.setup();
@@ -89,6 +90,34 @@ describe("MiddlewareControlPage", () => {
     await user.click(screen.getByRole("button", { name: "确认清理" }));
     await waitFor(() => expect(api.flushRedis).toHaveBeenCalledWith("csrf", "window-a", "unlock", true));
     expect(await screen.findByText("缓存清理成功")).toBeInTheDocument();
+  });
+
+  it("downloads the exact visible systemd excerpt under the bound unit name", async () => {
+    const text = "2026-12-07 hr1 专用服务\r\n";
+    vi.spyOn(api, "middlewareStatus").mockResolvedValue(view({
+      catalina: { source: "WAR", action: "START", state: "FAILED", startedAt: "2026-12-07T00:00:00Z",
+        text, unit: "hr1.service", logSource: "JOURNAL" },
+    }));
+    const create = vi.fn((_blob: Blob) => "blob:local-test");
+    const revoke = vi.fn();
+    vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL: create, revokeObjectURL: revoke }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.download).toBe("hr1.service.journal.log");
+    });
+    try {
+      render(<MiddlewareControlPage csrfToken="csrf" unlocked />);
+      expect(await screen.findByText("systemd 服务日志 · hr1.service")).toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "下载日志" }));
+      expect(click).toHaveBeenCalledOnce();
+      const blob = create.mock.calls[0][0];
+      const saved = await new Promise(resolve => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.readAsText(blob);
+      });
+      expect(saved).toBe(text);
+      await waitFor(() => expect(revoke).toHaveBeenCalledWith("blob:local-test"), { timeout: 2000 });
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("keeps Redis usable when Tomcat is unavailable", async () => {

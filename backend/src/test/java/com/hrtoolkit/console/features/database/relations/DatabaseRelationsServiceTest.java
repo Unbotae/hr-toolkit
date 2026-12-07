@@ -14,6 +14,20 @@ import static org.assertj.core.api.Assertions.*;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class DatabaseRelationsServiceTest {
+    @Test void sourceLookupReadsOrderedTextOnlyFromTheBoundSchemaAndSupportedObject() throws Exception {
+        try (Connection db = DriverManager.getConnection("jdbc:h2:mem:relationSource");
+             Statement setup = db.createStatement()) {
+            setup.execute("CREATE TABLE ALL_OBJECTS (OWNER VARCHAR, OBJECT_ID BIGINT, OBJECT_NAME VARCHAR, OBJECT_TYPE VARCHAR)");
+            setup.execute("CREATE TABLE ALL_SOURCE (OWNER VARCHAR, NAME VARCHAR, TYPE VARCHAR, LINE INT, TEXT VARCHAR)");
+            setup.execute("INSERT INTO ALL_OBJECTS VALUES ('HR',1,'P','PROCEDURE'),('HR',2,'T','TRIGGER'),('HR',3,'F','FUNCTION'),('HR',4,'V','VIEW')");
+            setup.execute("INSERT INTO ALL_SOURCE VALUES ('HR','P','PROC',2,'END;'),('HR','P','PROC',1,'BEGIN'),('OTHER','P','PROC',1,'private'),('HR','T','TRIG',1,'trigger'),('HR','F','FUNCTION',1,'function'),('HR','V','VIEW',1,'view')");
+            assertThat(RelationMetadata.objectSource(db,"HR",1)).containsEntry("source","BEGIN\nEND;").containsEntry("truncated",false);
+            assertThat(RelationMetadata.objectSource(db,"HR",2)).containsEntry("source","trigger");
+            assertThat(RelationMetadata.objectSource(db,"HR",3)).containsEntry("source","function");
+            assertThat(RelationMetadata.objectSource(db,"HR",4)).containsEntry("source","");
+        }
+    }
+
     @Test void blankDoesNotConnect() {
         Fixture f = new Fixture();
         Map<String, Object> graph = f.inspect(" ", "both");

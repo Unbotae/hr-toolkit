@@ -8,6 +8,7 @@ import { HistoryLogsPanel } from "../../pages/HistoryLogsPanel";
 import { CrossNodeSearch } from "./CrossNodeSearch";
 import {
   getLogNodes,
+  logNodeHost,
   nodeLogs,
   nodeCleanup,
   unlockNode,
@@ -19,6 +20,8 @@ type Props = {
   basePath: string;
   csrfToken: string;
   nodeId?: string;
+  nodeUnlockToken?: string;
+  onNodeUnlock?: () => void;
   onOpenSettings?: (nodeId: string) => void;
 };
 type Tab = "realtime" | "history" | "search" | "cleanup";
@@ -33,6 +36,8 @@ export function CenterLogsPage({
   basePath,
   csrfToken,
   nodeId,
+  nodeUnlockToken,
+  onNodeUnlock,
   onOpenSettings,
 }: Props) {
   const [list, setList] = useState<LogNode[]>([]);
@@ -96,6 +101,7 @@ export function CenterLogsPage({
   );
   const [unlockId, setUnlockId] = useState("");
   const [tokens, setTokens] = useState<Record<string, string>>({});
+  const token = current?.id === nodeId && nodeId ? nodeUnlockToken : current && tokens[current.id];
   const select = (id: string) => {
     setTarget(null);
     setSelected(id);
@@ -104,20 +110,6 @@ export function CenterLogsPage({
     <section className="center-logs">
       <header className="center-log-heading">
         <h1>日志中心</h1>
-        <label>
-          系统或服务器
-          <select
-            aria-label="系统或服务器"
-            value={selected}
-            onChange={(e) => select(e.target.value)}
-          >
-            {list.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.name} · {n.address}
-              </option>
-            ))}
-          </select>
-        </label>
         <button
           type="button"
           className="icon-button"
@@ -135,24 +127,40 @@ export function CenterLogsPage({
         </div>
       )}
       <section className="logs-page">
-        <div className="logs-tabs" role="tablist" aria-label="日志功能">
-          {(Object.keys(labels) as Tab[]).map((key) => (
-            <button
-              key={key}
-              role="tab"
-              aria-selected={tab === key}
-              onClick={() => {
-                setTab(key);
-                if (key === "search") setSearched(true);
-              }}
+        <div className="center-log-tabbar">
+          <div className="logs-tabs" role="tablist" aria-label="日志功能">
+            {(Object.keys(labels) as Tab[]).map((key) => (
+              <button
+                key={key}
+                role="tab"
+                aria-selected={tab === key}
+                onClick={() => {
+                  setTab(key);
+                  if (key === "search") setSearched(true);
+                }}
+              >
+                {labels[key]}
+              </button>
+            ))}
+          </div>
+          {tab !== "search" && (
+            <select
+              aria-label="系统或服务器"
+              value={selected}
+              onChange={(e) => select(e.target.value)}
             >
-              {labels[key]}
-            </button>
-          ))}
+              {list.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.name} · {logNodeHost(n.address)}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
         {searched && (
           <div hidden={tab !== "search"} className="center-log-body">
             <CrossNodeSearch
+              initialScope={nodeId}
               nodes={list}
               client={client}
               csrfToken={csrfToken}
@@ -176,9 +184,13 @@ export function CenterLogsPage({
                 client={cleanup}
                 csrfToken={csrfToken}
                 windowId={browserWindowId()}
-                unlockToken={tokens[current.id] || ""}
-                unlocked={!!tokens[current.id]}
+                unlockToken={token || ""}
+                unlocked={!!token}
                 onRequireUnlock={() => {
+                  if (current.id === nodeId && onNodeUnlock) {
+                    onNodeUnlock();
+                    return;
+                  }
                   setTokens((v) => ({ ...v, [current.id]: "" }));
                   setUnlockId(current.id);
                 }}

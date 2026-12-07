@@ -153,6 +153,39 @@ final class RelationMetadata {
         } catch (SQLException e) { partial("无法完整读取触发器挂接字典，请检查元数据权限或查询超时。"); }
     }
 
+    static Map<String, Object> objectSource(Connection connection, String schema, long objectId) throws SQLException {
+        String sql = "SELECT S.TEXT FROM ALL_OBJECTS A JOIN ALL_SOURCE S ON S.OWNER=A.OWNER AND S.NAME=A.OBJECT_NAME "
+                + "AND (S.TYPE=A.OBJECT_TYPE OR (S.TYPE='TRIG' AND A.OBJECT_TYPE='TRIGGER') "
+                + "OR (S.TYPE='PROC' AND A.OBJECT_TYPE IN ('PROCEDURE','FUNCTION'))) "
+                + "WHERE A.OWNER=? AND A.OBJECT_ID=? AND A.OBJECT_TYPE IN ('PROCEDURE','FUNCTION','TRIGGER') ORDER BY S.LINE";
+        StringBuilder source = new StringBuilder();
+        boolean truncated = false;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, schema);
+            statement.setLong(2, objectId);
+            statement.setQueryTimeout(10);
+            statement.setMaxRows(ROW_LIMIT + 1);
+            try (ResultSet rows = statement.executeQuery()) {
+                int count = 0;
+                while (rows.next()) {
+                    int remaining = OBJECT_CHAR_LIMIT - source.length();
+                    if (++count > ROW_LIMIT || remaining <= 0) { truncated = true; break; }
+                    String line = JdbcTextReader.read(rows, 1, remaining + 1);
+                    if (line == null) continue;
+                    if (source.length() > 0 && source.charAt(source.length() - 1) != '\n') {
+                        source.append('\n'); remaining--;
+                    }
+                    source.append(line, 0, Math.min(remaining, line.length()));
+                    if (line.length() > remaining) { truncated = true; break; }
+                }
+            }
+        }
+        Map<String, Object> result = new LinkedHashMap<String, Object>();
+        result.put("source", source.toString());
+        result.put("truncated", truncated);
+        return result;
+    }
+
     private void source(Connection connection, String schema) {
         readingSource = true;
         if (sourceCharBudget == 0) {

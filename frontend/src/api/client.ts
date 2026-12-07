@@ -5,6 +5,7 @@ export type BootstrapState = {
   authenticated: boolean;
   mode?: "center" | "node";
   nodeName?: string;
+  nodeHost?: string;
   initializationState: string;
   username?: string;
   csrfToken?: string;
@@ -148,7 +149,7 @@ export type CapabilitySnapshot = Record<string, CapabilityDecision>;
 export type MetricPoint = { timestamp: number; value: number };
 
 export type ResourceMetrics = {
-  range: "60s" | "1h" | "24h";
+  range: "60s" | "10m" | "1h" | "24h";
   startAt: number;
   endAt: number;
   gapThresholdMillis: number;
@@ -256,6 +257,8 @@ export type ApplicationComponents = {
 };
 
 export type MiddlewareControlView = {
+  catalina?: null | { action: "START" | "STOP" | "RESTART"; source: "WAR" | "MIDDLEWARE";
+    state: string; startedAt: string; text: string; truncated?: boolean; logSource?: "CATALINA" | "JOURNAL"; unit?: string; notice?: string };
   collectedAt: string;
   tomcat: {
     available: boolean;
@@ -555,7 +558,7 @@ export type PackageUpgradeView = {
     stages: Array<{ key: string; label: string; status: string; message: string; updatedAt: string }> };
   records: Array<{ id: string; kind: PackageKind; operation: string; status: string; version: string;
     batchId?: string; applicationName?: string; packageName?: string; warning?: string; sha256?: string; baselineRecordId?: string; recoveryOf?: string; warReplaced?: boolean;
-    packagePath: string | null; logPath: string; sizeBytes: number; startedAt: string; finishedAt: string | null;
+    targetPath?: string; downloadable?: boolean; packagePath: string | null; logPath: string; sizeBytes: number; startedAt: string; finishedAt: string | null;
     message: string }>;
   interfaceSettings: { enabled: boolean; verified: boolean; jarPath: string; configPath: string;
     startCommand: string; port: number | null; healthUrl: string; startupTimeoutSeconds?: number };
@@ -770,6 +773,8 @@ export const api = {
   downloadDatabaseUpgradeFailures: (id: string) => requestBlob(`api/database/upgrade/jobs/${encodeURIComponent(id)}/failures`),
   databaseTerminalStatus: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseTerminalView>("api/database/terminal", { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
+  databaseRelationSource: (csrfToken:string,windowId:string,unlockToken:string,objectId:string) =>
+    request<{bindingId:string;source:string;truncated:boolean}>(`api/database/relations?${new URLSearchParams({analysis:"source",query:objectId})}`, {headers:riskHeaders(csrfToken,windowId,unlockToken)}),
   databaseRelationsContext: (csrfToken:string,windowId:string,unlockToken:string) => request<{schema:string;bindingId:string;databaseType?:string}>("api/database/relations?query=",{headers:riskHeaders(csrfToken,windowId,unlockToken)}),
   databaseRelations: (csrfToken:string,windowId:string,unlockToken:string,query:string,direction:string="both",options:DatabaseRelationsOptions={}) => request<DatabaseRelationsView>(`api/database/relations?${new URLSearchParams({query,direction,depth:String(options.depth??(options.analysis==='update'?4:1)),refresh:String(options.refresh??false),candidates:String(options.candidates??true),...(options.analysis?{analysis:options.analysis}:{})})}`,{headers:riskHeaders(csrfToken,windowId,unlockToken)}),
   sqlDebug: (csrfToken:string,windowId:string,unlockToken:string,action?:"start"|"stop") => request<SqlDebugView>("api/database/debug",{method:action?"POST":"GET",headers:riskHeaders(csrfToken,windowId,unlockToken),...(action?{body:JSON.stringify({action})}:{})}),
@@ -885,6 +890,8 @@ export const api = {
   recoverPackage: (kind:PackageKind, id: string, action: string, csrfToken: string, windowId: string, unlockToken: string, requestId: string) =>
     request<PackageUpgradeView>(`api/packages/records/${encodeURIComponent(id)}/recover`, {method:"POST",
       headers:riskHeaders(csrfToken,windowId,unlockToken),body:JSON.stringify({kind,action,requestId})}),
+  downloadPackageVersion: (id: string, kind: PackageKind, csrfToken: string, windowId: string, unlockToken: string) =>
+    requestBlob(`api/packages/records/${encodeURIComponent(id)}/file?kind=${kind}`, { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   downloadPackageLog: (id: string, windowId = "", unlockToken = "") => requestBlob(`api/packages/records/${encodeURIComponent(id)}/log`,
     {headers:{"X-Browser-Window-Id":windowId,"X-Unlock-Token":unlockToken}}),
   downloadInjectedWar: (csrfToken: string, windowId: string, unlockToken: string) =>

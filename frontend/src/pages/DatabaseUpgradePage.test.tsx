@@ -89,12 +89,13 @@ describe("DatabaseUpgradePage", () => {
       stages: ["EXECUTE", "SUMMARY"].map((key) => ({ key, status: "FAILED", message: completedJob.message, updatedAt: readyView.polledAt })) };
     vi.spyOn(api, "databaseUpgrade").mockResolvedValue({ ...readyView, job });
     render(<DatabaseUpgradePage csrfToken="csrf" />);
-    expect(await screen.findByRole("status")).toHaveTextContent("执行结束 · 2 条失败");
+    expect(await screen.findByRole("status")).toHaveTextContent("预检结束 · 2 条失败");
     expect(screen.getByRole("status")).toHaveClass("is-warning");
     expect(screen.getByText("脚本预检结束", { selector: ".db-stage small" })).toBeInTheDocument();
-    expect(screen.getByText("2 条脚本未通过", { selector: ".db-stage small" })).toBeInTheDocument();
+    expect(screen.getByText("脚本执行", {selector:".db-stage b"}).closest(".db-stage")).toHaveClass("is-waiting");
+    expect(screen.getByText("结果汇总", {selector:".db-stage b"}).closest(".db-stage")).toHaveClass("is-waiting");
     expect(screen.queryByText(/升级完成|脚本执行结束/)).not.toBeInTheDocument();
-    expect(screen.getByLabelText("脚本结果统计")).toHaveTextContent("成功 7跳过 1失败 2");
+    expect(screen.getByLabelText("脚本结果统计")).toHaveTextContent("预检通过 7跳过 1失败 2");
     expect(job.status).toBe("FAILED");
     expect(job.mode).toBe("PREFLIGHT");
   });
