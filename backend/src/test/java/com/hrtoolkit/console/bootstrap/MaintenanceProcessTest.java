@@ -33,6 +33,20 @@ class MaintenanceProcessTest {
     @TempDir Path directory;
 
     @Test
+    void forwardsOnlyTheRequestedArchiveKindToThePackageWorker() throws Exception {
+        Path config = directory.resolve("toolkit.yml");
+        new YamlConfigStore(config).save(ToolkitConfig.defaults());
+        String path = "/api/packages/records/00000000-0000-0000-0000-000000000001/file";
+        String owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        try (MaintenanceProcess worker = MaintenanceProcess.start(config, Files.createDirectory(directory.resolve("work")))) {
+            assertThatThrownBy(() -> worker.packageUpgrade("GET", path, "kind=WAR", "operator", owner, new byte[0]))
+                    .hasMessageContaining("程序包记录不存在");
+            assertThatThrownBy(() -> worker.packageUpgrade("GET", path, "kind=WAR&offset=1", "operator", owner, new byte[0]))
+                    .hasMessageContaining("程序包升级请求无效");
+        }
+    }
+
+    @Test
     void wakesTheObserverToRevokeOneWindowWhileTheWorkerStaysAvailable() throws Exception {
         Path config = directory.resolve("observer.yml");
         ToolkitConfig fixture = ToolkitConfig.defaults();

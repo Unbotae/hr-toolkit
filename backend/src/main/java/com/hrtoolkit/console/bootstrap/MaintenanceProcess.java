@@ -220,9 +220,11 @@ public final class MaintenanceProcess implements AutoCloseable {
             throws IOException {
         boolean upload = path.startsWith(NodeRoutePolicy.PACKAGES + "/upload/") && !path.endsWith("/init");
         String kind = "kind=(?:FRONTEND|WAR|INTERFACE|INJECT)";
-        if (!CAPABILITY.matcher(owner).matches() || !NodeRoutePolicy.isPackageUpgrade(method, path)
-                || (upload ? query == null || !query.matches(kind + (path.endsWith("/chunk") ? "&offset=[0-9]{1,10}" : ""))
-                        : query != null)) {
+        String expectedQuery = null;
+        if (upload) expectedQuery = kind + (path.endsWith("/chunk") ? "&offset=[0-9]{1,10}" : "");
+        if (NodeRoutePolicy.isPackageVersion(path)) expectedQuery = "kind=(?:FRONTEND|WAR|INTERFACE)";
+        boolean queryValid = expectedQuery == null ? query == null : query != null && query.matches(expectedQuery);
+        if (!CAPABILITY.matcher(owner).matches() || !NodeRoutePolicy.isPackageUpgrade(method, path) || !queryValid) {
             throw new IllegalArgumentException("程序包升级请求无效");
         }
         return request(method, query == null ? path : path + "?" + query, operator, body, null, owner);
