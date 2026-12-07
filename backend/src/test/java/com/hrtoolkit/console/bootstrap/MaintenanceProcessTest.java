@@ -37,7 +37,7 @@ class MaintenanceProcessTest {
         Path config = directory.resolve("toolkit.yml");
         new YamlConfigStore(config).save(ToolkitConfig.defaults());
         String path = "/api/packages/records/00000000-0000-0000-0000-000000000001/file";
-        String owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        String owner = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         try (MaintenanceProcess worker = MaintenanceProcess.start(config, Files.createDirectory(directory.resolve("work")))) {
             assertThatThrownBy(() -> worker.packageUpgrade("GET", path, "kind=WAR", "operator", owner, new byte[0]))
                     .hasMessageContaining("程序包记录不存在");
