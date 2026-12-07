@@ -41,7 +41,7 @@ public final class LogCenterService implements AutoCloseable {
             "^longshine\\.([^.]+?)(?:\\.(\\d{4}-\\d{2}-\\d{2})\\.(\\d+))?\\.log$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern LOG_TIMESTAMP = Pattern.compile(
-            "^(\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:[.,]\\d{3})?)");
+            "^(?:\\[[A-Za-z][A-Za-z0-9_-]* *\\]\\s+)?(\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:[.,:]\\d{3})?)");
     private static final int MAX_SEARCH_RESULTS = 500;
     private final ToolkitConfig config;
     private final UsageJournal usage;
@@ -303,6 +303,7 @@ public final class LogCenterService implements AutoCloseable {
 
     public long findHistoryTime(String fileId, String target) {
         if (!hasText(target)) throw new IllegalArgumentException("请输入定位时间");
+        String requestedTime = comparableTimestamp(target);
         Path file = resolveSource(fileId);
         try (RandomAccessFile input = new RandomAccessFile(file.toFile(), "r")) {
             while (input.getFilePointer() < input.length()) {
@@ -310,7 +311,8 @@ public final class LogCenterService implements AutoCloseable {
                 String raw = input.readLine();
                 if (raw == null) break;
                 String line = decodeRandomAccessLine(raw);
-                if (line.length() >= target.length() && line.substring(0, target.length()).compareTo(target) >= 0) {
+                Matcher timestamp = LOG_TIMESTAMP.matcher(line);
+                if (timestamp.find() && comparableTimestamp(timestamp.group(1)).compareTo(requestedTime) >= 0) {
                     return offset;
                 }
             }
@@ -318,6 +320,14 @@ public final class LogCenterService implements AutoCloseable {
         } catch (IOException exception) {
             throw new IllegalArgumentException("日志时间定位失败：" + safeMessage(exception));
         }
+    }
+
+    private static String comparableTimestamp(String timestamp) {
+        String value = timestamp.replace('T', ' ');
+        if (value.length() > 19) {
+            return value.substring(0, 19) + "." + value.substring(20);
+        }
+        return value;
     }
 
     public Path historyDownload(String fileId) {

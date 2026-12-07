@@ -229,6 +229,27 @@ class LogCenterServiceTest {
     }
 
     @Test
+    void seeksPrefixedAndPlainEntryTimesWithoutMatchingContinuationLines() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("log-times"));
+        Path file = root.resolve("longshine.performance.2026-12-07.0.log");
+        String first = "[PERFORMANCE] 2026-12-07 11:37:56:267 耗时\r\n"
+                + "SQL text mentions 2099-01-01 00:00:00\r\n"
+                + "    at application.Service.method(Service.java:10)\r\n";
+        String second = "[PERFORMANCE] 2026-12-07 11:37:57:043 耗时\r\n";
+        String third = "2026-12-07T11:38:00,500 plain entry\r\n";
+        Files.write(file, (first + second + third).getBytes(StandardCharsets.UTF_8));
+        try (LogCenterService logs = service(root, null)) {
+            String id = logs.historyFiles().get(0).getId();
+            long secondOffset = first.getBytes(StandardCharsets.UTF_8).length;
+            long thirdOffset = secondOffset + second.getBytes(StandardCharsets.UTF_8).length;
+            assertThat(logs.findHistoryTime(id, "2026-12-07 11:37:57")).isEqualTo(secondOffset);
+            assertThat(logs.findHistoryTime(id, "2026-12-07 11:37:57.044")).isEqualTo(thirdOffset);
+            assertThat(logs.findHistoryTime(id, "2026-12-07 11:38:00.500")).isEqualTo(thirdOffset);
+            assertThat(logs.readHistory(id, secondOffset).getStartLineNumber()).isEqualTo(4);
+        }
+    }
+
+    @Test
     void findsTextInEitherDirectionAndJumpsToTimestamp() throws Exception {
         Path logRoot = Files.createDirectories(temporaryDirectory.resolve("logs"));
         Path error = Files.createDirectories(logRoot.resolve("error"));
