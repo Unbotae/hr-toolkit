@@ -158,6 +158,14 @@ class MaintenanceProcessTest {
                             + ", database: " + database + "}").getBytes(StandardCharsets.UTF_8));
                     assertThatThrownBy(() -> worker.flushRedis("fixture-operator")).hasMessageContaining("Redis 目标未确认");
                 }
+                Path rebound = directory.resolve("rebound.yml");
+                byte[] explicit = ("spring.redis: {host: 127.0.0.1, port: " + listener.getLocalPort()
+                        + ", database: 4}").getBytes(StandardCharsets.UTF_8);
+                Files.write(yaml, explicit);
+                Files.write(rebound, explicit);
+                fixture.getInitialization().setApplicationConfigPath(rebound.toString());
+                new YamlConfigStore(config).save(fixture);
+                assertThatThrownBy(() -> worker.flushRedis("fixture-operator")).hasMessageContaining("Redis 绑定已变化");
                 listener.setSoTimeout(200);
                 assertThatThrownBy(listener::accept).isInstanceOf(java.net.SocketTimeoutException.class);
             }

@@ -967,7 +967,8 @@ public final class PackageUpgradeService implements AutoCloseable {
             if (clearRedis) {
                 job.stage("CACHE", "RUNNING", "正在清理当前 Redis 逻辑库", clock.get());
                 try {
-                    middleware.flushRedis(RedisBinding.requireRedisFlushTarget(binding.getInitialization()));
+                    middleware.flushRedis(RedisBinding.requireRedisFlushTarget(
+                            binding.getInitialization(), snapshotBinding().getInitialization()));
                     job.stage("CACHE", "SUCCEEDED", "Redis 缓存已清理", clock.get());
                 } catch (Exception failure) {
                     if (retainInterrupted && failure instanceof InterruptedException) throw failure;
