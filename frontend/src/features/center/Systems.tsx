@@ -82,7 +82,7 @@ export function Systems({
             <input name="name" maxLength={80} required autoFocus />
           </label>
           <label>
-            节点地址
+            节点连接地址
             <input
               name="address"
               required
@@ -114,7 +114,7 @@ export function Systems({
                 {n.online ? "在线" : n.registered ? "离线" : "等待节点启动"}
               </span>
             </header>
-            <p>{n.address}</p>
+            <p>连接端点：{n.address}</p>
             {recoverErrors[n.id] && <p>{recoverErrors[n.id]}</p>}
             <footer>
               {!n.registered && (

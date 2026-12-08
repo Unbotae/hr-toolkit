@@ -38,9 +38,9 @@ export type RegisteredNode = {
   address: string;
   registered: boolean;
 };
-export function logNodeHost(address: string) {
-  try { return new URL(address).hostname; }
-  catch { return address; }
+export function logConnectionEndpoint(address: string) {
+  try { return "连接端点：" + new URL(address).host; }
+  catch { return "连接端点未提供"; }
 }
 
 export type LogNode = RegisteredNode & {

@@ -14,7 +14,7 @@ const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 const nodes: LogNode[] = [a, b].map((id, i) => ({
   id,
   name: i ? "系统乙" : "系统甲",
-  address: "https://localhost",
+  address: `https://127.0.0.1:${18443 + i}`,
   registered: true,
   available: true,
   reason: "",
@@ -73,6 +73,7 @@ test("one query preserves node identity when opening identical file and offset",
   );
   await find();
   const section = await screen.findByRole("region", { name: "系统乙检索结果" });
+  expect(within(section).getByText("连接端点：127.0.0.1:18444")).toBeVisible();
   fireEvent.click(await within(section).findByText("打开上下文"));
   expect(open).toHaveBeenCalledWith(nodes[1], hit);
   expect(x.startLogSearch).toHaveBeenCalledOnce();

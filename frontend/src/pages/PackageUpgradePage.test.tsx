@@ -35,7 +35,7 @@ test("shows the original version name and only offers the saved files for downlo
   const article = button.closest("article")!;
   expect([...article.querySelectorAll("button")].map(action => action.textContent)).toEqual(["详情","下载日志","下载程序包"]);
   expect(within(article).getByText("升级系统：人力系统")).toBeInTheDocument();
-  expect(within(article).getByText("升级服务器：10.0.0.12")).toBeInTheDocument();
+  expect(within(article).getByText("节点连接地址：10.0.0.12")).toBeInTheDocument();
   expect(screen.getByText("2026/12/07")).toBeInTheDocument();
   expect(screen.queryByText("internal-content-hash")).not.toBeInTheDocument();
 });

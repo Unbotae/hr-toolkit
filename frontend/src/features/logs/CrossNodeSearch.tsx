@@ -11,7 +11,7 @@ import {
   type LogSearchRequest,
   type LogSearchView,
 } from "../../api/client";
-import { logNodeHost, type LogNode, type LogReadClient } from "./centerLogClient";
+import { logConnectionEndpoint, type LogNode, type LogReadClient } from "./centerLogClient";
 
 type Props = {
   initialScope?: string;
@@ -388,7 +388,7 @@ export function CrossNodeSearch({ initialScope = "", nodes, client, csrfToken, o
         {progress.map(({ node, view, message: detail }) => (
           <section key={node.id} aria-label={node.name + "检索结果"}>
             <h3>
-              {node.name} <small>{logNodeHost(node.address)}</small>
+              {node.name} <small>{logConnectionEndpoint(node.address)}</small>
             </h3>
             <p>
               {detail ||

@@ -8,7 +8,7 @@ import { HistoryLogsPanel } from "../../pages/HistoryLogsPanel";
 import { CrossNodeSearch } from "./CrossNodeSearch";
 import {
   getLogNodes,
-  logNodeHost,
+  logConnectionEndpoint,
   nodeLogs,
   nodeCleanup,
   unlockNode,
@@ -151,7 +151,7 @@ export function CenterLogsPage({
             >
               {list.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {n.name} · {logNodeHost(n.address)}
+                  {n.name} · {logConnectionEndpoint(n.address)}
                 </option>
               ))}
             </select>

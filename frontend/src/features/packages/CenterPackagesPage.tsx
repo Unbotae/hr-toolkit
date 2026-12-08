@@ -339,7 +339,7 @@ export default function CenterPackagesPage({
                 <tr>
                   <th>次序</th>
                   <th>系统</th>
-                  <th>IP</th>
+                  <th>节点连接地址</th>
                   <th>中间件</th>
                   <th>状态</th>
                 </tr>
@@ -365,7 +365,7 @@ export default function CenterPackagesPage({
                         " " + (order.indexOf(n.nodeId) + 1)}
                     </td>
                     <td>{n.name}</td>
-                    <td>{n.ip}</td>
+                    <td>{n.ip || "未记录"}</td>
                     <td>{n.middleware || "—"}</td>
                     <td>{reason(n) || "可选"}</td>
                   </tr>
@@ -447,7 +447,7 @@ export default function CenterPackagesPage({
                 {batch.targets.map((t) => (
                   <li key={t.nodeId}>
                     <strong>
-                      {t.name}　{t.ip}
+                      {t.name}　连接地址：{t.ip || "未记录"}
                     </strong>
                     {!t.attempts.length
                       ? "　未执行"
@@ -539,7 +539,7 @@ export default function CenterPackagesPage({
                 <option value="">全部机器</option>
                 {servers.map((n) => (
                   <option key={n.nodeId} value={n.nodeId}>
-                    {n.name} · {n.ip}
+                    {n.name} · 连接地址：{n.ip || "未记录"}
                   </option>
                 ))}
               </select>
@@ -555,7 +555,7 @@ export default function CenterPackagesPage({
             <table>
               <thead>
                 <tr>
-                  {["时间", "系统 / IP", "包", "来源", "操作", "结果"].map(
+                  {["时间", "系统 / 连接地址", "包", "来源", "操作", "结果"].map(
                     (t) => (
                       <th key={t}>{t}</th>
                     ),
@@ -572,7 +572,7 @@ export default function CenterPackagesPage({
                         ? "· " + r.applicationName
                         : ""}
                       <br />
-                      {r.ip}
+                      {r.ip || "未记录"}
                     </td>
                     <td>
                       <button
@@ -654,7 +654,7 @@ export default function CenterPackagesPage({
             </button>
           </header>
           <p>
-            {detail.nodeName}　{detail.applicationName}　{detail.ip}　
+            {detail.nodeName}　{detail.applicationName}　连接地址：{detail.ip || "未记录"}　
             {when(detail.startedAt)}
           </p>
           <p>

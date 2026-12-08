@@ -37,6 +37,12 @@ describe("LinuxReferencePage", () => {
     expect(linuxCommandCategories.flatMap((category) => category.commands).length).toBeGreaterThanOrEqual(80);
   });
 
+  it("uses site-neutral paths in command examples", () => {
+    const examples = linuxCommandCategories.flatMap(category => category.commands.map(command => command.example || ""));
+    expect(examples.join("\n")).not.toContain("/app/hr3");
+    expect(examples).toContain("chown -R <用户>:<用户组> <应用目录>");
+  });
+
   it("filters across categories and only shows a practical parameter example when needed", async () => {
     const user = userEvent.setup();
     render(<LinuxReferencePage />);
