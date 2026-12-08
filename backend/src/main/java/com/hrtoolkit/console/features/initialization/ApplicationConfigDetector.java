@@ -25,7 +25,8 @@ import java.util.regex.Pattern;
 public final class ApplicationConfigDetector {
     private static final Pattern JDBC = Pattern.compile("^jdbc:(dm|mysql)://([^/:?;]+)(?::(\\d+))?/([^?;]+).*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{[^}:]+:([^}]+)}");
-    private final ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
+    private final ObjectMapper mapper = new ObjectMapper(new YAMLFactory())
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private final TomcatAdditionalLogSource additionalLogs;
 
     public ApplicationConfigDetector() { this(Paths.get("/proc"), () -> null); }
@@ -64,7 +65,7 @@ public final class ApplicationConfigDetector {
                     }
             }
             return new ApplicationConfigDetection(
-                    databases(values), redis(values), logs, source, sha256(bytes), logName(effectiveLogs));
+                    databases(values), redis(roots), logs, source, sha256(bytes), logName(effectiveLogs));
         } catch (IllegalArgumentException exception) {
             throw exception;
         } catch (Exception exception) {
@@ -187,20 +188,82 @@ public final class ApplicationConfigDetector {
         return result;
     }
 
-    private static ApplicationConfigDetection.RedisCandidate redis(Map<String, String> values) {
+    /** The HR process may override placeholder defaults independently of the toolkit process. */
+    ApplicationConfigDetection.RedisCandidate detectRedis(Path path) {
+        try {
+            if (path == null || !path.isAbsolute()) return null;
+            return redis(readRoots(Files.readAllBytes(path)));
+        } catch (IOException | RuntimeException failure) {
+            return null;
+        }
+    }
+
+    private static ApplicationConfigDetection.RedisCandidate redis(List<JsonNode> roots) {
+        Map<String, String> values = new LinkedHashMap<String, String>();
+        Set<String> active = activeProfiles(roots);
+        for (JsonNode root : roots) {
+            for (String key : new String[]{"spring.profiles.active", "spring.profiles.default", "spring.profiles.include"}) {
+                if (property(root, key).toString().contains("${")) return null;
+            }
+            if (selector(root).toString().contains("${")) return null;
+            if (profileApplies(root, active)) {
+                if (!property(root, "spring.config.import").isMissingNode()
+                        || !property(root, "spring.profiles.group").isMissingNode()) return null;
+                Map<String, String> document = new LinkedHashMap<String, String>();
+                if (!flattenRedis(root, "", document)) return null;
+                values.putAll(document);
+            }
+        }
+        Set<String> parents = new LinkedHashSet<String>();
         for (String path : values.keySet()) {
             String lower = path.toLowerCase(Locale.ROOT);
-            if (!lower.contains("redis") || !lower.endsWith(".host")) {
-                continue;
+            if (!lower.contains("redis")) continue;
+            if (lower.endsWith(".url") || lower.endsWith(".uri") || lower.endsWith(".address") || lower.contains(".redisson.")
+                    || lower.contains(".sentinel.")
+                    || lower.contains(".cluster.")) return null;
+            int dot = path.lastIndexOf('.');
+            if (dot < 0) continue;
+            String field = lower.substring(dot + 1);
+            if ("host".equals(field) || "database".equals(field) || "port".equals(field)) {
+                parents.add(path.substring(0, dot));
             }
-            String parent = path.substring(0, path.length() - 5);
-            String host = resolve(values.get(path));
-            int port = parseInt(resolve(child(values, parent, "port")), 6379);
-            int database = parseInt(resolve(child(values, parent, "database")), 0);
-            return new ApplicationConfigDetection.RedisCandidate(
-                    host, port, database, resolve(child(values, parent, "password")), parent);
         }
-        return null;
+        if (parents.size() != 1) return null;
+        String parent = parents.iterator().next();
+        String host = child(values, parent, "host").trim();
+        String password = child(values, parent, "password");
+        if (host.isEmpty() || host.contains("${") || password.contains("${")) return null;
+        String portKey = findKey(values, parent + ".port");
+        String dbKey = findKey(values, parent + ".database");
+        int port = portKey == null ? 6379 : redisNumber(values.get(portKey));
+        int database = dbKey == null ? 0 : redisNumber(values.get(dbKey));
+        if (port < 1 || port > 65535 || database < 0) return null;
+        return new ApplicationConfigDetection.RedisCandidate(host, port, database, password, parent,
+                portKey != null && dbKey != null && ("spring.redis".equals(parent)
+                        || "spring.data.redis".equals(parent) || "redis".equals(parent)));
+    }
+
+    private static boolean flattenRedis(JsonNode node, String path, Map<String, String> fields) {
+        if (node.isObject() && node.size() > 0) {
+            Iterator<Map.Entry<String, JsonNode>> children = node.fields();
+            while (children.hasNext()) {
+                Map.Entry<String, JsonNode> child = children.next();
+                String key = child.getKey().toLowerCase(Locale.ROOT);
+                if (!flattenRedis(child.getValue(), path.isEmpty() ? key : path + "." + key, fields)) return false;
+            }
+        } else if (path.contains("redis")) {
+            // A dotted key and a nested key may declare the same setting in one document.
+            if (fields.containsKey(path)) return false;
+            fields.put(path, node.isValueNode() ? node.asText("") : "");
+        }
+        return true;
+    }
+
+    private static int redisNumber(String raw) {
+        String value = raw.trim();
+        if (!value.matches("[0-9]+")) return -1;
+        try { return Integer.parseInt(value); }
+        catch (NumberFormatException overflow) { return -1; }
     }
 
     private static String logDirectory(Map<String, String> values) {
@@ -287,6 +350,7 @@ public final class ApplicationConfigDetector {
                 Map.Entry<String, JsonNode> field = fields.next();
                 flatten(field.getValue(), prefix.isEmpty() ? field.getKey() : prefix + "." + field.getKey(), values);
             }
+
         } else if (node.isValueNode()) {
             values.put(prefix, node.asText(""));
         }

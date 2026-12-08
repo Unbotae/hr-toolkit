@@ -136,7 +136,7 @@ class MiddlewareControlServiceTest {
         return new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("records")));
     }
 
-    private static ToolkitConfig configured() {
+    private ToolkitConfig configured() {
         ToolkitConfig config = ToolkitConfig.defaults();
         config.getInitialization().setApplicationName("HR3");
         config.getInitialization().setMiddlewareType("TOMCAT");
@@ -148,6 +148,12 @@ class MiddlewareControlServiceTest {
         config.getInitialization().getRedis().setPort(6381);
         config.getInitialization().getRedis().setDatabase(6);
         config.getInitialization().getRedis().setPassword("secret");
+        Path yaml = temporaryDirectory.resolve("application.yml");
+        try {
+            java.nio.file.Files.write(yaml, "spring.redis: {host: 127.0.0.1, port: 6381, database: 6, password: secret}"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (java.io.IOException failure) { throw new AssertionError(failure); }
+        config.getInitialization().setApplicationConfigPath(yaml.toString());
         return config;
     }
 

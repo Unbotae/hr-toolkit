@@ -1,6 +1,7 @@
 package com.hrtoolkit.console.features.initialization;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.hrtoolkit.console.platform.config.ToolkitConfig;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -84,7 +85,14 @@ public final class ApplicationConfigDetection {
         private final String password;
         private final String sourcePath;
 
+        private final boolean explicitTarget;
+
         public RedisCandidate(String host, int port, int database, String password, String sourcePath) {
+            this(host, port, database, password, sourcePath, false);
+        }
+
+        RedisCandidate(String host, int port, int database, String password, String sourcePath, boolean explicitTarget) {
+            this.explicitTarget = explicitTarget;
             this.host = host;
             this.port = port;
             this.database = database;
@@ -92,6 +100,17 @@ public final class ApplicationConfigDetection {
             this.sourcePath = sourcePath;
         }
 
+        ToolkitConfig.Redis toConfig() {
+            ToolkitConfig.Redis result = new ToolkitConfig.Redis();
+            result.setHost(host);
+            result.setPort(port);
+            result.setDatabase(database);
+            result.setPassword(password);
+            result.setSourcePath(sourcePath);
+            return result;
+        }
+
+        public boolean isExplicitTarget() { return explicitTarget; }
         public String getHost() { return host; }
         public int getPort() { return port; }
         public int getDatabase() { return database; }

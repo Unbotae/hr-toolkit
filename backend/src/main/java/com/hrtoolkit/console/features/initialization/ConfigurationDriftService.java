@@ -95,7 +95,7 @@ public final class ConfigurationDriftService implements AutoCloseable {
         ApplicationConfigDetection.DatabaseCandidate databaseCandidate = dbSelected ? selectDatabase(detection) : null;
         if (dbSelected && !databaseEqual(config.getInitialization().getDatabase(),databaseCandidate)) stopChangedPlan();
         ToolkitConfig.Database database = dbSelected ? database(databaseCandidate) : null;
-        ToolkitConfig.Redis redis = detection.getRedis() == null ? new ToolkitConfig.Redis() : redis(detection.getRedis());
+        ToolkitConfig.Redis redis = detection.getRedis() == null ? new ToolkitConfig.Redis() : detection.getRedis().toConfig();
         ToolkitConfig.Initialization initialization = config.getInitialization();
         boolean manualLogs = blank(initialization.getLogSourcePath());
         String logDirectory = manualLogs ? initialization.getLogDirectory() : detection.getLogDirectory();
@@ -107,7 +107,8 @@ public final class ConfigurationDriftService implements AutoCloseable {
         }
         if (dbSelected) verifier.verifyDatabase(database);
         if (redisSelected && initialization.isRedisEnabled()) {
-            if (detection.getRedis() == null) throw new IllegalArgumentException("配置中未识别到 Redis 连接");
+            if (detection.getRedis() == null || !detection.getRedis().isExplicitTarget())
+                throw new IllegalArgumentException("Redis 目标未确认，请明确配置唯一的主机、端口和逻辑库");
             verifier.verifyRedis(redis);
         }
 
@@ -156,8 +157,8 @@ public final class ConfigurationDriftService implements AutoCloseable {
         }
         if (!initialization.isRedisEnabled()) {
             result.add(component("REDIS", "Redis", "NOT_APPLICABLE", "当前项目未启用 Redis", "-", "-"));
-        } else if (detection.getRedis() == null) {
-            result.add(component("REDIS", "Redis", "UNAVAILABLE", "配置中未识别到 Redis 连接",
+        } else if (detection.getRedis() == null || !detection.getRedis().isExplicitTarget()) {
+            result.add(component("REDIS", "Redis", "UNAVAILABLE", "Redis 目标未确认，请明确配置唯一的主机、端口和逻辑库",
                     redisSummary(initialization.getRedis()), "-"));
         } else {
             boolean same = redisEqual(initialization.getRedis(), detection.getRedis());
@@ -270,10 +271,6 @@ public final class ConfigurationDriftService implements AutoCloseable {
         result.setId(value.getId()); result.setType(value.getType()); result.setHost(value.getHost());
         result.setPort(value.getPort()); result.setDatabase(value.getDatabase()); result.setUsername(value.getUsername());
         result.setPassword(value.password()); result.setUrl(value.getUrl()); result.setSourcePath(value.getSourcePath()); return result;
-    }
-    private static ToolkitConfig.Redis redis(ApplicationConfigDetection.RedisCandidate value) {
-        ToolkitConfig.Redis result = new ToolkitConfig.Redis(); result.setHost(value.getHost()); result.setPort(value.getPort());
-        result.setDatabase(value.getDatabase()); result.setPassword(value.password()); result.setSourcePath(value.getSourcePath()); return result;
     }
     private static String databaseSummary(ToolkitConfig.Database value) { return text(value.getType()) + " · " + text(value.getHost()) + ":" + value.getPort() + " / " + text(value.getDatabase()) + " / " + text(value.getUsername()); }
     private static String databaseSummary(ApplicationConfigDetection.DatabaseCandidate value) { return value.getType() + " · " + value.getHost() + ":" + value.getPort() + " / " + value.getDatabase() + " / " + value.getUsername(); }

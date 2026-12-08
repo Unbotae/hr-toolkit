@@ -60,7 +60,7 @@ class CapabilityServiceTest {
         Path frontend = Files.createDirectories(temporaryDirectory.resolve("webapp"));
         Path tomcat = Files.createDirectories(temporaryDirectory.resolve("tomcat"));
         Path applicationConfig = temporaryDirectory.resolve("application.yml");
-        Files.write(applicationConfig, "spring: {}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Files.write(applicationConfig, "spring.redis: {host: localhost, port: 6379, database: 0}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         createControllableTomcat(tomcat);
 
         ToolkitConfig config = readyConfig();
@@ -70,6 +70,7 @@ class CapabilityServiceTest {
         config.getInitialization().setRedisVerified(true);
         config.getInitialization().setLogDirectory(logs.toString());
         config.getInitialization().setApplicationConfigPath(applicationConfig.toString());
+        config.getInitialization().getRedis().setHost("localhost");
         config.getInitialization().getPaths().setTomcatHome(tomcat.toString());
         config.getInitialization().getPaths().setTomcatVerified(true);
         config.getInitialization().getPaths().setWorkDirectoriesVerified(true);

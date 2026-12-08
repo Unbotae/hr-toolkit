@@ -607,6 +607,7 @@ class InitializationServiceTest {
                 "spring.datasource.password: db-secret\n" +
                 "spring.redis.host: 127.0.0.1\n" +
                 "spring.redis.port: 6379\n" +
+                "spring.redis.database: 0\n" +
                 "spring.redis.password: redis-secret\n" +
                 "logging.file.path: " + logs.toString().replace("\\", "\\\\") + "\n")
                 .getBytes(StandardCharsets.UTF_8));
@@ -685,6 +686,7 @@ class InitializationServiceTest {
                 "spring.datasource.password: db-secret\n" +
                 "spring.redis.host: 127.0.0.1\n" +
                 "spring.redis.port: 6379\n" +
+                "spring.redis.database: 0\n" +
                 "logging.file.path: " + logs.toString().replace("\\", "\\\\") + "\n")
                 .getBytes(StandardCharsets.UTF_8));
 

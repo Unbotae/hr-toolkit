@@ -531,6 +531,43 @@ class PackageUpgradeServiceTest {
     }
 
     @Test
+    void warCacheStageRechecksRedisAfterTomcatStop() throws Exception {
+        Path home = Files.createDirectories(temporaryDirectory.resolve("app"));
+        Files.write(Files.createDirectories(home.resolve("webapps")).resolve("longshine.war"), new byte[]{1});
+        Path yaml = home.resolve("application.yml");
+        Files.write(yaml, "spring.redis: {host: localhost, port: 6379, database: 4}".getBytes(StandardCharsets.UTF_8));
+        ToolkitConfig config = frontendConfig(home);
+        ToolkitConfig.Initialization init = config.getInitialization();
+        init.setMiddlewareType("TOMCAT");
+        init.getPaths().setTomcatHome(home.toString());
+        init.getPaths().setTomcatVerified(true);
+        init.setApplicationConfigPath(yaml.toString());
+        init.setRedisEnabled(true);
+        init.setRedisVerified(true);
+        init.getRedis().setHost("localhost");
+        init.getRedis().setDatabase(4);
+        FakeMiddleware runtime = new FakeMiddleware() {
+            @Override public void operateTomcat(ToolkitConfig target, String action, OperationListener listener) {
+                if ("STOP".equals(action)) {
+                    try {
+                        Files.write(yaml, "spring.redis: {host: localhost, port: 6379, database: 5}".getBytes(StandardCharsets.UTF_8));
+                    } catch (java.io.IOException failure) { throw new AssertionError(failure); }
+                }
+                super.operateTomcat(target, action, listener);
+            }
+            @Override public void flushRedis(ToolkitConfig.Redis redis) { throw new AssertionError("Unexpected FLUSHDB"); }
+        };
+        Path work = temporaryDirectory.resolve("redis-war");
+        try (PackageUpgradeService service = new PackageUpgradeService(config, null, work, runtime, new FakeInterface(),
+                new ExecutionRecordService(new JsonExecutionRecordRepository(work.resolve("records"))),
+                Runnable::run, Instant::now, true)) {
+            uploadWar(service);
+            assertThat(service.view().getActiveJob().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(service.view().getRecords().get(0).getWarning()).contains("Redis 目标未确认");
+        }
+    }
+
+    @Test
     void restartOnlyPreservesInstalledBytesAndRefusesAnUnrelatedWar() throws Exception {
         Path home = Files.createDirectories(temporaryDirectory.resolve("app"));
         Path target = Files.createDirectories(home.resolve("webapps")).resolve("longshine.war");
