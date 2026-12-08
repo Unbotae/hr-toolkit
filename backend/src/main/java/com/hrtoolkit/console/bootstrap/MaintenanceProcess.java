@@ -374,7 +374,7 @@ public final class MaintenanceProcess implements AutoCloseable {
              MaintenancePackageUpgrade packages = new MaintenancePackageUpgrade(configStore, work, records, operations::execute);
              MaintenanceBackup backup = new MaintenanceBackup(configStore, work, records, operations);
              MiddlewareControlService middleware = new MiddlewareControlService(config, new LinuxMiddlewareRuntime(work),
-                records, work.resolve("middleware"), operations, Instant::now)) {
+                records, work.resolve("middleware"), operations, Instant::now, configStore)) {
             HttpServer server = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 16);
             byte[] authorization = ("Bearer " + capability).getBytes(StandardCharsets.US_ASCII);
             server.createContext("/activity", request -> {

@@ -7,6 +7,7 @@ import com.hrtoolkit.console.features.records.ExecutionRecordInput;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
 import com.hrtoolkit.console.features.records.ExecutionStep;
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
+import com.hrtoolkit.console.platform.config.YamlConfigStore;
 
 import java.time.Instant;
 import java.io.IOException;
@@ -25,6 +26,7 @@ import java.util.function.Supplier;
 public final class MiddlewareControlService implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final ToolkitConfig config;
+    private final YamlConfigStore configStore;
     private final MiddlewareRuntime runtime;
     private final ExecutionRecordService records;
     private final Path activeMarker;
@@ -36,6 +38,13 @@ public final class MiddlewareControlService implements AutoCloseable {
     public MiddlewareControlService(ToolkitConfig config, MiddlewareRuntime runtime,
                                     ExecutionRecordService records, Path workDirectory,
                                     Executor executor, Supplier<Instant> clock) {
+        this(config, runtime, records, workDirectory, executor, clock, null);
+    }
+
+    public MiddlewareControlService(ToolkitConfig config, MiddlewareRuntime runtime,
+                                    ExecutionRecordService records, Path workDirectory,
+                                    Executor executor, Supplier<Instant> clock, YamlConfigStore configStore) {
+        this.configStore = configStore;
         this.config = config; this.runtime = runtime; this.records = records; this.executor = executor; this.clock = clock;
         this.activeMarker = workDirectory.resolve("active-job.json");
         try { Files.createDirectories(workDirectory); }
@@ -53,7 +62,7 @@ public final class MiddlewareControlService implements AutoCloseable {
         boolean redisAvailable = false;
         String reason = null;
         try {
-            RedisBinding.requireRedisFlushTarget(initialization);
+            verifiedRedisFlushTarget(initialization);
             redisAvailable = true;
         } catch (IllegalArgumentException failure) {
             reason = message(failure);
@@ -85,9 +94,18 @@ public final class MiddlewareControlService implements AutoCloseable {
         return view();
     }
 
+    private ToolkitConfig.Redis verifiedRedisFlushTarget(ToolkitConfig.Initialization original) {
+        if (configStore == null) return RedisBinding.requireRedisFlushTarget(original);
+        try {
+            return RedisBinding.requireRedisFlushTarget(original, configStore.load().getInitialization());
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("无法读取节点当前的 Redis 绑定", failure);
+        }
+    }
+
     public synchronized MiddlewareControlView flushRedis(String executorName) {
         ToolkitConfig.Initialization initialization = config.getInitialization();
-        ToolkitConfig.Redis target = RedisBinding.requireRedisFlushTarget(initialization);
+        ToolkitConfig.Redis target = verifiedRedisFlushTarget(initialization);
         Instant started = clock.get();
         String result = "SUCCEEDED";
         String summary = "缓存清理成功";
