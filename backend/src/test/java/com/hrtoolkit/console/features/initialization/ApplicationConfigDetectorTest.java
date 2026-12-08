@@ -144,6 +144,31 @@ class ApplicationConfigDetectorTest {
     }
 
     @Test
+    void rejectsUnprovenRedisTargetsWhileKeepingOtherComponentsReadable() throws Exception {
+        Path yaml = temporaryDirectory.resolve("redis.yml");
+        String prefix = "logging.path: /logs\nspring.redis.host: localhost\n";
+        ApplicationConfigDetector detector = new ApplicationConfigDetector();
+        for (String fields : new String[]{"spring.redis.port: bad", "spring.redis.port: 65536",
+                "spring.config.import: optional:classpath:extra.yml", "spring.redis.port: 0", "spring.redis.database: -1", "spring.redis.database: 1.5",
+                "spring.redis.database: 2147483648", "spring.redis.database: null",
+                "spring.redis.port: ${PORT:6379}", "spring.redis.database: ${DB:0}",
+                "other.redis.host: localhost", "spring.redis: {host: another}", "spring.redis.port: [6380]", "spring.redis.url: redis://localhost/2",
+                "spring.redis.cluster.nodes: [local:6379]", "spring.profiles.active: ${PROFILE:dev}"}) {
+            Files.write(yaml, (prefix + fields).getBytes(StandardCharsets.UTF_8));
+            ApplicationConfigDetection detection = detector.detect(yaml);
+            assertThat(detection.getRedis()).as(fields).isNull();
+            assertThat(detection.getLogDirectory()).isEqualTo("/logs");
+        }
+        Files.write(yaml, prefix.getBytes(StandardCharsets.UTF_8));
+        assertThat(detector.detect(yaml).getRedis().isExplicitTarget()).isFalse();
+        Files.write(yaml, (prefix + "spring.redis.port: 7123\nspring.redis.database: 8").getBytes(StandardCharsets.UTF_8));
+        ApplicationConfigDetection.RedisCandidate redis = detector.detect(yaml).getRedis();
+        assertThat(redis.isExplicitTarget()).isTrue();
+        assertThat(redis.getPort()).isEqualTo(7123);
+        assertThat(redis.getDatabase()).isEqualTo(8);
+    }
+
+    @Test
     void detectsSettingsAcrossMultipleYamlDocuments() throws Exception {
         Path config = temporaryDirectory.resolve("application.yml");
         Files.write(config, ("spring:\n" +

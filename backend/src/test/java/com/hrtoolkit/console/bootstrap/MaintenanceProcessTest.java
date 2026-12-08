@@ -124,6 +124,10 @@ class MaintenanceProcessTest {
             fixture.getInitialization().getRedis().setHost("127.0.0.1");
             fixture.getInitialization().getRedis().setPort(listener.getLocalPort());
             fixture.getInitialization().getRedis().setDatabase(4);
+            Path yaml = directory.resolve("application.yml");
+            Files.write(yaml, ("spring.redis: {host: 127.0.0.1, port: " + listener.getLocalPort()
+                    + ", database: 4}").getBytes(StandardCharsets.UTF_8));
+            fixture.getInitialization().setApplicationConfigPath(yaml.toString());
             new YamlConfigStore(config).save(fixture);
             Future<List<String>> commands = redisFixture.submit(() -> {
                 List<String> seen = new ArrayList<>();
@@ -149,6 +153,13 @@ class MaintenanceProcessTest {
                 assertThat(worker.flushRedis("fixture-operator").path("redis").path("lastMessage").asText())
                         .isEqualTo("缓存清理成功");
                 assertThat(commands.get(6, TimeUnit.SECONDS)).containsExactly("4", "FLUSHDB", "4", "PING");
+                for (String database : Arrays.asList("5", "bad", "'${DB:4}'")) {
+                    Files.write(yaml, ("spring.redis: {host: 127.0.0.1, port: " + listener.getLocalPort()
+                            + ", database: " + database + "}").getBytes(StandardCharsets.UTF_8));
+                    assertThatThrownBy(() -> worker.flushRedis("fixture-operator")).hasMessageContaining("Redis 目标未确认");
+                }
+                listener.setSoTimeout(200);
+                assertThatThrownBy(listener::accept).isInstanceOf(java.net.SocketTimeoutException.class);
             }
             assertThat(new JsonExecutionRecordRepository(work.resolve("records")).load()).singleElement()
                     .satisfies(record -> {

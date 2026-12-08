@@ -2,6 +2,7 @@ package com.hrtoolkit.console.platform.capability;
 
 import com.hrtoolkit.console.platform.config.ToolkitConfig;
 import com.hrtoolkit.console.features.initialization.ConfigurationDriftService;
+import com.hrtoolkit.console.features.initialization.RedisBinding;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -89,9 +90,12 @@ public final class CapabilityService {
                 if (!initialization.isRedisEnabled()) {
                     return unavailable(key, "REDIS_NOT_CONFIGURED", "当前应用未配置 Redis", "redis");
                 }
-                return initialization.isRedisVerified()
-                        ? available(key, "redis")
-                        : unavailable(key, "REDIS_NOT_VERIFIED", "Redis 连接尚未验证", "redis");
+                try {
+                    RedisBinding.requireRedisFlushTarget(initialization);
+                    return available(key, "redis");
+                } catch (IllegalArgumentException failure) {
+                    return unavailable(key, "REDIS_NOT_VERIFIED", failure.getMessage(), "redis");
+                }
             case DB_UPDATE:
             case DB_TERMINAL:
                 return initialization.isDatabaseVerified()

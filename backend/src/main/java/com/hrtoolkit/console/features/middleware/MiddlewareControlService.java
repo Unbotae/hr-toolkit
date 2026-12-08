@@ -2,6 +2,7 @@ package com.hrtoolkit.console.features.middleware;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hrtoolkit.console.features.initialization.RedisBinding;
 import com.hrtoolkit.console.features.records.ExecutionRecordInput;
 import com.hrtoolkit.console.features.records.ExecutionRecordService;
 import com.hrtoolkit.console.features.records.ExecutionStep;
@@ -49,9 +50,16 @@ public final class MiddlewareControlService implements AutoCloseable {
         MiddlewareRuntime.TomcatStatus tomcat = tomcatAvailable
                 ? safeTomcat() : new MiddlewareRuntime.TomcatStatus("UNAVAILABLE", null, null,
                 "当前项目未配置可控制的 Tomcat");
-        boolean redisAvailable = initialization.isRedisEnabled() && initialization.isRedisVerified();
+        boolean redisAvailable = false;
+        String reason = null;
+        try {
+            RedisBinding.requireRedisFlushTarget(initialization);
+            redisAvailable = true;
+        } catch (IllegalArgumentException failure) {
+            reason = message(failure);
+        }
         MiddlewareRuntime.RedisStatus redis = redisAvailable
-                ? safeRedis() : new MiddlewareRuntime.RedisStatus("UNAVAILABLE", "当前项目未启用或未验证 Redis");
+                ? safeRedis() : new MiddlewareRuntime.RedisStatus("UNAVAILABLE", reason);
         return new MiddlewareControlView(
                 new MiddlewareControlView.Tomcat(tomcatAvailable, initialization.getPaths().getTomcatHome(),
                         tomcat.getStatus(), tomcat.getPort(), tomcat.getUser(), tomcat.getError()),
@@ -79,15 +87,13 @@ public final class MiddlewareControlService implements AutoCloseable {
 
     public synchronized MiddlewareControlView flushRedis(String executorName) {
         ToolkitConfig.Initialization initialization = config.getInitialization();
-        if (!initialization.isRedisEnabled() || !initialization.isRedisVerified()) {
-            throw new IllegalArgumentException("当前项目的 Redis 未通过验证");
-        }
+        ToolkitConfig.Redis target = RedisBinding.requireRedisFlushTarget(initialization);
         Instant started = clock.get();
         String result = "SUCCEEDED";
         String summary = "缓存清理成功";
-        String log = "SELECT " + initialization.getRedis().getDatabase() + "\nFLUSHDB\n";
+        String log = "SELECT " + target.getDatabase() + "\nFLUSHDB\n";
         try {
-            runtime.flushRedis(initialization.getRedis());
+            runtime.flushRedis(target);
             redisMessage = summary;
         } catch (Exception exception) {
             result = "FAILED";
@@ -97,11 +103,11 @@ public final class MiddlewareControlService implements AutoCloseable {
         }
         Instant finished = clock.get();
         Map<String, String> parameters = new LinkedHashMap<String, String>();
-        parameters.put("host", initialization.getRedis().getHost());
-        parameters.put("port", String.valueOf(initialization.getRedis().getPort()));
-        parameters.put("database", String.valueOf(initialization.getRedis().getDatabase()));
+        parameters.put("host", target.getHost());
+        parameters.put("port", String.valueOf(target.getPort()));
+        parameters.put("database", String.valueOf(target.getDatabase()));
         records.record(new ExecutionRecordInput("MIDDLEWARE", "中间件控制", "清理 Redis 缓存",
-                initialization.getRedis().getHost() + ":" + initialization.getRedis().getPort(), executorName,
+                target.getHost() + ":" + target.getPort(), executorName,
                 result, summary, "FAILED".equals(result) ? "REDIS" : null, parameters,
                 Collections.<String, String>emptyMap(), Collections.singletonList(new ExecutionStep(
                 "清理当前逻辑库", result, finished.toString(), summary)), log,

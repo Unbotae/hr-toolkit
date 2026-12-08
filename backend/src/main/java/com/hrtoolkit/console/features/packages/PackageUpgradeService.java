@@ -1,5 +1,6 @@
 package com.hrtoolkit.console.features.packages;
 
+import com.hrtoolkit.console.features.initialization.RedisBinding;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hrtoolkit.console.features.middleware.MiddlewareRuntime;
@@ -934,7 +935,6 @@ public final class PackageUpgradeService implements AutoCloseable {
 
     private void deployWar(MutableJob job, ToolkitConfig binding, Path source, boolean clearRedis) throws Exception {
         Path target = warTarget(binding);
-        ToolkitConfig.Redis redis = clearRedis ? verifiedRedisTarget(binding) : null;
         Path webapps = target.getParent();
         Files.createDirectories(webapps);
         job.stage("UPLOAD", "SUCCEEDED", "WAR 包已上传", clock.get());
@@ -967,8 +967,7 @@ public final class PackageUpgradeService implements AutoCloseable {
             if (clearRedis) {
                 job.stage("CACHE", "RUNNING", "正在清理当前 Redis 逻辑库", clock.get());
                 try {
-                    if (redis == null) throw new IllegalStateException("当前项目的 Redis 未通过验证");
-                    middleware.flushRedis(redis);
+                    middleware.flushRedis(RedisBinding.requireRedisFlushTarget(binding.getInitialization()));
                     job.stage("CACHE", "SUCCEEDED", "Redis 缓存已清理", clock.get());
                 } catch (Exception failure) {
                     if (retainInterrupted && failure instanceof InterruptedException) throw failure;
@@ -994,18 +993,6 @@ public final class PackageUpgradeService implements AutoCloseable {
         } finally {
             Files.deleteIfExists(staged);
         }
-    }
-
-    private ToolkitConfig.Redis verifiedRedisTarget(ToolkitConfig binding) {
-        ToolkitConfig.Initialization initialization = binding.getInitialization();
-        if (!initialization.isRedisEnabled() || !initialization.isRedisVerified()) return null;
-        ToolkitConfig.Redis bound = initialization.getRedis();
-        ToolkitConfig.Redis target = new ToolkitConfig.Redis();
-        target.setHost(bound.getHost());
-        target.setPort(bound.getPort());
-        target.setDatabase(bound.getDatabase());
-        target.setPassword(bound.getPassword());
-        return target;
     }
 
     private static Path stageReplacement(Path source, Path target) throws IOException {

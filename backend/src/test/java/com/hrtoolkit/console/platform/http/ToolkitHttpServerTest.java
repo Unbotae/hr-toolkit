@@ -665,7 +665,7 @@ class ToolkitHttpServerTest {
         Path application = temporaryDirectory.resolve("modular-application.yml");
         Files.write(application, ("spring.datasource.url: jdbc:dm://127.0.0.1:5236/HR3\n"
                 + "spring.datasource.username: HR3\nspring.datasource.password: fixture-db\n"
-                + "spring.redis.host: 127.0.0.1\nspring.redis.port: 6379\n"
+                + "spring.redis.host: 127.0.0.1\nspring.redis.port: 6379\nspring.redis.database: 0\n"
                 + "logging.file.path: '" + logs.toString().replace("\\", "/") + "'\n")
                 .getBytes(StandardCharsets.UTF_8));
         Map<String, Object> binding = new java.util.LinkedHashMap<String, Object>();

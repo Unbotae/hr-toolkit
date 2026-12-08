@@ -114,7 +114,7 @@ public final class InitializationService {
                     passModule(key, "数据库连接已验证");
                     break;
                 case REDIS:
-                    dependencyVerifier.verifyRedis(draft.getRedis());
+                    dependencyVerifier.verifyRedis(RedisBinding.requireRedisTarget(draft));
                     draft.setRedisVerified(true);
                     passModule(key, "Redis 连接已验证");
                     break;
@@ -392,7 +392,7 @@ public final class InitializationService {
 
         dependencyVerifier.verifyDatabase(draft.getDatabase());
         if (draft.isRedisEnabled()) {
-            dependencyVerifier.verifyRedis(draft.getRedis());
+            dependencyVerifier.verifyRedis(RedisBinding.requireRedisTarget(draft));
         }
 
         saveSecurity(completion);
@@ -627,13 +627,7 @@ public final class InitializationService {
     }
 
     private void saveRedis(ApplicationConfigDetection.RedisCandidate candidate) {
-        ToolkitConfig.Redis redis = new ToolkitConfig.Redis();
-        redis.setHost(candidate.getHost());
-        redis.setPort(candidate.getPort());
-        redis.setDatabase(candidate.getDatabase());
-        redis.setPassword(candidate.password());
-        redis.setSourcePath(candidate.getSourcePath());
-        config.getInitialization().setRedis(redis);
+        config.getInitialization().setRedis(candidate.toConfig());
     }
 
     private void verifyWritable(String rawPath, String label) throws IOException {
