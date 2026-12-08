@@ -198,7 +198,7 @@ public final class ApplicationConfigDetector {
         }
     }
 
-    private static ApplicationConfigDetection.RedisCandidate redis(List<JsonNode> roots) {
+    private ApplicationConfigDetection.RedisCandidate redis(List<JsonNode> roots) {
         Map<String, String> values = new LinkedHashMap<String, String>();
         Set<String> active = activeProfiles(roots);
         for (JsonNode root : roots) {
@@ -214,11 +214,18 @@ public final class ApplicationConfigDetector {
                 values.putAll(document);
             }
         }
+        String redissonKey = null;
         Set<String> parents = new LinkedHashSet<String>();
         for (String path : values.keySet()) {
             String lower = path.toLowerCase(Locale.ROOT);
             if (!lower.contains("redis")) continue;
+            if (lower.endsWith(".redisson.config")) {
+                if (redissonKey != null) return null;
+                redissonKey = path;
+                continue;
+            }
             if (lower.endsWith(".url") || lower.endsWith(".uri") || lower.endsWith(".address") || lower.contains(".redisson.")
+                    || lower.endsWith(".redisson") || lower.startsWith("redisson.")
                     || lower.contains(".sentinel.")
                     || lower.contains(".cluster.")) return null;
             int dot = path.lastIndexOf('.');
@@ -238,9 +245,45 @@ public final class ApplicationConfigDetector {
         int port = portKey == null ? 6379 : redisNumber(values.get(portKey));
         int database = dbKey == null ? 0 : redisNumber(values.get(dbKey));
         if (port < 1 || port > 65535 || database < 0) return null;
+        if (redissonKey != null && (!redissonKey.equals(parent + ".redisson.config")
+                || portKey == null || dbKey == null
+                || !sameRedissonServer(values.get(redissonKey), host, port, database))) return null;
         return new ApplicationConfigDetection.RedisCandidate(host, port, database, password, parent,
                 portKey != null && dbKey != null && ("spring.redis".equals(parent)
                         || "spring.data.redis".equals(parent) || "redis".equals(parent)));
+    }
+
+    // Only a literal single-server declaration can corroborate the outer Spring target.
+    // Read tagged codecs as JsonNode data; no Redisson class or custom codec is instantiated.
+    private boolean sameRedissonServer(String yaml, String host, int port, int database) {
+        if (yaml.isEmpty() || yaml.contains("${")) return false;
+        try {
+            List<JsonNode> documents = readRoots(yaml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (documents.size() != 1) return false;
+            JsonNode root = documents.get(0);
+            if (!onlyFields(root, "singleServerConfig", "threads", "nettyThreads", "codec", "transportMode")) return false;
+            JsonNode single = root.path("singleServerConfig");
+            if (!onlyFields(single, "address", "database", "password", "username", "clientName",
+                    "idleConnectionTimeout", "connectTimeout", "timeout", "retryAttempts", "retryInterval",
+                    "subscriptionsPerConnection", "subscriptionConnectionMinimumIdleSize", "subscriptionConnectionPoolSize",
+                    "connectionMinimumIdleSize", "connectionPoolSize", "dnsMonitoringInterval")) return false;
+            if (!single.path("address").isTextual() || redisNumber(single.path("database").asText("")) != database)
+                return false;
+            java.net.URI address = new java.net.URI(single.path("address").textValue());
+            return "redis".equals(address.getScheme()) && host.equalsIgnoreCase(address.getHost())
+                    && port == address.getPort() && address.getRawUserInfo() == null && address.getRawPath().isEmpty()
+                    && address.getRawQuery() == null && address.getRawFragment() == null;
+        } catch (IOException | IllegalArgumentException | java.net.URISyntaxException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean onlyFields(JsonNode object, String... allowed) {
+        if (!object.isObject()) return false;
+        List<String> names = java.util.Arrays.asList(allowed);
+        Iterator<String> keys = object.fieldNames();
+        while (keys.hasNext()) if (!names.contains(keys.next())) return false;
+        return true;
     }
 
     private static boolean flattenRedis(JsonNode node, String path, Map<String, String> fields) {

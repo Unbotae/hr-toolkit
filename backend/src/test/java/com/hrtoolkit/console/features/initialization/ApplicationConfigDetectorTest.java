@@ -169,6 +169,34 @@ class ApplicationConfigDetectorTest {
     }
 
     @Test
+    void requiresLiteralAgreementOfSpringAndTaggedRedissonSingleServer() throws Exception {
+        Path yaml = temporaryDirectory.resolve("application.yml");
+        String outer = "spring.redis.host: 127.0.0.1\nspring.redis.port: 6380\nspring.redis.database: 2\n";
+        String single = "singleServerConfig:\n  address: redis://127.0.0.1:6380\n  database: 2\n"
+                + "  password: fixture\n  retryAttempts: 3\nthreads: 0\nnettyThreads: 0\n"
+                + "codec: !<org.example.NeverInstantiate> {}\ntransportMode: NIO";
+        ApplicationConfigDetector detector = new ApplicationConfigDetector();
+        for (String block : new String[]{single, single.replace(":6380", ":6381"),
+                single.replace("127.0.0.1", "localhost"), single.replace("database: 2", "database: 0"),
+                single.replace("database: 2", "database: ${DB:2}"), single.replace("database: 2", ""),
+                single.replace("database: 2", "database: 2\n  database: 7"),
+                single.replace("database: 2", "database: bad"), single.replace("redis://", "rediss://"),
+                single.replace(":6380", ":6380/7"), single.replace("redis://127.0.0.1:6380", "${ADDR:redis://127.0.0.1:6380}"),
+                single + "\nclusterServersConfig: {}", single + "\nnatMapper: {}",
+                single + "\n---\nsingleServerConfig: {}", single.replace("singleServerConfig:", "sentinelServersConfig:")}) {
+            String doc = outer + "spring.redis.redisson.config: |\n  " + block.replace("\n", "\n  ") + "\n";
+            Files.write(yaml, doc.getBytes(StandardCharsets.UTF_8));
+            ApplicationConfigDetection.RedisCandidate redis = detector.detect(yaml).getRedis();
+            if (block.equals(single)) {
+                assertThat(redis.isExplicitTarget()).isTrue();
+                assertThat(redis.getDatabase()).isEqualTo(2);
+            } else {
+                assertThat(redis).as(block).isNull();
+            }
+        }
+    }
+
+    @Test
     void detectsSettingsAcrossMultipleYamlDocuments() throws Exception {
         Path config = temporaryDirectory.resolve("application.yml");
         Files.write(config, ("spring:\n" +

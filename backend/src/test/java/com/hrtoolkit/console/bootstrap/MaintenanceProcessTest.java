@@ -125,8 +125,10 @@ class MaintenanceProcessTest {
             fixture.getInitialization().getRedis().setPort(listener.getLocalPort());
             fixture.getInitialization().getRedis().setDatabase(4);
             Path yaml = directory.resolve("application.yml");
-            Files.write(yaml, ("spring.redis: {host: 127.0.0.1, port: " + listener.getLocalPort()
-                    + ", database: 4}").getBytes(StandardCharsets.UTF_8));
+            String spring = "spring.redis: {host: 127.0.0.1, port: " + listener.getLocalPort() + ", database: 4}\n";
+            String redisson = "spring.redis.redisson.config: |\n  singleServerConfig:\n    address: redis://127.0.0.1:"
+                    + listener.getLocalPort() + "\n    database: 4\n  codec: !<example.CustomCodec> {}\n";
+            Files.write(yaml, (spring + redisson).getBytes(StandardCharsets.UTF_8));
             fixture.getInitialization().setApplicationConfigPath(yaml.toString());
             new YamlConfigStore(config).save(fixture);
             Future<List<String>> commands = redisFixture.submit(() -> {
@@ -158,6 +160,8 @@ class MaintenanceProcessTest {
                             + ", database: " + database + "}").getBytes(StandardCharsets.UTF_8));
                     assertThatThrownBy(() -> worker.flushRedis("fixture-operator")).hasMessageContaining("Redis 目标未确认");
                 }
+                Files.write(yaml, (spring + redisson.replace("database: 4", "database: 5")).getBytes(StandardCharsets.UTF_8));
+                assertThatThrownBy(() -> worker.flushRedis("fixture-operator")).hasMessageContaining("Redis 目标未确认");
                 Path rebound = directory.resolve("rebound.yml");
                 byte[] explicit = ("spring.redis: {host: 127.0.0.1, port: " + listener.getLocalPort()
                         + ", database: 4}").getBytes(StandardCharsets.UTF_8);
