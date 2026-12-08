@@ -720,15 +720,22 @@ class DatabaseBackupServiceTest {
         FakeRuntime runtime = new FakeRuntime(); runtime.failFirstAttempt = true;
         NotificationService notifications = new NotificationService(new JsonNotificationRepository(temporaryDirectory.resolve("cancel-retry-notifications")),
                 ResourceAlertThresholds.defaults(), Instant::now);
+        ExecutionRecordService records = new ExecutionRecordService(
+                new JsonExecutionRecordRepository(temporaryDirectory.resolve("cancel-retry-records")));
         DatabaseBackupService service = new DatabaseBackupService(config, store, temporaryDirectory.resolve("cancel-retry-work"), runtime,
-                new ExecutionRecordService(new JsonExecutionRecordRepository(temporaryDirectory.resolve("cancel-retry-records"))),
+                records,
                 notifications, Runnable::run, Instant::now, null, 300L);
         try {
             schedule.setNextRunAt(Instant.now().minusSeconds(1).toString()); service.runScheduledCheck();
             long deadline = System.currentTimeMillis() + 2000L;
             while (runtime.attempts == 0 && System.currentTimeMillis() < deadline) Thread.sleep(5L);
             config.getInitialization().setRevalidationPending(true);
-            while (service.view().isRunning() && System.currentTimeMillis() < deadline) Thread.sleep(10L);
+            ExecutionRecordFilter cancellation = new ExecutionRecordFilter(null, null, "SETTINGS",
+                    "停止自动备份重试", "FAILED", null, null, 1, 1);
+            while (System.currentTimeMillis() < deadline && records.query(cancellation).getRecords().isEmpty()) {
+                Thread.sleep(10L);
+            }
+            assertThat(records.query(cancellation).getRecords()).hasSize(1);
             assertThat(runtime.attempts).isEqualTo(1);
             assertThat(service.view().isRunning()).isFalse();
             assertThat(notifications.view().getEvents()).anySatisfy(event -> assertThat(event.getResourceKey()).isEqualTo("DB_BACKUP_BINDING_CHANGED"));
