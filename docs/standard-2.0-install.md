@@ -2,13 +2,13 @@
 
 ## 启动主控
 
-在主控所在 Linux 服务器解压交付 ZIP，进入包含 `VERSION.txt`、JAR 和 `center.sh` 的目录。部署账户需要有本目录的读写权限。运行以下命令，浏览器访问 `http://主控地址:18080/hr-toolkit/`。默认监听所有网卡。
+在主控所在 Linux 服务器解压交付 ZIP，进入包含 `VERSION.txt`、JAR 和 `center.sh` 的目录。部署账户需要有本目录的读写权限。在 JAR 同目录的 `center.conf` 中填写主控端口（`PORT`）和浏览器访问用的域名或 IP（`PUBLIC_HOST`）。默认端口为 18080，默认监听所有网卡。访问路径可通过 `BASE_PATH` 修改。保存配置后运行以下命令，再打开启动提示中的地址。
 
 ```sh
 sh center.sh start
 ```
 
-首次启动会显示一次性设置码。打开主控网页后输入设置码，设置主控用户名、登录密码和二级密码。现场通过其他端口、域名或公网 IP 访问时，可在命令前设置 `HR_TOOLKIT_PORT` 和 `HR_TOOLKIT_PUBLIC_HOST`，例如 `HR_TOOLKIT_PORT=90 HR_TOOLKIT_PUBLIC_HOST=117.72.125.67 sh center.sh start`。访问域名和服务器监听地址分别配置。
+首次启动会显示一次性设置码。打开主控网页后输入设置码，设置主控用户名、登录密码和二级密码。
 
 HTTP 网页入口请限定在可信管理网络或 VPN 内使用。需要 HTTPS 时，可同时设置 `HR_TOOLKIT_HTTPS_KEYSTORE` 和 `HR_TOOLKIT_HTTPS_PASSWORD_FILE` 来使用现场证书，或用 `HR_TOOLKIT_BROWSER_HTTPS=1` 启用自动生成的证书。默认使用 PATH 中的 Java，可通过 `JAVA_BIN=/完整路径/bin/java` 指定 Java 8。
 

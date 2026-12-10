@@ -4,7 +4,7 @@
 
 ## 现场部署
 
-交付 ZIP 内含主控、节点模板、启停脚本和安装说明。现场使用 Linux 和 Java 8。在解压目录运行 `sh center.sh start`，使用现场域名或 IP 和启动端口进入主控。网页入口默认使用 HTTP。节点通信继续使用 HTTPS。详细步骤见[安装与使用](docs/standard-2.0-install.md)。
+交付 ZIP 内含主控、节点模板、启停脚本和安装说明。现场使用 Linux 和 Java 8。在解压目录修改 `center.conf` 后运行 `sh center.sh start`，使用现场域名或 IP 和启动端口进入主控。网页入口默认使用 HTTP。节点通信继续使用 HTTPS。详细步骤见[安装与使用](docs/standard-2.0-install.md)。
 
 ## 日常使用
 
