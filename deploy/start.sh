@@ -27,7 +27,7 @@ if ! toolkit_valid_pid "$START_TIMEOUT_SECONDS" || [ "$START_TIMEOUT_SECONDS" -g
 fi
 HAS_CURL=false
 CENTER_SCHEME=http
-if [ "$ROLE" = center ]; then CENTER_SCHEME=https; fi
+if [ "$ROLE" = center ] && [ "${HR_TOOLKIT_BROWSER_HTTPS:-0}" = 1 ]; then CENTER_SCHEME=https; fi
 case "$HOST" in
   \[*\]) HOST_ADDRESS=$HOST ;;
   *:*) HOST_ADDRESS="[$HOST]" ;;
@@ -47,7 +47,13 @@ if [ "$ROLE" = center ] && [ -n "$HTTPS_KEYSTORE$HTTPS_PASSWORD_FILE" ]; then
 fi
 if [ "$ROLE" != node ] && [ "$CENTER_SCHEME" = http ] && command -v curl >/dev/null 2>&1; then HAS_CURL=true; fi
 HEALTH_ADDRESS=127.0.0.1
-if [ "$ROLE" = center ]; then HEALTH_ADDRESS=$HOST_ADDRESS; fi
+if [ "$ROLE" = center ]; then
+  case "$HOST_ADDRESS" in
+    0.0.0.0) ;;
+    '[::]') HEALTH_ADDRESS='[::1]' ;;
+    *) HEALTH_ADDRESS=$HOST_ADDRESS ;;
+  esac
+fi
 show_center_setup_code() {
   if [ "$ROLE" = center ]; then
     awk '/^主控首次设置码 |^主控 HTTPS 证书 SHA-256 / { print }' "$LOG_DIR/bootstrap.log"
@@ -183,7 +189,11 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
     toolkit_verify_process "$PID"
     toolkit_pid_file_unchanged "$PID"
     [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ] || break
-    echo "工作台已启动: http://$HOST_ADDRESS:$PORT$BASE_PATH/"
+    if [ "$ROLE" = center ]; then
+      echo "主控已启动: $CENTER_SCHEME://$DISPLAY_HOST:$PORT$BASE_PATH/"
+    else
+      echo "工作台已启动: http://$HOST_ADDRESS:$PORT$BASE_PATH/"
+    fi
     show_center_setup_code
     exit 0
   fi

@@ -2,13 +2,15 @@
 
 ## 启动主控
 
-在主控所在 Linux 服务器解压交付 ZIP，进入包含 `VERSION.txt` 的目录。部署账户需要有本目录的读写权限。运行以下命令，浏览器访问 `https://主控地址:18080/hr-toolkit/`。
+在主控所在 Linux 服务器解压交付 ZIP，进入包含 `VERSION.txt`、JAR 和 `center.sh` 的目录。部署账户需要有本目录的读写权限。运行以下命令，浏览器访问 `http://主控地址:18080/hr-toolkit/`。默认监听所有网卡。
 
 ```sh
-sh deploy/center.sh start
+sh center.sh start
 ```
 
-首次启动会显示 HTTPS 证书指纹和一次性设置码。核对指纹后输入设置码，设置主控用户名、登录密码和二级密码。使用已有现场证书时，在 `deploy/center.sh` 指定 PKCS#12 证书路径和密码文件路径。需要更改监听端口时，在同一文件修改 `HR_TOOLKIT_PORT`。默认使用 PATH 中的 Java，可通过 `JAVA_BIN=/完整路径/bin/java` 指定 Java 8。
+首次启动会显示一次性设置码。打开主控网页后输入设置码，设置主控用户名、登录密码和二级密码。现场通过其他端口、域名或公网 IP 访问时，可在命令前设置 `HR_TOOLKIT_PORT` 和 `HR_TOOLKIT_PUBLIC_HOST`，例如 `HR_TOOLKIT_PORT=90 HR_TOOLKIT_PUBLIC_HOST=117.72.125.67 sh center.sh start`。访问域名和服务器监听地址分别配置。
+
+HTTP 网页入口请限定在可信管理网络或 VPN 内使用。需要 HTTPS 时，可同时设置 `HR_TOOLKIT_HTTPS_KEYSTORE` 和 `HR_TOOLKIT_HTTPS_PASSWORD_FILE` 来使用现场证书，或用 `HR_TOOLKIT_BROWSER_HTTPS=1` 启用自动生成的证书。默认使用 PATH 中的 Java，可通过 `JAVA_BIN=/完整路径/bin/java` 指定 Java 8。
 
 ## 添加系统
 
@@ -22,7 +24,7 @@ sh node.sh start
 
 ## 停止与维护
 
-在对应节点目录执行 `sh node.sh stop`，在主控目录执行 `sh deploy/center.sh stop`。更新工具箱前先结束正在执行的操作、关闭应用节点和主控，再保留原目录备份。工作目录、配置数据库和同目录的密钥须一并保留，还原时使用同一套文件。
+在对应节点目录执行 `sh node.sh stop`，在主控目录执行 `sh center.sh stop`。更新工具箱前先结束正在执行的操作、关闭应用节点和主控，再保留原目录备份。工作目录、配置数据库和同目录的密钥须一并保留，还原时使用同一套文件。
 
 应用升级前核对系统名、应用路径和维护窗口。后端 WAR 升级面向 Tomcat，升级成功需要通过 HR 应用探测。失败时可查看本台日志并手动选择重启或回退。批量升级逐台人工确认。
 

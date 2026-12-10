@@ -54,6 +54,7 @@ try {
     $entries = [ordered]@{
         '使用说明.md' = (Join-Path $root 'docs/standard-2.0-install.md')
         'THIRD-PARTY-NOTICES.md' = (Join-Path $root 'THIRD-PARTY-NOTICES.md')
+        'center.sh' = (Join-Path $root 'center.sh')
     }
     $versions = @('version=2.0.0', "git=$revision", 'javaTarget=8')
     foreach ($role in @('center','node')) {

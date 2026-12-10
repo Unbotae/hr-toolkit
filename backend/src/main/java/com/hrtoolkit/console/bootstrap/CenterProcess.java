@@ -27,7 +27,7 @@ final class CenterProcess {
         Path configPath = options.getConfigPath();
         boolean standard = YamlConfigStore.isVault(configPath);
         if (standard) new com.hrtoolkit.console.platform.config.RuntimeLayout(configPath, options.getWorkDir()).initialize();
-        if (standard && browserTls == null) {
+        if (standard && browserTls == null && "1".equals(System.getenv("HR_TOOLKIT_BROWSER_HTTPS"))) {
             browserTls = SiteBrowserTls.open(new com.hrtoolkit.console.platform.config.PrivateStore(configPath),
                     System.getenv("HR_TOOLKIT_PUBLIC_HOST"));
         }
