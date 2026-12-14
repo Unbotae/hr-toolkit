@@ -18,7 +18,7 @@ const capabilities = (...entries: ReturnType<typeof decision>[]) => Object.fromE
 describe("buildNavigation", () => {
   it("orders operation entries by the agreed implementation workflow", () => {
     expect(buildNavigation({ unlocked: false, capabilities: null })[1].items.map(item => item.label))
-      .toEqual(["数据库升级", "程序包升级", "数据库备份", "中间件控制", "数据库终端", "SQL 调试", "数据库关系", "命令行终端", "文件传输"]);
+      .toEqual(["数据库升级", "程序包升级", "数据库备份", "中间件控制", "数据库终端", "SQL 调试", "数据库关系", "命令行终端"]);
   });
   it("keeps unavailable capabilities visible with the backend reason", () => {
     const groups = buildNavigation({

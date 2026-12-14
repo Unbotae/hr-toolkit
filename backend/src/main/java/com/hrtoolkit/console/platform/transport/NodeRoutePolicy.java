@@ -73,7 +73,7 @@ public final class NodeRoutePolicy {
         if ("GET".equals(method) && ("/api/database/identity".equals(path) || "/api/settings/platform".equals(path))) return true;
         if (isMaintenance(method, path)) return true;
         if ("GET".equals(method) && LOG_CLEANUP.equals(path)) return true;
-        if ("POST".equals(method) && ("/api/logs/custom/validate".equals(path) || LOG_PREVIEW.matcher(path).matches())) return true;
+        if ("POST".equals(method) && LOG_PREVIEW.matcher(path).matches()) return true;
         switch (method) {
             case "GET": return path.matches(PACKAGES + "/records/" + SCHEDULED_BACKUP_ID + "/catalina") || GET.contains(path) || GET_DETAILS.matcher(path).matches();
             case "POST": return POST.contains(path) || POST_ACTION.matcher(path).matches() || INITIALIZE.matcher(path).matches();

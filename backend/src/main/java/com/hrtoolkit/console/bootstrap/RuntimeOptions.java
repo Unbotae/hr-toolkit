@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class RuntimeOptions {
-    public enum Role { STANDALONE, CENTER, NODE, NODE_RESET, DATABASE_BACKUP_TICK, DATABASE_BACKUP_PLAN }
+    public enum Role { CENTER, NODE, NODE_RESET, DATABASE_BACKUP_TICK, DATABASE_BACKUP_PLAN }
 
     private static final Pattern SAFE_BASE_PATH = Pattern.compile("/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*");
 
@@ -56,7 +56,7 @@ public final class RuntimeOptions {
         if (releaseRole != null && !"center".equals(releaseRole) && !"node".equals(releaseRole)) {
             throw new IllegalArgumentException("invalid release role");
         }
-        Role role = parseRole(valueOrDefault(values, "role", releaseRole == null ? "standalone" : releaseRole));
+        Role role = parseRole(valueOrDefault(values, "role", releaseRole == null ? "center" : releaseRole));
         if (("center".equals(releaseRole) && role != Role.CENTER)
                 || ("node".equals(releaseRole) && role != Role.NODE && role != Role.DATABASE_BACKUP_TICK)) {
             throw new IllegalArgumentException("this " + releaseRole + " release does not support the requested runtime role");
@@ -75,10 +75,10 @@ public final class RuntimeOptions {
             throw new IllegalArgumentException("base-path is only supported in browser-facing mode");
         }
         Path base = applicationDirectory.toAbsolutePath().normalize();
-        String defaultWork = databaseTick ? "database-schedule" : node ? "node-work" : role == Role.CENTER ? "center-work" : "work";
+        String defaultWork = databaseTick ? "database-schedule" : node ? "node-work" : "center-work";
         Path workDir = resolve(base, valueOrDefault(values, "work-dir", defaultWork));
         String defaultConfig = databaseTick ? workDir.resolve("plan.vault").toString()
-                : node ? workDir.resolve("node.vault").toString() : role == Role.CENTER ? "center.vault" : "hr-toolkit.yml";
+                : node ? workDir.resolve("node.vault").toString() : "center.vault";
         Path configPath = resolve(base, valueOrDefault(values, "config", defaultConfig));
         if (releaseRole != null && !configPath.getFileName().toString().endsWith(".vault")) {
             throw new IllegalArgumentException("标准版需要使用内部 .vault 配置文件");
@@ -106,7 +106,6 @@ public final class RuntimeOptions {
 
     private static Role parseRole(String raw) {
         switch (raw) {
-            case "standalone": return Role.STANDALONE;
             case "center": return Role.CENTER;
             case "node": return Role.NODE;
             case "node-reset": return Role.NODE_RESET;

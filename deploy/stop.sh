@@ -47,5 +47,5 @@ while [ -d "/proc/$PID" ]; do
 done
 toolkit_pid_file_unchanged "$PID"
 rm -f "$PID_FILE"
-if [ "$ROLE" != standalone ]; then rm -f "$PID_FILE.launch"; fi
+rm -f "$PID_FILE.launch"
 echo "工作台已停止"

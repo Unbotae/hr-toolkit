@@ -45,7 +45,6 @@ public final class LogCenterService implements AutoCloseable {
     private static final int MAX_SEARCH_RESULTS = 500;
     private final ToolkitConfig config;
     private final UsageJournal usage;
-    private final boolean allowExternalCustomSources;
     private final Map<String, LogSearchJob> searchJobs = new ConcurrentHashMap<String, LogSearchJob>();
     private final ExecutorService searchExecutor = Executors.newFixedThreadPool(2, new ThreadFactory() {
         private int sequence;
@@ -61,13 +60,8 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     public LogCenterService(ToolkitConfig config, UsageJournal usage) {
-        this(config, usage, true);
-    }
-
-    public LogCenterService(ToolkitConfig config, UsageJournal usage, boolean allowExternalCustomSources) {
         this.config = config;
         this.usage = usage;
-        this.allowExternalCustomSources = allowExternalCustomSources;
     }
 
     public List<LogSource> sources() {
@@ -84,25 +78,11 @@ public final class LogCenterService implements AutoCloseable {
                 && paths != null && hasText(paths.getTomcatHome())) {
             Path catalina = Paths.get(paths.getTomcatHome()).toAbsolutePath().normalize()
                     .resolve("logs").resolve("catalina.out");
-            if (isReadableRegularFile(catalina)) result.add(toSource(catalina, "Tomcat", "catalina.out", false));
+            if (isReadableRegularFile(catalina)) result.add(toSource(catalina, "Tomcat", "catalina.out"));
         }
         Collections.sort(result, Comparator.comparingInt((LogSource source) -> groupOrder(source.getGroup()))
                 .thenComparing(LogSource::getLabel));
         return result;
-    }
-
-    public LogSource validateCustom(Path requested) {
-        if (requested == null || !requested.isAbsolute()) {
-            throw new IllegalArgumentException("自定义日志必须填写绝对文件路径");
-        }
-        Path normalized = requested.normalize();
-        if (!allowExternalCustomSources && !isManagedPath(normalized)) throw new IllegalArgumentException("自定义日志必须在该节点已验证的日志目录内");
-        if (Files.isSymbolicLink(normalized)) throw new IllegalArgumentException("自定义日志不能是符号链接");
-        if (!Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IllegalArgumentException("自定义日志必须是普通文件");
-        }
-        if (!Files.isReadable(normalized)) throw new IllegalArgumentException("当前用户没有日志读取权限");
-        return toSource(normalized, "自定义", normalized.getFileName().toString(), true);
     }
 
     public LogChunk read(String sourceId, long requestedOffset) {
@@ -205,7 +185,7 @@ public final class LogCenterService implements AutoCloseable {
                 discoverHistoryDirectory(logs, "Tomcat", result, false);
             }
         }
-        if (!allowExternalCustomSources) includeManagedLiveFiles(result);
+        includeManagedLiveFiles(result);
         Collections.sort(result, Comparator.comparingInt((HistoryLogFile file) -> groupOrder(file.getGroup()))
                 .thenComparing(HistoryLogFile::getType)
                 .thenComparing(HistoryLogFile::isCurrent, Comparator.reverseOrder())
@@ -488,7 +468,7 @@ public final class LogCenterService implements AutoCloseable {
                 if (isDruidLog(entry)) continue;
                 if (Files.isSymbolicLink(entry)) continue;
                 if (isReadableRegularFile(entry) && isCurrentLog(entry)) {
-                    result.add(toSource(entry, "应用日志", entry.getFileName().toString(), false));
+                    result.add(toSource(entry, "应用日志", entry.getFileName().toString()));
                 } else if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
                     List<Path> current = new ArrayList<Path>();
                     List<Path> dated = new ArrayList<Path>();
@@ -507,7 +487,7 @@ public final class LogCenterService implements AutoCloseable {
                     for (Path file : current) {
                         String label = entry.getFileName().toString();
                         if (current.size() > 1) label += " / " + file.getFileName().toString();
-                        result.add(toSource(file, "应用日志", label, false));
+                        result.add(toSource(file, "应用日志", label));
                     }
                 }
             }
@@ -565,7 +545,7 @@ public final class LogCenterService implements AutoCloseable {
             return;
         }
         try {
-            LogSource source = toSource(file, group, fallbackType, false);
+            LogSource source = toSource(file, group, fallbackType);
             result.add(new HistoryLogFile(source.getId(), group, type, name, source.getPath(), date,
                     segment, source.getSizeBytes(), source.getModifiedAt(), current));
         } catch (RuntimeException ignored) {
@@ -581,10 +561,9 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     private Path resolveSource(String sourceId) {
-        if (!hasText(sourceId) || (!sourceId.startsWith("managed:") && !sourceId.startsWith("custom:"))) {
+        if (!hasText(sourceId) || !sourceId.startsWith("managed:")) {
             throw new IllegalArgumentException("日志来源无效");
         }
-        boolean custom = sourceId.startsWith("custom:");
         String encoded = sourceId.substring(sourceId.indexOf(':') + 1);
         final Path decoded;
         try {
@@ -593,11 +572,8 @@ public final class LogCenterService implements AutoCloseable {
         } catch (RuntimeException exception) {
             throw new IllegalArgumentException("日志来源无效");
         }
-        if (custom) {
-            validateCustom(decoded);
-            return decoded;
-        }
-        if (!isManagedPath(decoded)) throw new IllegalArgumentException("日志文件不在已验证目录中");
+        if (!isManagedPath(decoded) || isDruidLog(decoded)
+                || !(isCurrentLog(decoded) || APPLICATION_HISTORY_NAME.matcher(decoded.getFileName().toString()).matches())) throw new IllegalArgumentException("日志文件不在已验证目录中");
         if (!isReadableRegularFile(decoded)) throw new IllegalArgumentException("日志文件不存在或不可读");
         return decoded;
     }
@@ -622,14 +598,14 @@ public final class LogCenterService implements AutoCloseable {
         return false;
     }
 
-    private LogSource toSource(Path file, String group, String label, boolean custom) {
+    private LogSource toSource(Path file, String group, String label) {
         try {
             Path normalized = file.toAbsolutePath().normalize();
             String encoded = Base64.getUrlEncoder().withoutPadding()
                     .encodeToString(normalized.toString().getBytes(StandardCharsets.UTF_8));
-            return new LogSource((custom ? "custom:" : "managed:") + encoded, group, label,
+            return new LogSource("managed:" + encoded, group, label,
                     normalized.toString(), normalized.getFileName().toString(), Files.size(normalized),
-                    Files.getLastModifiedTime(normalized).toMillis(), custom);
+                    Files.getLastModifiedTime(normalized).toMillis(), false);
         } catch (IOException exception) {
             throw new IllegalArgumentException("日志文件状态读取失败：" + safeMessage(exception));
         }
@@ -637,7 +613,7 @@ public final class LogCenterService implements AutoCloseable {
 
     private static boolean isCurrentLog(Path file) {
         String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
-        return (name.endsWith(".log") || name.endsWith(".out") || name.endsWith(".txt"))
+        return (name.endsWith(".log") || name.endsWith(".out"))
                 && !ARCHIVE_NAME.matcher(name).matches();
     }
 

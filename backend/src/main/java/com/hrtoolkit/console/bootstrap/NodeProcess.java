@@ -85,7 +85,7 @@ final class NodeProcess {
         ToolkitHttpServer workbench = ToolkitHttpServer.nodeReadOnly(config, host, initialization,
                 capabilities, metrics, new HostEnvironmentService(),
                 new ApplicationComponentsService(config, new RuntimeComponentProbe(work), Instant::now), notifications,
-                new LogCenterService(config, usage, false),
+                new LogCenterService(config, usage),
                 ExecutionRecordService.readSharedHistory(new JsonExecutionRecordRepository(work.resolve("records"))), drift,
                 maintenance);
         workbench.setUsageJournal(usage);

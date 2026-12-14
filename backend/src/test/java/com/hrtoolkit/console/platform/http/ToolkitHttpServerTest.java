@@ -21,7 +21,6 @@ import com.hrtoolkit.console.features.initialization.InitializationDependencyVer
 import com.hrtoolkit.console.features.initialization.InitializationModuleKey;
 import com.hrtoolkit.console.features.initialization.InitializationService;
 import com.hrtoolkit.console.features.initialization.SecretHasher;
-import com.hrtoolkit.console.features.files.FileTransferService;
 import com.hrtoolkit.console.features.logs.LogCenterService;
 import com.hrtoolkit.console.features.logs.LogCleanupService;
 import com.hrtoolkit.console.features.metrics.MetricHistoryRepository;
@@ -335,7 +334,6 @@ class ToolkitHttpServerTest {
         LogCleanupService logCleanup = new LogCleanupService(
                 config, configStore, workDirectory, () -> Instant.parse("2026-09-26T10:00:00Z"), notifications,
                 records);
-        FileTransferService files = new FileTransferService(records, Instant::now, workDirectory);
         TerminalService terminal = new TerminalService((columns, rows) -> new TerminalProcess() {
             private final ByteArrayOutputStream input = new ByteArrayOutputStream();
             private boolean alive = true;
@@ -391,7 +389,7 @@ class ToolkitHttpServerTest {
         server = new ToolkitHttpServer(
                 "127.0.0.1", requestedPort, "/hr-toolkit", config, sessions, unlocks, recovery, hostProbe, initialization,
                 capabilities, metrics, hostEnvironment, components, notifications, logs, logCleanup, records,
-                middleware, files, terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade,
+                middleware, terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade,
                 platformSettings, configurationDrift, 1, 1);
         server.setUsageJournal(usage);
         server.setLoginPasswordRecovery(new LoginPasswordRecoveryService(config, configStore, hasher, sessions, unlocks, Instant::now));
@@ -546,7 +544,7 @@ class ToolkitHttpServerTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void exposesBoundedLogReadsCustomValidationAndRecentTextDownload() throws Exception {
+    void exposesManagedLogsAndRejectsRetiredFileRoutes() throws Exception {
         assertThat(request("GET", "/api/logs/sources", null, null, null).status).isEqualTo(401);
         Response login = request("POST", "/api/auth/login",
                 "{\"username\":\"admin\",\"password\":\"secret\"}", null, null);
@@ -572,10 +570,8 @@ class ToolkitHttpServerTest {
         Path custom = temporaryDirectory.resolve("custom.log");
         Files.write(custom, "custom text".getBytes(StandardCharsets.UTF_8));
         String customBody = JSON.writeValueAsString(Collections.singletonMap("path", custom.toString()));
-        assertThat(request("POST", "/api/logs/custom/validate", customBody, cookie, null).status).isEqualTo(403);
-        Response validated = request("POST", "/api/logs/custom/validate", customBody, cookie, csrf);
-        assertThat(validated.status).isEqualTo(200);
-        assertThat(validated.body).contains("custom.log", "custom:");
+        assertThat(request("POST", "/api/logs/custom/validate", customBody, cookie, csrf).status).isEqualTo(404);
+        assertThat(request("GET", "/api/files", null, cookie, null).status).isEqualTo(404);
 
         Path archived = temporaryDirectory.resolve("application-logs/error/longshine.error.2026-09-25.0.log");
         Files.write(archived, ("2026-09-25 10:00:00 INFO ready\n"

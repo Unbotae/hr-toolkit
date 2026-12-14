@@ -10,7 +10,6 @@ import {
   type HistoryLogMatch,
   type LogSearchRequest,
   type LogSearchView,
-  type LogSource,
   type LogCleanupView,
   type LogCleanupPreview,
   type LogCleanupRun,
@@ -30,7 +29,6 @@ export type LogReadClient = Pick<
   | "startLogSearch"
   | "stopLogSearch"
   | "logSearchView"
-  | "validateCustomLog"
 >;
 export type RegisteredNode = {
   id: string;
@@ -127,8 +125,6 @@ export function nodeLogs(base: string, id: string) {
   const params = (v: Record<string, string>) =>
     new URLSearchParams(v).toString();
   const reader: LogReadClient = {
-    validateCustomLog: (path, csrf) =>
-      json<LogSource>("custom/validate", post(csrf, { path })),
     logSources: () => json<LogSourcesView>("sources"),
     logChunk: (sourceId, offset, fileKey) =>
       json<LogChunk>(

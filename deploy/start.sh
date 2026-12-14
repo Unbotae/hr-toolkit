@@ -10,17 +10,15 @@ START_TIMEOUT_SECONDS=${HR_TOOLKIT_START_TIMEOUT_SECONDS-120}
 
 . "$BASE_DIR/deploy/process-identity.sh"
 toolkit_role_paths
-if [ "$ROLE" != standalone ]; then
-  umask 077
-  PORT=$(printf '%s\n' "$PORT" | awk '
-    NR == 1 && /^[0-9]+$/ && $0 + 0 > 0 && $0 + 0 <= 65535 { printf "%d", $0; found = 1 }
-    END { exit (!found || NR != 1) }
-  ') || { toolkit_refuse '端口必须是 1 至 65535 之间的整数'; exit 1; }
-  BASE_PATH=$(printf '%s\n' "$BASE_PATH" | awk '{
-    gsub(/^[[:space:]]+|[[:space:]]+$/, ""); sub(/\/+$/, ""); if ($0 != "" && substr($0, 1, 1) != "/") $0 = "/" $0;
-    print
-  }')
-fi
+umask 077
+PORT=$(printf '%s\n' "$PORT" | awk '
+  NR == 1 && /^[0-9]+$/ && $0 + 0 > 0 && $0 + 0 <= 65535 { printf "%d", $0; found = 1 }
+  END { exit (!found || NR != 1) }
+') || { toolkit_refuse '端口必须是 1 至 65535 之间的整数'; exit 1; }
+BASE_PATH=$(printf '%s\n' "$BASE_PATH" | awk '{
+  gsub(/^[[:space:]]+|[[:space:]]+$/, ""); sub(/\/+$/, ""); if ($0 != "" && substr($0, 1, 1) != "/") $0 = "/" $0;
+  print
+}')
 if ! toolkit_valid_pid "$START_TIMEOUT_SECONDS" || [ "$START_TIMEOUT_SECONDS" -gt 3600 ]; then
   toolkit_refuse 'HR_TOOLKIT_START_TIMEOUT_SECONDS must be a positive integer from 1 to 3600'
   exit 1
@@ -64,13 +62,12 @@ toolkit_identity_init
 case "$ROLE" in
   center) CONFIG=${HR_TOOLKIT_CONFIG:-$BASE_DIR/center.vault} ;;
   node) CONFIG=${HR_TOOLKIT_CONFIG:-$WORK_DIR/node.vault}; BASE_PATH='' ;;
-  *) CONFIG=${HR_TOOLKIT_CONFIG:-$BASE_DIR/hr-toolkit.yml} ;;
 esac
 if [ ! -r "$JAR" ]; then
   echo "JAR 不可读取: $JAR" >&2
   exit 1
 fi
-if [ "$ROLE" != standalone ] && [ -f "$PID_FILE" ]; then
+if [ -f "$PID_FILE" ]; then
   toolkit_read_pid
   if [ ! -d "/proc/$TOOLKIT_PID" ]; then
     toolkit_pid_file_unchanged "$TOOLKIT_PID"
@@ -81,7 +78,7 @@ if [ -f "$PID_FILE" ]; then
   toolkit_read_pid
   toolkit_verify_process "$TOOLKIT_PID"
   OLD_START_TIME=$(toolkit_start_time "$TOOLKIT_PID")
-  if [ "$ROLE" != standalone ] && ! toolkit_launch_log_for_pid "$TOOLKIT_PID" "$OLD_START_TIME"; then
+  if ! toolkit_launch_log_for_pid "$TOOLKIT_PID" "$OLD_START_TIME"; then
     toolkit_refuse '既有进程未确认启动或启动配置不同，请先检查启动日志'; exit 1
   fi
   if [ -n "$HTTPS_KEYSTORE" ] && ! HR_TOOLKIT_EXPECTED_KEYSTORE="--https-keystore=$HTTPS_KEYSTORE" \
@@ -116,12 +113,12 @@ if [ -f "$PID_FILE" ]; then
   exit 0
 fi
 
-if [ "$ROLE" != standalone ] && [ -L "$LOG_DIR/bootstrap.log" ]; then
+if [ -L "$LOG_DIR/bootstrap.log" ]; then
   toolkit_refuse '启动日志不能是符号链接'; exit 1
 fi
-if [ "$ROLE" != standalone ]; then rm -f "$PID_FILE.launch"; fi
+rm -f "$PID_FILE.launch"
 : > "$LOG_DIR/bootstrap.log"
-if [ "$ROLE" != standalone ]; then chmod 600 "$LOG_DIR/bootstrap.log"; fi
+chmod 600 "$LOG_DIR/bootstrap.log"
 set -- --role="$ROLE" --host="$HOST" --port="$PORT" --base-path="$BASE_PATH" --config="$CONFIG" --work-dir="$WORK_DIR"
 if [ -n "$HTTPS_KEYSTORE" ]; then
   set -- "$@" --https-keystore="$HTTPS_KEYSTORE" --https-password-file="$HTTPS_PASSWORD_FILE"
@@ -130,14 +127,10 @@ nohup "$JAVA_BIN" -Dfile.encoding=UTF-8 -DHR_TOOLKIT_LOG_DIR="$LOG_DIR" \
   -Xms128m -Xmx512m -jar "$JAR" "$@" </dev/null >> "$LOG_DIR/bootstrap.log" 2>&1 &
 PID=$!
 toolkit_valid_pid "$PID" || { toolkit_refuse 'launcher returned an invalid PID'; exit 1; }
-if [ "$ROLE" = standalone ]; then
-  echo "$PID" > "$PID_FILE"
-else
-  printf '%s\n' "$PID" > "$PID_FILE.$PID"
-  mv -f -- "$PID_FILE.$PID" "$PID_FILE"
-fi
+printf '%s\n' "$PID" > "$PID_FILE.$PID"
+mv -f -- "$PID_FILE.$PID" "$PID_FILE"
 START_TIME=$(toolkit_start_time "$PID")
-if [ "$ROLE" != standalone ]; then toolkit_record_launch; fi
+toolkit_record_launch
 
 # Kernel uptime keeps the elapsed timeout independent of wall-clock changes.
 STARTED_AT=$(awk '{print int($1)}' /proc/uptime)
@@ -169,13 +162,11 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
     toolkit_verify_process "$PID"
     toolkit_pid_file_unchanged "$PID"
     [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ] || break
-    if [ "${ROLE:-standalone}" = node ]; then
+    if [ "${ROLE:-}" = node ]; then
       echo "节点已启动，监听 $HOST:$PORT（PID=$PID）"
       awk '/^首次登记码/ { print; exit }' "$LOG_DIR/bootstrap.log"
-    elif [ "${ROLE:-standalone}" = center ]; then
-      echo "主控已启动: $CENTER_SCHEME://$DISPLAY_HOST:$PORT$BASE_PATH/"
     else
-      echo "进程已启动，未安装curl，未验证HTTP（PID=$PID）"
+      echo "主控已启动: $CENTER_SCHEME://$DISPLAY_HOST:$PORT$BASE_PATH/"
     fi
     show_center_setup_code
     exit 0
@@ -189,11 +180,7 @@ while [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ]; do
     toolkit_verify_process "$PID"
     toolkit_pid_file_unchanged "$PID"
     [ "$(awk '{print int($1)}' /proc/uptime)" -lt "$DEADLINE" ] || break
-    if [ "$ROLE" = center ]; then
-      echo "主控已启动: $CENTER_SCHEME://$DISPLAY_HOST:$PORT$BASE_PATH/"
-    else
-      echo "工作台已启动: http://$HOST_ADDRESS:$PORT$BASE_PATH/"
-    fi
+    echo "主控已启动: $CENTER_SCHEME://$DISPLAY_HOST:$PORT$BASE_PATH/"
     show_center_setup_code
     exit 0
   fi

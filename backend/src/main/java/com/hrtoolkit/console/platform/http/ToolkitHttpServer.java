@@ -9,7 +9,6 @@ import com.hrtoolkit.console.features.database.upgrade.DatabaseUpgradeService;
 import com.hrtoolkit.console.features.database.terminal.DatabaseTerminalService;
 import com.hrtoolkit.console.features.database.backup.DatabaseBackupService;
 import com.hrtoolkit.console.features.database.backup.ScheduledBackupSpool;
-import com.hrtoolkit.console.features.files.FileTransferService;
 import com.hrtoolkit.console.features.terminal.TerminalService;
 import com.hrtoolkit.console.features.host.HostProbe;
 import com.hrtoolkit.console.features.host.HostEnvironmentService;
@@ -150,7 +149,6 @@ public final class ToolkitHttpServer implements AutoCloseable {
     private final ExecutionRecordService records;
     private final MiddlewareControlService middleware;
     private NodeMaintenance nodeMaintenance;
-    private final FileTransferService files;
     private final TerminalService terminal;
     private final DatabaseUpgradeService databaseUpgrade;
     private final DatabaseTerminalService databaseTerminal;
@@ -215,11 +213,11 @@ public final class ToolkitHttpServer implements AutoCloseable {
                              ResourceMetricsService metrics, HostEnvironmentService hostEnvironment,
                              ApplicationComponentsService components, NotificationService notifications,
                              LogCenterService logs, LogCleanupService logCleanup, ExecutionRecordService records,
-                             MiddlewareControlService middleware, FileTransferService files, TerminalService terminal,
+                             MiddlewareControlService middleware, TerminalService terminal,
                              DatabaseUpgradeService databaseUpgrade, DatabaseTerminalService databaseTerminal,
                              DatabaseBackupService databaseBackup, PackageUpgradeService packageUpgrade) {
         this(host, port, basePath, config, sessions, unlocks, recovery, hostProbe, initialization, capabilities,
-                metrics, hostEnvironment, components, notifications, logs, logCleanup, records, middleware, files,
+                metrics, hostEnvironment, components, notifications, logs, logCleanup, records, middleware,
                 terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade, null, null);
     }
 
@@ -230,12 +228,12 @@ public final class ToolkitHttpServer implements AutoCloseable {
                              ResourceMetricsService metrics, HostEnvironmentService hostEnvironment,
                              ApplicationComponentsService components, NotificationService notifications,
                              LogCenterService logs, LogCleanupService logCleanup, ExecutionRecordService records,
-                             MiddlewareControlService middleware, FileTransferService files, TerminalService terminal,
+                             MiddlewareControlService middleware, TerminalService terminal,
                              DatabaseUpgradeService databaseUpgrade, DatabaseTerminalService databaseTerminal,
                              DatabaseBackupService databaseBackup, PackageUpgradeService packageUpgrade,
                              PlatformSettingsService platformSettings, ConfigurationDriftService configurationDrift) {
         this(host, port, basePath, config, sessions, unlocks, recovery, hostProbe, initialization, capabilities,
-                metrics, hostEnvironment, components, notifications, logs, logCleanup, records, middleware, files,
+                metrics, hostEnvironment, components, notifications, logs, logCleanup, records, middleware,
                 terminal, databaseUpgrade, databaseTerminal, databaseBackup, packageUpgrade,
                 platformSettings, configurationDrift, 0, 4);
     }
@@ -247,7 +245,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
                       ResourceMetricsService metrics, HostEnvironmentService hostEnvironment,
                       ApplicationComponentsService components, NotificationService notifications,
                       LogCenterService logs, LogCleanupService logCleanup, ExecutionRecordService records,
-                      MiddlewareControlService middleware, FileTransferService files, TerminalService terminal,
+                      MiddlewareControlService middleware, TerminalService terminal,
                       DatabaseUpgradeService databaseUpgrade, DatabaseTerminalService databaseTerminal,
                       DatabaseBackupService databaseBackup, PackageUpgradeService packageUpgrade,
                       PlatformSettingsService platformSettings, ConfigurationDriftService configurationDrift,
@@ -286,7 +284,6 @@ public final class ToolkitHttpServer implements AutoCloseable {
         this.logCleanup = logCleanup;
         this.records = records;
         this.middleware = middleware;
-        this.files = files;
         this.terminal = terminal;
         this.databaseUpgrade = databaseUpgrade;
         this.databaseTerminal = databaseTerminal;
@@ -350,7 +347,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             ConfigurationDriftService configurationDrift, NodeMaintenance nodeMaintenance) {
         ToolkitHttpServer result = new ToolkitHttpServer("127.0.0.1", 0, "", config, null, null, null, hostProbe, initialization,
                 capabilities, metrics, hostEnvironment, components, notifications, logs, null, records, null,
-                null, null, null, null, null, null, null, configurationDrift);
+                null, null, null, null, null, null, configurationDrift);
         result.nodeMaintenance = nodeMaintenance;
         return result;
     }
@@ -383,7 +380,6 @@ public final class ToolkitHttpServer implements AutoCloseable {
         if (logCleanup != null) closeResource("log cleanup", logCleanup::close);
         if (middleware != null) closeResource("middleware", middleware::close);
         if (nodeMaintenance != null) closeResource("node maintenance", nodeMaintenance::close);
-        if (files != null) closeResource("file transfers", files::close);
         if (terminal != null) closeResource("terminal", terminal::close);
         closeResource("log searches", logs::close);
         if (databaseUpgrade != null) closeResource("database upgrade", databaseUpgrade::close);
@@ -921,77 +917,6 @@ public final class ToolkitHttpServer implements AutoCloseable {
             Object result = nodeMaintenance == null ? middleware.flushRedis(session.get().getUsername())
                     : nodeMaintenance.flushRedis(session.get(), request.headers().get(NodeRoutePolicy.WINDOW_HEADER),
                         request.headers().get(NodeRoutePolicy.UNLOCK_HEADER));
-            writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
-            return;
-        }
-        if (HttpMethod.GET.equals(request.method()) && "/api/files".equals(path)) {
-            if (!requireSession(context, request, keepAlive).isPresent()) return;
-            writeJson(context, HttpResponseStatus.OK,
-                    files.browse(firstQueryParameter(decoder.parameters(), "path")), keepAlive, null);
-            return;
-        }
-        if (HttpMethod.GET.equals(request.method()) && "/api/files/search".equals(path)) {
-            if (!requireSession(context, request, keepAlive).isPresent()) return;
-            String root = requiredQueryParameter(decoder.parameters(), "path", "搜索目录不能为空");
-            String query = requiredQueryParameter(decoder.parameters(), "query", "请输入搜索关键字");
-            boolean recursive = Boolean.parseBoolean(firstQueryParameter(decoder.parameters(), "recursive"));
-            writeJson(context, HttpResponseStatus.OK, files.search(root, query, recursive), keepAlive, null);
-            return;
-        }
-        if (HttpMethod.GET.equals(request.method()) && "/api/files/preview".equals(path)) {
-            if (!requireSession(context, request, keepAlive).isPresent()) return;
-            String file = requiredQueryParameter(decoder.parameters(), "path", "文件路径不能为空");
-            writeJson(context, HttpResponseStatus.OK,
-                    files.preview(file, firstQueryParameter(decoder.parameters(), "encoding")), keepAlive, null);
-            return;
-        }
-        if (HttpMethod.GET.equals(request.method()) && "/api/files/download".equals(path)) {
-            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_BROWSE);
-            if (!session.isPresent()) return;
-            String file = requiredQueryParameter(decoder.parameters(), "path", "文件路径不能为空");
-            writeFileDownload(context, files.download(file, session.get().getUsername()),
-                    "application/octet-stream", keepAlive);
-            return;
-        }
-        if (HttpMethod.POST.equals(request.method()) && "/api/files/rename".equals(path)) {
-            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_WRITE);
-            if (!session.isPresent()) return;
-            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
-                    new TypeReference<Map<String, Object>>() { });
-            writeJson(context, HttpResponseStatus.OK, files.rename(String.valueOf(body.get("path")),
-                    String.valueOf(body.get("newName")), session.get().getUsername()), keepAlive, null);
-            return;
-        }
-        if (HttpMethod.POST.equals(request.method()) && "/api/files/upload/init".equals(path)) {
-            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_WRITE);
-            if (!session.isPresent()) return;
-            Map<String, Object> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
-                    new TypeReference<Map<String, Object>>() { });
-            Object size = body.get("size");
-            if (!(size instanceof Number)) throw new IllegalArgumentException("文件大小无效");
-            writeJson(context, HttpResponseStatus.OK, files.beginUpload(String.valueOf(body.get("directory")),
-                    String.valueOf(body.get("name")), ((Number) size).longValue(),
-                    Boolean.TRUE.equals(body.get("overwrite")), session.get().getUsername()), keepAlive, null);
-            return;
-        }
-        if (HttpMethod.POST.equals(request.method()) && path.startsWith("/api/files/upload/")) {
-            Optional<Session> session = requireRiskOperation(context, request, keepAlive, CapabilityKey.FILE_WRITE);
-            if (!session.isPresent()) return;
-            String suffix = path.substring("/api/files/upload/".length());
-            int separator = suffix.indexOf('/');
-            if (separator <= 0) throw new IllegalArgumentException("上传会话无效");
-            String uploadId = suffix.substring(0, separator);
-            String action = suffix.substring(separator + 1);
-            Object result;
-            if ("chunk".equals(action)) {
-                long offset = parseLong(firstQueryParameter(decoder.parameters(), "offset"), -1L, "上传偏移无效");
-                if (offset < 0L) throw new IllegalArgumentException("上传偏移无效");
-                byte[] bytes = new byte[request.content().readableBytes()];
-                request.content().getBytes(request.content().readerIndex(), bytes);
-                result = files.appendUpload(uploadId, offset, bytes);
-            } else if ("complete".equals(action)) result = files.completeUpload(uploadId);
-            else if ("cancel".equals(action)) result = files.cancelUpload(uploadId);
-            else throw new IllegalArgumentException("未知上传操作");
             writeJson(context, HttpResponseStatus.OK, result, keepAlive, null);
             return;
         }
@@ -1546,18 +1471,6 @@ public final class ToolkitHttpServer implements AutoCloseable {
                     firstQueryParameter(decoder.parameters(), "fileKey")), keepAlive, null);
             return;
         }
-        if (HttpMethod.POST.equals(request.method()) && "/api/logs/custom/validate".equals(path)) {
-            if (!requireMutationSession(context, request, keepAlive).isPresent()) return;
-            Map<String, String> body = JSON.readValue(request.content().toString(StandardCharsets.UTF_8),
-                    new TypeReference<Map<String, String>>() { });
-            String requestedPath = body.get("path");
-            if (requestedPath == null || requestedPath.trim().isEmpty()) {
-                throw new IllegalArgumentException("自定义日志路径不能为空");
-            }
-            writeJson(context, HttpResponseStatus.OK,
-                    logs.validateCustom(java.nio.file.Paths.get(requestedPath)), keepAlive, null);
-            return;
-        }
         if (HttpMethod.GET.equals(request.method()) && "/api/logs/recent".equals(path)) {
             if (!requireSession(context, request, keepAlive).isPresent()) return;
             String sourceId = requiredQueryParameter(decoder.parameters(), "sourceId", "日志来源不能为空");
@@ -2027,6 +1940,7 @@ public final class ToolkitHttpServer implements AutoCloseable {
             return;
         }
         if (context.channel().attr(NodeEnrollmentServer.OPERATOR).get() == null
+                && !path.startsWith("/api/")
                 && HttpMethod.GET.equals(request.method()) && serveFrontend(context, path, keepAlive)) {
             return;
         }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine, ChevronDown, ChevronUp, CirclePause, CirclePlay, Download,
-  FilePlus2, Flag, RotateCw, Search, X,
+  Flag, RotateCw, Search, X,
 } from "lucide-react";
 import { api, type LogChunk, type LogSource } from "../api/client";
 import { HistoryLogsPanel } from "./HistoryLogsPanel";
@@ -34,10 +34,6 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
   const [status, setStatus] = useState<string>("等待日志来源");
   const [query, setQuery] = useState("");
   const [matchIndex, setMatchIndex] = useState(0);
-  const [customOpen, setCustomOpen] = useState(false);
-  const [customPath, setCustomPath] = useState("");
-  const [customBusy, setCustomBusy] = useState(false);
-  const [customError, setCustomError] = useState("");
   const [markerId, setMarkerId] = useState<number | null>(null);
   const offsetRef = useRef(-1);
   const fileKeyRef = useRef<string | null>(null);
@@ -98,10 +94,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
     setLoadingSources(true);
     try {
       const view = await reader.logSources();
-      setSources((current) => {
-        const custom = current.filter((source) => source.custom);
-        return [...view.sources, ...custom.filter((item) => !view.sources.some((source) => source.id === item.id))];
-      });
+      setSources(view.sources);
       const preferred = view.sources.find((source) => source.label.toLowerCase() === "error")
         ?? view.sources.find((source) => source.label.toLowerCase() === "info")
         ?? view.sources[0];
@@ -168,19 +161,6 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
     const content = lines.slice(index + 1).filter((line) => !line.marker).map((line) => line.text).join("\n");
     downloadBlob(new Blob([content ? `${content}\n` : ""], { type: "text/plain;charset=utf-8" }), `${selected.fileName}.after-marker.txt`);
   };
-  const addCustom = async () => {
-    setCustomBusy(true);
-    setCustomError("");
-    try {
-      const source = await reader.validateCustomLog(customPath, csrfToken);
-      setSources((current) => [...current.filter((item) => item.id !== source.id), source]);
-      setSelectedId(source.id);
-      setCustomOpen(false);
-      setCustomPath("");
-    } catch (reason) {
-      setCustomError(reason instanceof Error ? reason.message : "自定义日志校验失败");
-    } finally { setCustomBusy(false); }
-  };
   const moveMatch = (direction: number) => {
     if (!matchedLineIds.length) return;
     setMatchIndex((current) => (current + direction + matchedLineIds.length) % matchedLineIds.length);
@@ -222,7 +202,6 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
               </button>)}
             </div>)}
           </div>
-          {<button className="custom-log-button" onClick={() => { setCustomError(""); setCustomOpen(true); }}><FilePlus2 size={15} />添加自定义日志</button>}
         </aside>
         <div className="log-viewer">
           <header className="log-viewer__header">
@@ -256,14 +235,6 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
                   </div>;
             })}
           </div>
-        </div>
-      </div>}
-      {customOpen && <div className="log-dialog-backdrop" role="presentation">
-        <div className="log-dialog" role="dialog" aria-modal="true" aria-labelledby="custom-log-title">
-          <div className="log-dialog__header"><strong id="custom-log-title">添加自定义日志</strong><button className="icon-button" aria-label="关闭" onClick={() => setCustomOpen(false)}><X size={17} /></button></div>
-          <label>日志文件绝对路径<input aria-label="日志文件绝对路径" value={customPath} onChange={(event) => setCustomPath(event.target.value)} placeholder="/app/example/server.log" autoFocus /></label>
-          {customError && <p className="log-error" role="alert">{customError}</p>}
-          <div className="log-dialog__actions"><button onClick={() => setCustomOpen(false)}>取消</button><button className="is-primary" disabled={!customPath.trim() || customBusy} onClick={() => void addCustom()}>{customBusy ? "正在验证" : "验证并打开"}</button></div>
         </div>
       </div>}
     </section>

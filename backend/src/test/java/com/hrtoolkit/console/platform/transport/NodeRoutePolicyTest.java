@@ -104,7 +104,7 @@ class NodeRoutePolicyTest {
         assertFalse(NodeRoutePolicy.allows("GET", "/api/logs/custom/validate"));
         assertTrue(NodeRoutePolicy.isMaintenance("POST", "/api/logs/cleanup/app/run"));
         assertTrue(NodeRoutePolicy.isMaintenance("PUT", "/api/logs/cleanup/tomcat/rule"));
-        assertTrue(NodeRoutePolicy.allows("POST", "/api/logs/custom/validate"));
+        assertFalse(NodeRoutePolicy.allows("POST", "/api/logs/custom/validate"));
         assertFalse(NodeRoutePolicy.allows("POST", "/api/logs/cleanup/other/run"));
         assertFalse(NodeRoutePolicy.allows("POST", "/api/init/modules/TERMINAL/verify"));
         assertFalse(NodeRoutePolicy.allows("POST", "/api/init/modules/FILES/verify"));

@@ -113,36 +113,14 @@ describe("LogsPage", () => {
     expect(createObjectURL).toHaveBeenCalledOnce();
   });
 
-  it("keeps a rejected custom path inside the active dialog", async () => {
-    vi.spyOn(api, "logSources").mockResolvedValue({ sources: [errorSource], polledAt: "" });
-    vi.spyOn(api, "logChunk").mockResolvedValue(chunk("current line\n"));
-    vi.spyOn(api, "validateCustomLog").mockRejectedValue(new Error("请选择已验证目录中的日志文件"));
-    const user = userEvent.setup();
+  it("shows the managed Tomcat log without a custom path control", async () => {
+    const catalina = { ...errorSource, group: "Tomcat", label: "catalina.out", fileName: "catalina.out", path: "/opt/tomcat/logs/catalina.out" };
+    vi.spyOn(api, "logSources").mockResolvedValue({ sources: [catalina], polledAt: "2026-09-26T10:00:00Z" });
+    vi.spyOn(api, "logChunk").mockResolvedValue(chunk("Tomcat started"));
     render(<LogsPage csrfToken="csrf" />);
-    await user.click(await screen.findByRole("button", { name: "添加自定义日志" }));
-    const dialog = within(screen.getByRole("dialog"));
-    await user.type(dialog.getByRole("textbox"), "/wrong/example.log");
-    await user.click(dialog.getByRole("button", { name: "验证并打开" }));
-    expect(await dialog.findByRole("alert")).toHaveTextContent("请选择已验证目录中的日志文件");
-  });
-
-  it("validates and temporarily adds an explicit custom log", async () => {
-    vi.spyOn(api, "logSources").mockResolvedValue({ sources: [], polledAt: "2026-09-26T10:00:00Z" });
-    vi.spyOn(api, "validateCustomLog").mockResolvedValue({
-      ...errorSource, id: "custom:api", group: "自定义", label: "api.log", path: "/tmp/api.log", fileName: "api.log", custom: true,
-    });
-    vi.spyOn(api, "logChunk").mockResolvedValue(chunk("api started\n"));
-    const user = userEvent.setup();
-    render(<LogsPage csrfToken="csrf" />);
-
-    await screen.findByText("没有可读取的当前日志");
-    await user.click(screen.getByRole("button", { name: "添加自定义日志" }));
-    await user.type(screen.getByRole("textbox", { name: "日志文件绝对路径" }), "/tmp/api.log");
-    await user.click(screen.getByRole("button", { name: "验证并打开" }));
-
-    await waitFor(() => expect(api.validateCustomLog).toHaveBeenCalledWith("/tmp/api.log", "csrf"));
-    expect((await screen.findAllByText("api.log")).length).toBeGreaterThanOrEqual(1);
-    expect(await screen.findByText("api started")).toBeInTheDocument();
+    expect(await screen.findByText("Tomcat started")).toBeVisible();
+    expect(screen.getByRole("button", { name: /catalina.out/ })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "添加自定义日志" })).toBeNull();
   });
 
   it("opens archived files, pages through chunks and finds the next match", async () => {

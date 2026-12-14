@@ -104,7 +104,6 @@ class LogCenterServiceTest {
         LogCenterService service = service(root, null);
         assertThat(service.sources()).isEmpty();
         assertThat(service.historyFiles()).isEmpty();
-        assertThat(service.validateCustom(file).isCustom()).isTrue();
         assertThat(Files.readAllBytes(file)).isEqualTo("still present".getBytes(StandardCharsets.UTF_8));
     }
 
@@ -146,25 +145,13 @@ class LogCenterServiceTest {
     }
 
     @Test
-    void validatesCustomFilesButRejectsDirectoriesAndSymbolicLinks() throws Exception {
-        Path logRoot = Files.createDirectories(temporaryDirectory.resolve("logs"));
-        Path custom = temporaryDirectory.resolve("custom.log");
-        Files.write(custom, "custom".getBytes(StandardCharsets.UTF_8));
-        LogCenterService service = service(logRoot, null);
-
-        LogSource source = service.validateCustom(custom);
-        assertThat(source.isCustom()).isTrue();
-        assertThat(service.read(source.getId(), -1L).getContent()).isEqualTo("custom");
-        assertThatThrownBy(() -> service.validateCustom(logRoot)).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("普通文件");
-
-        Path link = temporaryDirectory.resolve("linked.log");
-        try {
-            Files.createSymbolicLink(link, custom);
-            assertThatThrownBy(() -> service.validateCustom(link)).isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("符号链接");
-        } catch (UnsupportedOperationException | java.io.IOException exception) {
-            // The production Linux target supports symbolic links; skip only on restricted test filesystems.
+    void rejectsRetiredCustomSourcesAndOutsidePaths() throws Exception {
+        Path root = Files.createDirectory(temporaryDirectory.resolve("logs"));
+        Path outside = Files.write(temporaryDirectory.resolve("outside.log"), new byte[0]);
+        String encoded = java.util.Base64.getUrlEncoder().encodeToString(outside.toString().getBytes(StandardCharsets.UTF_8));
+        try (LogCenterService logs = service(root, null)) {
+            assertThatThrownBy(() -> logs.read("custom:" + encoded, -1)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> logs.read("managed:" + encoded, -1)).isInstanceOf(IllegalArgumentException.class);
         }
     }
 
@@ -193,7 +180,11 @@ class LogCenterServiceTest {
         Files.write(error.resolve("longshine.error.2026-09-25.1.log"), "old-1".getBytes(StandardCharsets.UTF_8));
         Files.write(error.resolve("ignored.txt"), "ignored".getBytes(StandardCharsets.UTF_8));
 
-        List<HistoryLogFile> files = service(logRoot, null).historyFiles();
+        LogCenterService service = service(logRoot, null);
+        String textId = "managed:" + java.util.Base64.getUrlEncoder().encodeToString(
+                error.resolve("ignored.txt").toString().getBytes(StandardCharsets.UTF_8));
+        assertThatThrownBy(() -> service.historyDownload(textId)).isInstanceOf(IllegalArgumentException.class);
+        List<HistoryLogFile> files = service.historyFiles();
 
         assertThat(files).extracting(HistoryLogFile::getFileName).containsExactly(
                 "longshine.error.log",
@@ -353,13 +344,8 @@ class LogCenterServiceTest {
         config.getInitialization().setLogDirectory(root.toString());
         config.getInitialization().setMiddlewareType("TOMCAT");
         config.getInitialization().getPaths().setTomcatHome(home.toString());
-        try (LogCenterService logs = new LogCenterService(config, com.hrtoolkit.console.platform.usage.UsageJournal.disabled(), false)) {
+        try (LogCenterService logs = new LogCenterService(config, com.hrtoolkit.console.platform.usage.UsageJournal.disabled())) {
             String today = java.time.LocalDate.now().toString();
-            Path bound = category.resolve("customer-error.log");
-            LogSource custom = logs.validateCustom(bound);
-            assertThat(logs.read(custom.getId(), -1).getContent()).contains("刚刚");
-            Path outside = temporaryDirectory.resolve("outside.log"); Files.write(outside, new byte[0]);
-            assertThatThrownBy(() -> logs.validateCustom(outside)).isInstanceOf(IllegalArgumentException.class);
             LogSearchView search = logs.startSearch(new LogSearchRequest("error", today, today, "刚刚", false, false));
             LogSearchView result = awaitSearch(logs, search.getId());
             assertThat(result.getTotalFiles()).isEqualTo(2);
