@@ -39,12 +39,8 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
     private final Path knownHosts;
     private final PinnedHost pinnedHost;
 
-    public JschDmBackupRuntime() {
-        this(null);
-    }
-
     public JschDmBackupRuntime(Path knownHosts) {
-        this(knownHosts, null);
+        this(java.util.Objects.requireNonNull(knownHosts, "knownHosts"), null);
     }
 
     private JschDmBackupRuntime(Path knownHosts, PinnedHost pinnedHost) {
@@ -244,7 +240,7 @@ public final class JschDmBackupRuntime implements DmBackupRuntime {
         }
         Session session = client.getSession(username, host, port);
         Properties settings = new Properties();
-        settings.put("StrictHostKeyChecking", knownHosts != null || pinnedHost != null ? "yes" : "no");
+        settings.put("StrictHostKeyChecking", "yes");
         if (pinnedHost != null && pinnedHost.algorithms != null) settings.put("server_host_key", pinnedHost.algorithms);
         settings.put("PreferredAuthentications", "publickey,password,keyboard-interactive");
         session.setConfig(settings); session.setServerAliveInterval(15_000); session.setServerAliveCountMax(4);

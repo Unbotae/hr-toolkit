@@ -11,7 +11,6 @@ import { LogsPage } from "../pages/LogsPage";
 import { ExecutionRecordsPage } from "../pages/ExecutionRecordsPage";
 import { LinuxReferencePage } from "../pages/LinuxReferencePage";
 import { MiddlewareControlPage } from "../pages/MiddlewareControlPage";
-import { FileTransferPage } from "../pages/FileTransferPage";
 import { CommandTerminalPage } from "../pages/CommandTerminalPage";
 import { DatabaseUpgradePage } from "../pages/DatabaseUpgradePage";
 import { DatabaseTerminalPage } from "../pages/DatabaseTerminalPage";
@@ -268,9 +267,6 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
           <Route path="/operations/middleware" element={riskPage("中间件控制", <MiddlewareControlPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} nodeScoped={Boolean(node)} />, true)} />
-          <Route path="/files" element={riskPage("文件传输", <FileTransferPage csrfToken={csrfToken}
-            unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
-            onRequireUnlock={() => setUnlockOpen(true)} />)} />
           <Route path="/terminal" element={riskPage("命令行终端", <CommandTerminalPage csrfToken={csrfToken}
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} />)} />
@@ -292,7 +288,7 @@ export function App({ csrfToken, onLoggedOut = () => undefined, node }: {
             unlocked={unlocked} unlockToken={storedUnlockToken() ?? ""} windowId={browserWindowId()}
             onRequireUnlock={() => setUnlockOpen(true)} onCapabilitiesChanged={() => void loadCapabilities()} nodeScoped={Boolean(node)} />} />
           {[...groups.flatMap((group) => group.items), referenceItem]
-            .filter((item) => !["/server/status", "/server/environment", "/server/components", "/logs", "/records", "/reference/linux", "/operations/middleware", "/files", "/terminal", "/database/upgrade", "/database/terminal", "/database/backup", "/packages"].includes(item.path))
+            .filter((item) => !["/server/status", "/server/environment", "/server/components", "/logs", "/records", "/reference/linux", "/operations/middleware", "/terminal", "/database/upgrade", "/database/terminal", "/database/backup", "/packages"].includes(item.path))
             .map((item) => <Route key={item.path} path={item.path} element={<PlaceholderPage title={routeTitles.get(item.path) ?? item.label} />} />)}
           <Route path="*" element={<Navigate to="/server/status" replace />} />
         </Routes>

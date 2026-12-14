@@ -47,7 +47,7 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
     }
 
     @Override public void validateStartup(ToolkitConfig.InterfacePackage config) {
-        if (nodeStartupLog != null) validateNodeStartup(config);
+        validateNodeStartup(config);
     }
 
     public static void validateNodeStartup(ToolkitConfig.InterfacePackage config) {
@@ -199,25 +199,17 @@ public final class LinuxInterfacePackageRuntime implements InterfacePackageRunti
     @Override public void start(ToolkitConfig.InterfacePackage config, Path workingDirectory, LineListener listener) throws Exception {
         if (config.getPort() == null || config.getPort() < 1 || config.getPort() > 65535)
             throw new IllegalArgumentException("接口启动前必须配置有效监听端口（1 至 65535），以验证目标进程归属");
-        Process nodeProcess = null;
-        if (nodeStartupLog == null) {
-            Process process = new ProcessBuilder("/bin/sh", "-lc", config.getStartCommand())
-                    .directory(workingDirectory.toFile()).redirectErrorStream(true).start();
-            Result started = command(process, TimeUnit.SECONDS.toMillis(120));
-            if (!blank(started.output)) listener.onLine(started.output);
-            if (started.exit != 0) throw new IllegalStateException("接口启动命令退出码 " + started.exit);
-        } else {
-            ProcessBuilder builder = new ProcessBuilder(NodeInterfaceCommand.arguments(config))
-                    .directory(workingDirectory.toFile()).redirectErrorStream(true);
-            builder.redirectInput(new java.io.File("/dev/null"));
-            if (Files.isSymbolicLink(nodeStartupLog)) throw new IOException("接口启动日志路径不可用");
-            nodeProcess = builder.redirectOutput(ProcessBuilder.Redirect.appendTo(nodeStartupLog.toFile())).start();
-            listener.onLine("接口启动日志：" + nodeStartupLog);
-        }
+        if (nodeStartupLog == null) throw new IllegalStateException("接口包启动需要节点运行环境");
+        ProcessBuilder builder = new ProcessBuilder(NodeInterfaceCommand.arguments(config))
+                .directory(workingDirectory.toFile()).redirectErrorStream(true);
+        builder.redirectInput(new java.io.File("/dev/null"));
+        if (Files.isSymbolicLink(nodeStartupLog)) throw new IOException("接口启动日志路径不可用");
+        Process nodeProcess = builder.redirectOutput(ProcessBuilder.Redirect.appendTo(nodeStartupLog.toFile())).start();
+        listener.onLine("接口启动日志：" + nodeStartupLog);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.getStartupTimeoutSeconds());
         Status last = null;
         while (System.nanoTime() < deadline) {
-            if (nodeProcess != null && !nodeProcess.isAlive()) {
+            if (!nodeProcess.isAlive()) {
                 throw new IllegalStateException("接口进程已退出，退出码 " + nodeProcess.exitValue() + "，请查看 " + nodeStartupLog);
             }
             Status status = status(config);

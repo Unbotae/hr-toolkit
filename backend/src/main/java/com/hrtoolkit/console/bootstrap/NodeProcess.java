@@ -79,7 +79,7 @@ final class NodeProcess {
         ToolkitHttpServer workbench = ToolkitHttpServer.nodeReadOnly(config, host, initialization,
                 new CapabilityService(config, configuration, drift), metrics, new HostEnvironmentService(),
                 new ApplicationComponentsService(config, new RuntimeComponentProbe(work), Instant::now), notifications,
-                new LogCenterService(config, usage, false),
+                new LogCenterService(config, usage),
                 ExecutionRecordService.readSharedHistory(new JsonExecutionRecordRepository(work.resolve("records"))), drift,
                 new NodeMaintenance(config, store, configuration, work, System::nanoTime,
                         () -> !drift.isAffected("DATABASE")));

@@ -20,7 +20,7 @@ class RuntimeOptionsTest {
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("center");
         }
         assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=standalone"}, base, "node"))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("node");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("unsupported runtime role: standalone");
         assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=center"}, base, "node"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("node");
         assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=node"}, base, "center"))
@@ -50,12 +50,14 @@ class RuntimeOptionsTest {
     void usesJarDirectoryDefaults() {
         RuntimeOptions options = RuntimeOptions.parse(new String[0], Paths.get("C:/toolkit"));
 
-        assertThat(options.getRole()).isEqualTo(RuntimeOptions.Role.STANDALONE);
+        assertThat(options.getRole()).isEqualTo(RuntimeOptions.Role.CENTER);
+        assertThatThrownBy(() -> RuntimeOptions.parse(new String[]{"--role=standalone"}, Paths.get(".")))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(options.getHost()).isEqualTo("127.0.0.1");
         assertThat(options.getPort()).isEqualTo(18080);
         assertThat(options.getBasePath()).isEmpty();
-        assertThat(options.getConfigPath().getFileName().toString()).isEqualTo("hr-toolkit.yml");
-        assertThat(options.getWorkDir().getFileName().toString()).isEqualTo("work");
+        assertThat(options.getConfigPath().getFileName().toString()).isEqualTo("center.yml");
+        assertThat(options.getWorkDir().getFileName().toString()).isEqualTo("center-work");
     }
 
     @Test

@@ -6,7 +6,6 @@ import {
   Boxes,
   Database,
   FileClock,
-  Files,
   PackageOpen,
   ScrollText,
   ServerCog,
@@ -62,10 +61,9 @@ const operationItems: ItemSeed[] = [
     anyCapabilities: ["db.backup.mode", "db.backup.schedule", "db.backup.table"],
   },
   { id: "package-upgrade", label: "程序包升级", path: "/packages", icon: PackageOpen, risk: true, anyCapabilities: ["package.frontend", "package.war", "package.interface", "package.inject"] },
-  { id: "file-transfer", label: "文件传输", path: "/files", icon: Files, risk: true, anyCapabilities: ["file.browse", "file.write"] },
   { id: "terminal", label: "命令行终端", path: "/terminal", icon: SquareTerminal, risk: true, anyCapabilities: ["shell.open"] },
 ];
-const operationOrder = ["database-upgrade", "package-upgrade", "database-backup", "middleware", "database-terminal", "sql-debug", "database-relations", "terminal", "file-transfer"];
+const operationOrder = ["database-upgrade", "package-upgrade", "database-backup", "middleware", "database-terminal", "sql-debug", "database-relations", "terminal"];
 operationItems.sort((a, b) => operationOrder.indexOf(a.id) - operationOrder.indexOf(b.id));
 
 export function buildNavigation(capabilities: NavigationCapabilities): NavigationGroup[] {

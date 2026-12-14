@@ -23,8 +23,8 @@ toolkit_read_pid() {
 }
 
 toolkit_cmdline_matches() {
-  HR_TOOLKIT_EXPECTED_JAR=$2 HR_TOOLKIT_EXPECTED_ROLE=${3:-standalone} HR_TOOLKIT_EXPECTED_WORK=${4:-} awk '
-    BEGIN { RS = "\0"; role = "standalone" }
+  HR_TOOLKIT_EXPECTED_JAR=$2 HR_TOOLKIT_EXPECTED_ROLE=${3:-} HR_TOOLKIT_EXPECTED_WORK=${4:-} awk '
+    BEGIN { RS = "\0"; role = "" }
     NR == 1 { if ($0 !~ /(^|\/)java$/) exit; next }
     app {
       if (index($0, "--role=") == 1) role = substr($0, 8)
@@ -44,14 +44,9 @@ toolkit_cmdline_matches() {
 }
 
 toolkit_role_paths() {
-  ROLE=${HR_TOOLKIT_ROLE:-standalone}
+  ROLE=${HR_TOOLKIT_ROLE:-}
   JAR=${HR_TOOLKIT_JAR:-$BASE_DIR/hr-toolkit-console.jar}
   case "$ROLE" in
-    standalone)
-      WORK_DIR=${HR_TOOLKIT_WORK_DIR:-$BASE_DIR/work}
-      LOG_DIR=${HR_TOOLKIT_LOG_DIR:-$BASE_DIR/logs}
-      PID_FILE=${HR_TOOLKIT_PID_FILE:-$BASE_DIR/hr-toolkit.pid}
-      ;;
     center|node)
       WORK_DIR=${HR_TOOLKIT_WORK_DIR:-$BASE_DIR/$ROLE-work}
       LOG_DIR=${HR_TOOLKIT_LOG_DIR:-$BASE_DIR/$ROLE-logs}
@@ -87,19 +82,16 @@ toolkit_identity_init() {
   }
   JAR=$(readlink -f -- "$JAR") || { toolkit_refuse 'cannot resolve configured JAR path'; return 1; }
   case "$JAR" in /*) ;; *) toolkit_refuse 'configured JAR path is not absolute'; return 1 ;; esac
-  EXPECTED_WORK_DIR=''
-  if [ "${ROLE:-standalone}" != standalone ]; then
-    EXPECTED_WORK_DIR=$(readlink -f -- "$WORK_DIR") || {
-      toolkit_refuse 'cannot resolve configured work directory'; return 1;
-    }
-    WORK_DIR=$EXPECTED_WORK_DIR
-  fi
+  EXPECTED_WORK_DIR=$(readlink -f -- "$WORK_DIR") || {
+    toolkit_refuse 'cannot resolve configured work directory'; return 1;
+  }
+  WORK_DIR=$EXPECTED_WORK_DIR
 }
 
 toolkit_verify_process() {
   toolkit_valid_pid "$1" || { toolkit_refuse 'invalid positive PID'; return 1; }
   [ -r "/proc/$1/cmdline" ] || { toolkit_refuse "PID $1 cmdline unavailable"; return 1; }
-  toolkit_cmdline_matches "/proc/$1/cmdline" "$JAR" "${ROLE:-standalone}" "${EXPECTED_WORK_DIR:-}" || {
+  toolkit_cmdline_matches "/proc/$1/cmdline" "$JAR" "${ROLE:-}" "${EXPECTED_WORK_DIR:-}" || {
     toolkit_refuse "PID $1 does not match JAR, launcher role or work directory"; return 1;
   }
   TOOLKIT_EXE=$(readlink "/proc/$1/exe") || {
@@ -109,7 +101,7 @@ toolkit_verify_process() {
 }
 
 toolkit_start_message_found() {
-  case "${ROLE:-standalone}" in
+  case "${ROLE:-}" in
     node)
       HR_TOOLKIT_START_PREFIX='HR 实施工具箱节点已启动 ' HR_TOOLKIT_START_PORT=":$PORT" awk '
         BEGIN { prefix = ENVIRON["HR_TOOLKIT_START_PREFIX"]; port = ENVIRON["HR_TOOLKIT_START_PORT"] }
@@ -125,12 +117,8 @@ toolkit_start_message_found() {
       ' "$LOG_DIR/bootstrap.log"
       return
       ;;
-    *) message="HR Toolkit Console started at http://$HOST:$PORT$BASE_PATH/" ;;
+    *) return 1 ;;
   esac
-  HR_TOOLKIT_EXPECTED_START_MESSAGE=$message awk '
-    index($0, ENVIRON["HR_TOOLKIT_EXPECTED_START_MESSAGE"]) { found = 1 }
-    END { exit !found }
-  ' "$LOG_DIR/bootstrap.log"
 }
 
 toolkit_launch_log_for_pid() {

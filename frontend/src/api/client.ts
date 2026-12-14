@@ -463,24 +463,6 @@ export type ExecutionRecordPage = {
   modules: string[]; operations: string[]; executors: string[];
 };
 
-export type FileEntry = {
-  name: string; path: string; type: "DIRECTORY" | "FILE" | "SYMLINK";
-  sizeBytes: number; modifiedAt: string; permissions: string; readable: boolean; writable: boolean;
-};
-export type FileDirectory = { path: string; parent: string | null; entries: FileEntry[] };
-export type FileSearchResult = {
-  name: string; path: string; parent: string | null; type: "DIRECTORY" | "FILE";
-  sizeBytes: number; modifiedAt: string;
-};
-export type FileSearch = {
-  root: string; query: string; recursive: boolean; truncated: boolean;
-  results: FileSearchResult[]; errors: string[];
-};
-export type FilePreview = { path: string; fileName: string; sizeBytes: number; encoding: string; content: string };
-export type FileUpload = {
-  id: string; fileName: string; targetPath: string; totalBytes: number; uploadedBytes: number;
-  state: "UPLOADING" | "COMPLETED" | "CANCELED"; message: string;
-};
 export type TerminalTicket = { ticket: string; expiresAt: string };
 
 export type DatabaseUpgradeGroup = { type: string; count: number; minDate: string | null; maxDate: string | null };
@@ -790,30 +772,6 @@ export const api = {
   }),
   middlewareStatus: (windowId?: string, unlockToken?: string) => request<MiddlewareControlView>("api/middleware",
     windowId && unlockToken ? { headers: { "X-Browser-Window-Id": windowId, "X-Unlock-Token": unlockToken } } : undefined),
-  browseFiles: (path?: string) => request<FileDirectory>(`api/files${path ? `?path=${encodeURIComponent(path)}` : ""}`),
-  searchFiles: (path: string, query: string, recursive: boolean) => request<FileSearch>(
-    `api/files/search?path=${encodeURIComponent(path)}&query=${encodeURIComponent(query)}&recursive=${recursive}`),
-  previewFile: (path: string, encoding?: string) => request<FilePreview>(
-    `api/files/preview?path=${encodeURIComponent(path)}${encoding ? `&encoding=${encodeURIComponent(encoding)}` : ""}`),
-  renameFile: (path: string, newName: string, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<FileEntry>("api/files/rename", { method: "POST", headers: riskHeaders(csrfToken, windowId, unlockToken),
-      body: JSON.stringify({ path, newName }) }),
-  beginFileUpload: (directory: string, name: string, size: number, overwrite: boolean,
-                    csrfToken: string, windowId: string, unlockToken: string) =>
-    request<FileUpload>("api/files/upload/init", { method: "POST", headers: riskHeaders(csrfToken, windowId, unlockToken),
-      body: JSON.stringify({ directory, name, size, overwrite }) }),
-  appendFileUpload: (id: string, offset: number, chunk: Blob, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<FileUpload>(`api/files/upload/${encodeURIComponent(id)}/chunk?offset=${offset}`, { method: "POST",
-      headers: { ...riskHeaders(csrfToken, windowId, unlockToken), "Content-Type": "application/octet-stream" }, body: chunk }),
-  completeFileUpload: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<FileUpload>(`api/files/upload/${encodeURIComponent(id)}/complete`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
-  cancelFileUpload: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
-    request<FileUpload>(`api/files/upload/${encodeURIComponent(id)}/cancel`, { method: "POST",
-      headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
-  downloadFile: (path: string, csrfToken: string, windowId: string, unlockToken: string) =>
-    requestBlob(`api/files/download?path=${encodeURIComponent(path)}`,
-      { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
   terminalTicket: (csrfToken: string, windowId: string, unlockToken: string) =>
     request<TerminalTicket>("api/terminal/ticket", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
@@ -993,11 +951,6 @@ export const api = {
   logChunk: (sourceId: string, offset: number, fileKey?: string) =>
     request<LogChunk>(`api/logs/chunk?sourceId=${encodeURIComponent(sourceId)}&offset=${offset}`
       + (fileKey ? `&fileKey=${encodeURIComponent(fileKey)}` : "")),
-  validateCustomLog: (path: string, csrfToken: string) => request<LogSource>("api/logs/custom/validate", {
-    method: "POST",
-    headers: { "X-CSRF-Token": csrfToken },
-    body: JSON.stringify({ path }),
-  }),
   downloadRecentLog: (sourceId: string, lines = 200) =>
     requestBlob(`api/logs/recent?sourceId=${encodeURIComponent(sourceId)}&lines=${lines}`),
   historyLogFiles: () => request<{ files: HistoryLogFile[]; polledAt: string }>("api/logs/history/files"),
