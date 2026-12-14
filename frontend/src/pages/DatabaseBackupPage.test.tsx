@@ -41,7 +41,7 @@ test("shows database-side backup records and their IDs alongside manual records"
   expect(screen.queryByRole("button", { name: "删除 automatic.dmp" })).toBeNull();
   await user.click(screen.getByRole("button", { name: "下载 automatic.dmp" }));
   expect(await screen.findByText("备份文件大小不一致，请刷新记录后重试")).toBeVisible();
-  expect(api.downloadScheduledBackupFile).toHaveBeenCalledWith("automatic-id", false, "csrf", "window", "grant", expect.any(AbortSignal));
+  expect(api.downloadScheduledBackupFile).toHaveBeenCalledWith("automatic-id", false, "csrf", "window", "grant", expect.any(AbortSignal), expect.any(Function));
   await user.click(details);
   expect(screen.getByText("automatic-id")).toBeVisible();
 });
@@ -58,7 +58,7 @@ test("opens the original history under the node grant and releases an interrupte
   expect(screen.queryByRole("tab", { name: "模式备份" })).toBeNull();
   expect(screen.queryByRole("button", { name: "删除 hr3.dmp" })).toBeNull();
   await user.click(button);
-  expect(screen.getByRole("status")).toHaveTextContent("正在下载 hr3.dmp");
+  expect(screen.getByRole("status")).toHaveTextContent("正在连接下载服务");
   expect(button).toBeDisabled();
   await act(async () => interrupt(new TypeError("Failed to fetch")));
   expect(screen.getByRole("alert")).toHaveTextContent("下载中断，请重试");

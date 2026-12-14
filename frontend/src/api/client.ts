@@ -662,7 +662,9 @@ async function packageUploadRequest<T>(path: string, init: RequestInit, timeoutM
   }
 }
 
-async function requestBlob(path: string, init?: RequestInit, onResponse?: () => void): Promise<Blob> {
+type DownloadProgress = (received: number, total?: number) => void;
+
+async function requestBlob(path: string, init?: RequestInit, onResponse?: () => void, onProgress?: DownloadProgress): Promise<Blob> {
   const response = await fetch(apiUrl(path), { credentials: "same-origin", ...init,
     headers: { Accept: "application/octet-stream", ...init?.headers } });
   onResponse?.();
@@ -677,11 +679,30 @@ async function requestBlob(path: string, init?: RequestInit, onResponse?: () => 
     }
     throw new Error(message);
   }
-  return response.blob();
+  if (!onProgress || !response.body) return await response.blob();
+  const length = Number(response.headers.get("Content-Length"));
+  const encoding = response.headers.get("Content-Encoding");
+  const total = (!encoding || encoding === "identity") && Number.isSafeInteger(length) && length > 0 ? length : undefined;
+  let received = 0;
+  let lastUpdate = performance.now();
+  onProgress(0, total);
+  const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      received += chunk.byteLength;
+      const now = performance.now();
+      if (received === chunk.byteLength || now - lastUpdate >= 250) {
+        lastUpdate = now;
+        onProgress(received, total);
+      }
+      controller.enqueue(chunk);
+    },
+    flush() { onProgress(received, total); },
+  }));
+  return await new Response(body, { headers: { "Content-Type": response.headers.get("Content-Type") || "application/octet-stream" } }).blob();
 }
 
-async function requestScheduledBackup(path: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Blob> {
-  if (!nodeScope()) return requestBlob(path, { headers, signal });
+async function requestScheduledBackup(path: string, headers: Record<string, string>, signal?: AbortSignal, onProgress?: DownloadProgress): Promise<Blob> {
+  if (!nodeScope()) return requestBlob(path, { headers, signal }, undefined, onProgress);
   const id = Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
     byte => byte.toString(16).padStart(2, "0")).join("");
   const requestHeaders = { ...headers, "X-Backup-Download": id };
@@ -712,7 +733,7 @@ async function requestScheduledBackup(path: string, headers: Record<string, stri
     pending?.abort();
   };
   try {
-    return await requestBlob(path, { headers: requestHeaders, signal }, stop);
+    return await requestBlob(path, { headers: requestHeaders, signal }, stop, onProgress);
   } finally {
     stop();
   }
@@ -896,15 +917,15 @@ export const api = {
   deleteDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>(`api/database/backup/records/${encodeURIComponent(id)}`, { method: "DELETE",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: "{}" }),
-  downloadDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
+  downloadDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal, onProgress?: DownloadProgress) =>
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/dmp`,
-      { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }),
+      { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }, undefined, onProgress),
   downloadDatabaseBackupLog: (id: string, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/log`,
       { headers: riskHeaders(csrfToken, windowId, unlockToken), signal }),
-  downloadScheduledBackupFile: (id: string, log: boolean, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal) =>
+  downloadScheduledBackupFile: (id: string, log: boolean, csrfToken: string, windowId: string, unlockToken: string, signal?: AbortSignal, onProgress?: DownloadProgress) =>
     requestScheduledBackup(`api/database/backup/automatic-records/${encodeURIComponent(id)}/${log ? "log" : "dmp"}`,
-      riskHeaders(csrfToken, windowId, unlockToken), signal),
+      riskHeaders(csrfToken, windowId, unlockToken), signal, onProgress),
   packageUpgrade: (windowId?: string, unlockToken?: string) => packageUploadRequest<PackageUpgradeView>("api/packages",
     windowId && unlockToken ? { headers: riskHeaders("", windowId, unlockToken) } : {}, 10_000, "程序包状态读取超时，请刷新重试"),
   platformSettings: () => request<PlatformSettingsView>("api/settings/platform"),
