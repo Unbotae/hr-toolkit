@@ -655,8 +655,13 @@ async function packageUploadRequest<T>(path: string, init: RequestInit, timeoutM
   }
 }
 
-async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
-  const response = await fetchService(apiUrl(path), { credentials: "same-origin", ...init,
+export type DownloadOptions = {
+  signal?: AbortSignal;
+  onProgress?: (received: number, total?: number) => void;
+};
+
+async function requestBlob(path: string, init?: RequestInit, download?: DownloadOptions): Promise<Blob> {
+  const response = await fetchService(apiUrl(path), { credentials: "same-origin", ...init, ...(download?.signal ? { signal: download.signal } : {}),
     headers: { Accept: "application/octet-stream", ...nodeGrantHeaders(path), ...init?.headers } });
   if (!response.ok) {
     let message = "下载失败";
@@ -669,7 +674,7 @@ async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
     }
     throw new Error(message);
   }
-  return response.blob();
+  return response.blob(download?.onProgress);
 }
 
 function riskHeaders(csrfToken: string, windowId: string, unlockToken: string) {
@@ -814,7 +819,7 @@ export const api = {
     request<DatabaseTerminalView>("api/database/terminal/rollback", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
   automaticBackupHistory:()=>request<{records:DatabaseBackupView["records"];limited:boolean;activeMarker:boolean}>("api/database/backup/automatic-records"),
-  automaticBackupArtifact:(id:string,log:boolean,csrf:string,window:string,token:string)=>requestBlob("api/database/backup/automatic-records/"+encodeURIComponent(id)+(log?"/log":"/dmp"),{headers:riskHeaders(csrf,window,token)}),
+  automaticBackupArtifact:(id:string,log:boolean,csrf:string,window:string,token:string, download?: DownloadOptions)=>requestBlob("api/database/backup/automatic-records/"+encodeURIComponent(id)+(log?"/log":"/dmp"),{headers:riskHeaders(csrf,window,token)},download),
   databaseBackupSchedule: () => request<DatabaseBackupView>("api/database/backup/schedule"),
   databaseBackup: () => request<DatabaseBackupView>("api/database/backup"),
   backupFingerprint: (scope:"init"|"settings"|"backup",input:Pick<DatabaseBackupVerification,"host"|"sshPort"|"sshHostKeyType">,csrf:string,window:string,token:string) =>
@@ -838,9 +843,9 @@ export const api = {
   deleteDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>(`api/database/backup/records/${encodeURIComponent(id)}`, { method: "DELETE",
       headers: riskHeaders(csrfToken, windowId, unlockToken) }),
-  downloadDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
+  downloadDatabaseBackup: (id: string, csrfToken: string, windowId: string, unlockToken: string, download?: DownloadOptions) =>
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/dmp`,
-      { headers: riskHeaders(csrfToken, windowId, unlockToken) }),
+      { headers: riskHeaders(csrfToken, windowId, unlockToken) }, download),
   downloadDatabaseBackupLog: (id: string, csrfToken: string, windowId: string, unlockToken: string) =>
     requestBlob(`api/database/backup/records/${encodeURIComponent(id)}/log`,
       { headers: riskHeaders(csrfToken, windowId, unlockToken) }),

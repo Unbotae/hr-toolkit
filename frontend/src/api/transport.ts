@@ -38,8 +38,29 @@ export async function fetchService(url: string, init: RequestInit) {
         throw new Error("无法读取服务响应，请刷新页面后重试");
       }
     },
-    async blob() {
-      try { return await response.blob(); }
+    async blob(onProgress?: (received: number, total?: number) => void) {
+      try {
+        if (!onProgress || !response.body) return await response.blob();
+        const length = Number(response.headers.get("Content-Length"));
+        const encoding = response.headers.get("Content-Encoding");
+        const total = (!encoding || encoding === "identity") && Number.isSafeInteger(length) && length > 0 ? length : undefined;
+        let received = 0;
+        let lastUpdate = performance.now();
+        onProgress(0, total);
+        const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            received += chunk.byteLength;
+            const now = performance.now();
+            if (received === chunk.byteLength || now - lastUpdate >= 250) {
+              lastUpdate = now;
+              onProgress(received, total);
+            }
+            controller.enqueue(chunk);
+          },
+          flush() { onProgress(received, total); },
+        }));
+        return await new Response(body, { headers: { "Content-Type": response.headers.get("Content-Type") || "application/octet-stream" } }).blob();
+      }
       catch (error) {
         if (isAborted(error)) throw new DOMException("请求已取消", "AbortError");
         throw new Error("下载中断，请检查连接后重试");

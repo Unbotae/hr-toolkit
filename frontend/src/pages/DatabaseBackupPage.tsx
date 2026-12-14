@@ -1,10 +1,43 @@
 import { AlertCircle, Archive, CalendarClock, Check, Database, Download, Eye, FileClock, LoaderCircle, RotateCcw, Table2, Trash2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type DatabaseBackupView } from "../api/client";
+import { api, type DatabaseBackupView, type DownloadOptions } from "../api/client";
 import "./database-backup.css";
 import {browserScope} from "../features/center/scope";
 
 type Tab = "schema" | "schedule" | "table" | "records";
+type BackupTransfer = { name: string } & (
+  | { phase: "connecting" }
+  | { phase: "receiving"; received: number; total?: number; remaining?: number }
+  | { phase: "handed-off" }
+  | { phase: "failed"; message: string }
+);
+
+function remainingTime(seconds: number) {
+  if (seconds < 60) return seconds + " 秒";
+  if (seconds < 3600) return Math.ceil(seconds / 60) + " 分钟";
+  return (seconds / 3600).toFixed(1) + " 小时";
+}
+
+function BackupTransferStatus({ transfer }: { transfer: BackupTransfer }) {
+  const receiving = transfer.phase === "receiving" ? transfer : undefined;
+  const percent = receiving?.total ? Math.min(99, Math.floor(receiving.received * 100 / receiving.total)) : undefined;
+  const title = transfer.phase === "connecting" ? "正在连接下载服务" :
+    transfer.phase === "receiving" ? "正在接收备份文件" :
+    transfer.phase === "handed-off" ? "已交给浏览器保存" : "备份下载失败";
+  return <div className="backup-transfer" aria-label="备份下载状态">
+    <div className="backup-transfer-heading">
+      <strong role="status">{title}</strong>
+      <span title={transfer.name}>{transfer.name}</span>
+      {percent !== undefined && <b>{percent}%</b>}
+    </div>
+    {receiving && <progress aria-label="备份下载进度" max={100} value={percent} />}
+    {receiving && <small>
+      已接收 {bytes(receiving.received)}{receiving.total ? " / " + bytes(receiving.total) : ""}
+      {receiving.remaining !== undefined && " · 预计 " + remainingTime(receiving.remaining) + "后启动浏览器下载"}
+    </small>}
+    {transfer.phase === "failed" && <small role="alert">{transfer.message}</small>}
+  </div>;
+}
 const tabs: Array<{ id: Tab; label: string; icon: typeof Database }> = [
   { id: "schema", label: "模式备份", icon: Database }, { id: "schedule", label: "自动备份", icon: CalendarClock },
   { id: "table", label: "单表备份", icon: Table2 }, { id: "records", label: "备份记录", icon: FileClock },
@@ -12,7 +45,7 @@ const tabs: Array<{ id: Tab; label: string; icon: typeof Database }> = [
 function bytes(value: number) { if (value < 1024) return `${value} B`; if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
   if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`; return `${(value / 1024 ** 3).toFixed(2)} GB`; }
 function download(blob: Blob, name: string) { const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
-  anchor.href = url; anchor.download = name; anchor.click(); URL.revokeObjectURL(url); }
+  anchor.href = url; anchor.download = name; anchor.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); }
 function readBlobText(blob: Blob) { if (typeof blob.text === "function") return blob.text(); return new Promise<string>((resolve, reject) => {
   const reader = new FileReader(); reader.onload = () => resolve(String(reader.result ?? "")); reader.onerror = () => reject(reader.error); reader.readAsText(blob, "UTF-8");
 }); }
@@ -42,6 +75,12 @@ export function DatabaseBackupPage({ csrfToken, nodeId=browserScope().nodeId, un
   const scheduleDirty = useRef(false);
   const stateGeneration = useRef(0);
   const mutationPending = useRef(false);
+  const transferController = useRef<AbortController | null>(null);
+  const [transfer, setTransfer] = useState<BackupTransfer | null>(null);
+  useEffect(() => {
+    setTransfer(null);
+    return () => transferController.current?.abort();
+  }, [nodeId, unlocked]);
   const load = useCallback(async (quiet = false) => {
     if (mutationPending.current) return;
     const generation = ++stateGeneration.current;
@@ -117,17 +156,53 @@ export function DatabaseBackupPage({ csrfToken, nodeId=browserScope().nodeId, un
     try { download(await loader(), name); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "备份文件下载失败"); }
   };
+  const downloadDmp = async (record: DatabaseBackupView["records"][number]) => {
+    if (transferController.current) return;
+    if (!unlocked) { onRequireUnlock(); return; }
+    const controller = new AbortController();
+    transferController.current = controller;
+    const name = record.fileName;
+    setTransfer({ phase: "connecting", name });
+    const started = performance.now();
+    const options: DownloadOptions = {
+      signal: controller.signal,
+      onProgress(received, contentLength) {
+        if (controller.signal.aborted) return;
+        const size = contentLength ?? record.sizeBytes;
+        const total = size > 0 && received <= size ? size : undefined;
+        const elapsed = performance.now() - started;
+        const remaining = total && received > 0 && received < total && elapsed >= 1000
+          ? Math.ceil((total - received) * elapsed / received / 1000) : undefined;
+        setTransfer({ phase: "receiving", name, received, total, remaining });
+      },
+    };
+    try {
+      const blob = await (scheduledIds.has(record.id)
+        ? api.automaticBackupArtifact(record.id, false, csrfToken, windowId, unlockToken, options)
+        : api.downloadDatabaseBackup(record.id, csrfToken, windowId, unlockToken, options));
+      if (controller.signal.aborted) return;
+      download(blob, name);
+      setTransfer({ phase: "handed-off", name });
+    } catch (error) {
+      if (!controller.signal.aborted) setTransfer({ phase: "failed", name,
+        message: error instanceof Error ? error.message : "备份文件下载失败" });
+    } finally {
+      transferController.current = null;
+    }
+  };
+  const downloadInProgress = transfer?.phase === "connecting" || transfer?.phase === "receiving";
   const existingBackups = view?.records.filter((record) => record.fileAvailable === true) ?? [];
   const automaticOverview = view && <section className="backup-overview" aria-label="备份概况"><BackupSummary view={view} automatic />
     {historyNote && <p role="status">{historyNote}</p>}
     {view.running && <RunningJobPanel job={view.activeJob} />}
     <header><h2>现有备份</h2><span>当前备份总数 {existingBackups.length} 份</span></header>
-    <RecordRows scheduledIds={scheduledIds} records={existingBackups} filesOnly onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/>
+    <RecordRows scheduledIds={scheduledIds} records={existingBackups} filesOnly onDetail={openDetail} onAction={operate} onDownload={downloadRecord} onDmpDownload={downloadDmp} downloadInProgress={downloadInProgress} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/>
   </section>;
   return <div className="database-backup-page">
     <header className="page-heading"><div><h1>数据库备份</h1></div><button className="icon-command" aria-label="刷新数据库备份状态" onClick={() => void load()}>
       <RotateCcw size={15} className={loading ? "is-spinning" : undefined} /></button></header>
     {error && <div className="backup-message is-error" role="alert"><AlertCircle size={14} />{error}</div>}
+    {transfer && <BackupTransferStatus transfer={transfer} />}
     {view?.unavailableReason && <div className="backup-message"><AlertCircle size={14} />{view.unavailableReason}</div>}
     <section className="backup-workbench">
       <div className="backup-tabs" role="tablist">{tabs.map((item) => { const Icon = item.icon; return <button type="button" role="tab" aria-selected={tab === item.id}
@@ -169,8 +244,8 @@ export function DatabaseBackupPage({ csrfToken, nodeId=browserScope().nodeId, un
           <label><span>表名</span><input value={table} onChange={(e)=>setTable(e.target.value)} placeholder={`${view.schema || "SCHEMA"}.A01`} /></label>
           <label><span>FILE_VERSION</span><input value={fileVersion} onChange={(e)=>setFileVersion(e.target.value)} placeholder="可留空" /></label>
           <button className="backup-primary" disabled={!view.available || activeBusy || !table.trim()} onClick={() => void operate(() => api.startTableBackup(table, fileVersion, csrfToken, windowId, unlockToken))}>备份该表</button></div></section>
-          <section className="table-history"><header><h2>最近单表备份</h2></header><RecordRows scheduledIds={scheduledIds} records={view.records.filter((record)=>record.kind.includes("TABLE"))} compact onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section></div>}
-        {tab === "records" && <section className="backup-records"><header><h2>备份记录</h2><span>{view.records.length} 条</span></header><RecordRows scheduledIds={scheduledIds} records={view.records} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section>}
+          <section className="table-history"><header><h2>最近单表备份</h2></header><RecordRows scheduledIds={scheduledIds} records={view.records.filter((record)=>record.kind.includes("TABLE"))} compact onDetail={openDetail} onAction={operate} onDownload={downloadRecord} onDmpDownload={downloadDmp} downloadInProgress={downloadInProgress} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section></div>}
+        {tab === "records" && <section className="backup-records"><header><h2>备份记录</h2><span>{view.records.length} 条</span></header><RecordRows scheduledIds={scheduledIds} records={view.records} onDetail={openDetail} onAction={operate} onDownload={downloadRecord} onDmpDownload={downloadDmp} downloadInProgress={downloadInProgress} csrfToken={csrfToken} windowId={windowId} unlockToken={unlockToken}/></section>}
       </div>}
     </section>
     {detail && <div className="backup-detail-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetail(null); }}>
@@ -223,14 +298,15 @@ function RunningJobPanel({ job }: { job: DatabaseBackupView["activeJob"] }) {
       <pre>{job.log || "等待运行时输出"}</pre></details></div>;
 }
 
-function RecordRows({ scheduledIds,records, compact = false, filesOnly = false, onDetail, onAction, onDownload, csrfToken, windowId, unlockToken }: { scheduledIds?:Set<string>;records: DatabaseBackupView["records"]; compact?: boolean; filesOnly?: boolean;
+function RecordRows({ scheduledIds,records, compact = false, filesOnly = false, onDetail, onAction, onDownload, onDmpDownload, downloadInProgress, csrfToken, windowId, unlockToken }: { scheduledIds?:Set<string>;records: DatabaseBackupView["records"]; compact?: boolean; filesOnly?: boolean;
   onDetail: (record: DatabaseBackupView["records"][number]) => Promise<void>;
   onAction: (action: () => Promise<DatabaseBackupView>) => Promise<void>;
+  onDmpDownload: (record: DatabaseBackupView["records"][number]) => Promise<void>; downloadInProgress: boolean;
   onDownload: (loader: () => Promise<Blob>, name: string) => Promise<void>; csrfToken:string;windowId:string;unlockToken:string }) {
   if (!records.length) return <div className="backup-empty">{filesOnly ? "暂无可用备份文件" : "暂无备份记录"}</div>;
   return <div className={`backup-record-list${compact ? " is-compact" : ""}`}>{records.map((record) => <article key={record.id}><div className={`record-status is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div>
     <div className="record-main"><strong title={record.fileName}>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small>{record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : `${record.status === "SUCCEEDED" ? "成功" : record.status === "FAILED" ? "失败" : record.status} · ${record.message}`}</small></div>
-    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDownload(()=>scheduledIds?.has(record.id)?api.automaticBackupArtifact(record.id,false,csrfToken,windowId,unlockToken):api.downloadDatabaseBackup(record.id,csrfToken,windowId,unlockToken),record.fileName)}><Download size={14}/></button>}
+    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={downloadInProgress || record.fileAvailable === false} title={downloadInProgress ? "正在下载备份文件" : record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDmpDownload(record)}><Download size={14}/></button>}
       <button title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => void onDownload(()=>scheduledIds?.has(record.id)?api.automaticBackupArtifact(record.id,true,csrfToken,windowId,unlockToken):api.downloadDatabaseBackupLog(record.id,csrfToken,windowId,unlockToken),`${record.fileName}.log`)}><FileClock size={14}/></button>
       {!filesOnly && record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "还原该表"} aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
       {!filesOnly && !scheduledIds?.has(record.id) && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button>}</div></article>)}</div>;

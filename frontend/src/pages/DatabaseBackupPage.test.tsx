@@ -325,3 +325,21 @@ test("keeps a drift-stopped plan disabled and submits its previous publication",
  expect(api.saveDatabaseBackupSchedule).toHaveBeenCalledWith(expect.objectContaining({enabled:false,targetId:"target-a",previousPublicationId:"a".repeat(32),publicationId:expect.stringMatching(/^[0-9a-f]{32}$/)}),"csrf","w","token");
  await waitFor(()=>expect(screen.queryByRole("button",{name:"保持停用"})).toBeNull());
 });
+
+test("shows a pending DMP download immediately and prevents duplicate requests until it fails", async () => {
+  vi.mocked(api.databaseBackup).mockResolvedValue(view);
+  let fail!: (error: Error) => void;
+  vi.mocked(api.downloadDatabaseBackup).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  const user = userEvent.setup();
+  render(<DatabaseBackupPage csrfToken="csrf" unlocked unlockToken="unlock" windowId="window" />);
+  await user.click(await screen.findByRole("tab", { name: "备份记录" }));
+  const button = await screen.findByRole("button", { name: "下载 hr3.dmp" });
+  await user.click(button);
+  expect(screen.getByText("正在连接下载服务")).toBeVisible();
+  expect(button).toBeDisabled();
+  await user.click(button);
+  expect(api.downloadDatabaseBackup).toHaveBeenCalledTimes(1);
+  await act(async () => fail(new Error("下载中断，请检查连接后重试")));
+  expect(await screen.findByRole("alert")).toHaveTextContent("下载中断，请检查连接后重试");
+  expect(button).toBeEnabled();
+});
