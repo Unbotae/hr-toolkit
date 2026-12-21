@@ -235,7 +235,7 @@ public final class LogCenterService implements AutoCloseable {
         if (!hasText(query)) throw new IllegalArgumentException("请输入查找内容");
         Path file = resolveSource(fileId);
         String needle = caseSensitive ? query : query.toLowerCase(Locale.ROOT);
-        try (RandomAccessFile input = new RandomAccessFile(file.toFile(), "r")) {
+        try (BoundedLogReader input = new BoundedLogReader(file)) {
             long limit = Math.max(0L, Math.min(fromOffset, input.length()));
             long lineNumber = 0L;
             HistoryLogMatch last = null;
@@ -250,7 +250,7 @@ public final class LogCenterService implements AutoCloseable {
                 String raw = input.readLine();
                 if (raw == null) break;
                 lineNumber++;
-                String line = decodeRandomAccessLine(raw);
+                String line = raw;
                 String searchable = caseSensitive ? line : line.toLowerCase(Locale.ROOT);
                 if (searchable.contains(needle)) {
                     HistoryLogMatch match = new HistoryLogMatch(true, offset, input.getFilePointer(), lineNumber, line);
@@ -267,12 +267,12 @@ public final class LogCenterService implements AutoCloseable {
     public long findHistoryTime(String fileId, String target) {
         if (!hasText(target)) throw new IllegalArgumentException("请输入定位时间");
         Path file = resolveSource(fileId);
-        try (RandomAccessFile input = new RandomAccessFile(file.toFile(), "r")) {
+        try (BoundedLogReader input = new BoundedLogReader(file)) {
             while (input.getFilePointer() < input.length()) {
                 long offset = input.getFilePointer();
                 String raw = input.readLine();
                 if (raw == null) break;
-                String line = decodeRandomAccessLine(raw);
+                String line = raw;
                 if (line.length() >= target.length() && line.substring(0, target.length()).compareTo(target) >= 0) {
                     return offset;
                 }
@@ -350,7 +350,7 @@ public final class LogCenterService implements AutoCloseable {
             throws IOException {
         Path file = resolveSource(candidate.getId());
         String keyword = request.isCaseSensitive() ? request.getKeyword() : request.getKeyword().toLowerCase(Locale.ROOT);
-        try (RandomAccessFile input = new RandomAccessFile(file.toFile(), "r")) {
+        try (BoundedLogReader input = new BoundedLogReader(file)) {
             String previous = null;
             long lineNumber = 0L;
             while (input.getFilePointer() < input.length()) {
@@ -359,13 +359,13 @@ public final class LogCenterService implements AutoCloseable {
                 String raw = input.readLine();
                 if (raw == null) break;
                 lineNumber++;
-                String line = decodeRandomAccessLine(raw);
+                String line = raw;
                 String searchable = request.isCaseSensitive() ? line : line.toLowerCase(Locale.ROOT);
                 boolean matches = request.isExact() ? searchable.trim().equals(keyword) : searchable.contains(keyword);
                 if (matches) {
                     long afterPosition = input.getFilePointer();
                     String nextRaw = input.readLine();
-                    String after = nextRaw == null ? null : decodeRandomAccessLine(nextRaw);
+                    String after = nextRaw;
                     input.seek(afterPosition);
                     Matcher timestamp = LOG_TIMESTAMP.matcher(line);
                     job.add(new LogSearchHit(candidate.getId(), candidate.getFileName(),
@@ -591,9 +591,6 @@ public final class LogCenterService implements AutoCloseable {
     }
 
     private static boolean hasText(String value) { return value != null && !value.trim().isEmpty(); }
-    private static String decodeRandomAccessLine(String value) {
-        return new String(value.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8);
-    }
     private static String limitLine(String value) {
         if (value == null || value.length() <= 4000) return value;
         return value.substring(0, 4000) + "...";

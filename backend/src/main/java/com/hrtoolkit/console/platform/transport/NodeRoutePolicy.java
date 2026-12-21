@@ -123,6 +123,10 @@ public final class NodeRoutePolicy {
         return "HEAD".equals(method) && isScheduledBackupDownload(path);
     }
 
+    public static boolean isBackupDmp(String path) {
+        return path.endsWith("/dmp") && (BACKUP_DOWNLOAD.matcher(path).matches() || isScheduledBackupDownload(path));
+    }
+
     public static boolean isScheduledBackupDownload(String path) {
         return SCHEDULED_BACKUP_DOWNLOAD.matcher(path).matches();
     }

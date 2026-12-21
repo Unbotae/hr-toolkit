@@ -322,4 +322,24 @@ class LogCenterServiceTest {
         if (tomcatHome != null) config.getInitialization().getPaths().setTomcatHome(tomcatHome.toString());
         return new LogCenterService(config);
     }
+
+    @Test
+    void boundsAnOversizeLineAndPreservesOffsetsAfterCrLf() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("large"));
+        byte[] oversized = new byte[1024 * 1024 + 64];
+        java.util.Arrays.fill(oversized, (byte) 'x');
+        Path file = Files.write(root.resolve("longshine.error.log"), oversized);
+        Files.write(file, "\r\n下一行\n".getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+        try (LogCenterService logs = service(root, null)) {
+            String id = logs.sources().get(0).getId();
+            HistoryLogMatch first = logs.findHistory(id, "xx", 0, true, true);
+            assertThat(first.getLine().length()).isLessThan(oversized.length);
+            assertThat(first.getLine()).contains("截断");
+            assertThat(first.getNextOffset()).isEqualTo(oversized.length + 2);
+            HistoryLogMatch next = logs.findHistory(id, "下一行", first.getNextOffset(), true, true);
+            assertThat(next.getLineNumber()).isEqualTo(2);
+            assertThat(next.getOffset()).isEqualTo(first.getNextOffset());
+        }
+    }
+
 }

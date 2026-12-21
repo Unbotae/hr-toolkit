@@ -428,4 +428,32 @@ class LogCleanupServiceTest {
         Files.write(file, content.getBytes(StandardCharsets.UTF_8));
         return file;
     }
+
+    @Test
+    void cannotDeleteMixedFilesOrDescendIntoUnrelatedDirectories() throws Exception {
+        Path root = Files.createDirectories(temporaryDirectory.resolve("mixed"));
+        Path archive = write(root.resolve("longshine.error.2026-06-01.0.log"), "archive");
+        Path nested = Files.createDirectories(root.resolve("other-service/config"));
+        Path other = write(nested.resolve("error.2026-06-01.log"), "foreign log");
+        for (String name : new String[]{"app.2026-01-01.jar", "old.2026-01-01.dmp", "2026-01-01.yml",
+                "backup.2026-01-01.gz", "notes.2026-01-01.txt", "catalina.out", "app.yml", "old.zip"}) {
+            Files.setLastModifiedTime(write(root.resolve(name), "keep"), FileTime.from(Instant.parse("2026-01-01T00:00:00Z")));
+        }
+        LogCleanupService service = service(root, null, Instant.parse("2026-09-26T10:00:00Z"));
+        assertThat(service.preview("app", 60).getCandidates()).extracting(LogCleanupFile::getFileName)
+                .containsExactly(archive.getFileName().toString());
+        service.runNow("app", 60, "MANUAL");
+        assertThat(archive).doesNotExist();
+        assertThat(other).exists();
+        assertThat(root.resolve("app.2026-01-01.jar")).exists();
+        assertThat(root.resolve("old.2026-01-01.dmp")).exists();
+    }
+
+    @Test
+    void refusesCleanupOfToolkitWorkspace() throws Exception {
+        Path work = Files.createDirectories(temporaryDirectory.resolve("work"));
+        LogCleanupService service = service(work, null, Instant.parse("2026-09-26T10:00:00Z"));
+        assertThatThrownBy(() -> service.preview("app", 60)).isInstanceOf(IllegalArgumentException.class);
+    }
+
 }

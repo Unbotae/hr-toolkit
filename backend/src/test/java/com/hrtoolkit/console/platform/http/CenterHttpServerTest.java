@@ -244,4 +244,33 @@ class CenterHttpServerTest {
             this.body = body;
         }
     }
+
+    @Test
+    void repeatedLoginFailuresTriggerACooldownEvenWithDifferentUsernames() throws Exception {
+        SessionService sessions = new SessionService("operator", "fixture-password", Duration.ofMinutes(30), Instant::now);
+        try (CenterHttpServer center = new CenterHttpServer(new InetSocketAddress("127.0.0.1", 0),
+                "/hr-toolkit", "fixture", sessions, null)) {
+            int port = center.start();
+            String path = "/hr-toolkit/api/auth/login";
+            for (int i = 0; i < 5; i++) {
+                assertEquals(401, request(port,path,null,null,"{\"username\":\"test"+i+"\",\"password\":\"bad\"}").status);
+            }
+            assertEquals(429,request(port,path,null,null,"{\"username\":\"operator\",\"password\":\"fixture-password\"}").status);
+        }
+    }
+
+
+    @Test void throttleExpiresAndSuccessfulLoginClearsFailures() throws Exception {
+        LoginThrottle protection = new LoginThrottle();
+        java.net.InetAddress ip = java.net.InetAddress.getLoopbackAddress();
+        for (int i = 0; i < 4; i++) protection.record(ip, false, 0);
+        protection.record(ip, true, 0);
+        protection.record(ip, false, 0);
+        assertEquals(0, protection.remaining(ip, 0));
+        for (int i = 0; i < 4; i++) protection.record(ip, false, 0);
+        assertEquals(30, protection.remaining(ip, 0));
+        assertEquals(1, protection.remaining(ip, 29_900_000_000L));
+        assertEquals(0, protection.remaining(ip, 30_000_000_000L));
+    }
+
 }

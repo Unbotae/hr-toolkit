@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
+import * as scope from "../api/workspace-scope";
 import { api } from "../api/client";
 import { DatabaseBackupPage } from "./DatabaseBackupPage";
 
@@ -485,4 +486,39 @@ test("reports a failed backup download instead of leaving an unhandled rejection
   await user.click(screen.getByRole("button", { name: "下载 hr3.dmp" }));
 
   expect(await screen.findByRole("alert")).toHaveTextContent("备份文件不存在");
+});
+test.each([false,true])("starts a native download before receiving the entire DMP (scheduled=%s)", async scheduled => {
+  const ticket = "a".repeat(32);
+  const record = {...view.records[0],sizeBytes:4294967300};
+  vi.mocked(api.databaseBackup).mockResolvedValue({...view,records:scheduled?[]:[record]});
+  const scoped = vi.spyOn(scope, "nodeScope").mockReturnValue("/nodes/00000000-0000-0000-0000-000000000001");
+  vi.mocked(api.scheduledBackupHistory).mockResolvedValue({records:scheduled?[record]:[],limited:false,activeMarker:false});
+  const anchor = vi.spyOn(HTMLAnchorElement.prototype,"click").mockImplementation(function(this:HTMLAnchorElement) {
+    expect(this.download).toEqual("hr3.dmp");
+    expect(this.href).toContain("/api/center/backup-downloads/"+ticket+"/file");
+    expect(this.href).not.toContain("unlock");
+  });
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({id:ticket}))
+    .mockResolvedValueOnce(Response.json({phase:"READY",total:record.sizeBytes,sent:0}))
+    .mockResolvedValueOnce(Response.json({phase:"TRANSFERRING",total:record.sizeBytes,sent:2147483650}))
+    .mockResolvedValueOnce(Response.json({phase:"COMPLETE",total:record.sizeBytes,sent:record.sizeBytes}));
+  vi.stubGlobal("fetch",fetcher);
+  try {
+    render(<DatabaseBackupPage csrfToken="csrf" unlocked nodeScoped windowId="w" unlockToken="unlock"/>);
+    await userEvent.click(await screen.findByRole("tab",{name:"备份记录"}));
+    const button=await screen.findByRole("button",{name:"下载 hr3.dmp"});
+    await userEvent.click(button);
+    await waitFor(()=>expect(anchor).toHaveBeenCalledTimes(1));
+    expect(fetcher.mock.calls[0][0]).toContain("/backup/"+(scheduled?"automatic-records":"records")+"/r1/dmp/prepare");
+    expect(fetcher.mock.calls[0][1].headers["X-Unlock-Token"]).toEqual("unlock");
+    expect(button).toBeDisabled();
+    expect(await screen.findByText("50%",{}, {timeout:2000})).toBeVisible();
+    expect(await screen.findByText("已交给浏览器保存",{}, {timeout:2000})).toBeVisible();
+    expect(button).toBeEnabled();
+    expect(api.downloadDatabaseBackup).not.toHaveBeenCalled();
+  } finally {
+    anchor.mockRestore();
+    scoped.mockRestore();
+    vi.unstubAllGlobals();
+  }
 });

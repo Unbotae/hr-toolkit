@@ -146,4 +146,20 @@ class LinuxMiddlewareRuntimeTest {
         assertThat(LinuxMiddlewareRuntime.isTomcatCommandLine(
                 "java -Dcatalina.home=" + home + " org.example.OtherMain", home)).isFalse();
     }
+
+    @Test
+    void rejectsUnsafeTomcatConfigBeforeChangingEnvironment() {
+        for (String path : new String[] {"/opt/hr test/application.yml", "/opt/hr;bad/application.yml",
+                "/opt/hr$var/application.yml", "../application.yml", "/etc/../opt/app.yml", "/opt/hr/app.yml\n"}) {
+            ToolkitConfig config = ToolkitConfig.defaults();
+            config.getInitialization().setApplicationConfigPath(path);
+            ProcessBuilder builder = new ProcessBuilder("true");
+            builder.environment().put("CATALINA_OPTS", "-Xmx256m");
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                    () -> LinuxMiddlewareRuntime.applyExternalApplicationConfig(builder, config))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(builder.environment().get("CATALINA_OPTS")).isEqualTo("-Xmx256m");
+        }
+    }
+
 }

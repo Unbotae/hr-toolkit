@@ -91,7 +91,7 @@ public final class LogCleanupService implements AutoCloseable {
         int scanned = 0;
         int skipped = 0;
         long bytes = 0L;
-        try (Stream<Path> stream = Files.walk(root)) {
+        try (Stream<Path> stream = Files.walk(root, "app".equals(scope) ? 2 : 1)) {
             for (Path file : (Iterable<Path>) stream::iterator) {
                 if (file.equals(root)) continue;
                 if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
@@ -99,7 +99,7 @@ public final class LogCleanupService implements AutoCloseable {
                     continue;
                 }
                 scanned++;
-                if (isActive(scope, file.getFileName().toString())) {
+                if (!eligibleArchive(scope, root, file)) {
                     skipped++;
                     continue;
                 }
@@ -146,9 +146,12 @@ public final class LogCleanupService implements AutoCloseable {
         for (LogCleanupFile candidate : preview.getCandidates()) {
             try {
                 Path file = Paths.get(candidate.getPath()).toAbsolutePath().normalize();
-                Path root = root(scope).toRealPath();
-                if (Files.isSymbolicLink(file) || !file.toRealPath().startsWith(root)) {
-                    throw new IOException("目标文件已离开清理目录");
+                Path root = root(scope);
+                if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                        || !file.toRealPath().equals(file) || !eligibleArchive(scope, root, file)
+                        || Files.size(file) != candidate.getSizeBytes()
+                        || !candidate.getEffectiveDate().equals(String.valueOf(effectiveDate(file)))) {
+                    throw new IOException("候选文件已变化或离开清理目录");
                 }
                 Files.delete(file);
                 deleted++;
@@ -243,6 +246,7 @@ public final class LogCleanupService implements AutoCloseable {
         if (rule == null) throw new IllegalArgumentException("清理规则不能为空");
         validateRetention(rule.getRetentionDays());
         parseTime(rule.getDailyTime());
+        if (rule.isEnabled()) root(scope);
         ToolkitConfig.CleanupRule target = configRule(scope);
         target.setEnabled(rule.isEnabled());
         target.setRetentionDays(rule.getRetentionDays());
@@ -348,7 +352,22 @@ public final class LogCleanupService implements AutoCloseable {
             throw new IllegalArgumentException("日志清理类型无效");
         }
         if (value == null || value.trim().isEmpty()) throw new IllegalArgumentException("日志清理目录未配置");
-        return Paths.get(value).toAbsolutePath().normalize();
+        Path directory = Paths.get(value).normalize();
+        Path work = stateFile.getParent().getParent();
+        if (!directory.isAbsolute() || directory.getNameCount() < 2
+                || directory.startsWith(work) || work.startsWith(directory)
+                || directory.toString().equals("/var/log") || directory.toString().startsWith("/etc/")
+                || directory.toString().startsWith("/proc/") || directory.toString().startsWith("/sys/")) {
+            throw new IllegalArgumentException("请配置独立的应用日志目录，不能清理系统目录或工具箱工作目录");
+        }
+        try {
+            if (Files.exists(directory) && !directory.toRealPath().equals(directory)) {
+                throw new IllegalArgumentException("日志清理目录不能经过符号链接");
+            }
+        } catch (IOException ex) {
+            throw new IllegalArgumentException("无法确认日志清理目录");
+        }
+        return directory;
     }
 
     private String rootText(String scope) {
@@ -364,6 +383,29 @@ public final class LogCleanupService implements AutoCloseable {
         }
         return LocalDateTime.ofInstant(Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toInstant(),
                 ZoneId.systemDefault()).toLocalDate();
+    }
+
+    private static final Pattern CATEGORY = Pattern.compile(
+            "error|info|api|druid|sql|sqlerror|performance|metrics|debug|warn|trace", Pattern.CASE_INSENSITIVE);
+    private static final Pattern APP_ARCHIVE = Pattern.compile(
+            "[\\p{L}\\d_][\\p{L}\\d_.-]*[.-]20\\d\\d-\\d\\d-\\d\\d(?:[._-]\\d+)?\\.log(?:\\.gz|\\.zip)?",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern TOMCAT_ARCHIVE = Pattern.compile(
+            "(?:(?:catalina|localhost|manager|host-manager|archive)\\.20\\d\\d-\\d\\d-\\d\\d\\.log"
+                    + "|localhost_access_log\\.20\\d\\d-\\d\\d-\\d\\d\\.txt"
+                    + "|catalina\\.out[.-]20\\d\\d-\\d\\d-\\d\\d)(?:\\.gz)?", Pattern.CASE_INSENSITIVE);
+
+    private boolean eligibleArchive(String scope, Path root, Path file) {
+        if (!file.startsWith(root)) return false;
+        String name = file.getFileName().toString();
+        if (isActive(scope, name)) return false;
+        Path relative = root.relativize(file);
+        if ("tomcat".equals(scope)) return relative.getNameCount() == 1 && TOMCAT_ARCHIVE.matcher(name).matches();
+        if (relative.getNameCount() == 1) return APP_ARCHIVE.matcher(name).matches();
+        if (relative.getNameCount() != 2) return false;
+        String category = relative.getName(0).toString();
+        return CATEGORY.matcher(category).matches()
+                && (APP_ARCHIVE.matcher(name).matches() || name.equalsIgnoreCase(category + "-rolled.gz"));
     }
 
     private boolean isActive(String scope, String fileName) {

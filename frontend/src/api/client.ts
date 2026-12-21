@@ -854,6 +854,12 @@ export const api = {
     request<DatabaseBackupView>("api/database/backup/schedule", { headers: riskHeaders("", windowId, unlockToken) }),
   scheduledBackupHistory: (windowId: string, unlockToken: string) =>
     request<ScheduledBackupHistory>("api/database/backup/automatic-records", { headers: riskHeaders("", windowId, unlockToken) }),
+  prepareBackupDownload: (id: string, scheduled: boolean, name: string, csrf: string, windowId: string, token: string, signal: AbortSignal) =>
+    request<{ id: string }>("api/database/backup/" + (scheduled ? "automatic-records/" : "records/") + encodeURIComponent(id) + "/dmp/prepare",
+      { method: "POST", headers: riskHeaders(csrf, windowId, token), body: JSON.stringify({name}), signal }),
+  backupDownloadStatus: (id: string, signal: AbortSignal) =>
+    request<{ phase: "PREPARING" | "READY" | "TRANSFERRING" | "COMPLETE" | "FAILED"; total: number; sent: number; message?: string }>(
+      "api/center/backup-downloads/" + id, { cache: "no-store", signal }),
   verifyDatabaseBackup: (input: DatabaseBackupVerification, csrfToken: string, windowId: string, unlockToken: string) =>
     request<DatabaseBackupView>("api/database/backup/verify", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify(input) }),
