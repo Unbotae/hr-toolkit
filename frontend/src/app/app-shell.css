@@ -159,9 +159,21 @@
 .risk-gate button:hover { background: var(--color-primary-hover); }
 .mobile-scrim { display: none; }
 
+/* Visually hidden captions and lock marks must not take up flex space. */
+@media (min-width: 769px) {
+  .app-shell--collapsed .brand { padding: 0; justify-content: center; }
+  .app-shell--collapsed .nav-item > span, .app-shell--collapsed .sidebar-toggle span { position: absolute; }
+  .app-shell--collapsed .nav-scroll { scrollbar-width: none; }
+  .app-shell--collapsed .nav-scroll::-webkit-scrollbar { width: 0; }
+  .app-shell--collapsed .nav-item--disabled:hover { color: #7d8ba0; }
+}
 @media (max-width: 1180px) and (min-width: 769px) {
+  .nav-item > span, .sidebar-toggle span { position: absolute; }
+  .nav-scroll { scrollbar-width: none; }
+  .nav-scroll::-webkit-scrollbar { width: 0; }
+  .nav-item--disabled:hover { color: #7d8ba0; }
   .app-shell { grid-template-columns: var(--sidebar-collapsed) minmax(0, 1fr); }
-  .brand { padding: 0 16px; }
+  .brand { padding: 0; justify-content: center; }
   .brand__logo, .brand__separator, .brand__title { display: none; }
   .brand__symbol { display: block; }
   .nav-group h2, .nav-item > span, .sidebar-toggle span { width: 0; opacity: 0; pointer-events: none; }

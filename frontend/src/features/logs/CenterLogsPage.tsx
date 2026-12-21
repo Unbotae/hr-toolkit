@@ -1,3 +1,4 @@
+import { useLogTextSize } from "../../pages/LogTextSize";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { LogCleanupPanel } from "../../pages/LogCleanupPanel";
 import { UnlockDialog } from "../../components/UnlockDialog";
@@ -40,6 +41,7 @@ export function CenterLogsPage({
   onNodeUnlock,
   onOpenSettings,
 }: Props) {
+  const textSize = useLogTextSize();
   const [list, setList] = useState<LogNode[]>([]);
   const [selected, setSelected] = useState(nodeId ?? "");
   const [revision, setRevision] = useState(0);
@@ -107,7 +109,7 @@ export function CenterLogsPage({
     setSelected(id);
   };
   return (
-    <section className="center-logs">
+    <section className="center-logs" style={textSize.style}>
       <header className="center-log-heading">
         <h1>日志中心</h1>
         <button
@@ -120,6 +122,7 @@ export function CenterLogsPage({
         >
           <RefreshCw size={16} />
         </button>
+        {tab !== "cleanup" && textSize.controls}
       </header>
       {error && (
         <div className="log-error" role="alert">
@@ -200,6 +203,7 @@ export function CenterLogsPage({
                 key={"live-" + current.id}
                 csrfToken={csrfToken}
                 readClient={reader}
+                fontSize={textSize.size}
               />
             ) : (
               <HistoryLogsPanel

@@ -1,3 +1,4 @@
+import { useLogTextSize } from "./LogTextSize";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine, ChevronDown, ChevronUp, CirclePause, CirclePlay, Download,
@@ -16,10 +17,11 @@ type DisplayLine = { id: number; text: string; marker?: boolean };
 const MAX_DISPLAY_LINES = 5000;
 
 export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", windowId = "",
-  onRequireUnlock = () => undefined, readClient }: {
-  readClient?: LogReadClient; csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
+  onRequireUnlock = () => undefined, readClient, fontSize }: {
+  fontSize?: number; readClient?: LogReadClient; csrfToken: string; unlocked?: boolean; unlockToken?: string; windowId?: string; onRequireUnlock?: () => void;
 }) {
   const reader = readClient ?? api;
+  const textSize = useLogTextSize();
   const [activeTab, setActiveTab] = useState<"realtime" | "history" | "search" | "cleanup">("realtime");
   const [historyTarget, setHistoryTarget] = useState<{ fileId: string; offset: number } | null>(null);
   const [sources, setSources] = useState<LogSource[]>([]);
@@ -126,7 +128,7 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
   }, [paused, readChunk, selectedId]);
   useEffect(() => {
     if (follow && scrollerRef.current) scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
-  }, [lines, follow]);
+  }, [lines, follow, fontSize, textSize.size]);
   useEffect(() => {
     setMatchIndex((current) => matchedLineIds.length === 0 ? 0 : Math.min(current, matchedLineIds.length - 1));
   }, [matchedLineIds]);
@@ -176,12 +178,15 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
 
   const activeMatchId = matchedLineIds[matchIndex];
   return (
-    <section className={readClient ? "logs-page logs-embedded" : "logs-page"} aria-label="日志中心">
-      {!readClient && <div className="logs-tabs" role="tablist" aria-label="日志功能">
-        <button role="tab" aria-selected={activeTab === "realtime"} onClick={() => setActiveTab("realtime")}>实时日志</button>
-        <button role="tab" aria-selected={activeTab === "history"} onClick={() => setActiveTab("history")}>历史日志</button>
-        <button role="tab" aria-selected={activeTab === "search"} onClick={() => setActiveTab("search")}>日志检索</button>
-        <button role="tab" aria-selected={activeTab === "cleanup"} onClick={() => setActiveTab("cleanup")}>清理设置</button>
+    <section className={readClient ? "logs-page logs-embedded" : "logs-page"} aria-label="日志中心" style={readClient ? undefined : textSize.style}>
+      {!readClient && <div className="log-tabs-row">
+        <div className="logs-tabs" role="tablist" aria-label="日志功能">
+          <button role="tab" aria-selected={activeTab === "realtime"} onClick={() => setActiveTab("realtime")}>实时日志</button>
+          <button role="tab" aria-selected={activeTab === "history"} onClick={() => setActiveTab("history")}>历史日志</button>
+          <button role="tab" aria-selected={activeTab === "search"} onClick={() => setActiveTab("search")}>日志检索</button>
+          <button role="tab" aria-selected={activeTab === "cleanup"} onClick={() => setActiveTab("cleanup")}>清理设置</button>
+        </div>
+        {activeTab !== "cleanup" && textSize.controls}
       </div>}
       {activeTab === "history" ? <HistoryLogsPanel target={historyTarget} onTargetOpened={() => setHistoryTarget(null)} />
         : activeTab === "search" ? <LogSearchPanel csrfToken={csrfToken} onOpenContext={(fileId, offset) => {
