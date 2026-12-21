@@ -17,6 +17,30 @@ function chunk(content: string, endOffset = content.length): LogChunk {
 }
 
 describe("LogsPage", () => {
+  it("remembers log text size and restores it without switching the selected source", async () => {
+    const key = "hr-toolkit.logs.fontSize";
+    localStorage.setItem(key, "500");
+    vi.spyOn(api, "logSources").mockResolvedValue({ sources: [errorSource], polledAt: "2026-09-26T10:00:00Z" });
+    vi.spyOn(api, "logChunk").mockResolvedValue(chunk("font test\n"));
+    const user = userEvent.setup();
+    const view = render(<LogsPage csrfToken="csrf" />);
+    const log = await screen.findByText("font test");
+    const size = () => screen.getByRole("button", { name: "恢复默认字号" });
+    expect(size()).toHaveTextContent("12px");
+    await user.click(screen.getByRole("button", { name: "放大日志字号" }));
+    expect(log.closest<HTMLElement>(".logs-page")?.style.getPropertyValue("--log-font-size")).toBe("13px");
+    expect(localStorage.getItem(key)).toBe("13");
+    view.unmount();
+    render(<LogsPage csrfToken="csrf" />);
+    expect(size()).toHaveTextContent("13px");
+    await user.click(screen.getByRole("button", { name: "缩小日志字号" }));
+    await user.click(screen.getByRole("button", { name: "缩小日志字号" }));
+    expect(size()).toHaveTextContent("11px");
+    await user.click(size());
+    expect(size()).toHaveTextContent("12px");
+    localStorage.removeItem(key);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
