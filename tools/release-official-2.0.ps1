@@ -11,7 +11,9 @@ $jarPath = (Resolve-Path -LiteralPath $Jar).Path
 & (Join-Path $PSScriptRoot 'verify-release-jar.ps1') -Jar $jarPath
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
-$name = "hr-toolkit-standard-2.0.0-$revision"
+$productVersion = ([xml](Get-Content -LiteralPath (Join-Path $root 'pom.xml') -Raw -Encoding utf8)).project.version
+if ($productVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a standard release version in pom.xml' }
+$name = "hr-toolkit-standard-$productVersion-$revision"
 $destination = Join-Path $output "$name.zip"
 if ((Test-Path -LiteralPath $destination) -or (Test-Path -LiteralPath "$destination.sha256")) { throw "Output exists: $destination" }
 $scratch = Join-Path $output ('.stage-' + [guid]::NewGuid().ToString('N'))
@@ -58,10 +60,13 @@ try {
     }
     $nodeJar = Join-Path $scratch 'node.jar'
     $centerJar = Join-Path $scratch 'center.jar'
-    Write-RoleJar $source 'node' $nodeJar
+    $release = @("version=$productVersion", "git=$revision", 'javaTarget=8')
+    $nodeVersion = Join-Path $scratch 'node-version.txt'
+    [IO.File]::WriteAllLines($nodeVersion, [string[]]($release + 'role=node'), [Text.Encoding]::ASCII)
+    Write-RoleJar $source 'node' $nodeJar @{ 'VERSION.txt' = $nodeVersion }
     $nodeHash = (Get-FileHash -LiteralPath $nodeJar -Algorithm SHA256).Hash.ToLowerInvariant()
     $version = Join-Path $scratch 'VERSION.txt'
-    [IO.File]::WriteAllLines($version, [string[]]@('version=2.0.0', "git=$revision", 'javaTarget=8', "node.sha256=$nodeHash"), [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllLines($version, [string[]]($release + 'role=center' + "node.sha256=$nodeHash"), [Text.Encoding]::ASCII)
     $embedded = [ordered]@{
         'VERSION.txt' = $version
         'install.md' = (Join-Path $root 'docs/standard-2.0-install.md')
