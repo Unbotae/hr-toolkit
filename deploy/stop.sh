@@ -2,7 +2,7 @@
 set -eu
 
 BASE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-. "$BASE_DIR/deploy/process-identity.sh"
+. "$(dirname -- "$0")/process-identity.sh"
 toolkit_role_paths
 
 if [ ! -f "$PID_FILE" ]; then

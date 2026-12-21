@@ -51,5 +51,21 @@ export HR_TOOLKIT_BASE_PATH=${HR_TOOLKIT_BASE_PATH:-${configured_base_path:-/hr-
 export HR_TOOLKIT_HOST=${HR_TOOLKIT_HOST:-${configured_host:-0.0.0.0}}
 export HR_TOOLKIT_PUBLIC_HOST=${HR_TOOLKIT_PUBLIC_HOST:-${configured_public_host:-}}
 
+# 非回环地址使用内置 HTTPS 或现场证书。反代到本机时保留原来的 HTTP 方式。
+if [ "$action" = start ]; then
+  case "$HR_TOOLKIT_HOST" in
+    127.0.0.1|localhost|::1|'[::1]') ;;
+    *)
+      if [ -z "${HR_TOOLKIT_HTTPS_KEYSTORE:-}" ]; then
+        if [ "${HR_TOOLKIT_BROWSER_HTTPS:-1}" != 1 ]; then
+          echo "仅回环地址允许 HTTP，请将 LISTEN_HOST 设为 127.0.0.1 并使用反向代理，或启用 HTTPS" >&2
+          exit 1
+        fi
+        export HR_TOOLKIT_BROWSER_HTTPS=1
+      fi
+      ;;
+  esac
+fi
+
 . "$folder/process-identity.sh"
 toolkit_launch_role "$folder" "$action"

@@ -777,6 +777,12 @@ export const api = {
     request<DatabaseTerminalView>("api/database/terminal/rollback", { method: "POST",
       headers: riskHeaders(csrfToken, windowId, unlockToken), body: JSON.stringify({}) }),
   automaticBackupHistory:()=>request<{records:DatabaseBackupView["records"];limited:boolean;activeMarker:boolean}>("api/database/backup/automatic-records"),
+  prepareBackupDownload: (id: string, scheduled: boolean, name: string, csrf: string, windowId: string, token: string, signal: AbortSignal) =>
+    request<{ id: string }>("api/database/backup/" + (scheduled ? "automatic-records/" : "records/") + encodeURIComponent(id) + "/dmp/prepare",
+      { method: "POST", headers: riskHeaders(csrf, windowId, token), body: JSON.stringify({name}), signal }),
+  backupDownloadStatus: (id: string, signal: AbortSignal) =>
+    request<{ phase: "PREPARING" | "READY" | "TRANSFERRING" | "COMPLETE" | "FAILED"; total: number; sent: number; message?: string }>(
+      "api/center/backup-downloads/" + id, { cache: "no-store", signal }),
   automaticBackupArtifact:(id:string,log:boolean,csrf:string,window:string,token:string, download?: DownloadOptions)=>requestBlob("api/database/backup/automatic-records/"+encodeURIComponent(id)+(log?"/log":"/dmp"),{headers:riskHeaders(csrf,window,token)},download),
   databaseBackupSchedule: () => request<DatabaseBackupView>("api/database/backup/schedule"),
   databaseBackup: () => request<DatabaseBackupView>("api/database/backup"),

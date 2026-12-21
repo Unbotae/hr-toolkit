@@ -57,6 +57,7 @@ public final class InitializationService {
         InitializationProject project = new InitializationProject(applicationName, middlewareType,
                 databaseType, true, interfaceEnabled);
         validateProject(project);
+        validateBindingPath(middlewareType, path);
         ApplicationConfigDetection detection = detector.detect(path);
         List<ApplicationConfigDetection.DatabaseCandidate> candidates = matchingCandidates(detection, databaseType);
         if (candidates.isEmpty()) {
@@ -269,8 +270,15 @@ public final class InitializationService {
         return toView();
     }
 
+    private static void validateBindingPath(String type, Path path) {
+        if ("TOMCAT".equalsIgnoreCase(type) && path != null) {
+            com.hrtoolkit.console.features.middleware.TomcatConfigPath.check(path.toAbsolutePath().normalize().toString());
+        }
+    }
+
     public synchronized ApplicationConfigDetection detectApplication(Path path) throws IOException {
         ensureProjectSaved();
+        validateBindingPath(config.getInitialization().getMiddlewareType(), path);
         ApplicationConfigDetection detection = detector.detect(path);
         String expectedType = config.getInitialization().getDatabaseType();
         List<ApplicationConfigDetection.DatabaseCandidate> matching =

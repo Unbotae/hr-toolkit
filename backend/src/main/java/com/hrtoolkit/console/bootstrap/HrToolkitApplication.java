@@ -11,6 +11,10 @@ public final class HrToolkitApplication {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && "--center-script".equals(args[0])) {
+            System.exit(BundledCenterLauncher.run(applicationDirectory(), args[1]));
+            return;
+        }
         if (args.length > 0 && "--local-launcher".equals(args[0])) {
             LinuxLauncher.run(Arrays.copyOfRange(args, 1, args.length));
             return;

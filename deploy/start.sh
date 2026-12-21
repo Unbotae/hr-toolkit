@@ -8,7 +8,7 @@ PORT=${HR_TOOLKIT_PORT:-18080}
 BASE_PATH=${HR_TOOLKIT_BASE_PATH:-/hr-toolkit}
 START_TIMEOUT_SECONDS=${HR_TOOLKIT_START_TIMEOUT_SECONDS-120}
 
-. "$BASE_DIR/deploy/process-identity.sh"
+. "$(dirname -- "$0")/process-identity.sh"
 toolkit_role_paths
 umask 077
 PORT=$(printf '%s\n' "$PORT" | awk '

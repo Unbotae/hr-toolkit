@@ -4,7 +4,7 @@
 
 ## 现场部署
 
-交付 ZIP 内含主控、节点模板、启停脚本和安装说明。现场使用 Linux 和 Java 8。在解压目录修改 `center.conf` 后运行 `sh center.sh start`，使用现场域名或 IP 和启动端口进入主控。网页入口默认使用 HTTP。节点通信继续使用 HTTPS。详细步骤见[安装与使用](docs/standard-2.0-install.md)。
+交付 ZIP 仅包含同目录的 `center.sh` 和 `hr-toolkit-console.jar`，节点模板内置于主控 JAR。Linux 下使用 Java 8，执行 `sh center.sh start` 即可启动。需要改端口时先运行 `sh center.sh config` 生成配置。默认对外使用 HTTPS，同机 Nginx 反代 HTTP 时将 `LISTEN_HOST` 设为 `127.0.0.1`。详细步骤见[安装与使用](docs/standard-2.0-install.md)。
 
 ## 日常使用
 

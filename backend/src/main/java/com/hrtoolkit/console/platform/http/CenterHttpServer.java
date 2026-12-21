@@ -65,9 +65,11 @@ public final class CenterHttpServer implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService workers;
     private final ExecutorService downloads;
+    private final BrowserBackupDownloads browserBackups;
     private final ExecutorService relations;
     private final ExecutorService observers;
     private final ExecutorService upgradeRequests;
+    private final LoginThrottle throttle = new LoginThrottle();
     private final Semaphore loginSlots = new Semaphore(2);
     private final String basePath;
     private final String cookieName;
@@ -104,6 +106,7 @@ public final class CenterHttpServer implements AutoCloseable {
         workers = Executors.newFixedThreadPool(4, runnable -> new Thread(runnable, "hr-toolkit-center-http"));
         downloads = new ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
                 runnable -> new Thread(runnable, "hr-toolkit-center-download"));
+        browserBackups = new BrowserBackupDownloads(downloads);
         relations = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
                 runnable -> new Thread(runnable, "hr-toolkit-center-relations"));
         observers = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
@@ -137,6 +140,20 @@ public final class CenterHttpServer implements AutoCloseable {
         // A waiting download must leave HTTP workers available for browser presence and other controls.
         String raw = request.getRequestURI().getRawPath();
         String method = request.getRequestMethod();
+        if ("GET".equals(method) && raw.startsWith(basePath + BrowserBackupDownloads.ROOT)) {
+            Matcher file = BrowserBackupDownloads.FILE.matcher(raw.substring(basePath.length()));
+            if (file.matches()) {
+                Optional<Session> session = currentSession(request);
+                if (session.isPresent() && browserBackups.claim(session.get(), file.group(1), request)) return;
+                try {
+                    request.getResponseHeaders().set("Cache-Control", "no-store");
+                    request.sendResponseHeaders(session.isPresent() ? 404 : 401, -1);
+                } catch (IOException ignored) {
+                    // The browser closed the download request.
+                } finally { request.close(); }
+                return;
+            }
+        }
         if ("PUT".equals(method) && raw.startsWith(basePath + PACKAGE_ROOT) && currentSession(request).isPresent()) {
             try { upgradeRequests.execute(() -> serve(request)); }
             catch (RejectedExecutionException busy) {
@@ -198,6 +215,15 @@ public final class CenterHttpServer implements AutoCloseable {
         }
         String path = raw.substring(basePath.length());
         String method = request.getRequestMethod();
+        if ("GET".equals(method) && path.startsWith(BrowserBackupDownloads.ROOT)) {
+            request.getResponseHeaders().set("Cache-Control", "private, no-store");
+            Optional<Session> session = currentSession(request);
+            if (!session.isPresent()) { sendError(request, 401, "AUTH_REQUIRED", "请先登录"); return; }
+            Map<String,Object> status = browserBackups.status(session.get(), path.substring(BrowserBackupDownloads.ROOT.length()));
+            if (status == null) sendError(request, 404, "DOWNLOAD_EXPIRED", "下载任务已过期，请重新下载");
+            else sendJson(request, 200, status);
+            return;
+        }
         if ("GET".equals(method) && "/api/health".equals(path)) {
             sendJson(request, 200, Collections.singletonMap("status", "UP"));
             return;
@@ -271,6 +297,13 @@ public final class CenterHttpServer implements AutoCloseable {
                 return;
             }
         }
+        if ("POST".equals(method) && route.endsWith("/dmp/prepare")) {
+            String dataRoute = route.substring(0, route.length() - "/prepare".length());
+            if (NodeRoutePolicy.isBackupDmp(dataRoute)) {
+                prepareDownload(request, id, dataRoute);
+                return;
+            }
+        }
         if ("/api/database/identity".equals(route) || !NodeRoutePolicy.allows(method, route)) {
             sendError(request, 404, "NOT_FOUND", "节点工作台不提供此操作");
             return;
@@ -316,6 +349,40 @@ public final class CenterHttpServer implements AutoCloseable {
         forward(request, endpoint, operator, id, method, route, payload, bootstrap);
     }
 
+    private void prepareDownload(HttpExchange request, String node, String route) throws IOException {
+        Optional<Session> current = currentSession(request);
+        if (!current.isPresent()) { sendError(request, 401, "AUTH_REQUIRED", "请先登录"); return; }
+        Session owner = current.get();
+        if (!administrator.sessions().isValidCsrf(owner,request.getRequestHeaders().getFirst("X-CSRF-Token"))) {
+            sendError(request, 403, "INVALID_CSRF", "请求校验失败");
+            return;
+        }
+        CenterNodeRegistry.Endpoint endpoint = registry.endpoint(node);
+        if (endpoint == null) { sendError(request, 404, "NODE_NOT_REGISTERED", "服务器尚未完成登记"); return; }
+        Map<String,String> headers = new LinkedHashMap<>();
+        copyCredential(request, headers, NodeRoutePolicy.WINDOW_HEADER, "[A-Za-z0-9_-]{1,128}");
+        copyCredential(request, headers, NodeRoutePolicy.UNLOCK_HEADER, "[A-Za-z0-9_-]{43}");
+        if (headers.size() != 2) { sendError(request, 403, "UNLOCK_REQUIRED", "请先解锁运维功能"); return; }
+        String name = text(body(request), "name");
+        try {
+            String task = browserBackups.prepare(owner, node + route, name, () -> {
+                headers.put(NodeRoutePolicy.DELEGATED_SESSION_HEADER, scopedToken(node, owner));
+                return nodeClient.forward(endpoint.address(), endpoint.fingerprint(), "GET", route,
+                        null, null, owner.getUsername(), headers);
+            });
+            if (task == null) sendError(request, 409, "DOWNLOAD_PENDING", "该备份正在准备或下载，请勿重复点击");
+            else sendJson(request, 202, Collections.singletonMap("id",task));
+        } catch (RejectedExecutionException busy) {
+            sendError(request, 503, "DOWNLOAD_BUSY", "下载任务繁忙，请稍后重试");
+        }
+    }
+
+    private static String scopedToken(String nodeId, Session operator) throws GeneralSecurityException {
+        byte[] scoped = MessageDigest.getInstance("SHA-256")
+                .digest((nodeId + ":" + operator.getToken()).getBytes(StandardCharsets.UTF_8));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(scoped);
+    }
+
     private void forward(HttpExchange request, CenterNodeRegistry.Endpoint endpoint, Session operator,
                          String nodeId, String method, String route, byte[] payload, boolean bootstrap) {
         HttpsURLConnection upstream = null;
@@ -331,9 +398,7 @@ public final class CenterHttpServer implements AutoCloseable {
         }
         try {
             Map<String, String> delegation = new LinkedHashMap<>();
-            byte[] scoped = MessageDigest.getInstance("SHA-256")
-                    .digest((nodeId + ":" + operator.getToken()).getBytes(StandardCharsets.UTF_8));
-            delegation.put(NodeRoutePolicy.DELEGATED_SESSION_HEADER, Base64.getUrlEncoder().withoutPadding().encodeToString(scoped));
+            delegation.put(NodeRoutePolicy.DELEGATED_SESSION_HEADER, scopedToken(nodeId, operator));
             if (NodeRoutePolicy.isMaintenance(method, route)) {
                 copyCredential(request, delegation, NodeRoutePolicy.WINDOW_HEADER, "[A-Za-z0-9_-]{1,128}");
                 copyCredential(request, delegation, NodeRoutePolicy.UNLOCK_HEADER, "[A-Za-z0-9_-]{43}");
@@ -401,14 +466,20 @@ public final class CenterHttpServer implements AutoCloseable {
     }
 
     static void forwardBody(HttpExchange request, InputStream input, long length) throws IOException {
+        forwardBody(request, input, length, count -> {});
+    }
+
+    static void forwardBody(HttpExchange request, InputStream input, long length,
+                            java.util.function.LongConsumer progress) throws IOException {
         try (OutputStream output = request.getResponseBody()) {
             try {
-                byte[] buffer = new byte[8192];
+                byte[] buffer = new byte[64 * 1024];
                 long forwarded = 0;
                 int count;
                 while ((count = input.read(buffer)) != -1) {
                     output.write(buffer, 0, count);
                     forwarded += count;
+                    progress.accept(forwarded);
                 }
                 if (length >= 0 && forwarded != length) {
                     throw new IOException("Incomplete node response");
@@ -493,6 +564,13 @@ public final class CenterHttpServer implements AutoCloseable {
             return;
         }
         JsonNode values = body(request);
+        java.net.InetAddress peer = request.getRemoteAddress().getAddress();
+        int seconds = throttle.remaining(peer, System.nanoTime());
+        if (seconds > 0) {
+            request.getResponseHeaders().set("Retry-After", Integer.toString(seconds));
+            sendError(request, 429, "LOGIN_COOLDOWN", "连续登录失败，请在 " + seconds + " 秒后重试");
+            return;
+        }
         if (!loginSlots.tryAcquire()) {
             sendError(request, 429, "LOGIN_BUSY", "登录暂忙，请稍后重试");
             return;
@@ -500,6 +578,7 @@ public final class CenterHttpServer implements AutoCloseable {
         Optional<Session> session;
         try {
             session = sessions.login(text(values, "username"), text(values, "password"));
+            throttle.record(peer, session.isPresent(), System.nanoTime());
         } finally {
             loginSlots.release();
         }
@@ -652,6 +731,7 @@ public final class CenterHttpServer implements AutoCloseable {
         server.stop(0);
         workers.shutdownNow();
         downloads.shutdownNow();
+        browserBackups.close();
         relations.shutdownNow();
         observers.shutdownNow();
         upgradeRequests.shutdownNow();

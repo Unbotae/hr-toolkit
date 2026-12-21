@@ -1,6 +1,7 @@
 * text=auto
 
 *.sh text eol=lf
+center.conf text eol=lf
 *.java text eol=lf
 *.ts text eol=lf
 *.tsx text eol=lf

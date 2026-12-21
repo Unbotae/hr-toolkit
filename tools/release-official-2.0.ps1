@@ -18,7 +18,7 @@ $scratch = Join-Path $output ('.stage-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $scratch
 $roleMarker = 'META-INF/hr-toolkit-runtime-role'
 
-function Write-RoleJar($Source, [string]$Role, [string]$Destination) {
+function Write-RoleJar($Source, [string]$Role, [string]$Destination, $Embedded = @{}) {
     $target = [IO.Compression.ZipFile]::Open($Destination, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entry in $Source.Entries) {
@@ -31,6 +31,11 @@ function Write-RoleJar($Source, [string]$Role, [string]$Destination) {
                 $outputStream = $copy.Open()
                 try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
             } finally { $inputStream.Dispose() }
+        }
+        foreach ($part in $Embedded.GetEnumerator()) {
+            $key = "META-INF/hr-toolkit/$($part.Key)"
+            if ($Source.GetEntry($key)) { throw "Unexpected pre-existing embedded entry $key" }
+            $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($target,$part.Value,$key)
         }
         $marker = $target.CreateEntry($roleMarker).Open()
         try {
@@ -51,24 +56,41 @@ try {
     )) {
         if (!$source.GetEntry($required)) { throw "缺少运行依赖 $required，请选择 target/hr-toolkit-console.jar" }
     }
-    $entries = [ordered]@{
-        '使用说明.md' = (Join-Path $root 'docs/standard-2.0-install.md')
+    $nodeJar = Join-Path $scratch 'node.jar'
+    $centerJar = Join-Path $scratch 'center.jar'
+    Write-RoleJar $source 'node' $nodeJar
+    $nodeHash = (Get-FileHash -LiteralPath $nodeJar -Algorithm SHA256).Hash.ToLowerInvariant()
+    $version = Join-Path $scratch 'VERSION.txt'
+    [IO.File]::WriteAllLines($version, [string[]]@('version=2.0.0', "git=$revision", 'javaTarget=8', "node.sha256=$nodeHash"), [Text.Encoding]::ASCII)
+    $embedded = [ordered]@{
+        'VERSION.txt' = $version
+        'install.md' = (Join-Path $root 'docs/standard-2.0-install.md')
         'THIRD-PARTY-NOTICES.md' = (Join-Path $root 'THIRD-PARTY-NOTICES.md')
-        'center.sh' = (Join-Path $root 'center.sh')
         'center.conf' = (Join-Path $root 'center.conf')
+        'node-template/hr-toolkit-console.jar' = $nodeJar
     }
-    $versions = @('version=2.0.0', "git=$revision", 'javaTarget=8')
     foreach ($role in @('center','node')) {
         $prefix = if ($role -eq 'node') { 'node-template/' } else { '' }
-        $staged = Join-Path $scratch "$role.jar"
-        Write-RoleJar $source $role $staged
-        $entries["${prefix}hr-toolkit-console.jar"] = $staged
-        $versions += "$role.sha256=" + (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLowerInvariant()
-        foreach ($f in @("$role.sh", 'start.sh', 'stop.sh', 'process-identity.sh')) { $entries["${prefix}deploy/$f"] = Join-Path $root "deploy/$f" }
+        foreach ($f in @("$role.sh", 'start.sh', 'stop.sh', 'process-identity.sh')) {
+            $embedded["${prefix}deploy/$f"] = Join-Path $root "deploy/$f"
+        }
     }
-    $version = Join-Path $scratch 'VERSION.txt'
-    [IO.File]::WriteAllLines($version, [string[]]$versions, [Text.Encoding]::ASCII)
-    $entries['VERSION.txt'] = $version
+    Write-RoleJar $source 'center' $centerJar $embedded
+    $check = [IO.Compression.ZipFile]::OpenRead($centerJar)
+    try {
+        foreach ($part in $embedded.GetEnumerator()) {
+            $stream = $check.GetEntry("META-INF/hr-toolkit/$($part.Key)").Open()
+            try {
+                if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $part.Value).Hash) {
+                    throw "Embedded file verification failed: $($part.Key)"
+                }
+            } finally { $stream.Dispose() }
+        }
+    } finally { $check.Dispose() }
+    $entries = [ordered]@{
+        'center.sh' = (Join-Path $root 'center.sh')
+        'hr-toolkit-console.jar' = $centerJar
+    }
     $pending = Join-Path $scratch 'release.zip'
     $zip = [IO.Compression.ZipFile]::Open($pending,[IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -78,6 +100,7 @@ try {
     } finally { $zip.Dispose() }
     $verify=[IO.Compression.ZipFile]::OpenRead($pending)
     try {
+        if ($verify.Entries.Count -ne 2) { throw "Expected only the center script and JAR" }
         foreach ($entry in $entries.GetEnumerator()) {
             $stream=$verify.GetEntry("$name/$($entry.Key)").Open()
             try { if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $entry.Value).Hash) { throw "Archive verification failed: $($entry.Key)" } }

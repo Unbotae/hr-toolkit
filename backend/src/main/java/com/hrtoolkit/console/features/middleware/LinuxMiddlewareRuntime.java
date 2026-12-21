@@ -147,6 +147,8 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
             throw new IllegalArgumentException("不支持的 Tomcat 操作");
         }
         long applicationTimeout = "STOP".equals(action) ? APPLICATION_TIMEOUT_MILLIS : applicationTimeoutMillis(config);
+        String applicationConfig = config.getInitialization().getApplicationConfigPath();
+        if (lifecycle.managedUnit() == null && !blank(applicationConfig)) TomcatConfigPath.check(applicationConfig);
         TomcatLifecycle.RunnableScript scripts = start -> runScript(home.resolve("bin").resolve(start ? "startup.sh" : "shutdown.sh"), home, config, listener);
         if (lifecycle.managedUnit() != null) listener.onLog("Tomcat 由 systemd 服务管理：" + lifecycle.managedUnit());
         Path catalina = home.resolve("logs").resolve("catalina.out");
@@ -213,7 +215,7 @@ public final class LinuxMiddlewareRuntime implements MiddlewareRuntime {
         if (builder == null || config == null || config.getInitialization() == null) return;
         String applicationConfig = config.getInitialization().getApplicationConfigPath();
         if (blank(applicationConfig)) return;
-        String option = "-Dspring.config.location=" + applicationConfig.trim();
+        String option = "-Dspring.config.location=" + TomcatConfigPath.check(applicationConfig);
         String existing = builder.environment().get("CATALINA_OPTS");
         if (existing == null || existing.trim().isEmpty()) {
             builder.environment().put("CATALINA_OPTS", option);
