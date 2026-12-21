@@ -17,13 +17,14 @@ if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Build and package from a clean, c
 & (Join-Path $PSScriptRoot 'verify-release-jar.ps1') -Jar $sourcePath
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+$productVersion = '2.0.0'
 $roleMarker = 'META-INF/hr-toolkit-runtime-role'
 $roleClass = 'com/hrtoolkit/console/bootstrap/ReleaseRole.class'
 $sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $names = [ordered]@{
-    center = "hr-toolkit-2.0.0-center-$revision"
-    node = "hr-toolkit-2.0.0-node-$revision"
+    center = "hr-toolkit-$productVersion-center-$revision"
+    node = "hr-toolkit-$productVersion-node-$revision"
 }
 foreach ($name in $names.Values) {
     foreach ($file in @("$name.zip", "$name.zip.sha256")) {
@@ -49,6 +50,13 @@ function Write-RoleJar($Source, [string]$Role, [string]$Destination) {
                 try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
             } finally { $inputStream.Dispose() }
         }
+        $versionKey = 'META-INF/hr-toolkit/VERSION.txt'
+        if ($Source.GetEntry($versionKey)) { throw "Unexpected pre-existing embedded entry $versionKey" }
+        $versionStream = $target.CreateEntry($versionKey).Open()
+        try {
+            $info = [Text.Encoding]::ASCII.GetBytes("version=$productVersion`ngit=$revision`njavaTarget=8`nrole=$Role`n")
+            $versionStream.Write($info, 0, $info.Length)
+        } finally { $versionStream.Dispose() }
         $marker = $target.CreateEntry($roleMarker).Open()
         try {
             $bytes = [Text.Encoding]::ASCII.GetBytes($Role)
@@ -70,7 +78,7 @@ try {
             & (Join-Path $PSScriptRoot 'verify-release-jar.ps1') -Jar $stagedJar
             $roleHash = (Get-FileHash -LiteralPath $stagedJar -Algorithm SHA256).Hash.ToLowerInvariant()
             $version = Join-Path $scratch "$role-version.txt"
-            @("version=2.0.0", "role=$role", "packagingCommit=$revision", 'javaTarget=8',
+            @("version=$productVersion", "role=$role", "packagingCommit=$revision", 'javaTarget=8',
                 "sourceJarSha256=$sourceHash", "jarSha256=$roleHash") | Set-Content -LiteralPath $version -Encoding utf8NoBOM
             $entries = [ordered]@{
                 'hr-toolkit-console.jar' = $stagedJar
