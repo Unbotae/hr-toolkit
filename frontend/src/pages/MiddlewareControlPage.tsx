@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { Check, Download, Terminal, Circle, LoaderCircle, Play, RefreshCw, RotateCw, Server, Square, Trash2, Waypoints, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type MiddlewareControlView } from "../api/client";
@@ -150,7 +151,7 @@ export function MiddlewareControlPage({ csrfToken, unlocked = false, unlockToken
             <div className="catalina-panel">
               <header><Terminal size={16} /><strong title={journalUnit}>{journalUnit ? "systemd 服务日志 · " + journalUnit : "catalina.out"}</strong>
                 {displayed?.truncated && <small>最近 128 KiB</small>}
-                <button type="button" disabled={!displayed?.text} onClick={download}><Download size={15} />下载日志</button>
+                <DownloadButton type="button" disabled={!displayed?.text} onClick={download}><Download size={15} />下载日志</DownloadButton>
               </header>
               {displayed?.text ? <pre>{displayed.text}</pre>
                 : <div className="catalina-empty">{displayed?.state === "RUNNING" || pendingOperation ? (journalUnit ? "操作结束后读取本次服务日志…" : "正在读取本次操作日志…") : displayed?.notice || "暂无执行日志"}</div>}

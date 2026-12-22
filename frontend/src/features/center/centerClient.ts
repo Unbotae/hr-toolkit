@@ -51,10 +51,10 @@ export const centerApi = {
     (await call(center("nodes/issue"), post({ name, address }, csrf))).json(),
   recover: async (id: string, csrf: string): Promise<CenterNode> =>
     (await call(center("nodes/recover"), post({ id }, csrf))).json(),
-  installer: async (id: string, csrf: string) => {
+  installer: async (id: string, csrf: string, onProgress?: (received: number) => void) => {
     const blob = await (
       await call(center("nodes/installer"), post({ id }, csrf))
-    ).blob();
+    ).blob(onProgress);
     const href = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = href;

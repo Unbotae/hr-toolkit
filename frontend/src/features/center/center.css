@@ -155,6 +155,19 @@
   flex-wrap: wrap;
   justify-content: flex-end;
 }
+.center-systems .installer-wait {
+  color: var(--color-primary-active);
+  font-size: 13px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+.center-systems article button[aria-busy="true"] {
+  opacity: 1;
+  background: var(--color-primary-soft);
+  border-color: var(--color-primary-border);
+  color: var(--color-primary-active);
+  cursor: wait;
+}
 .center-form {
   display: grid;
   gap: 13px;

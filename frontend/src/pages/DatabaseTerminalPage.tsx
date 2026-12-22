@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { ChevronDown, ChevronRight, CircleStop, Database, Download, LoaderCircle, PanelLeftClose,
   PanelLeftOpen, Play, Plus, RefreshCw, RotateCcw, Save, Search, Unplug, X,
   ArrowLeft, ArrowRight } from "lucide-react";
@@ -283,7 +284,7 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
               <button type="button" className={resultTab === "message" ? "is-active" : ""} onClick={() => setResultTab("message")}>消息</button></div>
               {resultTab === "result" && <><label><Search size={12} /><input value={filter} placeholder="筛选当前页" onChange={(e) => setFilter(e.target.value)} /></label>
                 <select aria-label="每页条数" value={pageSize} disabled={loading || running || pageLoading || view?.connection.executing} onChange={(e) => changePageSize(Number(e.target.value))}><option value={50}>50 行</option><option value={100}>100 行</option><option value={200}>200 行</option></select>
-                <button type="button" aria-label="导出 Excel" disabled={exporting || !view?.result?.columns.length} onClick={() => void downloadExcel(view?.result?.sql ?? "", "query-result")}><Download size={13} />{exporting ? "正在导出" : "导出 Excel"}</button></>}</header>
+                <DownloadButton type="button" aria-label="导出 Excel" disabled={exporting || !view?.result?.columns.length} onClick={() => downloadExcel(view?.result?.sql ?? "", "query-result")}><Download size={13} />{exporting ? "正在导出" : "导出 Excel"}</DownloadButton></>}</header>
             {resultTab === "message" ? <pre className={`db-result-message is-${view?.result?.status.toLowerCase()}`}>{view?.result ? `${view.result.message}\n语句 ${view.result.statementIndex}/${view.result.statementCount}\n耗时 ${view.result.durationMillis} ms${view.result.errorState ? `\nSQLState ${view.result.errorState} · 错误码 ${view.result.errorCode}` : ""}` : "暂无执行消息"}</pre>
               : <div className="db-result-table-wrap">{view?.result?.columns.length ? <table className="db-result-table" style={{ width: view.result.columns.reduce((sum, _column, index) => sum + (columnWidths[index] ?? 150), 0) }}><thead><tr>{view.result.columns.map((column, index) => <th key={`${column.name}-${index}`} style={{ width: columnWidths[index] ?? 150 }} onClick={() => { if (sortColumn === index) setSortAsc((value) => !value); else { setSortColumn(index); setSortAsc(true); } }}>
                 <b>{column.name}</b><small>{column.type}</small><i role="separator" aria-label={`调整 ${column.name} 列宽`} onPointerDown={(event) => beginColumnResize(event, index)} /></th>)}</tr></thead><tbody>{visibleRows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={cellIndex} style={{ width: columnWidths[cellIndex] ?? 150 }} title={cell === null ? "NULL" : String(cell)}>{cell === null ? <em>NULL</em> : String(cell)}</td>)}</tr>)}</tbody></table>
@@ -298,7 +299,7 @@ export function DatabaseTerminalPage({ csrfToken, unlocked = false, unlockToken 
     {objectMenu && <div ref={objectMenuRef} className="db-object-menu" style={{ left: objectMenu.x, top: objectMenu.y }} onMouseLeave={() => setObjectMenu(null)}>
       <strong title={objectMenu.item.name}>{objectMenu.item.name}</strong>
       <button type="button" onClick={() => void openObject(objectMenu.item)}>{objectMenu.item.previewSql ? "打开查询" : "查看定义"}</button>
-      <button type="button" onClick={() => void exportObject(objectMenu.item)}>{objectMenu.item.exportSql ? "导出完整 Excel" : "导出 SQL"}</button>
+      <DownloadButton type="button" onClick={() => exportObject(objectMenu.item)}>{objectMenu.item.exportSql ? "导出完整 Excel" : "导出 SQL"}</DownloadButton>
     </div>}
     {connectionOpen && <div className="operation-dialog-backdrop"><div className="operation-dialog db-connect-dialog" role="dialog" aria-modal="true" aria-label="切换数据库连接">
       <h2>切换数据库连接</h2><div className="db-connect-default"><Database size={16} /><span><strong>{view?.connection.database}</strong><small>{view?.connection.host}:{view?.connection.port}</small></span>

@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { AlertCircle, AlertTriangle, Check, Database, Download, FileUp, LoaderCircle, Play, RotateCcw, SearchCheck, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type DatabaseUpgradeUpload, type DatabaseUpgradeView } from "../api/client";
@@ -166,8 +167,8 @@ export function DatabaseUpgradePage({ csrfToken, unlocked = false, unlockToken =
             <div className={`db-counters${scriptWarning ? " has-errors" : ""}`} aria-label="脚本结果统计"><span>{preview ? "预检通过" : "成功"} <b>{job.okCount}</b></span><span>跳过 <b>{job.skippedCount}</b></span><span>失败 <b>{job.failedCount}</b></span></div>
             </div>
             <pre>{job.log || "等待运行时输出"}</pre><footer><span>{job.currentScript || job.strategy}</span><div>
-              {job.fullLogAvailable && <button type="button" onClick={() => void downloadArtifact("full", job.id)}><Download size={13} />完整日志</button>}
-              {job.failureLogAvailable && <button type="button" onClick={() => void downloadArtifact("failures", job.id)}><Download size={13} />失败清单</button>}
+              {job.fullLogAvailable && <DownloadButton type="button" onClick={() => downloadArtifact("full", job.id)}><Download size={13} />完整日志</DownloadButton>}
+              {job.failureLogAvailable && <DownloadButton type="button" onClick={() => downloadArtifact("failures", job.id)}><Download size={13} />失败清单</DownloadButton>}
             </div></footer></div></div>}
       </section>
     </>}

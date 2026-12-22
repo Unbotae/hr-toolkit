@@ -1,3 +1,4 @@
+import { DownloadButton } from "../../components/DownloadButton";
 import { useEffect, useRef, useState } from "react";
 import {
   CircleStop,
@@ -426,16 +427,16 @@ export function CrossNodeSearch({ initialScope = "", nodes, client, csrfToken, o
                     <ExternalLink size={14} />
                     打开上下文
                   </button>
-                  <button
+                  <DownloadButton
                     onClick={() =>
-                      void download(client(node.id), hit).catch((e) =>
+                      download(client(node.id), hit).catch((e) =>
                         setError(message(e)),
                       )
                     }
                   >
                     <Download size={14} />
                     下载文件
-                  </button>
+                  </DownloadButton>
                 </div>
               </article>
             ))}

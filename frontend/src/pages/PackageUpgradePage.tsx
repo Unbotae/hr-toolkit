@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { AlertCircle, Check, Download, FileDown, Eye, FileArchive, FileInput, LoaderCircle, PanelsTopLeft, Plug, RotateCcw, RotateCw, UploadCloud, X } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -349,10 +350,10 @@ export function PackageUpgradePage({ csrfToken, nodeName, nodeHost, unlocked = f
         <section className="package-history"><header><h2>{kind === "INJECT" ? "注入记录" : "版本记录"}</h2><span>{records.length} 条记录</span></header>
           <div>{records.length ? records.map((record)=><article key={record.id}><div className={`package-result is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div><div><strong>{record.packageName?.endsWith(".bak") && kind === "FRONTEND" ? "webapp.zip" : record.packageName || "未知程序包"}</strong><span className="package-record-fields"><span>升级时间：{new Date(record.startedAt).toLocaleString()}</span><span>升级系统：{record.applicationName || nodeName || "—"}</span><span>节点连接地址：{nodeHost || "未记录"}</span></span><small>{recordResult(record)}{kind !== "INJECT" && record.id === installed?.id && <b className="package-current-tag">当前使用</b>}</small>{record.warning && <small className="package-warning">{record.warning}</small>}</div><div className="package-actions">
               <button type="button" aria-label={`查看 ${record.version ? packageVersion(record.version).label : "未知版本"} 详情`} title="查看详情" onClick={() => void openDetail(record)}><Eye size={14}/>详情</button>
-              <button type="button" aria-label={`下载 ${record.version ? packageVersion(record.version).label : "未知版本"} 操作日志`} title="下载操作日志" onClick={() => void downloadLog(record.id)}><FileDown size={14}/>下载日志</button>
-              {record.downloadable && <button type="button" onClick={() => void downloadVersion(record)}><Download size={14}/>下载程序包</button>}
+              <DownloadButton type="button" aria-label={`下载 ${record.version ? packageVersion(record.version).label : "未知版本"} 操作日志`} title="下载操作日志" onClick={() => downloadLog(record.id)}><FileDown size={14}/>下载日志</DownloadButton>
+              {record.downloadable && <DownloadButton type="button" onClick={() => downloadVersion(record)}><Download size={14}/>下载程序包</DownloadButton>}
             </div></article>) : <div className="package-empty">暂无操作记录</div>}</div>
-          {kind === "INJECT" && <footer><button disabled={!state.currentPath} onClick={() => void downloadInjectedWar()}><Download size={14}/>下载注入后的 WAR</button></footer>}
+          {kind === "INJECT" && <footer><DownloadButton disabled={!state.currentPath} onClick={() => downloadInjectedWar()}><Download size={14}/>下载注入后的 WAR</DownloadButton></footer>}
         </section>
       </div>}
     </section>
@@ -378,7 +379,7 @@ export function PackageUpgradePage({ csrfToken, nodeName, nodeHost, unlocked = f
           </div>
           {detail.warning&&<p className="package-warning">{detail.warning}</p>}
           {detail.kind==="WAR"&&["FAILED","INTERRUPTED"].includes(detail.status)&&<PackageCatalina recordId={detail.id}/>}
-          <section><header><h2>操作日志</h2><button type="button" onClick={() => void downloadDetailLog(detail.id)}><FileDown size={13}/>下载</button></header>
+          <section><header><h2>操作日志</h2><DownloadButton type="button" onClick={() => downloadDetailLog(detail.id)}><FileDown size={13}/>下载</DownloadButton></header>
             {detailLoading ? <div className="package-detail-loading"><LoaderCircle size={15} className="is-spinning"/>正在读取</div>
               : detailError ? <div className="package-detail-error" role="alert">{detailError}</div>
                 : <pre>{detailLog || "日志为空"}</pre>}</section>

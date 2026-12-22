@@ -1,3 +1,4 @@
+import { DownloadButton, downloadHint } from "../components/DownloadButton";
 import { AlertCircle, Archive, CalendarClock, Check, Database, Download, Eye, FileClock, LoaderCircle, RotateCcw, Table2, Trash2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type DatabaseBackupView, type DownloadOptions } from "../api/client";
@@ -31,16 +32,17 @@ function BackupTransferStatus({ transfer }: { transfer: BackupTransfer }) {
   }, [since]);
   const receiving = transfer.phase === "receiving" ? transfer : undefined;
   const percent = receiving?.total ? Math.min(99, Math.floor(receiving.received * 100 / receiving.total)) : undefined;
-  const title = preparing ? (preparing.fileUrl ? "文件已就绪，正在启动浏览器下载" : "服务器正在准备备份文件，请勿重复点击") :
+  const title = preparing ? (preparing.fileUrl ? "文件已就绪，请等待浏览器开始下载" : "服务器正在准备备份文件") :
     transfer.phase === "connecting" ? "正在连接下载服务" :
     transfer.phase === "receiving" ? "正在接收备份文件" :
     transfer.phase === "handed-off" ? "已交给浏览器保存" : "备份下载失败";
   return <div className="backup-transfer" aria-label="备份下载状态">
     <div className="backup-transfer-heading">
-      <strong role="status">{(preparing || receiving) && <LoaderCircle size={15} className="is-spinning" aria-hidden="true"/>}{title}</strong>
+      <strong role="status">{(preparing || receiving || transfer.phase === "connecting") && <LoaderCircle size={15} className="is-spinning download-spin" aria-hidden="true"/>}{title}</strong>
       <span title={transfer.name}>{transfer.name}</span>
       {percent !== undefined && <b>{percent}%</b>}
     </div>
+    {(transfer.phase === "connecting" || (preparing && !preparing.fileUrl)) && <small>{downloadHint}</small>}
     {preparing && <small>已等待 {elapsed} 秒{preparing.fileUrl && elapsed >= 3 && <> · 若未启动，请<a href={preparing.fileUrl} download={transfer.name}>点击下载</a></>}</small>}
     {receiving && <progress aria-label="备份下载进度" max={100} value={percent} />}
     {receiving && <small>
@@ -348,9 +350,9 @@ function RecordRows({ scheduledIds,records, compact = false, filesOnly = false, 
   const downloadInProgress = activeTransfer !== null;
   if (!records.length) return <div className="backup-empty">{filesOnly ? "暂无可用备份文件" : "暂无备份记录"}</div>;
   return <div className={`backup-record-list${compact ? " is-compact" : ""}`}>{records.map((record) => <article key={record.id}><div className={`record-status is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div>
-    <div className="record-main"><strong title={record.fileName}>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small className={activeTransfer?.recordId === record.id ? "backup-row-progress" : undefined}>{activeTransfer?.recordId === record.id ? (activeTransfer.phase === "receiving" ? "下载中，请勿重复点击" : "准备中，请勿重复点击") : record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : `${record.status === "SUCCEEDED" ? "成功" : record.status === "FAILED" ? "失败" : record.status} · ${record.message}`}</small></div>
-    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={downloadInProgress || record.fileAvailable === false} title={downloadInProgress ? "正在下载备份文件" : record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDmpDownload(record)}>{activeTransfer?.recordId === record.id ? <LoaderCircle className="is-spinning" size={15} aria-hidden="true"/> : <Download size={14}/>}</button>}
-      <button title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => void onDownload(()=>scheduledIds?.has(record.id)?api.automaticBackupArtifact(record.id,true,csrfToken,windowId,unlockToken):api.downloadDatabaseBackupLog(record.id,csrfToken,windowId,unlockToken),`${record.fileName}.log`)}><FileClock size={14}/></button>
+    <div className="record-main"><strong title={record.fileName}>{record.fileName}</strong><span>{new Date(record.startedAt).toLocaleString()} · {bytes(record.sizeBytes)}</span><small className={activeTransfer?.recordId === record.id ? "backup-row-progress" : undefined}>{activeTransfer?.recordId === record.id ? (activeTransfer.phase === "receiving" ? "下载中，请勿重复点击" : "准备下载中，请稍候") : record.status === "SUCCEEDED" && record.fileAvailable === false ? "备份文件不可用" : `${record.status === "SUCCEEDED" ? "成功" : record.status === "FAILED" ? "失败" : record.status} · ${record.message}`}</small></div>
+    <div className="record-actions"><button title="查看详情" aria-label={`查看 ${record.fileName} 详情`} onClick={() => void onDetail(record)}><Eye size={14}/></button>{record.status === "SUCCEEDED" && <button disabled={downloadInProgress || record.fileAvailable === false} title={downloadInProgress ? activeTransfer.phase === "receiving" ? "正在传输备份文件" : downloadHint : record.fileAvailable === false ? "备份文件不可用" : "下载 DMP"} aria-label={`下载 ${record.fileName}`} onClick={() => void onDmpDownload(record)}>{activeTransfer?.recordId === record.id ? <LoaderCircle className="is-spinning download-spin" size={15} aria-hidden="true"/> : <Download size={14}/>}</button>}
+      <DownloadButton title="下载日志" aria-label={`下载 ${record.fileName} 日志`} onClick={() => onDownload(()=>scheduledIds?.has(record.id)?api.automaticBackupArtifact(record.id,true,csrfToken,windowId,unlockToken):api.downloadDatabaseBackupLog(record.id,csrfToken,windowId,unlockToken),`${record.fileName}.log`)}><FileClock size={14}/></DownloadButton>
       {!filesOnly && record.kind === "TABLE_MANUAL" && record.status === "SUCCEEDED" && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "还原该表"} aria-label={`还原 ${record.fileName}`} onClick={() => void onAction(()=>api.restoreTableBackup(record.id,csrfToken,windowId,unlockToken))}><RotateCcw size={14}/></button>}
       {!filesOnly && !scheduledIds?.has(record.id) && <button disabled={record.fileAvailable === false} title={record.fileAvailable === false ? "备份文件不可用" : "删除文件"} aria-label={`删除 ${record.fileName}`} onClick={() => void onAction(()=>api.deleteDatabaseBackup(record.id,csrfToken,windowId,unlockToken))}><Trash2 size={14}/></button>}</div></article>)}</div>;
 }

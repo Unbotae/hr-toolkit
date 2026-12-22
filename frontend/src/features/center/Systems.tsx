@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
-import { Download, ExternalLink, Plus, RefreshCw, Server } from "lucide-react";
+import { downloadHint } from "../../components/DownloadButton";
+import { LoaderCircle, Download, ExternalLink, Plus, RefreshCw, Server } from "lucide-react";
 import { centerApi, type CenterNode } from "./centerClient";
 import { nodePage } from "./scope";
 import { RecentUpgrades } from "./RecentUpgrades";
@@ -21,6 +22,7 @@ export function Systems({
   const [form, setForm] = useState(false),
     [issuing, setIssuing] = useState(false),
     [downloading, setDownloading] = useState(""),
+    [received, setReceived] = useState(0),
     [error, setError] = useState("");
   async function issue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -44,9 +46,10 @@ export function Systems({
   }
   async function download(n: CenterNode) {
     setError("");
+    setReceived(0);
     setDownloading(n.id);
     try {
-      await centerApi.installer(n.id, csrf);
+      await centerApi.installer(n.id, csrf, setReceived);
     } catch (e) {
       setError(e instanceof Error ? e.message : "下载失败");
     } finally {
@@ -118,13 +121,18 @@ export function Systems({
             {recoverErrors[n.id] && <p>{recoverErrors[n.id]}</p>}
             <footer>
               {!n.registered && (
-                <button
-                  disabled={Boolean(downloading)}
-                  onClick={() => void download(n)}
-                >
-                  <Download size={15} />
-                  {downloading === n.id ? "正在下载" : "下载安装包"}
-                </button>
+                <>
+                  {downloading === n.id && <span className="installer-wait" role="status">
+                    {received > 0 && <span aria-hidden="true">已接收 {(received / 1048576).toFixed(1)} MB · </span>}
+                    {downloadHint}
+                  </span>}
+                  <button disabled={Boolean(downloading)} aria-busy={downloading === n.id}
+                    onClick={() => void download(n)}>
+                    {downloading === n.id
+                      ? <><LoaderCircle size={15} className="download-spin" aria-hidden="true" />准备下载中</>
+                      : <><Download size={15} />下载安装包</>}
+                  </button>
+                </>
               )}
               {n.registered && n.online && (
                 <a href={nodePage(n.id, "server/status")}>

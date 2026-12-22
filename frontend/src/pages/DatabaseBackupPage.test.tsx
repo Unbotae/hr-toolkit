@@ -336,6 +336,7 @@ test("shows a pending DMP download immediately and prevents duplicate requests u
   const button = await screen.findByRole("button", { name: "下载 hr3.dmp" });
   await user.click(button);
   expect(screen.getByText("正在连接下载服务")).toBeVisible();
+  expect(screen.getByText(/请等待浏览器开始下载/)).toBeVisible();
   expect(button).toBeDisabled();
   await user.click(button);
   expect(api.downloadDatabaseBackup).toHaveBeenCalledTimes(1);
@@ -365,6 +366,7 @@ test.each([false,true])("starts a native download before receiving the entire DM
     const button=await screen.findByRole("button",{name:"下载 hr3.dmp"});
     await userEvent.click(button);
     await waitFor(()=>expect(anchor).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(/文件已就绪，请等待浏览器开始下载/)).toBeVisible();
     expect(fetcher.mock.calls[0][0]).toContain("/backup/"+(scheduled?"automatic-records":"records")+"/r1/dmp/prepare");
     expect(fetcher.mock.calls[0][1].headers["X-Unlock-Token"]).toEqual("unlock");
     expect(button).toBeDisabled();
