@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { useLogTextSize } from "./LogTextSize";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -220,8 +221,8 @@ export function LogsPage({ csrfToken, unlocked = false, unlockToken = "", window
               <button className="icon-button" aria-label="上一个匹配" onClick={() => moveMatch(-1)} disabled={!matchedLineIds.length}><ChevronUp size={15} /></button>
               <button className="icon-button" aria-label="下一个匹配" onClick={() => moveMatch(1)} disabled={!matchedLineIds.length}><ChevronDown size={15} /></button>
             </div>
-            <button title="下载最近200行" onClick={() => void downloadRecent()} disabled={!selected}><Download size={16} />最近200行</button>
-            <button title="下载标记后日志" onClick={downloadAfterMarker} disabled={markerId == null}><ArrowDownToLine size={16} />下载标记后日志</button>
+            <DownloadButton title="下载最近200行" onClick={() => downloadRecent()} disabled={!selected}><Download size={16} />最近200行</DownloadButton>
+            <DownloadButton title="下载标记后日志" onClick={downloadAfterMarker} disabled={markerId == null}><ArrowDownToLine size={16} />下载标记后日志</DownloadButton>
             <label className="log-option" title="自动跟随"><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />自动跟随</label>
             <label className="log-option" title="显示行号"><input type="checkbox" checked={showLineNumbers} onChange={(event) => setShowLineNumbers(event.target.checked)} />行号</label>
           </div>

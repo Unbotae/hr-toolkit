@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import {useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent} from "react";
 import {ArrowLeft, ArrowRight, ChevronRight, CircleAlert, Database, Download, Focus, Info, List, LoaderCircle, PanelRight, RefreshCw, Search, X, ZoomIn, ZoomOut} from "lucide-react";
 import {api} from "../api/client";
@@ -405,7 +406,7 @@ function RelationsWorkspace({csrfToken, windowId, unlockToken, memory, bindingId
       {analysis === "references" && <label className="db-rel-candidates"><input type="checkbox" checked={candidates} onChange={event => {invalidate(); setCandidates(event.target.checked);}}/>包含候选引用</label>}
       <button className="db-rel-primary" type="submit" disabled={pending || !query.trim()}>{pending ? <LoaderCircle size={16} className="db-rel-spinner"/> : <Search size={16}/>} {pending ? "查询中" : "查询关系"}</button>
       <button type="button" className="db-rel-icon" title="刷新快照" aria-label="刷新快照" disabled={pending || !query.trim()} onClick={() => void load(query, true)}><RefreshCw size={16}/></button>
-      <button type="button" className="db-rel-icon" title="导出全部返回关系 CSV" aria-label="导出全部返回关系 CSV" disabled={pending || !view} onClick={download}><Download size={16}/></button>
+      <DownloadButton type="button" className="db-rel-icon" title="导出全部返回关系 CSV" aria-label="导出全部返回关系 CSV" disabled={pending || !view} onClick={download}><Download size={16}/></DownloadButton>
       {view && <details className="db-rel-diagnostics" role="note">
         <summary title="覆盖范围与限制" aria-label="覆盖范围与限制"><Info size={16}/>{warningCount > 0 && <span>{warningCount}</span>}</summary>
         <div className="db-rel-diagnostics-drawer">

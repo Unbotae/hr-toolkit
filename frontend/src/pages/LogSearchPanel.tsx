@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CircleStop, Download, ExternalLink, Search, Trash2 } from "lucide-react";
 import { api, type HistoryLogFile, type LogSearchHit, type LogSearchView } from "../api/client";
@@ -118,7 +119,7 @@ export function LogSearchPanel({ csrfToken, onOpenContext }: Props) {
         </div>
         <div className="search-result-actions">
           <button aria-label="打开上下文" onClick={() => onOpenContext(hit.fileId, hit.offset)}><ExternalLink size={14} />打开上下文</button>
-          <button aria-label={`下载 ${hit.fileName}`} onClick={() => void download(hit)}><Download size={14} />下载文件</button>
+          <DownloadButton aria-label={`下载 ${hit.fileName}`} onClick={() => download(hit)}><Download size={14} />下载文件</DownloadButton>
         </div>
       </article>)}
     </div>

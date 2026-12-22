@@ -60,6 +60,7 @@ test("opens the original history under the node grant and releases an interrupte
   expect(screen.queryByRole("button", { name: "删除 hr3.dmp" })).toBeNull();
   await user.click(button);
   expect(screen.getByRole("status")).toHaveTextContent("正在连接下载服务");
+  expect(screen.getByText(/请等待浏览器开始下载/)).toBeVisible();
   expect(button).toBeDisabled();
   await act(async () => interrupt(new TypeError("Failed to fetch")));
   expect(screen.getByRole("alert")).toHaveTextContent("下载中断，请重试");

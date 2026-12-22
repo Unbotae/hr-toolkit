@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { useCallback, useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, Clipboard, Download, FileDown, RefreshCw, Search, X } from "lucide-react";
 import { api, type ExecutionRecord, type ExecutionRecordDetail, type ExecutionRecordFilters, type ExecutionRecordPage } from "../api/client";
@@ -61,7 +62,7 @@ export function ExecutionRecordsPage() {
         <button className="is-primary" onClick={applyFilters}>查询</button>
         <button onClick={reset}>重置</button>
       </div>
-      <button className="records-export" onClick={() => void exportRecords()} disabled={!page?.total}><FileDown size={15} />导出当前结果</button>
+      <DownloadButton className="records-export" onClick={() => exportRecords()} disabled={!page?.total}><FileDown size={15} />导出当前结果</DownloadButton>
     </div>
     {error && <div className="records-error" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭提示" onClick={() => setError(null)}><X size={15} /></button></div>}
     <div className="records-table-wrap">
@@ -70,7 +71,7 @@ export function ExecutionRecordsPage() {
         {loading && <div className="records-state">正在读取执行记录</div>}
         {!loading && page?.records.length === 0 && <div className="records-state">暂无符合条件的执行记录</div>}
         {!loading && page?.records.map((record) => <RecordRow key={record.id} record={record}
-          onDetail={() => void openDetail(record)} onLog={() => void downloadLog(record)} onCopy={() => void copyId(record.id)} />)}
+          onDetail={() => void openDetail(record)} onLog={() => downloadLog(record)} onCopy={() => void copyId(record.id)} />)}
       </div>
     </div>
     <footer className="records-footer"><span>共 {page?.total ?? 0} 条</span><div><button className="icon-button" aria-label="上一页" disabled={(page?.page ?? 1) <= 1} onClick={() => setFilters({ ...filters, page: (page?.page ?? 1) - 1 })}><ChevronLeft size={16} /></button><span>{page?.page ?? 1} / {totalPages}</span><button className="icon-button" aria-label="下一页" disabled={(page?.page ?? 1) >= totalPages} onClick={() => setFilters({ ...filters, page: (page?.page ?? 1) + 1 })}><ChevronRight size={16} /></button></div><button className="icon-button" aria-label="刷新执行记录" onClick={() => void load(filters)}><RefreshCw size={15} /></button></footer>
@@ -78,17 +79,17 @@ export function ExecutionRecordsPage() {
       <aside className="record-drawer" role="dialog" aria-modal="true" aria-label="执行记录详情">
         <header><div><strong>执行记录详情</strong>{detail && <span>{detail.record.id}</span>}</div><button className="icon-button" aria-label="关闭详情" onClick={() => setDetail(null)}><X size={17} /></button></header>
         {detailLoading && <div className="records-state">正在读取详情</div>}
-        {detail && <RecordDetail detail={detail} onDownload={() => void downloadLog(detail.record)} onCopy={() => void copyId(detail.record.id)} />}
+        {detail && <RecordDetail detail={detail} onDownload={() => downloadLog(detail.record)} onCopy={() => void copyId(detail.record.id)} />}
       </aside>
     </div>}
   </section>;
 }
 
-function RecordRow({ record, onDetail, onLog, onCopy }: { record: ExecutionRecord; onDetail: () => void; onLog: () => void; onCopy: () => void }) {
-  return <div className="records-row" role="row"><span>{formatDateTime(record.startedAt)}</span><span>{record.feature}</span><strong>{record.operation}</strong><span title={record.target}>{record.target}</span><span>{record.executor}</span><span className={`record-result is-${record.result.toLowerCase()}`}>{resultLabel(record.result)}</span><span>{formatDuration(record.durationMillis)}</span><span className="record-actions"><button aria-label="查看详情" title="查看详情" onClick={onDetail}>详情</button><button className="icon-button" aria-label="下载日志" title="下载日志" disabled={!record.logAvailable} onClick={onLog}><Download size={14} /></button><button className="icon-button" aria-label="复制操作编号" title="复制操作编号" onClick={onCopy}><Clipboard size={14} /></button></span></div>;
+function RecordRow({ record, onDetail, onLog, onCopy }: { record: ExecutionRecord; onDetail: () => void; onLog: () => Promise<void>; onCopy: () => void }) {
+  return <div className="records-row" role="row"><span>{formatDateTime(record.startedAt)}</span><span>{record.feature}</span><strong>{record.operation}</strong><span title={record.target}>{record.target}</span><span>{record.executor}</span><span className={`record-result is-${record.result.toLowerCase()}`}>{resultLabel(record.result)}</span><span>{formatDuration(record.durationMillis)}</span><span className="record-actions"><button aria-label="查看详情" title="查看详情" onClick={onDetail}>详情</button><DownloadButton className="icon-button" aria-label="下载日志" title="下载日志" disabled={!record.logAvailable} onClick={onLog}><Download size={14} /></DownloadButton><button className="icon-button" aria-label="复制操作编号" title="复制操作编号" onClick={onCopy}><Clipboard size={14} /></button></span></div>;
 }
 
-function RecordDetail({ detail, onDownload, onCopy }: { detail: ExecutionRecordDetail; onDownload: () => void; onCopy: () => void }) {
+function RecordDetail({ detail, onDownload, onCopy }: { detail: ExecutionRecordDetail; onDownload: () => Promise<void>; onCopy: () => void }) {
   const { record } = detail;
   return <div className="record-detail">
     <div className="record-detail__summary"><div><span>结果</span><strong className={`record-result is-${record.result.toLowerCase()}`}>{resultLabel(record.result)}</strong></div><div><span>执行人</span><strong>{record.executor}</strong></div><div><span>耗时</span><strong>{formatDuration(record.durationMillis)}</strong></div></div>
@@ -96,7 +97,7 @@ function RecordDetail({ detail, onDownload, onCopy }: { detail: ExecutionRecordD
     {Object.keys(record.parameters).length > 0 && <section><h3>参数摘要</h3><KeyValues values={record.parameters} /></section>}
     {Object.keys(record.targetSnapshot).length > 0 && <section><h3>目标快照</h3><KeyValues values={record.targetSnapshot} /></section>}
     {record.timeline.length > 0 && <section><h3>阶段时间线</h3><div className="record-timeline">{record.timeline.map((step, index) => <div key={`${step.name}-${index}`}><i className={step.status === "SUCCEEDED" ? "is-success" : "is-failed"} /><div><strong>{step.name}</strong><span>{step.message}</span><small>{formatDateTime(step.occurredAt)}</small></div></div>)}</div></section>}
-    <section><div className="record-log__header"><h3>执行日志</h3><div><button onClick={onCopy}><Clipboard size={14} />复制编号</button><button onClick={onDownload} disabled={!record.logAvailable}><Download size={14} />下载日志</button></div></div><pre className="record-log">{detail.log || "无执行日志"}</pre></section>
+    <section><div className="record-log__header"><h3>执行日志</h3><div><button onClick={onCopy}><Clipboard size={14} />复制编号</button><DownloadButton onClick={onDownload} disabled={!record.logAvailable}><Download size={14} />下载日志</DownloadButton></div></div><pre className="record-log">{detail.log || "无执行日志"}</pre></section>
   </div>;
 }
 

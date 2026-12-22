@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { AlertCircle, Check, Download, Eye, FileArchive, FileInput, LoaderCircle, PanelsTopLeft, Plug, RotateCcw, RotateCw, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type InitializationProject, type PackageKind, type PackageUpgradeView } from "../api/client";
@@ -323,10 +324,10 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
         <section className="package-history"><header><h2>{kind === "INJECT" ? "注入记录" : "版本记录"}</h2><span>保留最近可用版本</span></header>
           <div>{records.length ? records.map((record)=><article key={record.id}><div className={`package-result is-${record.status.toLowerCase()}`}>{record.status === "SUCCEEDED" ? <Check size={14}/> : <AlertCircle size={14}/>}</div><div><strong title={packageVersion(record.version, "记录版本时间").detail}>{record.version ? packageVersion(record.version, "记录版本时间").label : "未知版本"}</strong><span>{new Date(record.startedAt).toLocaleString()} · {record.sizeBytes ? size(record.sizeBytes) : "-"}</span><small>{record.message}</small></div><div className="package-actions">
               <button type="button" aria-label={`查看 ${record.version ? packageVersion(record.version).label : "未知版本"} 详情`} title="查看详情" onClick={() => void openDetail(record)}><Eye size={14}/></button>
-              <button type="button" aria-label={`下载 ${record.version ? packageVersion(record.version).label : "未知版本"} 操作日志`} title="下载操作日志" onClick={() => void downloadLog(record.id)}><Download size={14}/></button>
+              <DownloadButton type="button" aria-label={`下载 ${record.version ? packageVersion(record.version).label : "未知版本"} 操作日志`} title="下载操作日志" onClick={() => downloadLog(record.id)}><Download size={14}/></DownloadButton>
               {kind !== "INJECT" && record.status === "SUCCEEDED" && record.packagePath && <button title="回滚到该版本" disabled={busy} onClick={() => void rollback(record.id, record.kind)}><RotateCcw size={14}/></button>}
             </div></article>) : <div className="package-empty">暂无操作记录</div>}</div>
-          {kind === "INJECT" && <footer><button disabled={!state.currentPath} onClick={() => void downloadInjectedWar()}><Download size={14}/>下载注入后的 WAR</button></footer>}
+          {kind === "INJECT" && <footer><DownloadButton disabled={!state.currentPath} onClick={() => downloadInjectedWar()}><Download size={14}/>下载注入后的 WAR</DownloadButton></footer>}
         </section>
       </div>}
     </section>
@@ -342,7 +343,7 @@ export function PackageUpgradePage({ csrfToken, unlocked = false, unlockToken = 
             <div className="is-wide"><dt>结果摘要</dt><dd>{detail.message}</dd></div>
             <div className="is-wide"><dt>版本包</dt><dd title={detail.packagePath || ""}>{detail.packagePath || "-"}</dd></div>
             <div className="is-wide"><dt>日志文件</dt><dd title={detail.logPath}>{detail.logPath}</dd></div></dl>
-          <section><header><h2>操作日志</h2><button type="button" onClick={() => void downloadDetailLog(detail.id)}><Download size={13}/>下载</button></header>
+          <section><header><h2>操作日志</h2><DownloadButton type="button" onClick={() => downloadDetailLog(detail.id)}><Download size={13}/>下载</DownloadButton></header>
             {detailLoading ? <div className="package-detail-loading"><LoaderCircle size={15} className="is-spinning"/>正在读取</div>
               : detailError ? <div className="package-detail-error" role="alert">{detailError}</div>
                 : <pre>{detailLog || "日志为空"}</pre>}</section>

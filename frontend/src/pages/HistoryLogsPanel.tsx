@@ -1,3 +1,4 @@
+import { DownloadButton } from "../components/DownloadButton";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ChevronLeft, ChevronRight, Download, RefreshCw, Search, SkipBack, SkipForward,
@@ -192,7 +193,7 @@ export function HistoryLogsPanel({ target, onTargetOpened }: {
         <label className="log-option"><input type="checkbox" checked={caseSensitive} onChange={(event) => setCaseSensitive(event.target.checked)} />区分大小写</label>
         <div className="history-time"><input type="datetime-local" aria-label="日志定位时间" value={targetTime} onChange={(event) => setTargetTime(event.target.value)} />
           <button disabled={!targetTime} onClick={() => void jumpTime()}>定位</button></div>
-        <button onClick={() => void download()} disabled={!selected}><Download size={16} />下载原文件</button>
+        <DownloadButton onClick={() => download()} disabled={!selected}><Download size={16} />下载原文件</DownloadButton>
       </div>
       {error && <div className="log-error" role="alert"><span>{error}</span><button onClick={() => setError(null)}>关闭</button></div>}
       <div className="history-position">

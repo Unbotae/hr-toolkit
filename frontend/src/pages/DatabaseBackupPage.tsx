@@ -1,3 +1,4 @@
+import { downloadHint } from "../components/DownloadButton";
 import { AlertCircle, Archive, CalendarClock, Check, Database, Download, Eye, FileClock, LoaderCircle, RotateCcw, Table2, Trash2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type DatabaseBackupView, type ScheduledBackupHistory } from "../api/client";
@@ -31,16 +32,17 @@ function BackupTransferStatus({ transfer }: { transfer: BackupTransfer }) {
   }, [since]);
   const receiving = transfer.phase === "receiving" ? transfer : undefined;
   const percent = receiving?.total ? Math.min(99, Math.floor(receiving.received * 100 / receiving.total)) : undefined;
-  const title = preparing ? (preparing.fileUrl ? "文件已就绪，正在启动浏览器下载" : "服务器正在准备备份文件，请勿重复点击") :
+  const title = preparing ? (preparing.fileUrl ? "文件已就绪，请等待浏览器开始下载" : "服务器正在准备备份文件") :
     transfer.phase === "connecting" ? "正在连接下载服务" :
     transfer.phase === "receiving" ? "正在接收备份文件" :
     transfer.phase === "handed-off" ? "已交给浏览器保存" : "备份下载失败";
   return <div className="backup-transfer" aria-label="备份下载状态">
     <div className="backup-transfer-heading">
-      <strong role="status">{(preparing || receiving) && <LoaderCircle size={15} className="is-spinning" aria-hidden="true"/>}{title}</strong>
+      <strong role="status">{(preparing || receiving || transfer.phase === "connecting") && <LoaderCircle size={15} className="is-spinning download-spin" aria-hidden="true"/>}{title}</strong>
       <span title={transfer.name}>{transfer.name}</span>
       {percent !== undefined && <b>{percent}%</b>}
     </div>
+    {(transfer.phase === "connecting" || (preparing && !preparing.fileUrl)) && <small>{downloadHint}</small>}
     {preparing && <small>已等待 {elapsed} 秒{preparing.fileUrl && elapsed >= 3 && <> · 若未启动，请<a href={preparing.fileUrl} download={transfer.name}>点击下载</a></>}</small>}
     {receiving && <progress aria-label="备份下载进度" max={100} value={percent} />}
     {receiving && <small>

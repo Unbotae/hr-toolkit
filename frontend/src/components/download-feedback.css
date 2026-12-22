@@ -1,0 +1,27 @@
+.download-notice {
+  position: fixed;
+  z-index: 2000;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  width: max-content;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--color-primary-active);
+  background: var(--color-primary-soft);
+  border: 1px solid var(--color-primary-border);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-float);
+  pointer-events: none;
+}
+
+.download-notice svg, .download-spin { flex: none; }
+button[aria-busy="true"] > .download-spin ~ svg { display: none; }
+.download-spin { animation: download-turn .85s linear infinite; }
+@keyframes download-turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .download-spin { animation: none; } }
